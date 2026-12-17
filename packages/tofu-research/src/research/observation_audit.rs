@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub const AUDIT_VERSION: i64 = 9;
+pub const AUDIT_VERSION: i64 = 10;
 pub const FORMAT: &str = "tofu.scientific-observations/v1";
 pub const IDENTIFIED_FORMAT: &str = "tofu.scientific-observations/v2";
 pub const CHECKS: [&str; 4] = [

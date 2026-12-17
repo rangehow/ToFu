@@ -132,6 +132,9 @@
 }
 .ptool-coord-toggle::-webkit-details-marker { display: none; }
 .ptool-coord-toggle::marker { content: ''; }
+[data-tool-card="research_document"] .ptool-coord-toggle {
+  min-height: var(--conversation-process-row-height);
+}
 .ptool-coord-toggle:hover { color: var(--text-primary); }
 .ptool-coord-toggle:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--space-1); }
 .ptool-coord-toggle > svg {

@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::resource_policy::{configured_storage_connection, deployment_storage_backend};
 
 use crate::ctl::CtlConfig;
 
@@ -593,20 +594,22 @@ pub fn prepare_source_frontend_artifact(
     }
 }
 
-/// `prepare_native_engine_artifact`: adopt, deploy or rebuild the managed
-/// native storage engine before the serving process is stopped.
+/// Prepare the managed engine and return the approved digest for TofuDB.
 pub fn prepare_native_engine_artifact(
     project: &Path,
     environment: &Env,
     uncertified_override: Option<&Value>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let source_root = tofu_manager::native_engine::engine_source_root(&root, environment);
-    let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
-        .map_err(|error| format!("{error}\nStorage engine preparation failed; the running service has not been stopped."))?;
-    if backend != "tofudb" {
-        return Ok(());
+    let backend = deployment_storage_backend(&root, environment).map_err(|error| {
+        format!(
+            "{error}\nStorage engine preparation failed; the running service has not been stopped."
+        )
+    })?;
+    if backend != "tofudb" || configured_storage_connection(environment).is_some() {
+        return Ok(None);
     }
+    let source_root = tofu_manager::native_engine::engine_source_root(&root, environment);
     let decision = tofu_manager::native_engine::prepare_managed_engine(
         &root,
         &source_root,
@@ -619,8 +622,12 @@ pub fn prepare_native_engine_artifact(
         eprintln!("{prefix}{decision}");
         return Err(decision["message"].as_str().unwrap_or_default().to_owned());
     }
+    let approved_digest = decision["deployedBinarySha256"]
+        .as_str()
+        .filter(|digest| tofu_manager::certification::is_sha256(digest))
+        .ok_or("Storage engine preparation did not establish a SHA-256.")?;
     println!("{prefix}{decision}");
-    Ok(())
+    Ok(Some(approved_digest.to_owned()))
 }
 
 fn build_native_engine_candidate(
@@ -796,13 +803,14 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
     let result = match parts {
         Parts::StorageEngine => {
             prepare_native_engine_artifact(&project, &environment, override_value.as_ref())
+                .map(|_| ())
         }
         Parts::Frontend => {
             prepare_source_frontend_artifact(&project, &operation, &environment, false)
         }
         Parts::All => {
             prepare_native_engine_artifact(&project, &environment, override_value.as_ref())
-                .and_then(|()| {
+                .and_then(|_| {
                     prepare_source_frontend_artifact(&project, &operation, &environment, false)
                 })
         }
@@ -813,6 +821,11 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
             println!(
                 "{}",
                 match parts {
+                    Parts::StorageEngine
+                        if configured_storage_connection(&environment).is_some() =>
+                    {
+                        "External storage connection is configured. Attachment is checked at startup."
+                    }
                     Parts::StorageEngine => "Storage engine artifact is ready.",
                     Parts::Frontend => "Frontend artifact is ready.",
                     Parts::All => "Worker artifacts are ready.",

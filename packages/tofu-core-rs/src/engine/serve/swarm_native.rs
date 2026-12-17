@@ -27,9 +27,9 @@ use crate::engine::ports::{
 use crate::engine::provider_routing::ResolvedProviderRoute;
 use crate::engine::resident::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
 use crate::engine::subagent_runner::{
-    auto_checkpoint_worktree, canonical_path_string, cleanup_subagent_worktree, git_cmd_output,
-    land_subagent_branch, land_verified_with_conflict_healing, prepare_subagent_workspace,
-    role_has_readonly_tools, role_is_writable_by_default, run_subagent, subagent_system_prompt,
+    canonical_path_string, cleanup_subagent_worktree, git_cmd_output, land_subagent_branch,
+    land_verified_with_conflict_healing, prepare_subagent_workspace, role_has_readonly_tools,
+    role_is_writable_by_default, run_subagent, settled_worktree_status, subagent_system_prompt,
     subagent_tool_specs, worktree_dirty_files, PreparedSubagentWorkspace, SubagentRunConfig,
     SubagentRunOutcome, VerifiedLandConfig, SUBAGENT_ALLOWED_READ_ONLY_TOOLS,
     SUBAGENT_ALLOWED_WRITABLE_TOOLS,
@@ -589,10 +589,6 @@ fn prepare_swarm_agent_workspace(
         wants_worktree,
         base_ref,
     )
-}
-
-fn auto_checkpoint_swarm_worktree(workspace: &Path, agent_id: &str) -> Result<bool, String> {
-    auto_checkpoint_worktree(workspace, agent_id)
 }
 
 #[derive(Debug, Clone)]
@@ -1493,20 +1489,25 @@ impl LaunchPort {
                             }
 
                             if prepared_ws.managed_worktree {
-                                if exec.status == "completed" {
-                                    if let Err(ckpt_err) = auto_checkpoint_swarm_worktree(
-                                        &prepared_ws.workspace,
-                                        &spec.agent_id,
-                                    ) {
+                                let status = settled_worktree_status(
+                                    &prepared_ws.workspace,
+                                    (exec.status == "completed").then_some(spec.agent_id.as_str()),
+                                );
+                                let can_settle = status.is_ok() && prepared_ws.base_commit.is_some();
+                                let (mut head_commit, dirty_files) = match status {
+                                    Ok((head, dirty)) => (Some(head), dirty),
+                                    Err(ckpt_err) => {
                                         if let Some(obj) = result_val.as_object_mut() {
                                             obj.insert("checkpoint_error".into(), json!(ckpt_err));
                                         }
+                                        // Best-effort evidence cannot authorize landing or cleanup.
+                                        (
+                                            git_cmd_output(&prepared_ws.workspace, &["rev-parse", "HEAD"])
+                                                .ok(),
+                                            worktree_dirty_files(&prepared_ws.workspace),
+                                        )
                                     }
-                                }
-                                let mut head_commit =
-                                    git_cmd_output(&prepared_ws.workspace, &["rev-parse", "HEAD"])
-                                        .ok();
-                                let dirty_files = worktree_dirty_files(&prepared_ws.workspace);
+                                };
                                 let has_commits = match (
                                     prepared_ws.base_commit.as_deref(),
                                     head_commit.as_deref(),
@@ -1555,7 +1556,7 @@ impl LaunchPort {
                                 let mut repair_rounds = 0u32;
                                 let mut re_verified = false;
                                 let mut green_spine_json: Option<Value> = None;
-                                if let Some(ref branch) = prepared_ws.branch {
+                                if let Some(branch) = prepared_ws.branch.as_ref().filter(|_| can_settle) {
                                     let verified_ok = spec.verification_command.is_none()
                                         || exec.verification_passed == Some(true);
                                     if spec.auto_land && exec.status == "completed" && has_commits {
@@ -2759,10 +2760,13 @@ mod tests {
             "canonical repo untouched before land"
         );
 
-        let committed = auto_checkpoint_swarm_worktree(&prepared.workspace, "coder-api")
+        let (tip, dirty) = settled_worktree_status(&prepared.workspace, Some("coder-api"))
             .expect("checkpoint commit");
-        assert!(committed);
-        let tip = git_cmd_output(&prepared.workspace, &["rev-parse", "HEAD"]).unwrap();
+        assert!(dirty.is_empty());
+        assert_eq!(
+            tip,
+            git_cmd_output(&prepared.workspace, &["rev-parse", "HEAD"]).unwrap()
+        );
         assert_ne!(Some(tip.clone()), prepared.base_commit);
 
         // Land safely via publication::land — preserves unrelated local edit in README.md!

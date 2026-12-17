@@ -1166,6 +1166,14 @@ pub fn sqlite_authority_bytes(data_dir: &Path) -> Option<i64> {
     (total > 0).then_some(total as i64)
 }
 
+/// The selected connection document, when a launch is given an existing authority.
+pub fn configured_storage_connection(environment: &Env) -> Option<&str> {
+    environment
+        .get("TOFU_STORAGE_CONNECTION_FILE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
 /// `runtime_guards.load_deployment_configuration(environment).storage_backend`
 /// for storage preparation checks.
 pub fn deployment_storage_backend(project: &Path, environment: &Env) -> Result<String, String> {

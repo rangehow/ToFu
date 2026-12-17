@@ -4,6 +4,36 @@ use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Timelike, Utc};
 use indexmap::IndexSet;
 use std::{cell::RefCell, rc::Rc};
 
+/// ECMA-262 Number.prototype.toFixed. Keep the original binary fraction
+/// until formatting, including when a decimal input lies just below a tie.
+pub(super) fn to_fixed(n: f64, precision: Option<&JsValue>) -> EvalResult<JsValue> {
+    let digits = precision.map_or(0.0, JsValue::to_number).trunc();
+    let digits = if digits.is_nan() { 0.0 } else { digits };
+    if !(0.0..=100.0).contains(&digits) {
+        return Err(EvalSignal::Throw(JsValue::String(
+            "RangeError: toFixed precision must be between 0 and 100".into(),
+        )));
+    }
+    if !n.is_finite() {
+        return Ok(JsValue::String(JsValue::Number(n).to_js_string()));
+    }
+    if n.abs() >= 1e21 {
+        return Ok(JsValue::String(format!("{n:e}").replace('e', "e+")));
+    }
+    let places = digits as usize;
+    let n = if n == 0.0 { 0.0 } else { n };
+    let mut out = format!("{n:.places$}");
+    // Rust rounds exact ties to even, JS rounds them away from zero.
+    // Scaling by 2^places is exact. The remaining factor 5^places is
+    // 1 modulo 4, preserving the half and the parity of its lower integer.
+    if (n.abs() * 2.0_f64.powi(places as i32)) % 2.0 == 0.5 {
+        if let Some(last) = out.pop() {
+            out.push(char::from(last as u8 + 1));
+        }
+    }
+    Ok(JsValue::String(out))
+}
+
 pub(super) fn construct(
     kind: &str,
     args: Vec<JsValue>,

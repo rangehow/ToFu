@@ -78,10 +78,20 @@ The `research_document` progress card loads on demand. It matches the task
 in a complete response to the request and displays the paper status
 independently of lookup success. A blocked run keeps its gate problems,
 quoted results and proposed experiments visible as distinct groups.
-Quotes are escaped literal text. The comparison, metric and falsifier remain
-under the untested hypothesis. The delivery badge requires a completed stage,
-delivered status and destination without a reported error. Partial snapshots
-retain their normal artifact reader.
+Quotes are escaped literal text. Only a nonempty claim with quoted results
+counts as a finding. A missing quote gets its own group, even if the author
+gave the claim a strong rating. The comparison, metric and falsifier remain
+under the untested hypothesis. Draft titles and the opening rationale have
+a separate disclosure so proposed support, differences from prior work and
+scope limits cannot add to the count of findings. The review setup describes
+the chosen model pairing and makes no assertion that a review took place.
+
+Some failed stages stop before writing a list of errors. The card keeps a
+provider hint alongside distinct stage errors and falls back to the recorded
+failure reason when neither is available. Region restrictions carry the same
+label on the visible status and the accessible issue marker. The delivery
+badge requires a completed stage, delivered status and destination without a
+reported error. Partial snapshots retain their normal artifact reader.
 
 ## Reasoning
 

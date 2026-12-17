@@ -329,6 +329,13 @@ wait for each other. `journal_locks` owns two kinds of lock:
   file's commit keys are strictly increasing even if the clock steps back;
   keys of different files are ordered by time only. Lock files persist (one
   per path ever written).
+
+  Native managed undo opens existing lock files in sorted order with
+  `tofu_project::file_write_journal::HistoryLock::try_existing`. A competing
+  holder still causes immediate refusal. The same guard used by single-file
+  writes explicitly releases each lock on drop, including on partial batch
+  acquisition failure. Closing a descriptor alone can leave an inherited
+  duplicate holding the lock until a concurrently forked child calls exec.
 - **The rewrite lock** (`<session>/.journal-rewrite.lock`) serializes folds,
   undo and the other whole-history rewrites (`_locked_rmw`) and the log's
   appends among themselves. Writers never wait for it: a commit **tries** it

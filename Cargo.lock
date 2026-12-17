@@ -3932,6 +3932,7 @@ dependencies = [
 name = "tofu-xtask"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",

@@ -541,10 +541,7 @@ fn prepare_rust_execution_plan(
 ) -> Result<Value, String> {
     let binary_sha256 = crate::fingerprint::cached_binary_sha256(project, binary)?;
     let data_root = datapaths::runtime_base(project, environment).join("data");
-    let storage_config = environment
-        .get("TOFU_STORAGE_CONNECTION_FILE")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
+    let storage_config = crate::resource_policy::configured_storage_connection(environment)
         .map(|path| project.join(path))
         .unwrap_or_else(|| data_root.join("native-storage-connection.json"));
     Ok(json!({
@@ -1561,6 +1558,19 @@ impl ResidentService {
         }
         if self.kind == Kind::Storage {
             verify_storage_binary(plan).map_err(ServiceError::Failed)?;
+            let data_dir = crate::native_engine::storage_plan_data_root(&self.project, plan);
+            if let Some(data_dir) = data_dir.filter(|_| storage_backend(plan) == "tofudb") {
+                let ran_build_info_probe = crate::native_engine::store_features_require_readable(
+                    &self.project,
+                    &data_dir,
+                    Path::new(raw),
+                    "storage start",
+                )
+                .map_err(ServiceError::Failed)?;
+                if ran_build_info_probe {
+                    verify_storage_binary(plan).map_err(ServiceError::Failed)?;
+                }
+            }
         }
         let binary = canonical_executable(Path::new(raw)).ok_or_else(|| {
             ServiceError::Failed(format!(
@@ -1582,9 +1592,7 @@ impl ResidentService {
                 .filter(|v| !v.is_empty())
                 .map(|path| self.project.join(path))
                 .or_else(|| {
-                    env.get("TOFU_STORAGE_CONNECTION_FILE")
-                        .map(|v| v.trim())
-                        .filter(|v| !v.is_empty())
+                    crate::resource_policy::configured_storage_connection(&env)
                         .map(|path| self.project.join(path))
                 })
                 .unwrap_or_else(|| self.connection_path());
@@ -2588,9 +2596,7 @@ impl ResidentService {
             .is_file()
             || crate::ownership::is_valid_project_root(&self.project);
         if self.kind == Kind::Storage
-            && (environment
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .is_some_and(|value| !value.trim().is_empty())
+            && (crate::resource_policy::configured_storage_connection(environment).is_some()
                 || !storage_root_supported)
         {
             return Ok(None);
@@ -3162,6 +3168,84 @@ mod tests {
         assert!(!project.join("unprepared-ran").exists());
         assert!(probe.unwrap_err().contains("SHA-256"));
         assert!(launch.unwrap_err().to_string().contains("SHA-256"));
+        assert!(!service.state_path.exists());
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn storage_launch_refuses_an_engine_missing_features_written_after_preflight() {
+        let project = temp_dir("storage-feature-at-launch");
+        let engine = project.join("tofu-db");
+        let source = "a".repeat(64);
+        write_executable(
+            &engine,
+            &format!(
+                r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    *) echo ran > "$0.invoked"; exit 1 ;;
+esac
+"#
+            ),
+        );
+        let data_dir = project.join("selected-runtime/data");
+        let authority = data_dir.join("tofudb-authority");
+        let marker = authority.join("blocks-overflow");
+        let plan = json!({
+            "implementation": "rust",
+            "binary": engine,
+            "binarySha256": crate::certification::sha256_file(&engine).unwrap(),
+            "dataRoot": data_dir,
+            "dataDirectory": authority,
+        });
+        verify_storage_binary(&plan).unwrap();
+        std::fs::create_dir_all(&marker).unwrap();
+
+        let service = ResidentService::new(Kind::Storage, &project);
+        let error = service.ensure(&plan, &Env::new()).unwrap_err().to_string();
+        assert!(!engine.with_extension("invoked").exists());
+        assert!(error.contains("loose-overflow-v1"), "{error}");
+        assert!(error.contains(marker.to_str().unwrap()), "{error}");
+        assert!(!service.state_path.exists());
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn storage_launch_verifies_the_engine_again_after_the_feature_probe() {
+        let project = temp_dir("storage-feature-probe-digest");
+        let engine = project.join("tofu-db");
+        let source = "a".repeat(64);
+        write_executable(
+            &engine,
+            &format!(
+                r#"#!/bin/sh
+if [ "$1" = --build-info ]; then
+    mv -- "$0.next" "$0"
+    echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}","store_features":["loose-overflow-v1"]}}'
+fi
+"#
+            ),
+        );
+        write_executable(
+            &engine.with_extension("next"),
+            "#!/bin/sh\necho ran > \"$0.invoked\"\nexit 1\n",
+        );
+        let data_dir = project.join("runtime/data");
+        let authority = data_dir.join("tofudb-authority");
+        std::fs::create_dir_all(authority.join("blocks-overflow")).unwrap();
+        let plan = json!({
+            "implementation": "rust",
+            "binary": engine,
+            "binarySha256": crate::certification::sha256_file(&engine).unwrap(),
+            "dataRoot": data_dir,
+            "dataDirectory": authority,
+        });
+
+        let service = ResidentService::new(Kind::Storage, &project);
+        let error = service.ensure(&plan, &Env::new()).unwrap_err().to_string();
+        assert!(error.contains("Prepared storage engine changed"), "{error}");
+        assert!(!engine.with_extension("next").exists());
+        assert!(!engine.with_extension("invoked").exists());
         assert!(!service.state_path.exists());
         std::fs::remove_dir_all(project).unwrap();
     }

@@ -913,6 +913,20 @@ function deriveRoleLiterals(project, dirs, revision, target) {
   return { literals, scannedRevisions: scanned };
 }
 
+// A plan can contain several names for the same package. Git history is a
+// property of the revision and ordered directories; the presence of each
+// witness is still measured against each artifact's own bytes.
+function literalDeriver(project, revision) {
+  const history = new Map();
+  return (dirs) => {
+    const key = JSON.stringify(dirs);
+    if (!history.has(key)) {
+      history.set(key, deriveRoleLiterals(project, dirs, revision, LITERAL_TARGET));
+    }
+    return history.get(key);
+  };
+}
+
 // ── the binary's own answer about the tree it was compiled from ─────────────
 function isNativeBinary(file) {
   const fd = (() => {
@@ -1018,6 +1032,7 @@ function verifyArtifacts(options) {
   const workspace = loadWorkspace(project);
   const fileCache = createFileReadCache();
   const measured = measureArtifacts(project, plan, { ...options, fileCache });
+  const derive = literalDeriver(project, revision);
   // WHICH SOURCES the literals come from. `own` (the default) is the package
   // that defines the `[[bin]]`: that code is what this binary is the compilation
   // of, and the strings it reaches are linked into it. `closure` widens to every
@@ -1099,7 +1114,7 @@ function verifyArtifacts(options) {
       binaries.push(record);
       continue;
     }
-    const derived = deriveRoleLiterals(project, deriveDirs, revision, LITERAL_TARGET);
+    const derived = derive(deriveDirs);
     record.derivedFrom = deriveDirs;
     record.literalsScannedRevisions = derived.scannedRevisions;
     if (derived.literals.length === 0) {
@@ -1392,6 +1407,7 @@ function main() {
   }
   if (parsed.command === "derive") {
     const workspace = loadWorkspace(project);
+    const derive = literalDeriver(project, revision);
     const out = {};
     for (const artifact of plan.artifacts || []) {
       if ((artifact.kind || "file") !== "file") continue;
@@ -1402,7 +1418,7 @@ function main() {
         package: closure.packageName,
         closure: closure.dirs,
         derivedFrom: deriveDirs,
-        ...deriveRoleLiterals(project, deriveDirs, revision, LITERAL_TARGET),
+        ...derive(deriveDirs),
       };
     }
     process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);

@@ -52,8 +52,15 @@ export async function mountPaperProgress(lang) {
   });
   const local = (en, zh) => lang === 'en' ? en : zh;
   const result = {
-    ok: true, task_id: 'fixture', stage: 'evidence', status: 'stage_failed',
-    errors: [local('The second claim lacks a linked control result.', '第二条结论缺少对照实验的原始结果。')],
+    ok: true, task_id: 'fixture', stage: 'draft', status: 'stage_failed', self_review: true,
+    errors: [local('The draft claims a gain without a matched control.', '草稿声称效果提升，但缺少匹配的对照实验。')],
+    opening_rationale: local('Lead with the missed target.', '开篇先说明未达标的结果。'),
+    title_options: [{
+      title: local('When does extra verification help?', '额外核验在什么条件下有效？'),
+      support: local('3 of 71 clusters met the target.', '71 个任务簇中仅 3 个达标。'),
+      difference: local('Compare clusters instead of the average.', '按任务簇比较，避免只看平均值。'),
+      boundary: local('A missed target does not rule out gains elsewhere.', '本次未达标，其他场景下的效果仍未知。'),
+    }],
     claims: [{
       strength: 'moderate', fact_ids: ['criterion-trial'],
       claim: local('Extra verification did not meet the preregistered criterion.', '额外核验未达到预注册的有效性标准。'),

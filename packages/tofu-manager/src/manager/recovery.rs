@@ -93,7 +93,12 @@ impl LifecycleManager {
         }
         let at = now();
         let known = s.state.obj_of("knownGood");
-        let action = match native_engine::restore_known_good(&self.project, &record, &known) {
+        let action = match native_engine::restore_known_good(
+            &self.project,
+            &record,
+            &known,
+            &self.worker_data_directory(s),
+        ) {
             Ok(action) => action,
             Err(error) => {
                 let engine: String = known.str_of("binarySha256").chars().take(12).collect();

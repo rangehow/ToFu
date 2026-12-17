@@ -51,8 +51,17 @@ fn is_math_env(env: &str) -> bool {
     )
 }
 
-fn is_underscore_safe_command(name: &str) -> bool {
+fn is_citation_command(name: &str) -> bool {
     name.starts_with("cite")
+        || name.starts_with("Cite")
+        || matches!(
+            name,
+            "parencite" | "textcite" | "autocite" | "footcite" | "smartcite" | "supercite"
+        )
+}
+
+fn is_underscore_safe_command(name: &str) -> bool {
+    is_citation_command(name)
         || matches!(
             name,
             "nocite"
@@ -293,7 +302,7 @@ pub fn latex_syntax_errors(text: &str) -> Vec<String> {
 }
 
 fn is_non_content_command(name: &str) -> bool {
-    name.starts_with("cite")
+    is_citation_command(name)
         || matches!(
             name,
             "nocite"
@@ -1523,6 +1532,15 @@ impl SectionEvidence<'_> {
     }
 }
 
+fn linked_results(claims: &Value) -> Vec<&str> {
+    claims
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| nonblank(row, "evidence"))
+        .collect()
+}
+
 impl<'a> ManuscriptEvidence<'a> {
     pub fn new(facts: &'a Value, claims: &'a Value, results: &'a str, bib: &str) -> Self {
         let years: HashSet<_> = extract_bib_years_corpus(bib)
@@ -1540,12 +1558,7 @@ impl<'a> ManuscriptEvidence<'a> {
                 }
             }
         }
-        let linked: Vec<_> = claims
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| nonblank(row, "evidence"))
-            .collect();
+        let linked = linked_results(claims);
         let tokens = linked.iter().flat_map(|s| claim_numerals(s)).collect();
         Self {
             headline: SectionEvidence {
@@ -1578,32 +1591,37 @@ impl<'a> ManuscriptEvidence<'a> {
     }
 }
 
-/// Citation keys referenced by \cite{...} (andnatbib \citep/\citet variants).
+/// Literal citation keys in source order, including citations inside natbib notes.
 pub fn cited_keys(text: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut rest = text;
-    while let Some(pos) = rest.find("\\cite") {
-        let after = &rest[pos + 5..];
-        let Some(open) = after.find('{') else { break };
-        // Only accept when the command name ends right before the brace
-        // (allow *, p, t, alp, author, year suffixes).
-        let between = &after[..open];
-        if !between.chars().all(|c| c.is_ascii_alphabetic() || c == '*') {
-            rest = after;
+    static COMMAND: OnceLock<Regex> = OnceLock::new();
+    let commands = COMMAND.get_or_init(|| Regex::new(r"\\\\|\\([A-Za-z@]+)").expect("TeX command"));
+    let text = super::writing_craft::strip_tex_comments_only(text);
+    let bytes = text.as_bytes();
+    let mut groups = BTreeMap::new();
+    for command in commands.captures_iter(&text) {
+        let Some(name) = command.get(1).filter(|m| is_citation_command(m.as_str())) else {
             continue;
-        }
-        let Some(close) = after[open..].find('}') else {
-            break;
         };
-        for key in after[open + 1..open + close].split(',') {
-            let key = key.trim();
-            if !key.is_empty() && !keys.iter().any(|existing: &String| existing == key) {
-                keys.push(key.to_string());
-            }
+        let mut args = text[name.end()..].trim_start();
+        if let Some(rest) = args.strip_prefix('*') {
+            args = rest.trim_start();
         }
-        rest = &after[open + close + 1..];
+        let mut pos = text.len() - args.len();
+        while let Some(end) = skip_balanced_group(bytes, pos, b'[', b']') {
+            pos = text.len() - text[end..].trim_start().len();
+        }
+        if let Some(end) = skip_balanced_group(bytes, pos, b'{', b'}') {
+            groups.insert(pos, &text[pos + 1..end - 1]);
+        }
     }
-    keys
+    let mut seen = HashSet::new();
+    groups
+        .into_values()
+        .flat_map(|group| group.split(','))
+        .map(str::trim)
+        .filter(|key| !key.is_empty() && seen.insert(*key))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// BibTeX entry keys defined in a .bib source.
@@ -1639,6 +1657,18 @@ pub struct OpeningFigure {
 /// Resolve the same visual at outline and render time. In particular, a
 /// malformed diagram must never leave a dangling label in the draft prompt.
 pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFigure>, String> {
+    build_opening_figure(outline, |spec, caption| {
+        // Put array elements on separate lines so a comma separating two
+        // coordinates cannot be read as a thousands separator.
+        NumberSources::new(vec![brief["sources_text"].as_str().unwrap_or_default()])
+            .unsourced(&format!("{spec:#}\n{caption}"), &HashSet::new())
+    })
+}
+
+fn build_opening_figure(
+    outline: &Value,
+    unsourced: impl FnOnce(&Value, &str) -> Vec<String>,
+) -> Result<Option<OpeningFigure>, String> {
     use super::figures;
     let spec = &outline["figure1_spec"];
     if spec.is_null() {
@@ -1651,15 +1681,7 @@ pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFi
     let caption = figures::figure_caption(
         nonblank(outline, "figure1_caption").ok_or("The opening visual needs a caption")?,
     );
-    // Put adjacent array elements on separate lines so their separator is
-    // never consumed as a thousands separator by the prose number scanner.
-    let missing = unsourced_numbers(
-        &format!("{spec:#}\n{caption}"),
-        &[brief["sources_text"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()],
-    );
+    let missing = unsourced(spec, caption);
     if !missing.is_empty() {
         return Err(format!(
             "Unsourced numbers in opening visual or caption: {missing:?}"
@@ -1698,9 +1720,101 @@ pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFi
     }))
 }
 
-/// Outline gate: required sections present in order, distinct takeaways.
-pub fn outline_errors(outline: &Value) -> Vec<String> {
+fn unlinked_numbers(text: &str, tokens: &HashSet<&str>) -> Vec<String> {
+    claim_numerals(&text.replace("\\%", "%"))
+        .filter(|n| !tokens.contains(n))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn unlinked_visual_numbers(spec: &Value, caption: &str, tokens: &HashSet<&str>) -> Vec<String> {
+    // A numeric JSON coordinate represents a signed measurement. Percent
+    // labels belong on the axis, while prose must retain the literal unit.
+    let coordinates: HashSet<_> = tokens
+        .iter()
+        .filter_map(|token| {
+            token
+                .trim_end_matches(['%', '％'])
+                .replace('−', "-")
+                .replace(',', "")
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(f64::to_bits)
+        })
+        .collect();
+    let mut missing = unlinked_numbers(caption, tokens);
+    let mut pending = vec![spec];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(values) => pending.extend(values),
+            Value::Object(fields) => pending.extend(fields.values()),
+            Value::String(text) => missing.extend(unlinked_numbers(text, tokens)),
+            Value::Number(n)
+                if n.as_f64()
+                    .is_none_or(|x| !coordinates.contains(&x.to_bits())) =>
+            {
+                missing.push(n.to_string());
+            }
+            _ => {}
+        }
+    }
+    missing
+}
+
+fn title_options_errors(options: &Value, linked: Option<&HashSet<&str>>) -> Vec<String> {
+    let Some(options) = options.as_array().filter(|opts| !opts.is_empty()) else {
+        return vec!["title_options must be a nonempty array of proposed titles".into()];
+    };
     let mut errors = Vec::new();
+    for (index, option) in options.iter().enumerate() {
+        for field in ["title", "support", "boundary", "difference"] {
+            let Some(text) = nonblank(option, field) else {
+                errors.push(format!("title_options[{index}].{field} must be nonempty"));
+                continue;
+            };
+            if let Some(tokens) = linked {
+                for n in unlinked_numbers(text, tokens) {
+                    errors.push(format!(
+                        "title_options[{index}].{field} number {n} absent from linked results"
+                    ));
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Drafting and delivery share the accepted result excerpts. Older outlines
+/// can lack suggestions, but an existing suggestion always needs evidence.
+pub fn linked_opening_errors(outline: &Value, claims: &Value) -> Vec<String> {
+    let linked = linked_results(claims);
+    let tokens = linked.iter().flat_map(|s| claim_numerals(s)).collect();
+    let mut errors = Vec::new();
+    if let Some(options) = outline
+        .get("title_options")
+        .filter(|v| v.as_array().is_none_or(|rows| !rows.is_empty()))
+    {
+        errors.extend(title_options_errors(options, Some(&tokens)));
+    }
+    if !outline["figure1_spec"].is_null() {
+        if let Err(problem) = build_opening_figure(outline, |spec, caption| {
+            unlinked_visual_numbers(spec, caption, &tokens)
+        }) {
+            errors.push(problem);
+        }
+    }
+    errors
+}
+
+/// A fresh outline needs title alternatives and distinct ordered takeaways.
+pub fn outline_errors(outline: &Value) -> Vec<String> {
+    let mut errors = title_options_errors(&outline["title_options"], None);
+    if outline["figure1_spec"].is_null() {
+        if let Err(problem) = opening_figure(outline, &Value::Null) {
+            errors.push(problem);
+        }
+    }
     let Some(sections) = outline["sections"].as_array() else {
         return vec!["outline.sections must be an array".to_string()];
     };
@@ -1749,10 +1863,22 @@ fn claim_numerals(text: &str) -> impl Iterator<Item = &str> {
     claim_numeral_pattern().find_iter(text).map(|m| m.as_str())
 }
 
+fn numeral_spans(source: &str) -> Vec<std::ops::Range<usize>> {
+    claim_numeral_pattern()
+        .find_iter(source)
+        .map(|m| m.range())
+        .collect()
+}
+
 /// A number elsewhere in the same source cannot legitimize slicing off a
 /// sign, decimal, exponent or unit here. Check every possible occurrence,
 /// including overlapping ones, against the original UTF-8 byte offsets.
-fn complete_quote(source: &str, text: &str, numbers: &[std::ops::Range<usize>]) -> bool {
+fn complete_quote(
+    source: &str,
+    text: &str,
+    numbers: &[std::ops::Range<usize>],
+    accepts: impl Fn(usize) -> bool,
+) -> bool {
     let boundary = |pos| {
         numbers
             .get(numbers.partition_point(|n| n.end <= pos))
@@ -1761,7 +1887,7 @@ fn complete_quote(source: &str, text: &str, numbers: &[std::ops::Range<usize>]) 
     let mut offset = 0;
     while let Some(found) = source[offset..].find(text) {
         let start = offset + found;
-        if boundary(start) && boundary(start + text.len()) {
+        if boundary(start) && boundary(start + text.len()) && accepts(start) {
             return true;
         }
         offset = start + text.chars().next().expect("nonempty quote").len_utf8();
@@ -1778,6 +1904,7 @@ fn nonblank<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
 pub fn ground_positions(neighbors: &[Value], survey: &str, reply: &Value) -> Value {
     let mut errors = Vec::new();
     let mut positions = BTreeMap::new();
+    let survey_numbers = OnceCell::new();
     let index = |value: &Value| value.as_u64().and_then(|i| usize::try_from(i).ok());
     for row in reply["positions"].as_array().into_iter().flatten() {
         let Some(i) = index(&row["neighbor"]).filter(|&i| i < neighbors.len()) else {
@@ -1803,20 +1930,28 @@ pub fn ground_positions(neighbors: &[Value], survey: &str, reply: &Value) -> Val
                 errors.push(format!("neighbor {i} needs evidence beyond its identity"));
                 continue;
             }
-            let source = if nonblank(paper, "summary").is_some_and(|s| s.contains(quote)) {
-                "summary"
-            } else if survey.contains(quote)
-                && ["arxiv_id", "bib_key", "title"]
-                    .iter()
-                    .filter_map(|k| nonblank(paper, k))
-                    .any(|id| {
-                        quote.match_indices(id).any(|(offset, _)| {
-                            let boundary = |c: char| c.is_alphanumeric() || c == '_';
-                            !quote[..offset].ends_with(boundary)
-                                && !quote[offset + id.len()..].starts_with(boundary)
-                        })
-                    })
+            let source = if nonblank(paper, "summary")
+                .is_some_and(|s| complete_quote(s, quote, &numeral_spans(s), |_| true))
             {
+                "summary"
+            } else if complete_quote(
+                survey,
+                quote,
+                survey_numbers.get_or_init(|| numeral_spans(survey)),
+                |start| {
+                    ["arxiv_id", "bib_key", "title"]
+                        .iter()
+                        .filter_map(|k| nonblank(paper, k))
+                        .any(|id| {
+                            quote.match_indices(id).any(|(offset, _)| {
+                                let pos = start + offset;
+                                let boundary = |c: char| c.is_alphanumeric() || c == '_';
+                                !survey[..pos].ends_with(boundary)
+                                    && !survey[pos + id.len()..].starts_with(boundary)
+                            })
+                        })
+                },
+            ) {
                 "survey"
             } else {
                 errors.push(format!("neighbor {i} needs a literal summary quote or a survey span identifying that work"));
@@ -1875,15 +2010,7 @@ pub fn dossier_errors(
     let mut ids = HashSet::new();
     let numerals: BTreeMap<_, Vec<_>> = sources
         .iter()
-        .map(|(name, text)| {
-            (
-                name.as_str(),
-                claim_numeral_pattern()
-                    .find_iter(text)
-                    .map(|m| m.range())
-                    .collect(),
-            )
-        })
+        .map(|(name, text)| (name.as_str(), numeral_spans(text)))
         .collect();
     for (index, fact) in rows.iter().enumerate() {
         if !nonblank(fact, "id").is_some_and(|id| ids.insert(id)) {
@@ -1898,7 +2025,7 @@ pub fn dossier_errors(
             || !sources.get(source).is_some_and(|s| s.contains(text))
         {
             errors.push(format!("fact {index} must quote a contiguous span of results or survey from its named source"));
-        } else if !complete_quote(&sources[source], text, &numerals[source]) {
+        } else if !complete_quote(&sources[source], text, &numerals[source], |_| true) {
             errors.push(format!(
                 "fact {index} has a partial number or unit in {source}"
             ));
@@ -2379,6 +2506,41 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_outline_requires_title_suggestions_with_reasons_and_limits() {
+        let sections = REQUIRED_SECTIONS.map(|id| json!({"id":id,"takeaway":id}));
+        let valid = json!({"title":"When pooling fails","support":"Held-out accuracy fell",
+            "boundary":"Only repeated keys","difference":"Tests the bounded case"});
+        let mut plan = json!({"sections":sections,"opening_rationale":"Lead with the definition.","title_options":[valid]});
+        assert!(outline_errors(&plan).is_empty());
+        for options in [
+            Value::Null,
+            json!([]),
+            json!("draft title"),
+            json!([{"title":"Pool"}]),
+        ] {
+            plan["title_options"] = options;
+            assert!(outline_errors(&plan)
+                .iter()
+                .any(|err| err.contains("title_options")));
+        }
+    }
+
+    #[test]
+    fn linked_opening_rejects_reversed_signs_in_values_and_captions() {
+        let claims = json!([{"evidence":"The measured change was −8.36%."}]);
+        let mut plan = json!({"figure1_spec":{"kind":"bar","categories":["Change"],
+            "series":[{"name":"Model","values":[-8.36]}],"ylabel":"Change (%)"},
+            "figure1_caption":"Change was −8.36%."});
+        assert_eq!(linked_opening_errors(&plan, &claims), Vec::<String>::new());
+        plan["figure1_spec"]["series"][0]["values"][0] = json!(8.36);
+        assert!(!linked_opening_errors(&plan, &claims).is_empty());
+        plan["figure1_spec"]["series"][0]["values"][0] = json!(-8.36);
+        plan["figure1_caption"] = json!("Change was +8.36%.");
+        assert!(!linked_opening_errors(&plan, &claims).is_empty());
+    }
+
     #[test]
     fn opening_visual_checks_adjacent_array_measurements_individually() {
         let mut plan = json!({"figure1_spec":{"kind":"bar","categories":["A","B"],
@@ -2402,6 +2564,39 @@ mod tests {
             .err()
             .unwrap()
             .contains("92.7"));
+    }
+
+    #[test]
+    fn novelty_quotes_bind_number_and_work_boundaries_at_the_same_source_occurrence() {
+        let neighbors = [json!({"title":"Pool", "bib_key":"pool24",
+            "summary":"The change was −9.5% on held-out cases. Other trials reached 9.5%."})];
+        let audit = |survey: &str, quote: &str| {
+            ground_positions(
+                &neighbors,
+                survey,
+                &json!({
+                    "closest":0, "positions":[{"neighbor":0, "quote":quote, "they_do":"pool first",
+                        "we_add":"merge on demand","shared_assumption":"bounded storage","delta_clear":true}]
+                }),
+            )
+        };
+        for (survey, quote) in [
+            ("", "9.5% on held-out cases"),
+            ("pool24 lost 8.2% under load.", "pool24 lost 8.2"),
+            (
+                "xpool24 lost under load. pool24 used a different setup.",
+                "pool24 lost under load.",
+            ),
+            ("No change for pool24b.", "No change for pool24"),
+        ] {
+            assert_ne!(audit(survey, quote)["errors"], json!([]), "{quote}");
+        }
+        assert_eq!(audit("", "−9.5% on held-out cases")["errors"], json!([]));
+        let survey = "xpool24 lost under load. Later, pool24 lost under load.";
+        assert_eq!(
+            audit(survey, "pool24 lost under load.")["errors"],
+            json!([])
+        );
     }
 
     #[test]
@@ -2635,6 +2830,14 @@ mod tests {
             unsourced_numbers("We reach 0.999 accuracy.", &sources),
             vec!["0.999".to_string()]
         );
+    }
+
+    #[test]
+    fn cited_keys_include_natbib_notes_and_skip_commented_out_references() {
+        let text = r"Rates reached 90\% \citep*[see {Fig. 2}][pp. 3--4]{one, two}. % \cite{draft}
+            \citet [also] {three} and \citeauthor{one}. \\cite{literal}
+            \citep[updated in \citeyear{four}]{five}.";
+        assert_eq!(cited_keys(text), ["one", "two", "three", "four", "five"]);
     }
 
     #[test]

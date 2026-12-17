@@ -1310,10 +1310,11 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,915 B` serialized OpenAI tools and `459 B` static coding guidance
+    `1,915 B` serialized OpenAI tools and `478 B` static coding guidance
     before workspace, project and request-specific content). The guidance
     recommends reading known paths directly, batching related reads with
-    `paths`, checking call sites and tests, and sending a
+    `paths`, checking call sites and tests, batching related edits with
+    short unique targets that preserve unrelated code, and sending a
     known, safe verification command after an edit in the same response.
     Commands wait for preceding edits. A failed edit can still be followed by
     a successful command on unchanged files. Inspect both results. Each tool
@@ -1338,7 +1339,11 @@ server when `--server URL` is passed:
     exit `2`.
   * `--mode text|json`: `json` streams real-time NDJSON structured events
     (`session_start`, `turn_start`, `tool_start`, `tool_end`, `delta`,
-    `thinking_delta`, `usage`, `turn_end`, `done`, `error`).
+    `thinking_delta`, `usage`, `turn_end`, `done`, `error`). A display result
+    can arrive before the completion frame. The first terminal event for a
+    call ID supplies `tool_end.is_error`. Explicit error flags take precedence.
+    Otherwise `error`, `rejected` and `aborted` mean failure and `done` means
+    success. A result with no terminal information leaves the call open.
   * `--session FILE.jsonl`: append-only JSONL tree session store
     (`packages/tofu-core-rs/src/engine/jsonl_session.rs`) supporting branching,
     `--resume <entry-id>`, and per-entry `workspace_checkpoint_id` bindings
@@ -1347,7 +1352,7 @@ server when `--server URL` is passed:
     touching the user's `.git/HEAD`, `.git/index`, or `git status`.
     Git sees a complete, atomically replaced exclusion file before staging.
     When setup changes, the workspace metadata write and exclusion file
-    sync overlap the sync of the temporary manifest. Publication waits for
+    sync overlap Git staging and the temporary manifest sync. Publication waits for
     both. An unchanged setup takes the direct manifest write path. Each changed
     tree supplies file mode changes, statuses and line counts in one
     NUL-delimited Git diff. The previous checkpoint's blob count plus the

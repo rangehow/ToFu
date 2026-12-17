@@ -69,8 +69,9 @@ Published refs and the atomic manifest remain authoritative.
 On a cold capture, serial file and directory syncs delayed the first tool.
 Git needs the derived exclusion rules before staging. Each capture checks
 their content and installs changes via atomic rename. It retains the exact
-file handle through sync. The workspace metadata write, exclusion sync and
-private manifest write can then proceed independently. Both setup results
+file handle through sync. The workspace metadata write and exclusion sync
+overlap Git staging, tree statistics, ref creation and the private manifest
+write. Neither depends on a tree ID. Both setup results
 must succeed before the manifest rename, including a synchronous fallback
 if a thread cannot start. A deduplicated capture still completes pending
 setup. A malformed history fails before staging. Treating it as a new store
@@ -100,8 +101,20 @@ original for rollback, and consumes only the edited buffer and match count.
 and drift-tolerant matcher, error construction and scoped newline handling
 with the journal API. Direct matches borrow both inputs. Only an explicit
 line scope needs a line count. The engine moves the completed string into
-the buffer. Atomic writes, post-edit diagnostics, hunk receipts and rollback
-are unchanged.
+the buffer.
+
+Multi-file local `edit_file` used to wait for a file flush and a directory
+flush at each path. After resolving aliases and validating all edits under
+the path locks, it stages each distinct final buffer independently. Every
+temp file retains its mode, syncs and closes before publication. The caller
+joins all staging work, then renames in sorted order and syncs each changed
+parent directory once, including a successful prefix on error. A failed
+thread launch runs that write inline. Pending names are cleaned up on
+failure. With `atomic` enabled, rollback restores the published prefix in
+reverse order. Without it, that prefix remains visible. A single destination
+keeps the direct writer. Checks and shifted-line receipts run on the same
+preimages and final buffers. Publishing from the worker threads could
+expose a later path after an earlier failure.
 
 **Alternatives considered.** A new exact-match shortcut would duplicate
 ambiguity and replacement rules. Removing reverse patches from the journal
@@ -190,6 +203,32 @@ execution identity and the parent's admitted catalog; it does not inherit
 owner authority or a second task store. Child settlement publishes one result
 to the parent mailbox/task projection. A refused child keeps its canonical
 error and the parent integrates unaffected work.
+
+### Empty Swarm worktrees
+
+**Problem.** A completed worker with no edits paid for two Git status reads
+and a separate HEAD lookup. A failed status read could look clean. Each short
+probe could also wait for the bounded subprocess runner's next poll.
+
+**Decision.** The worker reads the branch OID and changes in one porcelain-v2
+response. After a write it refreshes both facts and retains the porcelain-v1
+file list used by result consumers. Missing base commits and checkpoint
+errors block automatic landing and removal. The independent
+[worker ownership and removal checks](project_integration.md#retiring-verified-worker-checkouts)
+still run at deletion. On Linux the shared bounded runner in
+`tofu-paper/src/build_runner/toolchain.rs` waits on the child's pidfd when
+available. Other systems use the original polling path. Both retain the
+same timeout, process-group termination, reap grace and bounded pipe drains.
+
+**Alternatives considered.** Caching status across mutations would miss
+concurrent changes. Shortening the poll interval would wake the process
+more often for long commands. Pipe EOF cannot prove the direct child exited
+because descendants can keep pipes open.
+
+Run `cargo test --locked --offline -p tofu-core-rs --lib bench_empty_worker -- --ignored --nocapture`
+to time preparation, one local engine round, checkpoint inspection and
+cleanup in a temporary repository. Sample zero includes cold initialization.
+The fixed in-process reply excludes external models, HTTP and durable storage.
 
 ## Background command delivery owner
 

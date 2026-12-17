@@ -6,6 +6,7 @@ use crate::json::ObjectExt;
 use crate::mlog;
 use crate::native_engine;
 use crate::resident::{ServiceError, NATIVE_SERVICE_STOP_SECONDS};
+use crate::resource_policy::configured_storage_connection;
 use serde_json::{json, Value};
 
 impl LifecycleManager {
@@ -30,6 +31,9 @@ impl LifecycleManager {
     }
 
     fn retained_engine_refusal(&self, plan: &Value, environment: &Env) -> String {
+        if configured_storage_connection(environment).is_some() {
+            return "this launch uses an externally supplied storage connection".into();
+        }
         let source = native_engine::engine_source_root(&self.project, environment);
         native_engine::retention_refusal_for_source(&self.project, &source, plan)
     }
@@ -84,11 +88,7 @@ impl LifecycleManager {
                     self.storage.result_path(),
                 );
             }
-            if execution_env
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .map(String::is_empty)
-                .unwrap_or(true)
-            {
+            if configured_storage_connection(&execution_env).is_none() {
                 return Err("Independent execution requires a shared storage endpoint".into());
             }
             execution_plan = self.execution.prepare(&execution_env)?;
@@ -358,6 +358,25 @@ exec -a "$0" /bin/bash -c '
         let active_before_drift = fx
             .mgr
             .storage_retention_active(&mut state, &effective_environment);
+        let mut external_environment = effective_environment.clone();
+        external_environment.insert(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            "external.json".into(),
+        );
+        let active_with_external = fx
+            .mgr
+            .storage_retention_active(&mut state, &external_environment);
+        assert!(state.state.obj_of("storageRetention").is_empty());
+        let external_plan = fx.mgr.prepare_resident_services(
+            &external_environment,
+            false,
+            false,
+            Some(&runtime),
+            None,
+        );
+        state
+            .state
+            .insert("storageRetention".into(), json!({"reason": "retained"}));
         fs::write(source.join("contracts/tofudb_ir_v1.json"), "{\"v\":2}").unwrap();
         let mismatch = prepare();
         let active_after_drift = fx
@@ -371,6 +390,13 @@ exec -a "$0" /bin/bash -c '
             .contains("whose storage contract is not recorded"));
         assert_eq!(compatible.unwrap().storage_plan, Some(plan));
         assert!(active_before_drift);
+        assert!(!active_with_external);
+        let external_plan = external_plan.unwrap();
+        assert!(external_plan.storage_plan.is_none());
+        assert_eq!(
+            configured_storage_connection(&external_plan.environment),
+            Some("external.json")
+        );
         assert!(!active_after_drift);
         assert!(state.state.obj_of("storageRetention").is_empty());
         assert!(mismatch

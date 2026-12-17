@@ -3,7 +3,9 @@
 
 use crate::json_util::truncate_chars;
 use crate::research::observation_audit::{AUDIT_VERSION, CHECKS as AUDIT_CHECKS};
-use crate::research::science_reduction::{bound_receipt_evidence, reduce_scientific_receipts};
+use crate::research::science_reduction::{
+    bound_receipt_evidence, reduce_scientific_receipts, run_has_measurement,
+};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -196,20 +198,109 @@ pub fn effective_outcome(run: &Value, protocol: Option<&Value>) -> String {
     }
 }
 
-fn history_outcomes(history: Option<&Value>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Some(outcomes) = history
-        .and_then(Value::as_object)
-        .and_then(|h| h.get("outcomes"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in outcomes {
-            if v.as_i64().unwrap_or(0) > 0 {
-                out.insert(k.clone());
+/// A failed or provisional measurement may leave the question open, but
+/// cannot establish either direction of the effect.
+pub(super) fn unresolved_measurement(run: &Value) -> bool {
+    run.get("validity").and_then(Value::as_str) == Some("current")
+        && run.get("execution_status").and_then(Value::as_str) != Some("completed")
+        && run_has_measurement(run)
+}
+
+pub(super) fn evidence_ids(run: &Value) -> impl Iterator<Item = &str> {
+    ["id", "task_id", "artifact_ref"]
+        .into_iter()
+        .filter_map(|key| run.get(key))
+        .chain(
+            run.get("artifact_refs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// The same review serves normalized workspaces and direct report audits.
+/// Resolve the outcome of the whole scope before looking up cited rows.
+#[derive(Default)]
+pub(super) struct EvidenceReview<'a> {
+    supported: bool,
+    refuted: bool,
+    uncertain: bool,
+    references: HashSet<&'a str>,
+}
+
+impl<'a> EvidenceReview<'a> {
+    fn new(history: Option<&Value>) -> Self {
+        let mut review = Self::default();
+        if let Some(archive) = history {
+            let current = archive["audit_version"].as_i64() == Some(AUDIT_VERSION);
+            for label in ["supported", "refuted", "inconclusive"] {
+                if archive["outcomes"][label].as_i64().is_some_and(|n| n > 0) {
+                    review.observe_label(if current { label } else { "inconclusive" });
+                }
             }
         }
+        review
     }
-    out
+
+    fn observe_label(&mut self, label: &str) {
+        match label {
+            "supported" => self.supported = true,
+            "refuted" => self.refuted = true,
+            _ => self.uncertain = true,
+        }
+    }
+
+    pub(super) fn collect(
+        runs: &'a [Value],
+        history: Option<&Value>,
+        protocol: Option<&Value>,
+    ) -> Self {
+        let mut review = Self::new(history);
+        for run in runs {
+            if authoritative(run) {
+                review.observe(run, &effective_outcome(run, protocol));
+            } else if unresolved_measurement(run) {
+                review.uncertain = true;
+            }
+        }
+        review
+    }
+
+    fn observe(&mut self, run: &'a Value, outcome: &str) {
+        self.observe_label(outcome);
+        if matches!(outcome, "supported" | "refuted") {
+            self.references.extend(evidence_ids(run));
+        }
+    }
+
+    fn conflicting(&self) -> bool {
+        self.supported && self.refuted
+    }
+
+    pub(super) fn unresolved(&self) -> bool {
+        self.uncertain || self.conflicting()
+    }
+
+    pub(super) fn supports_claim(&self, claim: &Value) -> bool {
+        if self.unresolved() || !claim["text"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return false;
+        }
+        let matches_scope = match claim.get("outcome_scope") {
+            None => self.supported,
+            Some(scope) if scope == "supported" => self.supported,
+            Some(scope) if scope == "refuted" => self.refuted,
+            _ => false,
+        };
+        matches_scope
+            && claim["evidence_refs"].as_array().is_some_and(|refs| {
+                !refs.is_empty()
+                    && refs
+                        .iter()
+                        .all(|r| r.as_str().is_some_and(|s| self.references.contains(s)))
+            })
+    }
 }
 
 pub fn has_conflicting_evidence(
@@ -217,13 +308,7 @@ pub fn has_conflicting_evidence(
     history: Option<&Value>,
     protocol: Option<&Value>,
 ) -> bool {
-    let mut outcomes = history_outcomes(history);
-    for run in runs {
-        if authoritative(run) {
-            outcomes.insert(effective_outcome(run, protocol));
-        }
-    }
-    outcomes.contains("supported") && outcomes.contains("refuted")
+    EvidenceReview::collect(runs, history, protocol).conflicting()
 }
 
 pub fn has_unresolved_evidence(
@@ -231,38 +316,19 @@ pub fn has_unresolved_evidence(
     history: Option<&Value>,
     protocol: Option<&Value>,
 ) -> bool {
-    if has_conflicting_evidence(runs, history, protocol) {
-        return true;
-    }
-    if runs
-        .iter()
-        .any(|r| authoritative(r) && effective_outcome(r, protocol) == "inconclusive")
-    {
-        return true;
-    }
-    history
-        .and_then(Value::as_object)
-        .and_then(|h| h.get("outcomes"))
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("inconclusive"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        > 0
+    EvidenceReview::collect(runs, history, protocol).unresolved()
 }
 
 pub fn research_decision(protocol: &Value, runs: &[Value], history: Option<&Value>) -> Value {
-    let observed: Vec<&Value> = runs.iter().filter(|r| authoritative(r)).collect();
-    let mut outcomes = history_outcomes(history);
-    for r in &observed {
-        outcomes.insert(effective_outcome(r, Some(protocol)));
-    }
-    let observed_owned: Vec<Value> = observed.iter().map(|&r| r.clone()).collect();
-    let status = if outcomes.len() == 1 && outcomes.contains("supported") {
-        "retain"
-    } else if outcomes.len() == 1 && outcomes.contains("refuted") {
-        "refute"
-    } else if has_conflicting_evidence(&observed_owned, history, Some(protocol)) {
+    let review = EvidenceReview::collect(runs, history, Some(protocol));
+    let status = if review.conflicting() {
         "refine"
+    } else if review.uncertain {
+        "inconclusive"
+    } else if review.supported {
+        "retain"
+    } else if review.refuted {
+        "refute"
     } else {
         "inconclusive"
     };
@@ -313,8 +379,9 @@ pub fn research_decision(protocol: &Value, runs: &[Value], history: Option<&Valu
             "requires_confirmation": true,
         }));
     }
-    let run_ids: Vec<Value> = observed
+    let run_ids: Vec<Value> = runs
         .iter()
+        .filter(|run| authoritative(run) || unresolved_measurement(run))
         .map(|r| r.get("id").cloned().unwrap_or(Value::Null))
         .collect();
     let scope = proto_obj
@@ -338,7 +405,9 @@ pub fn manuscript_audit(
     history: Option<&Value>,
     protocol: Option<&Value>,
 ) -> Value {
+    let mut review = EvidenceReview::new(history);
     let eligible: Vec<&Value> = runs.iter().filter(|r| authoritative(r)).collect();
+    review.uncertain |= runs.iter().any(unresolved_measurement);
     let archived: i64 = history
         .and_then(Value::as_object)
         .and_then(|h| h.get("outcomes"))
@@ -415,6 +484,14 @@ pub fn manuscript_audit(
                 .unwrap_or(false);
             (Some(sum), ok)
         };
+        if valid {
+            review.observe(
+                run,
+                run["scientific_outcome"].as_str().unwrap_or("inconclusive"),
+            );
+        } else {
+            review.uncertain = true;
+        }
         for (key, ok_slot) in &mut checks {
             let ck = valid
                 && summary_opt
@@ -431,6 +508,7 @@ pub fn manuscript_audit(
         && claims.iter().all(|c| {
             c.get("status").and_then(Value::as_str) == Some("supported")
                 && c.get("validity").and_then(Value::as_str) == Some("current")
+                && review.supports_claim(c)
         });
     checks.push(("claim_traceability", claim_traceability));
     let passed = checks.iter().all(|&(_, ok)| ok);
@@ -577,11 +655,102 @@ mod tests {
     }
 
     #[test]
+    fn direct_audit_cannot_select_only_the_supporting_run_or_omit_its_source() {
+        let (protocol, _, positive) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let (_, _, negative) =
+            sample_protocol_and_observation(&[0.70, 0.72], &[0.90, 0.92], "art-neg");
+        let positive = make_run("r-pos", "supported", positive, "art-pos");
+        let negative = make_run("r-neg", "refuted", negative, "art-neg");
+        let claim = json!({
+            "id":"c1", "status":"supported", "validity":"current",
+            "text":"The treatment improved the registered metric.",
+            "evidence_refs":["art-pos"]
+        });
+        let passes = |runs: &[Value], claim: &Value, history: Option<&Value>| {
+            manuscript_audit(runs, std::slice::from_ref(claim), history, Some(&protocol))["passed"]
+                == true
+        };
+        assert!(passes(std::slice::from_ref(&positive), &claim, None));
+        for runs in [
+            [positive.clone(), negative.clone()],
+            [negative.clone(), positive.clone()],
+        ] {
+            assert_eq!(
+                research_decision(&protocol, &runs, None)["status"],
+                "refine"
+            );
+            assert!(
+                !passes(&runs, &claim, None),
+                "a cited win cannot erase an uncited loss"
+            );
+        }
+        for outcome in ["refuted", "inconclusive"] {
+            let history = json!({"audit_version":AUDIT_VERSION,"outcomes":{(outcome):1}});
+            assert!(!passes(
+                std::slice::from_ref(&positive),
+                &claim,
+                Some(&history)
+            ));
+        }
+        let mut scoped = claim.clone();
+        scoped["evidence_refs"] = json!(["r-neg"]);
+        assert!(!passes(std::slice::from_ref(&negative), &scoped, None));
+        scoped["outcome_scope"] = json!("refuted");
+        scoped["text"] = json!("The treatment did not meet the registered margin.");
+        assert!(passes(std::slice::from_ref(&negative), &scoped, None));
+    }
+
+    #[test]
+    fn direct_audit_does_not_treat_unreplayed_history_as_decisive() {
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let run = make_run("r-pos", "supported", receipt, "art-pos");
+        let claim = json!({"status":"supported","validity":"current","text":"Measured positive",
+            "evidence_refs":["art-pos"]});
+        let history = json!({"audit_version":AUDIT_VERSION - 1, "outcomes":{"supported":1}});
+        assert_eq!(
+            research_decision(&protocol, &[], Some(&history))["status"],
+            "inconclusive"
+        );
+        assert!(has_unresolved_evidence(
+            &[],
+            Some(&history),
+            Some(&protocol)
+        ));
+        assert_eq!(
+            manuscript_audit(&[run], &[claim], Some(&history), Some(&protocol))["passed"],
+            false
+        );
+    }
+
+    #[test]
+    fn direct_audit_requires_nonblank_claim_and_all_refs_in_the_tested_scope() {
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let run = make_run("r-pos", "supported", receipt, "art-pos");
+        for (text, refs) in [
+            ("A positive result", json!([])),
+            ("A positive result", json!(["art-pos", "unseen"])),
+            ("   ", json!(["art-pos"])),
+        ] {
+            let claim =
+                json!({"status":"supported","validity":"current","text":text,"evidence_refs":refs});
+            let audit =
+                manuscript_audit(std::slice::from_ref(&run), &[claim], None, Some(&protocol));
+            assert_eq!(audit["passed"], false, "{text:?} {refs}");
+        }
+    }
+
+    #[test]
     fn manuscript_audit_verdicts_require_verified_receipts_and_current_supported_claims() {
         let (protocol, _, receipt) =
             sample_protocol_and_observation(&[0.91, 0.93, 0.92], &[0.80, 0.81, 0.80], "art-1");
         let run = make_run("r-1", "supported", receipt, "art-1");
-        let claims = vec![json!({"id": "c-1", "status": "supported", "validity": "current"})];
+        let claims = vec![
+            json!({"id": "c-1", "text":"The registered metric improved.",
+            "evidence_refs":["art-1"],"status": "supported", "validity": "current"}),
+        ];
 
         let pass = manuscript_audit(std::slice::from_ref(&run), &claims, None, Some(&protocol));
         assert_eq!(pass["passed"], true);

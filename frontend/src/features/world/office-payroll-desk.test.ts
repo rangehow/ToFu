@@ -339,11 +339,9 @@ describe('living office payroll, command desk & docked session parity', () => {
     paint();
     expect(dockSpy).toHaveBeenCalledWith('brief');
     expect(suspendSpy).not.toHaveBeenCalledWith(false);
-    const slip = await vi.waitFor(() => {
-      const node = root.querySelector('[data-section="payroll"]');
-      expect(node).not.toBeNull();
-      return node!;
-    });
+    await vi.dynamicImportSettled();
+    const slip = root.querySelector('[data-section="payroll"]')!;
+    expect(slip).not.toBeNull();
     paint();
     expect(slip.textContent).toContain('¥12.50');
     expect(slip.textContent).toContain('claude-sonnet-4');
@@ -361,11 +359,9 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(dockSpy).toHaveBeenLastCalledWith('brief');
 
     // Toggle to live Session via segmented mode switcher
-    const chatTab = await vi.waitFor(() => {
-      const btn = root.querySelector<HTMLButtonElement>('.w-mode-btn[data-mode="chat"]');
-      expect(btn).not.toBeNull();
-      return btn!;
-    });
+    await vi.dynamicImportSettled();
+    const chatTab = root.querySelector<HTMLButtonElement>('.w-mode-btn[data-mode="chat"]')!;
+    expect(chatTab).not.toBeNull();
     chatTab.click();
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('chat');
@@ -396,12 +392,11 @@ describe('living office payroll, command desk & docked session parity', () => {
     openTarget({ kind: 'facility', facility: 'payroll' });
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('payroll');
-    const drawer = await vi.waitFor(() => {
-      const node = root.querySelector<HTMLElement>('.w-drawer');
-      expect(node?.hidden).toBe(false);
-      expect(node?.querySelector('[data-payroll-step="-1"]')).not.toBeNull();
-      return node!;
-    });
+    await vi.dynamicImportSettled();
+    const drawer = root.querySelector<HTMLElement>('.w-drawer')!;
+    expect(drawer).not.toBeNull();
+    expect(drawer.hidden).toBe(false);
+    expect(drawer.querySelector('[data-payroll-step="-1"]')).not.toBeNull();
     expect(drawer.textContent).toContain('¥16.70');
     expect(drawer.textContent).toContain('¥2.88');
     expect(drawer.textContent).toContain('claude-sonnet-4');
@@ -426,11 +421,9 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(dockSpy).toHaveBeenLastCalledWith('desk');
     expect(readConversationsSpy).toHaveBeenCalled();
 
-    const search = await vi.waitFor(() => {
-      const input = root.querySelector<HTMLInputElement>('.w-desk-search-input');
-      expect(input).not.toBeNull();
-      return input!;
-    });
+    await vi.dynamicImportSettled();
+    const search = root.querySelector<HTMLInputElement>('.w-desk-search-input')!;
+    expect(search).not.toBeNull();
     search.value = 'morning';
     search.dispatchEvent(new Event('input'));
     const rows = [...root.querySelectorAll<HTMLButtonElement>('.w-session-btn')];

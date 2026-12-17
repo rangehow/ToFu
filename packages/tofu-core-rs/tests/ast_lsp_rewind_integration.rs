@@ -237,6 +237,36 @@ fn repo_map_benchmark_on_real_tools_tree_has_zero_truncation_and_high_throughput
 
 // ── 2. Semantic LSP Refactoring & Call Hierarchy (Live Mock Server + AST) ────
 
+// Shared framing for the existing /bin/sh peers. Count JSON bytes in the C
+// locale and parse the client's compact numeric IDs without a process pipeline
+// for each header. Only the exact-length body read needs an external program.
+#[cfg(unix)]
+const MOCK_LSP_FRAMING: &str = r#"
+export LC_ALL=C
+cr=$(printf '\r')
+send_msg() {
+  printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+read_msg() {
+  cl=""
+  while IFS= read -r line; do
+    line=${line%"$cr"}
+    if [ -z "$line" ]; then break; fi
+    case "$line" in
+      Content-Length:*|content-length:*)
+        cl=${line#*:}
+        cl=${cl# }
+        ;;
+    esac
+  done
+  if [ -z "$cl" ]; then return 1; fi
+  body=$(head -c "$cl") || return 1
+  id=${body#*'"id":'}
+  id=${id%%[!0-9]*}
+}
+while read_msg; do
+"#;
+
 #[cfg(unix)]
 #[test]
 fn live_mock_lsp_supports_atomic_multifile_rename_confinement_code_action_and_call_hierarchy() {
@@ -276,34 +306,7 @@ fn live_mock_lsp_supports_atomic_multifile_rename_confinement_code_action_and_ca
 
     let script = format!(
         r#"#!/bin/sh
-send_msg() {{
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}}
-read_msg() {{
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then
-      break
-    fi
-    case "$line" in
-      Content-Length:*|content-length:*)
-        cl=$(printf '%s' "${{line#*:}}" | tr -d ' ')
-        ;;
-    esac
-  done
-  if [ -z "$cl" ]; then
-    return 1
-  fi
-  head -c "$cl"
-}}
-extract_id() {{
-  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
-}}
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+{MOCK_LSP_FRAMING}
   case "$body" in
     *'"method":"initialize"'*)
       send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{\"renameProvider\":{{\"prepareProvider\":true}},\"codeActionProvider\":{{\"resolveProvider\":true}},\"callHierarchyProvider\":true}}}}}}"
@@ -773,34 +776,7 @@ fn w7_lsp317_pull_diagnostics_progress_readiness_and_timed_out_distinction() {
 READY="{ready}"
 END_SENT="{end_sent}"
 PROGRESS_ENDED=0
-send_msg() {{
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}}
-read_msg() {{
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then
-      break
-    fi
-    case "$line" in
-      Content-Length:*|content-length:*)
-        cl=$(printf '%s' "${{line#*:}}" | tr -d ' ')
-        ;;
-    esac
-  done
-  if [ -z "$cl" ]; then
-    return 1
-  fi
-  head -c "$cl"
-}}
-extract_id() {{
-  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
-}}
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+{MOCK_LSP_FRAMING}
   case "$body" in
     *'"method":"initialize"'*)
       # Advertise LSP 3.17 pull diagnostics AND start active $/progress workDone token
@@ -908,35 +884,21 @@ done
     fs::create_dir_all(ws_silent.join("src")).unwrap();
     let silent_rs = ws_silent.join("src/silent.rs");
     fs::write(&silent_rs, "pub fn ok() {}\n").unwrap();
-    let silent_script = r#"#!/bin/sh
-send_msg() {
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}
-read_msg() {
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then break; fi
-    case "$line" in
-      Content-Length:*|content-length:*) cl=$(printf '%s' "${line#*:}" | tr -d ' ') ;;
-    esac
-  done
-  if [ -z "$cl" ]; then return 1; fi
-  head -c "$cl"
-}
-extract_id() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+    let silent_script = [
+        r#"#!/bin/sh
+"#,
+        MOCK_LSP_FRAMING,
+        r#"
   case "$body" in
     *'"method":"initialize"'*)
       send_msg "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}"
       ;;
   esac
 done
-"#;
-    register_warm_session_with_command(&ws_silent, &silent_rs, "/bin/sh", &["-c", silent_script])
+"#,
+    ]
+    .concat();
+    register_warm_session_with_command(&ws_silent, &silent_rs, "/bin/sh", &["-c", &silent_script])
         .expect("register silent push-only mock LSP");
     let st_timeout = post_edit_lsp_status(&ws_silent, &silent_rs);
     assert_eq!(
@@ -972,26 +934,7 @@ fn w7_cross_file_diagnostics_delta_surfaces_broken_caller_in_edit_file_result() 
 
     let script_a = format!(
         r#"#!/bin/sh
-send_msg() {{
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}}
-read_msg() {{
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then break; fi
-    case "$line" in
-      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
-    esac
-  done
-  if [ -z "$cl" ]; then return 1; fi
-  head -c "$cl"
-}}
-extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+{MOCK_LSP_FRAMING}
   case "$body" in
     *'"method":"initialize"'*)
       # Pre-seed File C with a pre-existing warning BEFORE any edit happens.
@@ -1072,26 +1015,7 @@ done
 
     let push_script = format!(
         r#"#!/bin/sh
-send_msg() {{
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}}
-read_msg() {{
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then break; fi
-    case "$line" in
-      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
-    esac
-  done
-  if [ -z "$cl" ]; then return 1; fi
-  head -c "$cl"
-}}
-extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+{MOCK_LSP_FRAMING}
   case "$body" in
     *'"method":"initialize"'*)
       send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{}}}}}}"
@@ -1283,26 +1207,7 @@ fn w7_lsp_discovery_cold_checks_and_deleted_worktree_retention_cleanup() {
     let wt_script = format!(
         r#"#!/bin/sh
 echo "$$" > "{pid}"
-send_msg() {{
-  body="$1"
-  len=$(printf '%s' "$body" | wc -c | tr -d ' ')
-  printf 'Content-Length: %s\r\n\r\n%s' "$len" "$body"
-}}
-read_msg() {{
-  cl=""
-  while IFS= read -r line; do
-    line=$(printf '%s' "$line" | tr -d '\r')
-    if [ -z "$line" ]; then break; fi
-    case "$line" in
-      Content-Length:*|content-length:*) cl=$(printf '%s' "${{line#*:}}" | tr -d ' ') ;;
-    esac
-  done
-  if [ -z "$cl" ]; then return 1; fi
-  head -c "$cl"
-}}
-extract_id() {{ printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }}
-while body=$(read_msg); do
-  id=$(extract_id "$body")
+{MOCK_LSP_FRAMING}
   case "$body" in
     *'"method":"initialize"'*)
       send_msg "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"capabilities\":{{}}}}}}"

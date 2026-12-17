@@ -1312,8 +1312,11 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,915 B` wire tools + `838 B` system prompt = `2,753 B` / `~688 tokens`
-    cold Turn-1 overhead); `coding` adds `glob` and `grep_search` (6 tools);
+    `1,915 B` serialized OpenAI tools and `572 B` static coding guidance
+    before workspace, project and request-specific content). The guidance
+    asks for call-site evidence when an API is ambiguous and small independent
+    boundary checks before scaling up custom tests. Required checks still run.
+    `coding` adds `glob` and `grep_search` (6 tools);
     `full` mounts the full workspace tool surface. On OpenAI Chat, OpenAI
     Responses, Gemini, and OpenCode Go routes, Anthropic sliding `cache_control`
     breakpoints are never injected, keeping multi-turn wire prefixes 100%
@@ -1332,6 +1335,15 @@ server when `--server URL` is passed:
     captured automatically on mutating turns via shadow-git
     (`packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`) without
     touching the user's `.git/HEAD`, `.git/index`, or `git status`.
+    On first use, the workspace metadata write overlaps initialization of
+    the private Git repository. Both must finish before capture. Each changed
+    tree supplies file mode changes, statuses and line counts in one
+    NUL-delimited Git diff. The previous checkpoint's blob count plus the
+    mode changes gives the new file count, excluding gitlinks. The first
+    capture starts from the empty tree. Unchanged trees reuse the count.
+    This removes repeated tree listings and separate status scans while
+    retaining fresh staging, atomic writes and rewind data. A failed diff
+    or Git ref update cannot publish a successful checkpoint in the manifest.
   * Time-machine flags on `tofu run`:
     * `--diff [NODE|CP]` (or prompt `/diff [NODE]`): print the real net unified
       diff between a session node / checkpoint and the current workspace.

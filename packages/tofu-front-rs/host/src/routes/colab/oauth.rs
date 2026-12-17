@@ -1,5 +1,6 @@
 //! Owner-scoped Colab OAuth. Status reads never contact Google.
 use super::*;
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use colab::{ConfigError, CredentialSource, OAuthFailure};
 
 pub(super) struct Clients {
@@ -11,10 +12,15 @@ pub(super) struct Clients {
 impl Clients {
     pub async fn read(routes: &NativeRoutes, suggested: &str) -> Self {
         let builtin = OAuthClient::from_env(suggested);
-        let result = match tokio::fs::read(routes.config_dir().join("colab-oauth.json")).await {
-            Ok(bytes) => OAuthClient::from_json(&bytes).map(Some),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(ConfigError::Structure),
+        let path = routes.config_dir().join("colab-oauth.json");
+        let read = crate::spawn_blocking(move || {
+            read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        })
+        .await;
+        let result = match read {
+            Ok(Ok(bytes)) => OAuthClient::from_json(&bytes).map(Some),
+            Ok(Err(BoundedReadError::NotFound)) => Ok(None),
+            Ok(Err(_)) | Err(_) => Err(ConfigError::Structure),
         };
         let (byo, invalid_byo) = match result {
             Ok(client) => (client, None),
@@ -91,9 +97,11 @@ pub(super) fn problem(
     super::super::v4_problem_with_extensions(
         method,
         status,
-        code.as_str().unwrap(),
+        code.as_str().unwrap_or("colab_oauth_error"),
         "Google Colab",
-        detail.as_str().unwrap(),
+        detail
+            .as_str()
+            .unwrap_or("Google Colab request could not be completed."),
         path,
         request_id,
         fields,

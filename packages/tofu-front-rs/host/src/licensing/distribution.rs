@@ -125,7 +125,10 @@ mod tests {
             verification(&[a.clone(), b.clone()]),
             verification(&[b.clone(), a.clone(), a.clone()])
         );
-        assert_ne!(verification(&[a.clone()]), verification(&[a.clone(), b]));
+        assert_ne!(
+            verification(std::slice::from_ref(&a)),
+            verification(&[a.clone(), b])
+        );
         let embedded = verification_for(std::slice::from_ref(&a), Some(&a));
         assert_eq!(embedded, format!("embedded/{:x}", Sha256::digest([1; 32])));
         assert!(verification_for(&[a], None).starts_with("runtime/"));

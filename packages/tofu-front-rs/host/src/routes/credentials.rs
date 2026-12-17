@@ -14,6 +14,7 @@
 //!   vault in `packages/tofu-front-rs/host/src/routes/credentials.rs`, not bearer API keys).
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES, PERSONAL_USER_ID};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::fernet::{
     vault_delete_entry_async, vault_get_entry_async, vault_normalize_name, vault_set_entry_async,
     VaultError,
@@ -221,7 +222,10 @@ async fn handle_list_vault_credentials(
         .and_then(|p| p.parent())
         .map(|p| p.join(".secrets"));
     let result = crate::spawn_blocking(move || -> Option<Vec<Value>> {
-        let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
+        let entries_map: Map<String, Value> = match read_regular_nofollow_to_string_bounded(
+            &vault_path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
             Ok(text) => {
                 let parsed: Value = serde_json::from_str(&text).ok()?;
                 parsed
@@ -231,7 +235,7 @@ async fn handle_list_vault_credentials(
                     .cloned()
                     .unwrap_or_default()
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(BoundedReadError::NotFound) => Map::new(),
             Err(_) => return None,
         };
         // Legacy `.secrets/` files are not imported implicitly; the vault rows
@@ -1018,7 +1022,9 @@ impl NativeRoutes {
     /// The still-valid one-time recovery token, for a loopback login page only.
     pub(crate) fn local_first_run_token(&self) -> Option<String> {
         let path = self.config_dir().join(".first_run_token");
-        let text = std::fs::read_to_string(path).ok()?;
+        let text =
+            read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+                .ok()?;
         let token = text.trim();
         if token.is_empty()
             || token.len() > MAX_FIRST_RUN_TOKEN_BYTES
@@ -1250,6 +1256,163 @@ mod tests {
             .await
             .unwrap();
             assert_no_store(&cond_resp, &format!("{label} with If-None-Match"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_vault_list_and_first_run_token_reject_symlink_fifo_and_oversized() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        let admin = crate::auth::local_admin_context();
+        let cfg = routes.config_dir();
+        std::fs::create_dir_all(&cfg).unwrap();
+
+        // Missing vault -> 200 OK; missing first-run token -> None.
+        let resp = handle_list_vault_credentials(&routes, &Method::GET, Some(&admin), "r1")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(routes.local_first_run_token(), None);
+
+        // Normal vault -> 200 OK; 512-byte token + trailing newline trims cleanly.
+        let vault_path = cfg.join("credentials_vault.json");
+        let valid_vault = r#"{"version":1,"entries":{"alpha":{"hint":"a***z","note":""}}}"#;
+        std::fs::write(&vault_path, valid_vault).unwrap();
+        let resp = handle_list_vault_credentials(&routes, &Method::GET, Some(&admin), "r2")
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let token_path = cfg.join(".first_run_token");
+        let exact_token = "t".repeat(MAX_FIRST_RUN_TOKEN_BYTES);
+        std::fs::write(&token_path, format!("{exact_token}\n")).unwrap();
+        assert_eq!(routes.local_first_run_token(), Some(exact_token));
+        std::fs::write(&token_path, "t".repeat(MAX_FIRST_RUN_TOKEN_BYTES + 1)).unwrap();
+        assert_eq!(routes.local_first_run_token(), None);
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) vault and padded token are rejected.
+        let mut oversized_vault = valid_vault.as_bytes().to_vec();
+        oversized_vault.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&vault_path, &oversized_vault).unwrap();
+        let resp = handle_list_vault_credentials(&routes, &Method::GET, Some(&admin), "r3")
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            StatusCode::OK,
+            "oversized vault must fail closed"
+        );
+        std::fs::remove_file(&vault_path).unwrap();
+
+        let padded_tok = format!(
+            "tofu_admin_ok{}",
+            " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - "tofu_admin_ok".len())
+        );
+        std::fs::write(&token_path, padded_tok).unwrap();
+        assert_eq!(
+            routes.local_first_run_token(),
+            None,
+            "oversized padded first-run token must be rejected"
+        );
+        std::fs::remove_file(&token_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside_vault = tmp.path().join("outside-vault.json");
+            std::fs::write(&outside_vault, valid_vault).unwrap();
+            std::os::unix::fs::symlink(&outside_vault, &vault_path).unwrap();
+            let resp = handle_list_vault_credentials(&routes, &Method::GET, Some(&admin), "r4")
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::OK,
+                "symlink vault must fail closed"
+            );
+            std::fs::remove_file(&vault_path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&vault_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let admin_bg = admin.clone();
+            let task = tokio::spawn(async move {
+                handle_list_vault_credentials(&routes_bg, &Method::GET, Some(&admin_bg), "r5")
+                    .await
+                    .unwrap()
+                    .status()
+                    != StatusCode::OK
+            });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(rejected)) => assert!(rejected, "FIFO vault must fail closed"),
+                Ok(Err(e)) => panic!("vault FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &vault_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("handle_list_vault_credentials blocked on FIFO");
+                }
+            }
+
+            let outside_tok = tmp.path().join("outside-token");
+            std::fs::write(&outside_tok, "tofu_admin_secret\n").unwrap();
+            std::os::unix::fs::symlink(&outside_tok, &token_path).unwrap();
+            assert_eq!(
+                routes.local_first_run_token(),
+                None,
+                "symlink first-run token must be rejected"
+            );
+            std::fs::remove_file(&token_path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&token_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(routes_bg.local_first_run_token().is_none());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_none) => assert!(is_none, "FIFO first-run token must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &token_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("local_first_run_token blocked on FIFO");
+                }
+            }
         }
     }
 }

@@ -14,7 +14,7 @@ use colab::{ConfigError, CredentialSource, OAuthFailure};
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use oauth::{config_problem, oauth_problem, problem, Clients};
 use serde_json::{json, Map, Value};
-use std::{future::Future, io, pin::Pin};
+use std::{future::Future, pin::Pin};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
     NAMESPACE as CHANGES_NAMESPACE,
@@ -1185,5 +1185,101 @@ mod tests {
             suggested_redirect_uri(&h),
             format!("http://[::1]:15000{CALLBACK_PATH}")
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_configured_client_rejects_symlink_fifo_and_oversized() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        let cfg = routes.config_dir();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let path = cfg.join("colab-oauth.json");
+        let suggested = format!("http://localhost:15000{CALLBACK_PATH}");
+
+        let missing = Clients::read(&routes, &suggested).await;
+        assert!(missing.byo.is_none());
+        assert_eq!(missing.invalid_byo, None);
+
+        let valid = serde_json::to_vec(&json!({
+            "client_id": "cid.apps.googleusercontent.com",
+            "client_secret": "csec",
+            "redirect_uri": suggested.clone(),
+        }))
+        .unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        let loaded = Clients::read(&routes, &suggested).await;
+        assert!(loaded.byo.is_some());
+        assert_eq!(loaded.invalid_byo, None);
+
+        let mut oversized = valid.clone();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        let over = Clients::read(&routes, &suggested).await;
+        assert!(
+            over.byo.is_none(),
+            "oversized colab-oauth.json must be rejected"
+        );
+        assert_eq!(over.invalid_byo, Some(ConfigError::Structure));
+        std::fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-colab.json");
+            std::fs::write(&outside, &valid).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            let sym = Clients::read(&routes, &suggested).await;
+            assert!(
+                sym.byo.is_none(),
+                "symlink colab-oauth.json must be rejected"
+            );
+            assert_eq!(sym.invalid_byo, Some(ConfigError::Structure));
+            std::fs::remove_file(&path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let suggested_bg = suggested.clone();
+            let task = tokio::spawn(async move {
+                let c = Clients::read(&routes_bg, &suggested_bg).await;
+                (c.byo.is_none(), c.invalid_byo)
+            });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok((is_none, invalid))) => {
+                    assert!(is_none, "FIFO colab-oauth.json must be rejected");
+                    assert_eq!(invalid, Some(ConfigError::Structure));
+                }
+                Ok(Err(e)) => panic!("colab FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("Clients::read blocked on FIFO");
+                }
+            }
+        }
     }
 }

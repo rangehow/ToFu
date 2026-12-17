@@ -1,6 +1,9 @@
 //! Native Rust OAuth browser/shared-CLI flow manager, loopback callback relay,
 //! and owner-scoped `model_routing` provisioning for Codex and Claude subscriptions.
 
+use super::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+};
 use super::execution::OAuthTokenExchangeRequest;
 use super::model_routing::{
     empty_model_routing_document, model_routing_boundary, validate_stored_document,
@@ -1258,7 +1261,8 @@ fn read_host_provider_map_sync(
         return None;
     }
     let path = config.join("oauth").join(format!("{provider}.json"));
-    let text = std::fs::read_to_string(path).ok()?;
+    let text =
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     let val: Value = serde_json::from_str(&text).ok()?;
     let obj = val.as_object()?.clone();
     if oauth_record_is_borrowed(&obj) {
@@ -2464,8 +2468,8 @@ fn codex_cache_candidates_with_host(
 ) -> Vec<(PathBuf, &'static str)> {
     let mut entries: Vec<(u128, u8, PathBuf, &'static str)> = Vec::new();
     let app_cache = config_dir.join("oauth").join("codex_models_cache.json");
-    if let Ok(meta) = std::fs::metadata(&app_cache) {
-        if meta.is_file() {
+    if let Ok(meta) = std::fs::symlink_metadata(&app_cache) {
+        if meta.file_type().is_file() {
             let mtime = meta
                 .modified()
                 .ok()
@@ -2476,8 +2480,8 @@ fn codex_cache_candidates_with_host(
     }
     if let Some(host_cache) = host_cache {
         if host_cache != app_cache {
-            if let Ok(meta) = std::fs::metadata(&host_cache) {
-                if meta.is_file() {
+            if let Ok(meta) = std::fs::symlink_metadata(&host_cache) {
+                if meta.file_type().is_file() {
                     let mtime = meta
                         .modified()
                         .ok()
@@ -2514,7 +2518,9 @@ fn read_codex_catalog_status_from_candidates(
     candidates: Vec<(PathBuf, &'static str)>,
 ) -> Option<CodexCatalogStatus> {
     for (cache_path, source) in candidates {
-        let Ok(bytes) = std::fs::read(&cache_path) else {
+        let Ok(bytes) =
+            read_regular_nofollow_bounded(&cache_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        else {
             continue;
         };
         let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
@@ -2557,8 +2563,9 @@ fn read_codex_catalog_status_from_candidates(
                     .map(|ts| format_unix_secs_iso_z(ts as i64))
             })
             .or_else(|| {
-                std::fs::metadata(&cache_path)
+                std::fs::symlink_metadata(&cache_path)
                     .ok()
+                    .filter(|m| m.file_type().is_file())
                     .and_then(|m| m.modified().ok())
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| format_unix_secs_iso_z(d.as_secs() as i64))
@@ -2603,7 +2610,9 @@ fn load_codex_provision_models_from_candidates(
     plan: &str,
 ) -> Vec<ProvisionedModelSpec> {
     for (cache_path, _) in candidates {
-        if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Ok(bytes) =
+            read_regular_nofollow_bounded(&cache_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
                     let mut rows: Vec<(i64, ProvisionedModelSpec)> = Vec::new();
@@ -2910,5 +2919,175 @@ mod oauth_flow_unit_tests {
             load_codex_provision_models_from_candidates(host_only, "pro")[0].model_id,
             "gpt-host-new-1"
         );
+    }
+
+    #[test]
+    fn bounded_nofollow_host_provider_and_codex_caches_reject_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        let oauth_dir = cfg.join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+
+        // read_host_provider_map_sync (claude)
+        let claude_path = oauth_dir.join("claude.json");
+        assert!(read_host_provider_map_sync(&cfg, 1, "", "claude").is_none());
+        let valid_tok = r#"{"access_token":"tok","owner_user_id":1}"#;
+        std::fs::write(&claude_path, valid_tok).unwrap();
+        assert!(read_host_provider_map_sync(&cfg, 1, "", "claude").is_some());
+        assert!(read_host_provider_map_sync(&cfg, 2, "", "claude").is_none());
+
+        let mut oversized_tok = valid_tok.as_bytes().to_vec();
+        oversized_tok.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&claude_path, &oversized_tok).unwrap();
+        assert!(
+            read_host_provider_map_sync(&cfg, 1, "", "claude").is_none(),
+            "oversized claude.json must be rejected"
+        );
+        std::fs::remove_file(&claude_path).unwrap();
+
+        // Codex catalog status and provision models caches
+        let missing = tmp.path().join("missing-cache.json");
+        assert!(
+            read_codex_catalog_status_from_candidates(vec![(missing.clone(), "remote_cache")])
+                .is_none()
+        );
+        let fallback_models =
+            load_codex_provision_models_from_candidates(vec![(missing, "remote_cache")], "pro");
+
+        let valid_cache = r#"{"fetched_at":"2026-12-17T00:00:00Z","models":[{"slug":"gpt-custom-sentinel","visibility":"list","supported_in_api":true}]}"#;
+        let cache_path = tmp.path().join("valid-cache.json");
+        std::fs::write(&cache_path, valid_cache).unwrap();
+        assert!(read_codex_catalog_status_from_candidates(vec![(
+            cache_path.clone(),
+            "remote_cache"
+        )])
+        .is_some());
+        let loaded = load_codex_provision_models_from_candidates(
+            vec![(cache_path.clone(), "remote_cache")],
+            "pro",
+        );
+        assert_eq!(loaded[0].model_id, "gpt-custom-sentinel");
+
+        let oversized_cache = tmp.path().join("oversized-cache.json");
+        let mut oversized_bytes = valid_cache.as_bytes().to_vec();
+        oversized_bytes.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&oversized_cache, &oversized_bytes).unwrap();
+        assert!(
+            read_codex_catalog_status_from_candidates(vec![(
+                oversized_cache.clone(),
+                "remote_cache"
+            )])
+            .is_none(),
+            "oversized codex catalog cache must be rejected"
+        );
+        let over_models = load_codex_provision_models_from_candidates(
+            vec![(oversized_cache, "remote_cache")],
+            "pro",
+        );
+        assert_ne!(
+            over_models.first().map(|m| m.model_id.as_str()),
+            Some("gpt-custom-sentinel"),
+            "oversized codex provision cache must be rejected"
+        );
+        assert_eq!(over_models.len(), fallback_models.len());
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+
+            let outside_tok = tmp.path().join("outside-claude.json");
+            std::fs::write(&outside_tok, valid_tok).unwrap();
+            std::os::unix::fs::symlink(&outside_tok, &claude_path).unwrap();
+            assert!(
+                read_host_provider_map_sync(&cfg, 1, "", "claude").is_none(),
+                "symlink claude.json must be rejected"
+            );
+            std::fs::remove_file(&claude_path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&claude_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let cfg_bg = cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_host_provider_map_sync(&cfg_bg, 1, "", "claude").is_none());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_none) => assert!(is_none, "FIFO claude.json must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &claude_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("read_host_provider_map_sync blocked on FIFO");
+                }
+            }
+
+            let link_cache = oauth_dir.join("codex_models_cache.json");
+            std::os::unix::fs::symlink(&cache_path, &link_cache).unwrap();
+            assert!(
+                codex_cache_candidates_with_host(&cfg, None).is_empty(),
+                "symlink codex cache must be skipped by candidate discovery"
+            );
+            assert!(
+                read_codex_catalog_status_from_candidates(vec![(
+                    link_cache.clone(),
+                    "remote_cache"
+                )])
+                .is_none(),
+                "symlink codex cache must be rejected on catalog status read"
+            );
+            let link_models = load_codex_provision_models_from_candidates(
+                vec![(link_cache, "remote_cache")],
+                "pro",
+            );
+            assert_ne!(
+                link_models.first().map(|m| m.model_id.as_str()),
+                Some("gpt-custom-sentinel"),
+                "symlink codex cache must be rejected on provision read"
+            );
+
+            let fifo_cache = tmp.path().join("fifo-cache.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_cache)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let fifo_bg = fifo_cache.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let s = read_codex_catalog_status_from_candidates(vec![(
+                    fifo_bg.clone(),
+                    "remote_cache",
+                )])
+                .is_none();
+                let m = load_codex_provision_models_from_candidates(
+                    vec![(fifo_bg, "remote_cache")],
+                    "pro",
+                )
+                .first()
+                .map(|x| x.model_id.clone());
+                let _ = tx.send((s, m));
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((is_none, first_id)) => {
+                    assert!(is_none, "FIFO codex catalog cache must be rejected");
+                    assert_ne!(first_id.as_deref(), Some("gpt-custom-sentinel"));
+                }
+                Err(_) => {
+                    let _ = open(
+                        &fifo_cache,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("codex cache reader blocked on FIFO");
+                }
+            }
+        }
     }
 }

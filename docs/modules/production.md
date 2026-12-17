@@ -255,6 +255,12 @@ WebVTT boundary to the first global frame at or after that millisecond using
 integer arithmetic. The start frame is included and the end frame is excluded,
 so adjacent cues switch on the same frame even at fractional rates.
 
+Cinema contact-sheet previews composite only the midpoint of each shot.
+Transitions end before that frame, so the compositor can seek directly to it
+and keep global overlay and label timing. Receipt-only requests skip frame
+composition. Both paths still load every shot source and report the full timeline.
+Validation rejects frame totals that would overflow the timeline index.
+
 Cinema prepares vector overlays once per render. To avoid retaining and
 scanning a full canvas per cue, it packs each painted row from the first
 through the last nonzero alpha pixel, preserving faint edges and transparent

@@ -134,6 +134,11 @@ Every node manifest separates five layers across seven resource dimensions
 
 ### Registered SSH storage and native reachability
 
+The SSH adapter enables connection reuse only when a verified private
+directory and the expanded OpenSSH socket name fit the platform path limit.
+Otherwise it keeps host key pinning and batch mode and opens a separate
+connection. The argument test exercises reuse in an isolated directory.
+
 Refreshing an SSH node collects OS, compute and toolchain facts and checks
 its registered workspace directories in the same pinned SSH session.
 Storage evidence reports the roots that answered and filesystem capacity

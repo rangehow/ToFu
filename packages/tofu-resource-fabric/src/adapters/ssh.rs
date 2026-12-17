@@ -1353,6 +1353,34 @@ mod tests {
 
     #[test]
     fn argv_pins_host_key_and_batch_mode() {
+        // A long host TMPDIR can legitimately disable multiplexing. Run the
+        // positive case in a private working directory with a short socket
+        // path, without changing the environment of concurrent tests.
+        #[cfg(unix)]
+        if std::env::var_os("TOFU_TEST_SSH_ARGV_CHILD").is_none() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let cwd = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let result = Command::new(std::env::current_exe().unwrap())
+                .current_dir(cwd.path())
+                .env_remove("XDG_RUNTIME_DIR")
+                .env("TMPDIR", ".")
+                .env("TOFU_TEST_SSH_ARGV_CHILD", "1")
+                .args([
+                    "--exact",
+                    &format!("{module}::argv_pins_host_key_and_batch_mode"),
+                ])
+                .status()
+                .unwrap();
+            assert!(result.success());
+            let uid = rustix::process::getuid().as_raw();
+            assert!(cwd.path().join(format!("tofu-ssh-ctl-{uid}")).is_dir());
+            return;
+        }
         let command = build_command(
             &access(),
             &RemoteOp::ReadFile {

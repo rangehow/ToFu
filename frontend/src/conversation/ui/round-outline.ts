@@ -3,16 +3,20 @@
  * their evidence owners; the overview never hides a mounted call.
  * No backend, transport or transcript state. Content mounting stays in Surface.
  */
+import { createButton } from '../../ui';
 import type { ConversationBlockViewModel, ConversationTurnViewModel } from '../presentation/conversation-view-model';
 import type { GroupedTurnEntry } from '../presentation/grouped-turn-layout';
-import { toolBlockOwnsSummary, toolBlockActivityState, selectProgramBatches, selectRoundOutline,
-  type ActionActivityState, type ProgramBatchSection, type RoundOutlineSection } from '../presentation/round-outline';
+import {
+  toolBlockOwnsSummary, toolBlockActivityState, selectProgramBatches, selectRoundOutline,
+  type ActionActivityState, type ProgramBatchSection,
+} from '../presentation/round-outline';
 import { programBatchLabelParts, type ProgramBatchLabel } from '../presentation/program-batch-presentation';
 import { hasAcceptedWorkUnit } from '../presentation/tool-execution-groups';
 import { toolSummaryIdentity } from '../presentation/tool-summary-identity';
 import { decorateToolSummary } from './tool-summary';
 import { disclosureChevron } from './renderers/icons';
-import { setStableData as setData } from './renderers/stable-dom';
+import { setStableData as setData, setStableHidden, setStableText } from './renderers/stable-dom';
+import { placeAt } from './surface-dom';
 
 export type RoundOutlineLabel = `roundOutline.${'active' | 'background' | 'attention' | 'returned'
   | 'activity' | 'round' | 'tools' | 'search' | 'matches' | 'moreMatches' | 'previousMatches'}`
@@ -47,9 +51,11 @@ function isProcessLeaf(block: GroupedTurnEntry): boolean {
 }
 
 type ProcessEdge = 'single' | 'start' | 'middle' | 'end';
+const MATCHES_PER_PAGE = 20;
 type RoundControls = {
-  section: RoundOutlineSection; header: HTMLElement; label: HTMLElement;
-  search: HTMLInputElement; results: HTMLElement;
+  header: HTMLElement; label: HTMLElement;
+  search: HTMLInputElement; results: HTMLElement; count: HTMLElement;
+  previous?: HTMLButtonElement; more?: HTMLButtonElement;
   blocks: ConversationBlockViewModel[]; limit: number;
 };
 /* One head per multi-program batch. `choice` is the reader's explicit fold;
@@ -135,14 +141,19 @@ export class RoundOutline {
     const sections = selectRoundOutline(turn).filter(section => section.toolCount > 8);
     const retained = new Set(sections.map(section => section.id));
     for (const [id, controls] of this.rounds) {
-      if (!retained.has(id)) { controls.header.remove(); this.rounds.delete(id); }
+      if (!retained.has(id)) {
+        controls.blocks = [];
+        controls.header.remove();
+        this.rounds.delete(id);
+      }
     }
     const byId = sections.length > 0 ? new Map(turn.blocks.map(block => [block.blockId, block])) : null;
     for (const section of sections) {
       const tools = section.blockIds.map(id => byId!.get(id)!).filter(toolBlockOwnsSummary);
       let controls = this.rounds.get(section.id);
-      if (!controls) { controls = this.createControls(section); this.rounds.set(section.id, controls); }
-      controls.section = section; controls.blocks = tools;
+      if (!controls) { controls = this.createControls(); this.rounds.set(section.id, controls); }
+      const previous = controls.blocks;
+      controls.blocks = tools;
       const nextLabel = `${this.translate('roundOutline.activity')} · ${
         this.translate('roundOutline.round', section.identity.llmRound + 1)} · ${
         this.translate('roundOutline.tools', section.toolCount)}`;
@@ -157,8 +168,15 @@ export class RoundOutline {
       const first = tools.find(block => mountedIds.has(block.blockId));
       if (first) this.placeBefore(first.blockId, controls.header);
       else controls.header.remove();
-      // Search DOM is reader-owned while streaming. Recompute only on input,
-      // so an arriving result cannot replace the focused result button.
+      // A queued gateway call can become a program with a different block ID.
+      // Keep the query and page, but reconcile hits against the current round.
+      if (!controls.results.hidden && (previous.length !== tools.length
+        || tools.some((block, index) => block !== previous[index]))) {
+        const focused = this.container.ownerDocument.activeElement;
+        const hadFocus = controls.results.contains(focused);
+        this.search(controls);
+        if (hadFocus && !controls.results.contains(focused)) controls.search.focus({ preventScroll: true });
+      }
     }
     this.updateProgramBatches(turn, mountedIds);
   }
@@ -244,7 +262,7 @@ export class RoundOutline {
     if (controls && !controls.expanded) controls.head.click();
   }
 
-  private createControls(section: RoundOutlineSection): RoundControls {
+  private createControls(): RoundControls {
     const doc = this.container.ownerDocument;
     const header = doc.createElement('div'); header.className = 'conversation-round-header';
     const label = doc.createElement('span'); label.className = 'conversation-round-label';
@@ -253,60 +271,80 @@ export class RoundOutline {
     search.placeholder = this.translate('roundOutline.search');
     search.setAttribute('aria-label', this.translate('roundOutline.search'));
     const results = doc.createElement('div'); results.className = 'conversation-round-matches'; results.hidden = true;
-    const controls: RoundControls = { section, header, label, search, results, blocks: [], limit: 20 };
+    const count = doc.createElement('span'); count.setAttribute('role', 'status');
+    results.append(count);
+    const controls: RoundControls = { header, label, search, results, count, blocks: [], limit: MATCHES_PER_PAGE };
     header.append(label, search, results);
-    search.addEventListener('input', () => { controls.limit = 20; this.search(controls); });
+    search.addEventListener('input', () => { controls.limit = MATCHES_PER_PAGE; this.search(controls); });
     search.addEventListener('keydown', event => {
-      if (event.key === 'Escape') { search.value = ''; results.hidden = true; }
+      if (event.key === 'Escape') { search.value = ''; this.search(controls); }
+    });
+    results.addEventListener('click', event => {
+      const button = (event.target as Element).closest('button');
+      if (!button || !controls.blocks.length || !this.container.contains(results)) return;
+      if (button === controls.previous || button === controls.more) {
+        controls.limit += button === controls.previous ? -MATCHES_PER_PAGE : MATCHES_PER_PAGE;
+        this.search(controls);
+        results.querySelector('button')?.focus();
+      } else if (button.dataset.matchId) this.revealMatch(button.dataset.matchId);
     });
     return controls;
   }
 
+  private revealMatch(blockId: string): void {
+    this.unfoldProgramBatchOf(blockId);
+    this.reveal?.(blockId);
+    const node = [...this.container.querySelectorAll<HTMLElement>(':scope > [data-block-id]')]
+      .find(node => node.dataset.blockId === blockId);
+    if (node) {
+      node.tabIndex = -1;
+      node.focus({ preventScroll: true });
+      node.scrollIntoView?.({ block: 'center', behavior: 'instant' });
+    }
+  }
+
   private search(controls: RoundControls): void {
-    const query = controls.search.value.trim().toLocaleLowerCase();
-    controls.results.hidden = !query;
-    controls.results.replaceChildren();
-    if (!query) return;
+    const { results, count, search } = controls;
+    const query = search.value.trim().toLocaleLowerCase();
+    setStableHidden(results, !query);
+    if (!query) {
+      results.replaceChildren(count);
+      setStableText(count, '');
+      return;
+    }
     const matches = controls.blocks.filter(block => {
       const identity = toolSummaryIdentity(block);
       return `${identity.name} ${identity.target} ${identity.intent} ${block.blockId}`.toLocaleLowerCase().includes(query);
     });
-    const doc = this.container.ownerDocument;
-    const count = doc.createElement('span'); count.setAttribute('role', 'status');
-    count.textContent = this.translate('roundOutline.matches', matches.length); controls.results.append(count);
-    controls.limit = Math.max(20, Math.min(controls.limit, Math.ceil(matches.length / 20) * 20));
-    for (const block of matches.slice(controls.limit - 20, controls.limit)) {
-      const blockId = block.blockId;
+    setStableText(count, this.translate('roundOutline.matches', matches.length));
+    const lastPage = Math.max(1, Math.ceil(matches.length / MATCHES_PER_PAGE));
+    controls.limit = Math.min(controls.limit, lastPage * MATCHES_PER_PAGE);
+    const doc = results.ownerDocument;
+    const hits = new Map(Array.from(results.querySelectorAll<HTMLButtonElement>('button[data-match-id]'),
+      button => [button.dataset.matchId, button]));
+    const makeButton = (blockId?: string) => {
+      const button = createButton({ label: '', title: blockId, variant: 'ghost', size: 'sm', wrap: true }, doc);
+      if (blockId) button.dataset.matchId = blockId;
+      return button;
+    };
+    let index = 1; // The live count stays first.
+    for (const block of matches.slice(controls.limit - MATCHES_PER_PAGE, controls.limit)) {
       const identity = toolSummaryIdentity(block);
-      const hit = doc.createElement('button'); hit.type = 'button';
-      hit.textContent = `${identity.name} · ${identity.intent}${identity.target ? ` · ${identity.target}` : ''}`;
-      hit.title = blockId;
-      hit.addEventListener('click', () => {
-        this.unfoldProgramBatchOf(blockId);
-        this.reveal?.(blockId);
-        const node = [...this.container.querySelectorAll<HTMLElement>(':scope > [data-block-id]')]
-          .find(node => node.dataset.blockId === blockId);
-        if (node) {
-          node.tabIndex = -1;
-          node.focus({ preventScroll: true }); node.scrollIntoView?.({ block: 'center', behavior: 'instant' });
-        }
-      });
-      controls.results.append(hit);
+      const hit = hits.get(block.blockId) ?? makeButton(block.blockId);
+      setStableText(hit, `${identity.name} · ${identity.intent}${identity.target ? ` · ${identity.target}` : ''}`);
+      placeAt(results, hit, index++);
     }
-    if (controls.limit > 20) {
-      const previous = doc.createElement('button'); previous.type = 'button';
-      previous.textContent = this.translate('roundOutline.previousMatches');
-      previous.addEventListener('click', () => { controls.limit -= 20; this.search(controls);
-        controls.results.querySelector('button')?.focus(); });
-      controls.results.append(previous);
+    if (controls.limit > MATCHES_PER_PAGE) {
+      const previous = controls.previous ??= makeButton();
+      setStableText(previous, this.translate('roundOutline.previousMatches'));
+      placeAt(results, previous, index++);
     }
     if (matches.length > controls.limit) {
-      const more = doc.createElement('button'); more.type = 'button';
-      more.textContent = this.translate('roundOutline.moreMatches');
-      more.addEventListener('click', () => { controls.limit += 20; this.search(controls);
-        controls.results.querySelector('button')?.focus(); });
-      controls.results.append(more);
+      const more = controls.more ??= makeButton();
+      setStableText(more, this.translate('roundOutline.moreMatches'));
+      placeAt(results, more, index++);
     }
+    while (results.childElementCount > index) results.lastElementChild!.remove();
   }
 
   beforeBlock(blockId: string): readonly HTMLElement[] { return this.beforeBlocks.get(blockId) ?? []; }

@@ -40,6 +40,14 @@ OpenAlex work ID. Normalization accepts a bare work ID or its complete
 OpenAlex URL. An unrelated URL ending in a work ID supplies no evidence.
 The arXiv fallback derives its DOI only from a complete supported Atom identifier.
 
+When a citation supplies a year or first author, verification requires
+corresponding evidence from the record. Missing evidence yields `mismatch`
+even when the DOI and title match. Unnamed authors retain their positions
+in `evidence.matched_authors` as empty strings so a coauthor cannot stand
+in for the first author. Synthesized BibTeX omits incomplete author lists.
+If ASCII folding leaves no surname, only identical full names containing
+letters can match.
+
 BibTeX discovery skips nested examples in complete entries and directives.
 Each append item must contain one record with the requested key.
 Audits and append deduplication read field assignments only at the

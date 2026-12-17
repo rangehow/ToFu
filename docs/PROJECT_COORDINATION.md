@@ -132,6 +132,10 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+Every deliverables page includes counts for the whole board. The most recently
+started successful read supplies those counts, even when they are unchanged.
+A late page can still fill its own task's list without hiding another task's reports.
+
 An expanded task keeps its reports visible when a deliverables read fails.
 Retry repeats that task's failed request. A refresh starts at the newest
 page and preserves older reports. Loading more resumes at the failed cursor.
@@ -172,6 +176,11 @@ The board is the single progress source. A report, note or chat message may
 point at a board row, but it cannot create a second progress ledger. The
 browser reads the board projection; the Coordinator writes through the
 dispatch service.
+
+When Worker evidence shows an orphaned assignment, the progress read flags
+pending tasks assigned to it or waiting on it as idle. A queued or active
+Worker clears those flags on the next read. The board keeps the same task
+keys, assignment IDs and dependency revisions throughout.
 
 ### Commitments on the task board (owner request 2026-11-08)
 

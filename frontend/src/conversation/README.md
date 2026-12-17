@@ -195,6 +195,11 @@ explicit disclosure/display actions flush that path before another UI action.
 Cancellation, host replacement and inactive-conversation checks guard every
 delivery. Scroll anchors retain separate leaf and Turn fallback offsets.
 
+`ui/round-outline.ts` refreshes active call searches as a round streams or
+replays. It keeps the query and current page when available, updates the
+localized match count, and reuses buttons by block ID. If a focused result
+leaves the page, focus returns to the search field. See `ui/round-outline.test.ts`.
+
 The equality owner charges each compared value against 4096 visits and stops at
 depth 32. Matching identity remains constant-time; oversized or cyclic values
 request a safe repaint. Queue receipts use the same semantic comparison rather

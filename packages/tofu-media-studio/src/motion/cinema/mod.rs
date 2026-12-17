@@ -46,7 +46,7 @@ use anchor_lock::{lock_plates_batch, AnchorHint, AnchorMode, PlateLockRecord};
 use budget::{build_cost_quote, CostQuoteRequest};
 use cadence::check_clip_full;
 use compositor::{
-    mux_av_video, render_ab_comparison_video, render_cutlist_frames, render_cutlist_video,
+    mux_av_video, render_ab_comparison_video, render_cutlist_preview, render_cutlist_video,
 };
 use cutlist::{
     prepare_first_frame, save_versioned_cutlist, summarize_taste_ratings, CandidateRating,
@@ -693,15 +693,15 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
             );
 
             let mut res = if sheet_only || payload.get("out_mp4").is_none() {
-                let (_frames, receipt) = render_cutlist_frames(
+                render_cutlist_preview(
                     &cutlist,
                     &locks,
                     &base_dir,
                     ffmpeg_opt.as_deref(),
                     sheet_out.as_deref(),
+                    None,
                 )
-                .map_err(|e| format!("cinema_render_cutlist failed: {e}"))?;
-                receipt
+                .map_err(|e| format!("cinema_render_cutlist failed: {e}"))?
             } else {
                 let ffmpeg = require_ffmpeg(payload)?;
                 let out_mp4 = PathBuf::from(require_str(payload, "out_mp4")?);

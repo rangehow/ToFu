@@ -1037,6 +1037,8 @@ async function handleDocUpload(file) {
 }
 
 function renderImagePreviews() {
+  const removeLabel = escapeHtml(t('common.remove'));
+  const removeIcon = Icon('x', 11, 'display:block;vertical-align:0');
   let html = "";
   html += pendingPdfTexts
     .map((pdf, i) => {
@@ -1066,7 +1068,7 @@ function renderImagePreviews() {
         : (pdf.method === 'parsing'
             ? t('upload.processing')
             : `${pdf.pages}p · ${sizeStr}${badge}`);
-      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name.length > 20 ? pdf.name.slice(0, 18) + "…" : pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button class="remove-img" data-tofu-action="event.stopPropagation();removePdfText(${i})">✕</button><div class="img-size">${methodLabel}</div></div>`;
+      return `<div class="img-preview pdf-text-card${pdf._archive ? ' archive-card' : ''}" data-tofu-action="previewPendingPdfText(${i})"><div class="pdf-text-card-inner"><div class="pdf-text-icon">${docIcon}</div><div class="pdf-text-info"><div class="pdf-text-name" title="${escapeHtml(pdf.name)}">${escapeHtml(pdf.name)}</div><div class="pdf-text-meta">${archiveMeta}</div>${vlmBadge}</div></div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removePdfText(${i})">${removeIcon}</button><div class="img-size">${methodLabel}</div></div>`;
     })
     .join("");
   html += pendingImages
@@ -1095,7 +1097,7 @@ function renderImagePreviews() {
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>`
         : "";
       const dragAttr = processing ? "" : ' draggable="true"';
-      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button class="remove-img" data-tofu-action="event.stopPropagation();removeImage(${i})">✕</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
+      return `<div class="img-preview${isPdf ? " pdf-page" : ""}${processing ? " img-processing" : ""}"${dragAttr} data-img-idx="${i}" ${tip ? `title="${tip}"` : ""}  data-tofu-action="previewPendingImage(${i})"><img src="${img.preview}" alt="preview" draggable="false">${overlay}${srcLabel ? `<div class="pdf-badge">${srcLabel}</div>` : ""}<button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeImage(${i})">${removeIcon}</button><div class="img-size">${processing ? t('upload.processing') || '…' : label}</div></div>`;
     })
     .join("");
   html += pendingVideos
@@ -1118,7 +1120,7 @@ function renderImagePreviews() {
         ? ` data-tofu-action="openVideoUrl('${String(v.video_url).replace(/'/g, "\\'")}')"` : '';
       const overlay = busy
         ? `<div class="img-processing-overlay"><div class="img-processing-spinner"></div></div>` : '';
-      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button class="remove-img" data-tofu-action="event.stopPropagation();removeVideo(${i})">✕</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
+      return `<div class="img-preview video-chip${failed ? ' video-failed' : ''}"${click} title="${escapeHtml(v.name)}">${thumb}${overlay}<div class="pdf-badge">VIDEO</div><button type="button" class="remove-img" aria-label="${removeLabel}" title="${removeLabel}" data-tofu-action="event.stopPropagation();removeVideo(${i})">${removeIcon}</button><div class="img-size">${escapeHtml(meta)}</div></div>`;
     })
     .join("");
   const targetEl = document.getElementById("imagePreviews");

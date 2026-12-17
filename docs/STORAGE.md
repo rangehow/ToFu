@@ -50,6 +50,13 @@ execution host use the same configured `TOFUDB_OWNER_ID` for that check and
 for compatible legacy documents. A directly launched execution engine reads
 its owner from its connection document.
 
+In personal open mode backed by TofuDB, the HTTP auth gate binds its local
+administrator to the selected authority's owner. This allows the startup
+probe and the application to read owner-scoped records when the authority is
+assigned an owner other than the default. The personal principal has no
+logical tenant. Private and multi-user requests use their credential's
+explicit owner and tenant through the same gate.
+
 ## Settings database panel
 
 Settings → Database reads the selected backend, readiness, migration state and

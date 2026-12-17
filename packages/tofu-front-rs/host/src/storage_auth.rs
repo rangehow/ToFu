@@ -7,8 +7,8 @@
 //! rejects an already validated credential.
 
 use crate::auth::{
-    local_admin_context, normalise_scopes, process_agent_context, AuthContext, ADMIN_SCOPE,
-    MOBILE_APK_SCOPE, PERSONAL_USER_ID,
+    local_admin_context, normalise_scopes, open_mode_admin_context, process_agent_context,
+    AuthContext, ADMIN_SCOPE, MOBILE_APK_SCOPE, PERSONAL_USER_ID,
 };
 use crate::auth_mode::{
     address_is_loopback, browser_request_is_cross_site, is_safe_method, open_mode_allows_remote,
@@ -839,6 +839,7 @@ pub struct AuthGate {
     validator: Arc<dyn CredentialValidator>,
     mode: AuthMode,
     open_allow_remote: bool,
+    open_mode_admin: AuthContext,
     /// One-shot capability handed by the native desktop launcher to its own
     /// server child. It is accepted only at the desktop poll boundary.
     process_agent_token: Option<String>,
@@ -855,15 +856,7 @@ pub struct AuthGate {
 
 impl AuthGate {
     pub fn new(validator: Arc<dyn CredentialValidator>) -> Self {
-        Self {
-            validator,
-            mode: AuthMode::current(),
-            open_allow_remote: open_mode_allows_remote(),
-            process_agent_token: None,
-            protected_hosts: ProtectedHosts::default(),
-            touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
-            async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
-        }
+        Self::with_policy(validator, AuthMode::current(), open_mode_allows_remote())
     }
 
     pub fn with_policy(
@@ -875,11 +868,22 @@ impl AuthGate {
             validator,
             mode,
             open_allow_remote,
+            open_mode_admin: local_admin_context(),
             process_agent_token: None,
             protected_hosts: ProtectedHosts::default(),
             touch_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_TOUCHES)),
             async_inflight: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// Bind the personal open-mode grant to the selected native authority's owner.
+    pub fn with_open_mode_owner(mut self, owner_id: u64) -> Result<Self, String> {
+        if self.mode == AuthMode::Open {
+            let owner_id = i64::try_from(owner_id)
+                .map_err(|_| "open-mode owner exceeds the supported identity range".to_owned())?;
+            self.open_mode_admin = open_mode_admin_context(owner_id, None)?;
+        }
+        Ok(self)
     }
 
     pub fn with_protected_hosts(mut self, hosts: ProtectedHosts) -> Self {
@@ -1134,7 +1138,7 @@ impl AuthGate {
             && (self.open_allow_remote
                 || (address_is_loopback(peer) && (local_host || valid_origin_proof)))
         {
-            return GateDecision::Allow(Some(local_admin_context()));
+            return GateDecision::Allow(Some(self.open_mode_admin.clone()));
         }
         GateDecision::Unauthorized
     }
@@ -1182,7 +1186,7 @@ impl AuthGate {
                 && !tunneled
                 && (self.open_allow_remote || address_is_loopback(peer))
             {
-                return GateDecision::Allow(Some(local_admin_context()));
+                return GateDecision::Allow(Some(self.open_mode_admin.clone()));
             }
             return GateDecision::Unauthorized;
         }
@@ -1217,8 +1221,7 @@ impl AuthGate {
                 return GateDecision::ForbiddenCrossSite;
             }
             if self.open_allow_remote || address_is_loopback(peer) {
-                let admin = local_admin_context();
-                return decide_scopes(operation, &admin);
+                return decide_scopes(operation, &self.open_mode_admin);
             }
         }
 
@@ -1453,6 +1456,65 @@ mod tests {
             .await,
             GateDecision::Allow(Some(admin))
         );
+    }
+
+    #[tokio::test]
+    async fn native_owner_applies_to_open_mode_grants_only() {
+        let credential = AuthContext {
+            owner_user_id: Some(9),
+            ..context_with(&["usage"])
+        };
+        let validator: Arc<dyn CredentialValidator> = Arc::new(FakeValidator {
+            token: "tofu_live_valid".to_string(),
+            result: Ok(Some(credential.clone())),
+        });
+        let open = AuthGate::with_policy(Arc::clone(&validator), AuthMode::Open, false)
+            .with_open_mode_owner(7)
+            .unwrap();
+        let expected = GateDecision::Allow(Some(open_mode_admin_context(7, None).unwrap()));
+        for path in ["/", "/api/v4/model-routing"] {
+            assert_eq!(
+                open.authorize(&HeaderMap::new(), "GET", path, None, peer(), "localhost")
+                    .await,
+                expected
+            );
+        }
+        assert_eq!(
+            open.authorize_push(&HeaderMap::new(), peer(), "localhost")
+                .await,
+            expected
+        );
+        assert!(open.with_open_mode_owner(u64::MAX).is_err());
+
+        for mode in [AuthMode::Private, AuthMode::MultiUser] {
+            let gate = AuthGate::with_policy(Arc::clone(&validator), mode, false)
+                .with_open_mode_owner(7)
+                .unwrap();
+            assert_eq!(
+                gate.authorize(
+                    &HeaderMap::new(),
+                    "GET",
+                    "/api/v4/usage",
+                    None,
+                    peer(),
+                    "localhost"
+                )
+                .await,
+                GateDecision::Unauthorized
+            );
+            assert_eq!(
+                gate.authorize(
+                    &header("Bearer tofu_live_valid"),
+                    "GET",
+                    "/api/v4/usage",
+                    None,
+                    peer(),
+                    "localhost",
+                )
+                .await,
+                GateDecision::Allow(Some(credential.clone()))
+            );
+        }
     }
 
     #[tokio::test]

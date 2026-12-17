@@ -3099,10 +3099,19 @@ available even when package discovery fails. The buttons enter the existing
 wizard links back to the desktop card through the `desktop-downloads` Settings
 jump. Only the wizard's explicit next step requests a pairing code.
 
-Desktop rows require a native package for the selected OS and use the
-proxy-aware authenticated download route. Blocked filenames stay in a
-collapsed disclosure. The release index alone proves no package availability.
-Android and iOS use individual health links. The remote access dialog offers
+The browser card keeps the current proxy prefix or uses a server-advertised
+address when opened on loopback. On visibility it requests the existing
+remote-access status and displays a matching web QR. Copy and Windows URL
+or macOS webloc shortcuts open `#/resources` without session credentials.
+Opening Settings never mints a mobile login token. When the browser offers
+web app installation, `web-install.ts` retains that one-use prompt for an
+explicit click. The browser's regular install menu remains available.
+
+One desktop catalog read orders validated packages by visitor OS and CPU.
+Desktop rows use the proxy-aware authenticated route. The release index and
+blocked filenames stay in a collapsed disclosure. Android and iOS show only
+individual links returned by health. Returning to the tab refreshes package
+discovery without polling. The remote access dialog offers
 web and Android connection codes on LAN even without a public tunnel or APK.
 It reads the APK link on demand when the app tab opens. Settings uses its own
 surface and ink tokens in every theme. Focused browser specs live in

@@ -14,6 +14,7 @@ import {
   type I18nDomain, type I18nKey, type UiLanguage,
 } from './i18n';
 import { createLanguageMirror } from './i18n/language-mirror';
+import { captureWebInstallPrompt, clearWebInstallPrompt } from './web-install';
 import type { createUsersEndpoints } from './api/endpoint-registry/users';
 import { installPageVisibilityAnimationGuard, setUiTranslator, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
@@ -877,6 +878,8 @@ const installIntentFeaturePreload = (): void => {
   }, { capture: true, passive: true });
 };
 export function startApplication(): Promise<void> {
+  window.addEventListener('beforeinstallprompt', captureWebInstallPrompt);
+  window.addEventListener('appinstalled', clearWebInstallPrompt);
   setRuntimeService('PageWakeCoordinator', getSharedPageWakeCoordinator());
   installPageVisibilityAnimationGuard(document);
   // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)

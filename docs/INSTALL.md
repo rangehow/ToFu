@@ -120,8 +120,10 @@ the existing database at the configured data root. Setting
 skips local engine preparation and initialization, then uses `tofu ctl start`
 and the runtime healthcheck to verify launch. On an installer launch, the
 manager verifies a digest of the prepared data directory and authority
-selection before starting or accepting an existing worker. Configure the
-selected authority in the project's `.env` when the installer and supervisor
+selection before starting or accepting an existing worker. The final health
+check uses the worker PID and listening port confirmed by startup. When the
+manager reports the worker's process start time, the check verifies it too.
+Configure the selected authority in the project's `.env` when the installer and supervisor
 run in different environments. A positive `tofu ctl start --wait`
 waits for application readiness and for the same worker to report storage
 ready. The wait starts after the manager accepts the launch and includes the

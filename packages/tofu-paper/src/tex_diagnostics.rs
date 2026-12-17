@@ -417,13 +417,23 @@ fn check_row(severity: &str, code: &str, message: &str, file: &str, line: Option
     })
 }
 
+fn is_escaped_by_backslash(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = pos;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 pub fn balanced_braces(text: &str, open_byte_pos: usize) -> (String, usize) {
     let bytes = text.as_bytes();
     let mut depth: i32 = 0;
     let mut pos = open_byte_pos;
     while pos < bytes.len() {
         let b = bytes[pos];
-        let escaped = pos > 0 && bytes[pos - 1] == b'\\';
+        let escaped = is_escaped_by_backslash(bytes, pos);
         if b == b'{' && !escaped {
             depth += 1;
         } else if b == b'}' && !escaped {
@@ -777,6 +787,1601 @@ fn severity_rank(sev: &str) -> usize {
     }
 }
 
+/// Empirical & LaTeX-kernel bounds for deterministic manuscript layout QA
+/// (all grounded in `docs/CCFA_CORPUS_ANALYSIS.md`, `document_engine.rs`, or LaTeX2e):
+/// - 30 CCF-A Best/Outstanding/Oral papers: median 8 body figures, IQR 5–9.
+const CCFA_BODY_FIGURES_IQR_LOW: usize = 5;
+/// - 4-page short-paper body depth baseline (`4 * 320` words, matching `writing_craft::audit_manuscript_depth`).
+const CCFA_SHORT_PAPER_MIN_BODY_WORDS: usize = 1_280;
+/// - Appendix figure dump ratio when main-body figures remain below `CCFA_BODY_FIGURES_IQR_LOW`.
+const APPENDIX_FIGURE_DUMP_RATIO: usize = 3;
+/// - Complement of `document_engine::booktabs_table_quality_audit`'s `>= 5` wide-table column count.
+const WIDE_TABLE_MIN_COLS: usize = 5;
+/// - 127 CCF-A papers median sentence length (24.8 words); max bridge between consecutive narrow tables.
+const CCFA_MEDIAN_SENTENCE_WORDS: usize = 25;
+/// - LaTeX2e kernel default `\floatpagefraction` (`0.5`).
+const LATEX_KERNEL_FLOATPAGEFRACTION: f64 = 0.5;
+/// - LaTeX2e kernel default `\dbltopfraction` (`0.7`); a `figure*[t]` without `[p]`
+///   exceeding this stalls the entire double-column float queue until `\clearpage`/EOF.
+const LATEX_KERNEL_DBLTOPFRACTION: f64 = 0.7;
+/// - Minimal caption + `\dbltextfloatsep` reserve as a fraction of `\textheight`
+///   (~3-line caption 33pt + 20pt sep ≈ 53pt / 648pt ≈ 0.08).
+const FLOAT_CAPTION_RESERVE_FRACTION: f64 = 0.08;
+/// - A centered table strictly narrower than half of `\textwidth` fits in one column / `minipage` pair.
+const HALF_COLUMN_WIDTH_FRACTION: f64 = 0.5;
+/// - Strictly wider than one column in a two-column layout (half text width plus gutter).
+const SINGLE_COLUMN_MAX_WIDTH_FRACTION: f64 = 0.55;
+
+fn opt_regex(pattern: &str) -> Option<Regex> {
+    Regex::new(pattern).ok()
+}
+
+fn layout_documentclass_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"\\documentclass\s*(?:\[([^\]]*)\])?\s*\{([^{}]*)\}"))
+        .as_ref()
+}
+
+fn layout_usepackage_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}"))
+        .as_ref()
+}
+
+fn layout_token_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(concat!(
+            r"\\appendix\b|",
+            r"\\begin\s*\{appendix\}|",
+            r"\\label\s*\{tofu-pipeline-body-end\}|",
+            r"\\onecolumn\b|",
+            r"\\twocolumn\b|",
+            r"\\begin\s*\{document\}|",
+            r"\\(?:input|include|subfile)\s*\{([^{}]+)\}|",
+            r"\\begin\s*\{(figure\*?|table\*?|longtable\*?)\}"
+        ))
+    })
+    .as_ref()
+}
+
+fn layout_figure_content_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(r"\\includegraphics\*?\s*(?:\[[^\]]{0,400}\])?\s*\{|\\begin\s*\{tikzpicture\}")
+    })
+    .as_ref()
+}
+
+fn layout_input_arg_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"\\(?:input|include|subfile)\s*\{([^{}]+)\}"))
+        .as_ref()
+}
+
+fn layout_tabular_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(r"\\begin\s*\{(tabular\*|tabularx|tabulary|tabular|longtable\*?)\}")
+    })
+    .as_ref()
+}
+
+fn layout_side_by_side_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"\\begin\s*\{(?:minipage|subtable)\}|\\parbox\b"))
+        .as_ref()
+}
+
+fn layout_full_width_span_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(concat!(
+            r"\\resizebox\*?\s*\{[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}|",
+            r"\\begin\s*\{(?:tabularx|tabular\*|tabulary)\}\s*\{[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}|",
+            r"\\extracolsep\s*\{\s*\\fill\s*\}|",
+            r"\\begin\s*\{adjustbox\}\s*\{[^{}]*(?:^|[^a-zA-Z])width\s*=[^{}]*(?:\\textwidth|\\linewidth)[^{}]*\}"
+        ))
+    })
+    .as_ref()
+}
+
+fn layout_bridge_strip_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(r"\\(?:FloatBarrier|clearpage|cleardoublepage|newpage|medskip|smallskip|bigskip|noindent|par)\b|\\(?:vspace|hspace)\*?\s*\{[^{}]*\}")
+    })
+    .as_ref()
+}
+
+fn layout_section_break_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        opt_regex(r"\\(?:section|subsection|subsubsection|chapter|appendix|bibliography|printbibliography)\b|\\begin\s*\{(?:figure\*?|appendix)\}")
+    })
+    .as_ref()
+}
+
+fn layout_cmd_strip_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"\\[A-Za-z@]+\*?(?:\[[^\]]*\])?"))
+        .as_ref()
+}
+
+fn normalize_tex_lookup_key(path: &str) -> String {
+    let clean = path.trim().trim_matches('"').replace('\\', "/");
+    let stripped = clean.strip_prefix("./").unwrap_or(&clean);
+    stripped.to_ascii_lowercase()
+}
+
+fn is_standalone_tex_source(stripped: &str) -> bool {
+    layout_documentclass_re()
+        .and_then(|re| re.captures(stripped))
+        .and_then(|c| c.get(2))
+        .is_some_and(|m| {
+            matches!(
+                m.as_str().trim().to_ascii_lowercase().as_str(),
+                "standalone" | "preview" | "tikzposter"
+            )
+        })
+}
+
+fn is_two_column_document(stripped: &str) -> bool {
+    if let Some(re) = layout_documentclass_re() {
+        if let Some(cap) = re.captures(stripped) {
+            let opts = cap
+                .get(1)
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
+            let cls = cap
+                .get(2)
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
+            if opts.contains("twocolumn") || opts.contains("sigconf") || cls.contains("ieeetran") {
+                return true;
+            }
+        }
+    }
+    if let Some(re) = layout_usepackage_re() {
+        for cap in re.captures_iter(stripped) {
+            let pkgs = cap[1].to_ascii_lowercase();
+            if pkgs.split(',').any(|p| {
+                let t = p.trim();
+                t.starts_with("icml")
+                    || t == "acl"
+                    || t.starts_with("acl")
+                    || t.starts_with("emnlp")
+                    || t.starts_with("naacl")
+                    || t.starts_with("eacl")
+                    || t.starts_with("cvpr")
+                    || t.starts_with("iccv")
+                    || t.starts_with("eccv")
+                    || t.starts_with("aaai")
+                    || t.starts_with("ijcai")
+            }) {
+                return true;
+            }
+        }
+    }
+    stripped.contains("\\twocolumn")
+}
+
+fn count_plain_words(stripped_latex: &str) -> usize {
+    let no_cmds = if let Some(re) = layout_cmd_strip_re() {
+        re.replace_all(stripped_latex, " ")
+    } else {
+        std::borrow::Cow::Borrowed(stripped_latex)
+    };
+    no_cmds
+        .split_whitespace()
+        .filter(|tok| tok.chars().any(|c| c.is_ascii_alphanumeric()))
+        .count()
+}
+
+fn parse_tabular_column_spec(spec: &str, depth: usize) -> (usize, usize, bool) {
+    if depth > 4 {
+        return (0, 0, false);
+    }
+    let bytes = spec.as_bytes();
+    let mut pos = 0usize;
+    let mut narrow = 0usize;
+    let mut wide = 0usize;
+    let mut has_fill = false;
+    while pos < bytes.len() {
+        let ch = bytes[pos] as char;
+        match ch {
+            '@' | '!' | '>' | '<' => {
+                if let Some((arg, _, end)) = brace_argument(spec, pos + 1) {
+                    if arg.contains("\\extracolsep") && arg.contains("\\fill") {
+                        has_fill = true;
+                    }
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
+            }
+            '*' => {
+                if let Some((count_str, _, after_cnt)) = brace_argument(spec, pos + 1) {
+                    if let Some((inner, _, after_inner)) = brace_argument(spec, after_cnt) {
+                        let repeat = count_str.trim().parse::<usize>().unwrap_or(1).min(64);
+                        let (dn, dw, df) = parse_tabular_column_spec(&inner, depth + 1);
+                        narrow += dn * repeat;
+                        wide += dw * repeat;
+                        has_fill |= df;
+                        pos = after_inner;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+            'p' | 'm' | 'b' | 'D' => {
+                wide += usize::from(matches!(ch, 'p' | 'm' | 'b'));
+                narrow += usize::from(ch == 'D');
+                if let Some((_, _, end)) = brace_argument(spec, pos + 1) {
+                    pos = end;
+                    if ch == 'D' {
+                        for _ in 0..2 {
+                            if let Some((_, _, e2)) = brace_argument(spec, pos) {
+                                pos = e2;
+                            }
+                        }
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+            'w' | 'W' => {
+                wide += 1;
+                pos += 1;
+                for _ in 0..2 {
+                    if let Some((_, _, end)) = brace_argument(spec, pos) {
+                        pos = end;
+                    }
+                }
+            }
+            'X' | 'Y' | 'L' | 'C' | 'R' => {
+                wide += 1;
+                pos += 1;
+            }
+            'l' | 'c' | 'r' | 'S' | 's' | 'd' => {
+                narrow += 1;
+                pos = skip_optional(spec, pos + 1);
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    (narrow, wide, has_fill)
+}
+
+struct TableSpecSummary {
+    narrow_cols: usize,
+    wide_cols: usize,
+    spans_full_width: bool,
+    has_side_by_side: bool,
+    has_tabular: bool,
+}
+
+fn inspect_table_body(body: &str) -> TableSpecSummary {
+    let mut narrow_cols = 0usize;
+    let mut wide_cols = 0usize;
+    let mut spans_full_width = layout_full_width_span_re().is_some_and(|re| re.is_match(body));
+    let mut tabular_count = 0usize;
+    if let Some(re) = layout_tabular_re() {
+        for cap in re.captures_iter(body) {
+            tabular_count += 1;
+            let env = &cap[1];
+            let mut pos = cap.get_match().end();
+            if matches!(env, "tabular*" | "tabularx" | "tabulary") {
+                let Some((w, _, w_end)) = brace_argument(body, pos) else {
+                    continue;
+                };
+                if w.contains("\\textwidth") || w.contains("\\linewidth") {
+                    spans_full_width = true;
+                }
+                pos = w_end;
+            }
+            if let Some((spec, _, _)) = brace_argument(body, pos) {
+                let (n, w, fill) = parse_tabular_column_spec(&spec, 0);
+                narrow_cols += n;
+                wide_cols += w;
+                spans_full_width |= fill;
+            }
+        }
+    }
+    let container_count = layout_side_by_side_re().map_or(0, |re| re.find_iter(body).count());
+    TableSpecSummary {
+        narrow_cols,
+        wide_cols,
+        spans_full_width,
+        has_side_by_side: container_count >= 2 || tabular_count >= 2,
+        has_tabular: tabular_count > 0,
+    }
+}
+
+fn resolve_doc_index(
+    lookup: &HashMap<String, usize>,
+    cur_path: &str,
+    main_dir: &str,
+    raw_ref: &str,
+) -> Option<usize> {
+    let clean = normalize_tex_lookup_key(raw_ref);
+    if clean.is_empty() {
+        return None;
+    }
+    let cur_dir = cur_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let with_tex = if clean.ends_with(".tex") || clean.ends_with(".ltx") {
+        clean.clone()
+    } else {
+        format!("{clean}.tex")
+    };
+    let mut cands = Vec::new();
+    for base in [cur_dir, main_dir, ""] {
+        if base.is_empty() {
+            cands.push(with_tex.clone());
+            cands.push(clean.clone());
+        } else {
+            let b = normalize_tex_lookup_key(base);
+            cands.push(format!("{b}/{with_tex}"));
+            cands.push(format!("{b}/{clean}"));
+        }
+    }
+    for cand in cands {
+        if let Some(&idx) = lookup.get(&cand) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn path_looks_appendix(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.split('/').any(|seg| {
+        seg.contains("appendix")
+            || seg.starts_with("app_")
+            || seg.starts_with("app-")
+            || seg == "supp"
+            || seg == "supplementary"
+            || seg.starts_with("supp_")
+    })
+}
+
+fn is_narrow_unexpanded_table(summary: &TableSpecSummary) -> bool {
+    summary.has_tabular
+        && summary.narrow_cols > 0
+        && summary.narrow_cols < WIDE_TABLE_MIN_COLS
+        && summary.wide_cols == 0
+        && !summary.spans_full_width
+        && !summary.has_side_by_side
+}
+
+struct RecordedTable {
+    file: String,
+    line: i64,
+    label: Option<String>,
+    env: String,
+    is_narrow: bool,
+    is_full_width: bool,
+    in_explicit_onecolumn: bool,
+    narrow_cols: usize,
+    bridge_before_words: usize,
+    bridge_before_has_break: bool,
+}
+
+/// Deterministic human-readability & LaTeX layout source checks:
+/// - `main_body_zero_figures` (`error`): 0 figures in main body when appendix has figures or body >= 4-page baseline.
+/// - `appendix_figure_dump` (`warning`): main body below CCF-A IQR lower bound (5) while appendix holds >= 3x as many figures.
+/// - `skinny_table_layout` (`warning`): full-width `table*` (or `\onecolumn` `table` in a two-column doc) with <= 4 narrow columns.
+/// - `consecutive_skinny_tables` (`warning`): adjacent narrow tables separated only by whitespace or a single-sentence bridge.
+pub fn layout_quality_rows(tex_files: &[(String, String)]) -> Vec<Value> {
+    if tex_files.is_empty() {
+        return Vec::new();
+    }
+    let docs: Vec<(String, String, bool)> = tex_files
+        .iter()
+        .map(|(path, raw)| {
+            let stripped = strip_tex_comments(raw);
+            let standalone = is_standalone_tex_source(&stripped);
+            (path.clone(), stripped, standalone)
+        })
+        .collect();
+
+    let mut lookup: HashMap<String, usize> = HashMap::new();
+    for (idx, (path, _, standalone)) in docs.iter().enumerate() {
+        if !standalone {
+            lookup.entry(normalize_tex_lookup_key(path)).or_insert(idx);
+        }
+    }
+
+    let main_idx = docs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, stripped, standalone))| {
+            !standalone && layout_documentclass_re().is_some_and(|re| re.is_match(stripped))
+        })
+        .min_by_key(|(idx, (path, _, _))| {
+            let base = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            let name_rank = match base.as_str() {
+                "main.tex" => 0u8,
+                "paper.tex" | "manuscript.tex" => 1u8,
+                _ => 2u8,
+            };
+            (name_rank, path.matches('/').count(), *idx)
+        })
+        .map(|(idx, _)| idx);
+
+    struct WalkState<'a> {
+        docs: &'a [(String, String, bool)],
+        lookup: &'a HashMap<String, usize>,
+        main_dir: String,
+        visited: HashSet<usize>,
+        two_column_doc: bool,
+        in_document: bool,
+        has_begin_document: bool,
+        in_appendix: bool,
+        in_explicit_onecolumn: bool,
+        main_body_figures: usize,
+        appendix_figures: usize,
+        body_words: usize,
+        tables: Vec<RecordedTable>,
+        pending_bridge: String,
+        pending_bridge_has_break: bool,
+    }
+
+    fn push_bridge_text(state: &mut WalkState<'_>, slice: &str) {
+        if slice.is_empty() {
+            return;
+        }
+        if layout_section_break_re().is_some_and(|re| re.is_match(slice)) {
+            state.pending_bridge_has_break = true;
+        }
+        let cleaned = if let Some(re) = layout_bridge_strip_re() {
+            re.replace_all(slice, " ")
+        } else {
+            std::borrow::Cow::Borrowed(slice)
+        };
+        if !state.pending_bridge_has_break {
+            state.pending_bridge.push(' ');
+            state.pending_bridge.push_str(&cleaned);
+        }
+        if (!state.has_begin_document || state.in_document) && !state.in_appendix {
+            state.body_words += count_plain_words(slice);
+        }
+    }
+
+    fn count_inline_figures(slice: &str) -> usize {
+        layout_figure_content_re().map_or(0, |re| re.find_iter(slice).count())
+    }
+
+    fn walk_doc(state: &mut WalkState<'_>, doc_idx: usize) {
+        if !state.visited.insert(doc_idx) {
+            return;
+        }
+        let (ref path, ref text, standalone) = state.docs[doc_idx];
+        if standalone {
+            return;
+        }
+        let Some(tok_re) = layout_token_re() else {
+            return;
+        };
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let Some(caps) = tok_re.captures(&text[cursor..]) else {
+                let tail = &text[cursor..];
+                let inline_figs = count_inline_figures(tail);
+                if state.in_appendix {
+                    state.appendix_figures += inline_figs;
+                } else {
+                    state.main_body_figures += inline_figs;
+                }
+                push_bridge_text(state, tail);
+                break;
+            };
+            let full = caps.get_match();
+            let abs_start = cursor + full.start();
+            let abs_end = cursor + full.end();
+            let between = &text[cursor..abs_start];
+            let inline_figs = count_inline_figures(between);
+            if state.in_appendix {
+                state.appendix_figures += inline_figs;
+            } else {
+                state.main_body_figures += inline_figs;
+            }
+            push_bridge_text(state, between);
+
+            let matched = full.as_str();
+            if matched.starts_with("\\appendix")
+                || matched.contains("{appendix}")
+                || matched.contains("tofu-pipeline-body-end")
+            {
+                state.in_appendix = true;
+                state.pending_bridge_has_break = true;
+                cursor = abs_end;
+            } else if matched.starts_with("\\onecolumn") {
+                state.in_explicit_onecolumn = true;
+                cursor = abs_end;
+            } else if matched.starts_with("\\twocolumn") {
+                state.in_explicit_onecolumn = false;
+                cursor = abs_end;
+            } else if matched.contains("{document}") {
+                state.in_document = true;
+                cursor = abs_end;
+            } else if let Some(input_m) = caps.get(1) {
+                let raw_ref = input_m.as_str();
+                if let Some(child_idx) =
+                    resolve_doc_index(state.lookup, path, &state.main_dir, raw_ref)
+                {
+                    walk_doc(state, child_idx);
+                } else {
+                    let lower_ref = raw_ref.to_ascii_lowercase();
+                    if lower_ref.contains("figures/") || lower_ref.contains("figs/") {
+                        if state.in_appendix {
+                            state.appendix_figures += 1;
+                        } else {
+                            state.main_body_figures += 1;
+                        }
+                        state.pending_bridge_has_break = true;
+                    }
+                }
+                cursor = abs_end;
+            } else if let Some(env_m) = caps.get(2) {
+                let env = env_m.as_str();
+                let end_tag = format!("\\end{{{env}}}");
+                let Some(rel_end) = text[abs_end..].find(&end_tag) else {
+                    cursor = abs_end;
+                    continue;
+                };
+                let body_end = abs_end + rel_end;
+                let body = &text[abs_end..body_end];
+                let block_end = body_end + end_tag.len();
+                let line = line_at(text, abs_start);
+
+                if env.starts_with("figure") {
+                    let mut expanded_figs = count_inline_figures(body);
+                    let mut has_unresolved_input = false;
+                    if let Some(in_re) = layout_input_arg_re() {
+                        for ic in in_re.captures_iter(body) {
+                            if let Some(child_idx) =
+                                resolve_doc_index(state.lookup, path, &state.main_dir, &ic[1])
+                            {
+                                expanded_figs += count_inline_figures(&state.docs[child_idx].1);
+                                state.visited.insert(child_idx);
+                            } else {
+                                has_unresolved_input = true;
+                            }
+                        }
+                    }
+                    let fig_count = if expanded_figs > 0 {
+                        expanded_figs
+                    } else if has_unresolved_input {
+                        1
+                    } else {
+                        0
+                    };
+                    if state.in_appendix {
+                        state.appendix_figures += fig_count;
+                    } else {
+                        state.main_body_figures += fig_count;
+                    }
+                    state.pending_bridge_has_break = true;
+                } else {
+                    let mut combined_body = if env.starts_with("longtable") {
+                        text[abs_start..block_end].to_owned()
+                    } else {
+                        body.to_owned()
+                    };
+                    if let Some(in_re) = layout_input_arg_re() {
+                        for ic in in_re.captures_iter(body) {
+                            if let Some(child_idx) =
+                                resolve_doc_index(state.lookup, path, &state.main_dir, &ic[1])
+                            {
+                                combined_body.push('\n');
+                                combined_body.push_str(&state.docs[child_idx].1);
+                            }
+                        }
+                    }
+                    let summary = inspect_table_body(&combined_body);
+                    let label = label_re()
+                        .captures(&combined_body)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str().trim().to_owned());
+                    let is_narrow = is_narrow_unexpanded_table(&summary);
+                    let is_full_width =
+                        env == "table*" || (state.two_column_doc && state.in_explicit_onecolumn);
+                    let bridge_words = count_plain_words(&state.pending_bridge);
+                    state.tables.push(RecordedTable {
+                        file: path.clone(),
+                        line,
+                        label,
+                        env: env.to_owned(),
+                        is_narrow,
+                        is_full_width,
+                        in_explicit_onecolumn: state.in_explicit_onecolumn,
+                        narrow_cols: summary.narrow_cols,
+                        bridge_before_words: bridge_words,
+                        bridge_before_has_break: state.pending_bridge_has_break,
+                    });
+                    state.pending_bridge.clear();
+                    state.pending_bridge_has_break = false;
+                }
+                cursor = block_end;
+            } else {
+                cursor = abs_end;
+            }
+        }
+    }
+
+    let (main_file_label, two_column_doc, has_begin_document, main_dir) = if let Some(mi) = main_idx
+    {
+        let (ref p, ref s, _) = docs[mi];
+        let dir = p.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_owned();
+        (
+            p.clone(),
+            is_two_column_document(s),
+            s.contains("\\begin{document}") || s.contains("\\begin {document}"),
+            dir,
+        )
+    } else {
+        (docs[0].0.clone(), false, false, String::new())
+    };
+
+    let mut state = WalkState {
+        docs: &docs,
+        lookup: &lookup,
+        main_dir,
+        visited: HashSet::new(),
+        two_column_doc,
+        in_document: !has_begin_document,
+        has_begin_document,
+        in_appendix: false,
+        in_explicit_onecolumn: false,
+        main_body_figures: 0,
+        appendix_figures: 0,
+        body_words: 0,
+        tables: Vec::new(),
+        pending_bridge: String::new(),
+        pending_bridge_has_break: true,
+    };
+
+    if let Some(mi) = main_idx {
+        walk_doc(&mut state, mi);
+    } else {
+        for (idx, (doc_path, _, _)) in docs.iter().enumerate() {
+            state.in_appendix = path_looks_appendix(doc_path);
+            state.pending_bridge.clear();
+            state.pending_bridge_has_break = true;
+            walk_doc(&mut state, idx);
+        }
+    }
+
+    let mut rows: Vec<Value> = Vec::new();
+
+    if state.main_body_figures == 0
+        && (state.appendix_figures > 0 || state.body_words >= CCFA_SHORT_PAPER_MIN_BODY_WORDS)
+    {
+        let detail = if state.appendix_figures > 0 {
+            format!(
+                "Main body has 0 figures while the appendix contains {} figure(s)",
+                state.appendix_figures
+            )
+        } else {
+            format!(
+                "Main body has 0 figures across ~{} body words (4-page CCF-A baseline: {}; Best Paper median: 8)",
+                state.body_words, CCFA_SHORT_PAPER_MIN_BODY_WORDS
+            )
+        };
+        rows.push(check_row(
+            "error",
+            "main_body_zero_figures",
+            &format!(
+                "{detail}; promote a flagship overview, method, or headline result figure into the main body so human reviewers can grasp the core claim visually"
+            ),
+            &main_file_label,
+            Some(1),
+        ));
+    } else if state.main_body_figures > 0
+        && state.main_body_figures < CCFA_BODY_FIGURES_IQR_LOW
+        && state.appendix_figures >= APPENDIX_FIGURE_DUMP_RATIO * state.main_body_figures
+    {
+        rows.push(check_row(
+            "warning",
+            "appendix_figure_dump",
+            &format!(
+                "Main body contains only {} figure(s) (below CCF-A Best Paper IQR 5–9) while the appendix holds {} (>= {}x main body); promote key visual results from the appendix into the main narrative",
+                state.main_body_figures, state.appendix_figures, APPENDIX_FIGURE_DUMP_RATIO
+            ),
+            &main_file_label,
+            Some(1),
+        ));
+    }
+
+    let mut skinny_rows = Vec::new();
+    for tbl in &state.tables {
+        if tbl.is_full_width && tbl.is_narrow {
+            let tag = tbl
+                .label
+                .as_deref()
+                .map(|l| format!(" (\\label{{{l}}})"))
+                .unwrap_or_default();
+            let advice = if tbl.env == "table*" {
+                "convert to single-column \\begin{table}, pair two narrow tables side-by-side inside minipages, or stretch with tabularx/tabular* + \\extracolsep{\\fill}"
+            } else if tbl.in_explicit_onecolumn {
+                "pair two narrow tables side-by-side inside minipages, widen with tabularx/tabular* + \\extracolsep{\\fill}, or keep a two-column appendix layout"
+            } else {
+                "pair with an adjacent narrow table in minipages or widen with tabularx/tabular*"
+            };
+            skinny_rows.push(check_row(
+                "warning",
+                "skinny_table_layout",
+                &format!(
+                    "Full-width \\begin{{{}}}{tag} has only {} narrow column(s) with no wide (p/m/b/X) column or width span, leaving excessive blank margins; {advice}",
+                    tbl.env, tbl.narrow_cols
+                ),
+                &tbl.file,
+                Some(tbl.line),
+            ));
+        }
+    }
+    rows.extend(skinny_rows.into_iter().take(MAX_ROWS_PER_RULE));
+
+    let mut consec_rows = Vec::new();
+    let mut i = 1usize;
+    while i < state.tables.len() {
+        let prev = &state.tables[i - 1];
+        let curr = &state.tables[i];
+        if prev.is_narrow
+            && curr.is_narrow
+            && !curr.bridge_before_has_break
+            && curr.bridge_before_words <= CCFA_MEDIAN_SENTENCE_WORDS
+        {
+            let prev_tag = prev.label.as_deref().unwrap_or(&prev.env);
+            let curr_tag = curr.label.as_deref().unwrap_or(&curr.env);
+            consec_rows.push(check_row(
+                "warning",
+                "consecutive_skinny_tables",
+                &format!(
+                    "Consecutive narrow tables '{prev_tag}' ({} cols) and '{curr_tag}' ({} cols) are separated by only {} prose word(s); pair them side-by-side inside one table* using minipages or merge them into one unified comparison table",
+                    prev.narrow_cols, curr.narrow_cols, curr.bridge_before_words
+                ),
+                &curr.file,
+                Some(curr.line),
+            ));
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    rows.extend(consec_rows.into_iter().take(MAX_ROWS_PER_RULE));
+
+    // Check explicit `height=`/`totalheight=` inside `figure*[t]` (without `p`) against `\dbltopfraction`.
+    rows.extend(check_explicit_wide_figure_heights(&docs));
+
+    rows
+}
+
+fn parse_active_dbltopfraction(stripped: &str) -> f64 {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| {
+            opt_regex(r"\\renewcommand\s*\{\s*\\dbltopfraction\s*\}\s*\{\s*([0-9.]+)\s*\}")
+        })
+        .as_ref()
+    else {
+        return LATEX_KERNEL_DBLTOPFRACTION;
+    };
+    let mut val = LATEX_KERNEL_DBLTOPFRACTION;
+    for cap in re.captures_iter(stripped) {
+        if let Ok(parsed) = cap[1].parse::<f64>() {
+            if parsed.is_finite() && parsed > 0.0 && parsed <= 1.0 {
+                val = parsed;
+            }
+        }
+    }
+    val
+}
+
+fn figure_placement_lacks_p(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    let Some(after_open) = trimmed.strip_prefix('[') else {
+        // Omitted optional specifier defaults to `[tbp]` in LaTeX `article`, which includes `p`.
+        return false;
+    };
+    let Some(close) = after_open.find(']') else {
+        return false;
+    };
+    let spec = after_open[..close].trim();
+    !spec.is_empty() && !spec.contains('p')
+}
+
+fn parse_max_height_textheight_cap(opts_or_body: &str) -> Option<f64> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| opt_regex(r"max\s+(?:total)?height\s*=\s*([0-9.]+)\s*\\textheight"))
+        .as_ref()?;
+    re.captures_iter(opts_or_body)
+        .filter_map(|c| c[1].parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .reduce(f64::min)
+}
+
+fn parse_explicit_textheight_factor(opts: &str) -> Option<f64> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| opt_regex(r"(?:^|[,\s{\[])(?:total)?height\s*=\s*([0-9.]*)\s*\\textheight"))
+        .as_ref()?;
+    for cap in re.captures_iter(opts) {
+        let start = cap.get_match().start();
+        let before = opts[..start].trim_end();
+        if before.ends_with("max") {
+            continue;
+        }
+        let raw = cap[1].trim();
+        let v = if raw.is_empty() {
+            1.0
+        } else {
+            let Ok(parsed) = raw.parse::<f64>() else {
+                continue;
+            };
+            parsed
+        };
+        if v.is_finite() && v > 0.0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn parse_width_text_factor(opts: &str) -> f64 {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| {
+            opt_regex(
+                r"(?:^|[,\s{])(?:max\s+)?width\s*=\s*([0-9.]*)\s*\\(?:textwidth|linewidth|hsize)",
+            )
+        })
+        .as_ref()
+    else {
+        return 1.0;
+    };
+    for cap in re.captures_iter(opts) {
+        let raw = cap[1].trim();
+        if raw.is_empty() {
+            return 1.0;
+        }
+        if let Ok(v) = raw.parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                return v.min(1.0);
+            }
+        }
+    }
+    1.0
+}
+
+fn check_explicit_wide_figure_heights(docs: &[(String, String, bool)]) -> Vec<Value> {
+    let mut dbltop = LATEX_KERNEL_DBLTOPFRACTION;
+    for (_, stripped, standalone) in docs {
+        if !standalone {
+            let v = parse_active_dbltopfraction(stripped);
+            if (v - LATEX_KERNEL_DBLTOPFRACTION).abs() > 1e-6 {
+                dbltop = v;
+            }
+        }
+    }
+    let safe_limit = (dbltop - FLOAT_CAPTION_RESERVE_FRACTION).max(0.1);
+    let mut rows = Vec::new();
+    for (path, stripped, standalone) in docs {
+        if *standalone {
+            continue;
+        }
+        for b in find_float_blocks(stripped) {
+            if b.env != "figure*" || !figure_placement_lacks_p(b.body) {
+                continue;
+            }
+            if let Some(cap) = parse_max_height_textheight_cap(b.body) {
+                if cap <= safe_limit {
+                    continue;
+                }
+            }
+            if let Some(h) = parse_explicit_textheight_factor(b.body) {
+                if h > safe_limit {
+                    rows.push(check_row(
+                        "error",
+                        "oversized_double_column_float",
+                        &format!(
+                            "\\begin{{figure*}} without [p] specifies height={h:.2}\\textheight, exceeding \\dbltopfraction ({dbltop:.2}) minus caption reserve (~{safe_limit:.2}); an oversized figure*[t] stalls the entire double-column float queue and dumps subsequent figures past References. Cap height/max totalheight <= {safe_limit:.2}\\textheight, include [p], or raise \\dbltopfraction to 0.9"
+                        ),
+                        path,
+                        Some(line_at(stripped, b.full_start)),
+                    ));
+                }
+            }
+        }
+    }
+    rows.truncate(MAX_ROWS_PER_RULE);
+    rows
+}
+
+fn read_pdf_mediabox_pt(pdf_path: &Path) -> Option<(f64, f64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| {
+            opt_regex(r"/MediaBox\s*\[\s*([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s+([-0-9.]+)\s*\]")
+        })
+        .as_ref()?;
+    let meta = std::fs::symlink_metadata(pdf_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(pdf_path).ok()?;
+    let slice_len = 16 * 1024usize;
+    let mut head = Vec::with_capacity((meta.len() as usize).min(slice_len));
+    (&mut file)
+        .take(slice_len as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    let scan = |buf: &[u8]| -> Option<(f64, f64)> {
+        let txt = String::from_utf8_lossy(buf);
+        let cap = re.captures(&txt)?;
+        let x0: f64 = cap[1].parse().ok()?;
+        let y0: f64 = cap[2].parse().ok()?;
+        let x1: f64 = cap[3].parse().ok()?;
+        let y1: f64 = cap[4].parse().ok()?;
+        let w = (x1 - x0).abs();
+        let h = (y1 - y0).abs();
+        (w > 1.0 && h > 1.0).then_some((w, h))
+    };
+    if let Some(dim) = scan(&head) {
+        return Some(dim);
+    }
+    if meta.len() as usize > slice_len {
+        file.seek(SeekFrom::Start(meta.len().saturating_sub(slice_len as u64)))
+            .ok()?;
+        let mut tail = Vec::with_capacity(slice_len);
+        file.take(slice_len as u64).read_to_end(&mut tail).ok()?;
+        return scan(&tail);
+    }
+    None
+}
+
+/// Inspect resolved PDF figure `/MediaBox` aspect ratios inside `figure*[t]` blocks
+/// lacking `[p]` to catch double-column floats whose rendered height + caption exceeds
+/// `\dbltopfraction * \textheight` (stalling the entire LaTeX `figure*` queue).
+/// Pure bounded file read (16 KiB head/tail per PDF); zero subprocesses.
+pub fn check_wide_figure_pdf_heights(
+    root: &Path,
+    tex_files: &[(String, String)],
+    graphics_dirs: &[PathBuf],
+) -> Vec<Value> {
+    static RE_INC: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re_inc) = RE_INC
+        .get_or_init(|| {
+            opt_regex(r"\\includegraphics\*?\s*(?:\[([^\]]{0,400})\])?\s*\{([^{}]{1,512})\}")
+        })
+        .as_ref()
+    else {
+        return Vec::new();
+    };
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
+
+    let stripped_docs: Vec<(String, String)> = tex_files
+        .iter()
+        .filter_map(|(p, r)| {
+            let s = strip_tex_comments(r);
+            (!is_standalone_tex_source(&s)).then_some((p.clone(), s))
+        })
+        .collect();
+
+    let mut dbltop = LATEX_KERNEL_DBLTOPFRACTION;
+    let mut is_acl = false;
+    let mut two_col = false;
+    for (_, s) in &stripped_docs {
+        let v = parse_active_dbltopfraction(s);
+        if (v - LATEX_KERNEL_DBLTOPFRACTION).abs() > 1e-6 {
+            dbltop = v;
+        }
+        if is_two_column_document(s) {
+            two_col = true;
+        }
+        if layout_usepackage_re().is_some_and(|re| {
+            re.captures_iter(s).any(|c| {
+                c[1].to_ascii_lowercase().split(',').any(|p| {
+                    let t = p.trim();
+                    t == "acl"
+                        || t.starts_with("acl")
+                        || t.starts_with("emnlp")
+                        || t.starts_with("naacl")
+                        || t.starts_with("eacl")
+                })
+            })
+        }) {
+            is_acl = true;
+        }
+    }
+    if !two_col {
+        return Vec::new();
+    }
+    // Standard venue text blocks: ACL A4 (16.0 x 24.7 cm) vs ICML/letter (6.75 x 9.0 in).
+    let (textwidth_pt, textheight_pt) = if is_acl {
+        (453.54, 700.16)
+    } else {
+        (487.82, 648.0)
+    };
+    let safe_limit = (dbltop - FLOAT_CAPTION_RESERVE_FRACTION).max(0.1);
+    let max_float_pt = dbltop * textheight_pt;
+    let mut rows = Vec::new();
+
+    for (path, s) in &stripped_docs {
+        for b in find_float_blocks(s) {
+            if b.env != "figure*" || !figure_placement_lacks_p(b.body) {
+                continue;
+            }
+            if parse_max_height_textheight_cap(b.body).is_some_and(|cap| cap <= safe_limit) {
+                continue;
+            }
+            // Skip multi-panel subfigures laid out inside side-by-side minipages/subfigures.
+            if b.body.contains("\\begin{subfigure}")
+                || layout_side_by_side_re().is_some_and(|re| re.find_iter(b.body).count() >= 2)
+            {
+                continue;
+            }
+            let caption_chars = caption_re()
+                .find(b.body)
+                .map(|m| balanced_braces(b.body, m.end() - 1).0.chars().count())
+                .unwrap_or(0);
+            let caption_lines = (caption_chars / 95).max(1) as f64;
+            let overhead_pt = 28.0 + caption_lines * 11.0;
+
+            for cap in re_inc.captures_iter(b.body) {
+                let opts = cap.get(1).map_or("", |m| m.as_str());
+                let target = cap[2].trim();
+                if target.is_empty() || target.contains('\\') || target.contains("..") {
+                    continue;
+                }
+                if parse_explicit_textheight_factor(opts).is_some() {
+                    continue;
+                }
+                let pdf_name = if target.to_ascii_lowercase().ends_with(".pdf") {
+                    target.to_owned()
+                } else if Path::new(target).extension().is_none() {
+                    format!("{target}.pdf")
+                } else {
+                    continue;
+                };
+                let resolved = graphics_dirs.iter().find_map(|d| {
+                    let cand = d.join(&pdf_name);
+                    let canon = std::fs::canonicalize(&cand).ok()?;
+                    (canon.starts_with(&canon_root) && canon.is_file()).then_some(canon)
+                });
+                let Some(pdf_path) = resolved else {
+                    continue;
+                };
+                let Some((w_nat, h_nat)) = read_pdf_mediabox_pt(&pdf_path) else {
+                    continue;
+                };
+                let w_frac = parse_width_text_factor(opts);
+                let rendered_h = w_frac * textwidth_pt * (h_nat / w_nat);
+                let total_h = rendered_h + overhead_pt;
+                if total_h > max_float_pt {
+                    rows.push(check_row(
+                        "error",
+                        "oversized_double_column_float",
+                        &format!(
+                            "figure* without [p] includes '{target}' ({:.2}x{:.2} in) at width={w_frac:.2}\\textwidth -> ~{:.2} in tall with caption ({:.0}% of \\textheight), exceeding \\dbltopfraction={dbltop:.2} ({:.2} in); this stalls the entire figure* float queue and flushes subsequent figures past References. Shrink width/aspect ratio, wrap in adjustbox{{max width=\\linewidth,max totalheight={safe_limit:.2}\\textheight,keepaspectratio}}, add [p], or raise \\dbltopfraction to 0.9",
+                            w_nat / 72.0,
+                            h_nat / 72.0,
+                            total_h / 72.0,
+                            (total_h / textheight_pt) * 100.0,
+                            max_float_pt / 72.0,
+                        ),
+                        path,
+                        Some(line_at(s, b.full_start)),
+                    ));
+                }
+            }
+        }
+    }
+    rows.truncate(MAX_ROWS_PER_RULE);
+    rows
+}
+
+fn pdf_caption_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"^(Figure|Fig\.|Table)\s+([A-Za-z]?\d+(?:\.\d+)?)\s*[.:]"))
+        .as_ref()
+}
+
+fn pdf_appendix_head_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| opt_regex(r"^(?:Appendix\b|Appendices\b|A(?:\.1)?\.?\s+[A-Z])"))
+        .as_ref()
+}
+
+struct PdfVisualLine {
+    x_min: f64,
+    y_min: f64,
+    x_max: f64,
+    y_max: f64,
+    text: String,
+    word_count: usize,
+    alpha_word_count: usize,
+}
+
+fn detect_review_lineno_line_ids(words: &[crate::document_engine::PdfWordBox]) -> HashSet<usize> {
+    let mut by_line: HashMap<usize, Vec<&crate::document_engine::PdfWordBox>> = HashMap::new();
+    for w in words {
+        by_line.entry(w.line_id).or_default().push(w);
+    }
+    // Single-word all-digit lines grouped by 4pt x_max bucket.
+    let mut buckets: HashMap<i64, Vec<(i64, usize)>> = HashMap::new();
+    for (lid, ws) in &by_line {
+        if ws.len() == 1 {
+            let w = ws[0];
+            if w.width() <= 24.0
+                && !w.text.is_empty()
+                && w.text.len() <= 5
+                && w.text.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Ok(num) = w.text.parse::<i64>() {
+                    let bucket = (w.x_max / 4.0).round() as i64;
+                    buckets.entry(bucket).or_default().push((num, *lid));
+                }
+            }
+        }
+    }
+    let mut excluded = HashSet::new();
+    for (_, mut items) in buckets {
+        if items.len() < 10 {
+            continue;
+        }
+        items.sort_by_key(|&(n, _)| n);
+        let mut best_run = 1usize;
+        let mut run = 1usize;
+        for pair in items.windows(2) {
+            if pair[1].0 == pair[0].0 + 1 {
+                run += 1;
+                best_run = best_run.max(run);
+            } else if pair[1].0 != pair[0].0 {
+                run = 1;
+            }
+        }
+        if best_run >= 10 {
+            for (_, lid) in items {
+                excluded.insert(lid);
+            }
+        }
+    }
+    excluded
+}
+
+/// Deterministic compiled-PDF page-layout audit over Poppler `pdftotext -bbox-layout` XML.
+/// Detects:
+/// - `lonely_float_page` (`warning`): non-final float-only page holding 1 float occupying `< 50%`
+///   (`LATEX_KERNEL_FLOATPAGEFRACTION`) of usable text height (with symmetric whitespace accounting
+///   for textless raster figures via LaTeX's vertical centering `\@fptop`/`\@fpbot`).
+/// - `skinny_rendered_table` (`warning`): full-width / one-column `Table N` whose centered body
+///   spans `< 50%` of the page text width.
+/// - `deferred_body_figures` (`error`): pages through References contain 0 rendered figures while
+///   LaTeX deferred all figures onto post-reference pages before the appendix.
+/// - `main_body_zero_figures` (`error`): pages through References contain 0 rendered figures while
+///   all rendered figures appear strictly inside the appendix.
+pub fn audit_pdf_layout_from_bbox_xml(xml: &str) -> Vec<Value> {
+    let pages = crate::document_engine::parse_pdftotext_bbox_xml(xml);
+    let total_pages = pages.len();
+    if total_pages == 0 {
+        return Vec::new();
+    }
+
+    struct PageSummary {
+        page: usize,
+        width_pt: f64,
+        height_pt: f64,
+        lines: Vec<PdfVisualLine>,
+        words: Vec<crate::document_engine::PdfWordBox>,
+        body_y_min: f64,
+        body_y_max: f64,
+        caption_spans: Vec<(String, bool, usize, usize)>, // (label, is_figure, start_line_idx, end_line_idx)
+        has_references_heading: bool,
+        has_appendix_heading: bool,
+        wide_prose_lines: usize,
+    }
+
+    let mut summaries: Vec<PageSummary> = Vec::with_capacity(total_pages);
+    let mut doc_y_mins: Vec<f64> = Vec::new();
+    let mut doc_y_maxs: Vec<f64> = Vec::new();
+    let mut doc_x_mins: Vec<f64> = Vec::new();
+    let mut doc_x_maxs: Vec<f64> = Vec::new();
+
+    for pg in &pages {
+        if pg.height_pt <= 1.0 || pg.width_pt <= 1.0 {
+            continue;
+        }
+        let lineno_lids = detect_review_lineno_line_ids(&pg.words);
+        let mut by_line: std::collections::BTreeMap<
+            usize,
+            Vec<&crate::document_engine::PdfWordBox>,
+        > = std::collections::BTreeMap::new();
+        let mut kept_words = Vec::new();
+        for w in &pg.words {
+            if lineno_lids.contains(&w.line_id) {
+                continue;
+            }
+            if w.y_max < pg.height_pt * 0.075 || w.y_min > pg.height_pt * 0.915 {
+                continue;
+            }
+            by_line.entry(w.line_id).or_default().push(w);
+            kept_words.push(w.clone());
+        }
+
+        let mut lines: Vec<PdfVisualLine> = Vec::with_capacity(by_line.len());
+        let mut body_y_min = f64::INFINITY;
+        let mut body_y_max = f64::NEG_INFINITY;
+        let mut body_x_min = f64::INFINITY;
+        let mut body_x_max = f64::NEG_INFINITY;
+
+        for (_, mut ws) in by_line {
+            ws.sort_by(|a, b| a.x_min.total_cmp(&b.x_min));
+            let mut x_min = f64::INFINITY;
+            let mut y_min = f64::INFINITY;
+            let mut x_max = f64::NEG_INFINITY;
+            let mut y_max = f64::NEG_INFINITY;
+            let mut alpha_words = 0usize;
+            let mut parts = Vec::with_capacity(ws.len());
+            for w in &ws {
+                x_min = x_min.min(w.x_min);
+                y_min = y_min.min(w.y_min);
+                x_max = x_max.max(w.x_max);
+                y_max = y_max.max(w.y_max);
+                if w.text.chars().any(|c| c.is_ascii_alphabetic()) {
+                    alpha_words += 1;
+                }
+                parts.push(w.text.as_str());
+            }
+            let text = parts.join(" ");
+            body_y_min = body_y_min.min(y_min);
+            body_y_max = body_y_max.max(y_max);
+            body_x_min = body_x_min.min(x_min);
+            body_x_max = body_x_max.max(x_max);
+            lines.push(PdfVisualLine {
+                x_min,
+                y_min,
+                x_max,
+                y_max,
+                word_count: ws.len(),
+                alpha_word_count: alpha_words,
+                text,
+            });
+        }
+        lines.sort_by(|a, b| {
+            a.y_min
+                .total_cmp(&b.y_min)
+                .then_with(|| a.x_min.total_cmp(&b.x_min))
+        });
+
+        if body_y_min.is_finite() && lines.len() >= 10 {
+            doc_y_mins.push(body_y_min);
+            doc_y_maxs.push(body_y_max);
+            doc_x_mins.push(body_x_min);
+            doc_x_maxs.push(body_x_max);
+        }
+
+        let mut caption_spans: Vec<(String, bool, usize, usize)> = Vec::new();
+        let mut has_references_heading = false;
+        let mut has_appendix_heading = false;
+        let mut wide_prose_lines = 0usize;
+        let mut li = 0usize;
+        while li < lines.len() {
+            let trimmed = lines[li].text.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "references" || lower == "bibliography" {
+                has_references_heading = true;
+            }
+            if lines[li].word_count <= 16
+                && pdf_appendix_head_re().is_some_and(|re| re.is_match(trimmed))
+            {
+                has_appendix_heading = true;
+            }
+            if lines[li].word_count >= 10
+                && lines[li].alpha_word_count >= 8
+                && (lines[li].x_max - lines[li].x_min) > pg.width_pt * 0.58
+            {
+                wide_prose_lines += 1;
+            }
+            if let Some(cap) = pdf_caption_re().and_then(|re| re.captures(trimmed)) {
+                let kind = &cap[1];
+                let num = &cap[2];
+                let is_figure = kind.starts_with("Fig");
+                let label = if is_figure {
+                    format!("Figure {num}")
+                } else {
+                    format!("Table {num}")
+                };
+                let start_idx = li;
+                let cap_x = lines[li].x_min;
+                let mut prev_y_max = lines[li].y_max;
+                let mut end_idx = li;
+                while end_idx + 1 < lines.len() {
+                    let nxt = &lines[end_idx + 1];
+                    if nxt.y_min - prev_y_max <= 4.5
+                        && (nxt.x_min - cap_x).abs() <= 18.0
+                        && pdf_caption_re().is_none_or(|re| !re.is_match(nxt.text.trim()))
+                    {
+                        prev_y_max = nxt.y_max;
+                        end_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                caption_spans.push((label, is_figure, start_idx, end_idx));
+                li = end_idx + 1;
+                continue;
+            }
+            li += 1;
+        }
+
+        summaries.push(PageSummary {
+            page: pg.page,
+            width_pt: pg.width_pt,
+            height_pt: pg.height_pt,
+            lines,
+            words: kept_words,
+            body_y_min,
+            body_y_max,
+            caption_spans,
+            has_references_heading,
+            has_appendix_heading,
+            wide_prose_lines,
+        });
+    }
+
+    let percentile = |vals: &mut [f64], p: f64, fallback: f64| -> f64 {
+        if vals.is_empty() {
+            return fallback;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((vals.len() - 1) as f64 * p).round() as usize;
+        vals[idx.min(vals.len() - 1)]
+    };
+
+    let ref_h = summaries.first().map_or(792.0, |s| s.height_pt);
+    let ref_w = summaries.first().map_or(612.0, |s| s.width_pt);
+    let usable_top = percentile(&mut doc_y_mins, 0.1, ref_h * 0.085);
+    let usable_bottom = percentile(&mut doc_y_maxs, 0.9, ref_h * 0.91);
+    let usable_left = percentile(&mut doc_x_mins, 0.1, ref_w * 0.09);
+    let usable_right = percentile(&mut doc_x_maxs, 0.9, ref_w * 0.91);
+    let usable_h = (usable_bottom - usable_top).max(1.0);
+    let text_w = (usable_right - usable_left).max(1.0);
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut first_ref_page: Option<usize> = None;
+    let mut first_app_page: Option<usize> = None;
+    let mut fig_pages: Vec<usize> = Vec::new();
+
+    for ps in &summaries {
+        if first_ref_page.is_none() && ps.has_references_heading {
+            first_ref_page = Some(ps.page);
+        }
+        if first_app_page.is_none()
+            && ps.has_appendix_heading
+            && first_ref_page.is_some_and(|rp| ps.page >= rp)
+        {
+            first_app_page = Some(ps.page);
+        }
+        for (_, is_fig, _, _) in &ps.caption_spans {
+            if *is_fig {
+                fig_pages.push(ps.page);
+            }
+        }
+
+        // 1. Lonely single-float page check (non-final pages only).
+        if ps.page < total_pages && ps.caption_spans.len() == 1 && ps.body_y_min.is_finite() {
+            let (ref label, _, cap_s, cap_e) = ps.caption_spans[0];
+            // Check whether the page has any actual prose paragraph (3+ consecutive
+            // lines outside the caption with >= 6 words and >= 4 alphabetic words).
+            let mut has_prose_para = false;
+            let mut run = 0usize;
+            let mut prev_y_max = f64::NEG_INFINITY;
+            for (idx, ln) in ps.lines.iter().enumerate() {
+                if idx >= cap_s && idx <= cap_e {
+                    run = 0;
+                    prev_y_max = f64::NEG_INFINITY;
+                    continue;
+                }
+                if ln.word_count >= 6 && ln.alpha_word_count >= 4 {
+                    if ln.y_min - prev_y_max <= 5.5 {
+                        run += 1;
+                    } else {
+                        run = 1;
+                    }
+                    prev_y_max = ln.y_max;
+                    if run >= 3 {
+                        has_prose_para = true;
+                        break;
+                    }
+                } else {
+                    run = 0;
+                    prev_y_max = f64::NEG_INFINITY;
+                }
+            }
+
+            if !has_prose_para {
+                let top_gap = (ps.body_y_min - usable_top).max(0.0);
+                let bottom_gap = (usable_bottom - ps.body_y_max).max(0.0);
+                let ink_span = (ps.body_y_max - ps.body_y_min).max(0.0);
+                let centered = top_gap >= bottom_gap * 0.6;
+                let effective_h = if centered {
+                    (usable_h - 2.0 * bottom_gap).max(ink_span)
+                } else {
+                    (ps.body_y_max - usable_top).max(ink_span)
+                };
+                let effective_fill = (effective_h / usable_h).clamp(0.0, 1.0);
+                if effective_fill < LATEX_KERNEL_FLOATPAGEFRACTION {
+                    rows.push(check_row(
+                        "error",
+                        "lonely_float_page",
+                        &format!(
+                            "Page {} is an underfilled single-float page containing only {label} (~{:.0}% of text height, below LaTeX's 50% \\floatpagefraction); prefer [t]/[tb] instead of [p], reduce figure height or pair floats, and raise \\floatpagefraction / \\dbltopfraction",
+                            ps.page,
+                            effective_fill * 100.0
+                        ),
+                        "",
+                        Some(ps.page as i64),
+                    ));
+                }
+            }
+        }
+
+        // 2. Skinny rendered full-width / one-column table check.
+        let is_one_col_page = ps.wide_prose_lines >= 3;
+        for (ci, (label, is_fig, cap_s, cap_e)) in ps.caption_spans.iter().enumerate() {
+            if *is_fig {
+                continue;
+            }
+            let cap_w = (ps.lines[*cap_s].x_max - ps.lines[*cap_s].x_min).max(0.0);
+            if !is_one_col_page && cap_w <= SINGLE_COLUMN_MAX_WIDTH_FRACTION * text_w {
+                continue;
+            }
+            let cap_bottom = ps.lines[*cap_e].y_max;
+            let next_cap_top = ps
+                .caption_spans
+                .get(ci + 1)
+                .map_or(usable_bottom + 8.0, |(_, _, ns, _)| ps.lines[*ns].y_min);
+
+            // Collect body words immediately below the caption, grouped into horizontal rows.
+            let mut band_rows: Vec<(f64, f64, f64, f64, usize)> = Vec::new(); // (y_min, y_max, x_min, x_max, words)
+            let mut below: Vec<&crate::document_engine::PdfWordBox> = ps
+                .words
+                .iter()
+                .filter(|w| w.y_min >= cap_bottom + 1.0 && w.y_max <= next_cap_top - 1.0)
+                .collect();
+            below.sort_by(|a, b| {
+                a.y_min
+                    .total_cmp(&b.y_min)
+                    .then_with(|| a.x_min.total_cmp(&b.x_min))
+            });
+            for w in below {
+                if let Some(last) = band_rows.last_mut() {
+                    let last_mid = 0.5 * (last.0 + last.1);
+                    let w_mid = 0.5 * (w.y_min + w.y_max);
+                    if (w_mid - last_mid).abs() <= 3.0 {
+                        last.0 = last.0.min(w.y_min);
+                        last.1 = last.1.max(w.y_max);
+                        last.2 = last.2.min(w.x_min);
+                        last.3 = last.3.max(w.x_max);
+                        last.4 += 1;
+                        continue;
+                    }
+                    if w.y_min - last.1 > 22.0 {
+                        break;
+                    }
+                } else if w.y_min - cap_bottom > 28.0 {
+                    break;
+                }
+                band_rows.push((w.y_min, w.y_max, w.x_min, w.x_max, 1));
+            }
+            // Stop before any trailing full-width prose line that follows the table.
+            let mut table_rows = Vec::new();
+            for row in band_rows {
+                if row.3 - row.2 > 0.70 * text_w && row.4 >= 10 {
+                    break;
+                }
+                table_rows.push(row);
+            }
+            if table_rows.len() < 2 {
+                continue;
+            }
+            let tbl_x_min = table_rows.iter().map(|r| r.2).fold(f64::INFINITY, f64::min);
+            let tbl_x_max = table_rows
+                .iter()
+                .map(|r| r.3)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let tbl_w = (tbl_x_max - tbl_x_min).max(0.0);
+            let left_margin = (tbl_x_min - usable_left).max(0.0);
+            let right_margin = (usable_right - tbl_x_max).max(0.0);
+            if tbl_w > 1.0
+                && tbl_w < HALF_COLUMN_WIDTH_FRACTION * text_w
+                && left_margin >= 0.15 * text_w
+                && right_margin >= 0.15 * text_w
+            {
+                rows.push(check_row(
+                    "warning",
+                    "skinny_rendered_table",
+                    &format!(
+                        "Page {}: {label} renders at only {:.0}/{:.0} pt ({:.0}% of text width) with wide blank side margins; pair adjacent narrow tables in minipages, relax \\scriptsize/\\tabcolsep, or use tabular*/tabularx or a two-column layout",
+                        ps.page,
+                        tbl_w,
+                        text_w,
+                        (tbl_w / text_w) * 100.0
+                    ),
+                    "",
+                    Some(ps.page as i64),
+                ));
+            }
+        }
+    }
+
+    // 3. Deferred body figures / 0 rendered figures through References.
+    if let Some(ref_p) = first_ref_page {
+        if !fig_pages.is_empty() && fig_pages.iter().all(|&p| p > ref_p) {
+            let app_p = first_app_page.unwrap_or(usize::MAX);
+            let post_ref_pre_app: Vec<usize> = fig_pages
+                .iter()
+                .copied()
+                .filter(|&p| p > ref_p && p < app_p)
+                .collect();
+            let min_fp = fig_pages.iter().copied().min().unwrap_or(ref_p + 1);
+            let max_fp = fig_pages.iter().copied().max().unwrap_or(min_fp);
+            let range_str = if min_fp == max_fp {
+                format!("page {min_fp}")
+            } else {
+                format!("pages {min_fp}–{max_fp}")
+            };
+            if !post_ref_pre_app.is_empty() {
+                rows.push(check_row(
+                    "error",
+                    "deferred_body_figures",
+                    &format!(
+                        "Pages 1–{ref_p} (through References) contain 0 rendered figures; all {} figure(s) were deferred onto {range_str}. Reduce oversized figure* height/width, use [t]/[tb], or raise \\dbltopfraction and \\topfraction (e.g. 0.9) so figures stay inside the main body",
+                        fig_pages.len()
+                    ),
+                    "",
+                    Some(min_fp as i64),
+                ));
+            } else if first_app_page.is_some() {
+                rows.push(check_row(
+                    "error",
+                    "main_body_zero_figures",
+                    &format!(
+                        "Pages 1–{ref_p} (through References) contain 0 rendered figures; all {} figure(s) appear inside the appendix ({range_str}). Promote at least one flagship overview/result figure into the main body",
+                        fig_pages.len()
+                    ),
+                    "",
+                    Some(1),
+                ));
+            }
+        }
+    }
+
+    rows
+}
+
+/// Optional poppler `pdftotext -bbox-layout` wrapper matching [`fonts_rows`] and [`image_dpi_rows`].
+pub fn lonely_float_page_rows(output: Option<&str>) -> Vec<Value> {
+    let Some(xml) = output else {
+        return vec![check_row(
+            "info",
+            "pdf_layout_check_failed",
+            "pdftotext -bbox-layout probe timed out or failed; lonely-float and deferred-figure layout not verified",
+            "",
+            None,
+        )];
+    };
+    audit_pdf_layout_from_bbox_xml(xml)
+}
+
 /// Run all pure TeX source checks on pre-read `{path, raw}` files.
 /// Also returns extracted `\graphicspath` directories and `\includegraphics` target sites
 /// so Python only performs thin filesystem existence checks for `includegraphics_missing_file`.
@@ -1127,6 +2732,9 @@ pub fn run_pure_source_checks(tex_files: &[(String, String)], extra_rows: &[Valu
         }
         all_rows.extend(rows.into_iter().take(MAX_ROWS_PER_RULE));
     }
+
+    // 13. Human-readability & layout QA checks (figure balance, skinny/consecutive tables)
+    all_rows.extend(layout_quality_rows(tex_files));
 
     all_rows.sort_by(|a, b| {
         let sa = severity_rank(a.get("severity").and_then(Value::as_str).unwrap_or(""));
@@ -3128,8 +4736,16 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
         std::fs::canonicalize(root_str).unwrap_or_else(|_| std::path::PathBuf::from(root_str));
     let (tex, bibs) = scan_tex_sources_dir_inner(&root, budget_bytes)?;
 
-    let tex_pairs: Vec<(String, String)> =
+    let mut tex_pairs: Vec<(String, String)> =
         tex.iter().map(|(p, r, _)| (p.clone(), r.clone())).collect();
+    if !main_file.is_empty() {
+        if let Some(pos) = tex_pairs.iter().position(|(p, _)| p == main_file) {
+            if pos > 0 {
+                let main_entry = tex_pairs.remove(pos);
+                tex_pairs.insert(0, main_entry);
+            }
+        }
+    }
     let bib_pairs: Vec<(String, String)> = bibs
         .iter()
         .map(|(p, r, _)| (p.clone(), r.clone()))
@@ -3202,6 +4818,7 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
         .cloned()
         .unwrap_or_default();
     rows.extend(missing_graphics);
+    rows.extend(check_wide_figure_pdf_heights(&root, &tex_pairs, &dirs));
     rows.sort_by(|a, b| {
         let ar = check_severity_rank(a.get("severity").and_then(Value::as_str).unwrap_or(""));
         let br = check_severity_rank(b.get("severity").and_then(Value::as_str).unwrap_or(""));
@@ -3494,5 +5111,301 @@ h2,5:6578176,26312704:13156352,657818,0\n\
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["severity"], "error");
         assert_eq!(arr[1]["severity"], "warning");
+    }
+
+    #[test]
+    fn layout_quality_flags_zero_main_figures_and_appendix_dump() {
+        let zero_main = r#"
+\documentclass{article}
+\begin{document}
+\section{Intro} Only prose here.
+% \includegraphics{commented_out.pdf}
+\appendix
+\begin{figure}\includegraphics{figs/a.pdf}\end{figure}
+\end{document}
+"#;
+        let rows = layout_quality_rows(&[("main.tex".into(), zero_main.into())]);
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == "main_body_zero_figures" && r["severity"] == "error"),
+            "expected main_body_zero_figures error, got {rows:?}"
+        );
+
+        let long_no_fig = format!(
+            "\\documentclass{{article}}\\begin{{document}}\\section{{Intro}} {} \\end{{document}}",
+            "word ".repeat(1400)
+        );
+        let rows_long = layout_quality_rows(&[("main.tex".into(), long_no_fig)]);
+        assert!(
+            rows_long
+                .iter()
+                .any(|r| r["code"] == "main_body_zero_figures" && r["severity"] == "error"),
+            "expected main_body_zero_figures on substantial body, got {rows_long:?}"
+        );
+
+        let dump = r#"
+\documentclass{article}
+\begin{document}
+\section{Intro}
+\begin{figure}\includegraphics{figs/f1.pdf}\end{figure}
+\label{tofu-pipeline-body-end}
+\begin{figure}\includegraphics{figs/a1.pdf}\end{figure}
+\begin{figure}\begin{tikzpicture}\draw (0,0)--(1,1);\end{tikzpicture}\end{figure}
+\begin{figure}\includegraphics{figs/a3.pdf}\end{figure}
+\end{document}
+"#;
+        let rows_dump = layout_quality_rows(&[("main.tex".into(), dump.into())]);
+        assert!(
+            rows_dump
+                .iter()
+                .any(|r| r["code"] == "appendix_figure_dump" && r["severity"] == "warning"),
+            "expected appendix_figure_dump warning, got {rows_dump:?}"
+        );
+        assert!(!rows_dump
+            .iter()
+            .any(|r| r["code"] == "main_body_zero_figures"));
+
+        // Standalone figure `.tex` passed alongside `main.tex` must be ignored.
+        let standalone = "\\documentclass{standalone}\\begin{document}\\begin{tikzpicture}\\end{tikzpicture}\\end{document}";
+        let rows_with_sa = layout_quality_rows(&[
+            ("figures/f1.tex".into(), standalone.into()),
+            ("main.tex".into(), zero_main.into()),
+        ]);
+        assert!(rows_with_sa
+            .iter()
+            .any(|r| r["code"] == "main_body_zero_figures"));
+    }
+
+    #[test]
+    fn layout_quality_flags_skinny_and_consecutive_tables_and_exempts_wide_or_paired() {
+        let main = r#"
+\documentclass{article}
+\usepackage{icml2027}
+\begin{document}
+\twocolumn[\icmltitle{T}]
+\begin{figure}\includegraphics{ok.pdf}\end{figure}
+
+% Single-column narrow table in two-column body -> NOT skinny.
+\begin{table}[t]\label{tab:single_ok}\begin{tabular}{lccc}\toprule a&b&c&d\\\bottomrule\end{tabular}\end{table}
+
+This is a substantial intervening paragraph explaining the results in full detail across multiple sentences so the next table is clearly separated from the previous table and never considered consecutive by the bridge rule.
+
+% Full-width table* with 3 narrow cols -> SKINNY.
+\begin{table*}[t]\label{tab:skinny_star}\begin{tabular}{@{}lcc@{}}\toprule a&b&c\\\bottomrule\end{tabular}\end{table*}
+
+This is another substantial intervening paragraph separating the skinny table from the exempted tables below so each rule is verified independently without triggering a consecutive warning.
+
+% Exempt: wide p{} column, tabularx{\textwidth}, \resizebox{\textwidth}, \extracolsep{\fill}, 2 minipages, 5 cols.
+\begin{table*}[t]\begin{tabular}{lrp{5cm}}\toprule a&b&c\\\bottomrule\end{tabular}\end{table*}
+This separates the first exempt table with enough words to stay well above the twenty-five word median sentence bridge threshold used for consecutive narrow table grouping.
+\begin{table*}[t]\begin{tabularx}{\textwidth}{lXX}\toprule a&b&c\\\bottomrule\end{tabularx}\end{table*}
+\begin{table*}[t]\resizebox{\textwidth}{!}{\begin{tabular}{lcc}\toprule a&b&c\\\bottomrule\end{tabular}}\end{table*}
+\begin{table*}[t]\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcc}\toprule a&b&c\\\bottomrule\end{tabular*}\end{table*}
+\begin{table*}[t]\begin{minipage}{0.48\textwidth}\begin{tabular}{lc}a&b\end{tabular}\end{minipage}\begin{minipage}{0.48\textwidth}\begin{tabular}{lc}c&d\end{tabular}\end{minipage}\end{table*}
+\begin{table*}[t]\begin{tabular}{lcccc}\toprule a&b&c&d&e\\\bottomrule\end{tabular}\end{table*}
+
+% Consecutive narrow tables with short bridge -> CONSECUTIVE.
+\begin{table}[t]\label{tab:c1}\begin{tabular}{lcr}\toprule a&b&c\\\bottomrule\end{tabular}\end{table}
+Short bridge sentence between the two narrow tables.
+\begin{table}[t]\label{tab:c2}\begin{tabular}{lcr}\toprule d&e&f\\\bottomrule\end{tabular}\end{table}
+
+\appendix
+\onecolumn
+\begin{table}[h]\label{tab:app_skinny}\input{tables/app_small}\end{table}
+\end{document}
+"#;
+        let app_small =
+            "\\begin{tabular}{@{}rrrr@{}}\\toprule 1&2&3&4\\\\\\bottomrule\\end{tabular}";
+        let rows = layout_quality_rows(&[
+            ("main.tex".into(), main.into()),
+            ("tables/app_small.tex".into(), app_small.into()),
+        ]);
+        let skinny: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["code"] == "skinny_table_layout")
+            .collect();
+        assert_eq!(skinny.len(), 2, "expected 2 skinny tables, got {skinny:?}");
+        assert!(skinny[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tab:skinny_star"));
+        assert!(skinny[1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tab:app_skinny"));
+
+        let consec: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["code"] == "consecutive_skinny_tables")
+            .collect();
+        assert_eq!(
+            consec.len(),
+            1,
+            "expected 1 consecutive pair, got {consec:?}"
+        );
+        assert!(consec[0]["message"].as_str().unwrap().contains("tab:c1"));
+        assert!(consec[0]["message"].as_str().unwrap().contains("tab:c2"));
+
+        // Verify `document_engine::booktabs_table_quality_audit` blocks skinny full-width `table*`.
+        let bt = crate::document_engine::booktabs_table_quality_audit(&[(
+            "tab_skinny.tex".into(),
+            "\\begin{table*}\\label{tab:s}\\caption{Short.}\\begin{tabular}{lcc}\\toprule a&b&c\\\\\\bottomrule\\end{tabular}\\end{table*}".into(),
+        )]);
+        assert_eq!(bt["passed"], false, "{bt}");
+        assert!(
+            bt["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("skinny_table_layout")),
+            "expected delegated skinny_table_layout error, got {bt}"
+        );
+
+        // Verify oversized `figure*[t]` (explicit height > \dbltopfraction) & PDF MediaBox height check.
+        let oversized_tex = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\n\\begin{figure*}[t]\\includegraphics[height=0.72\\textheight]{tall.pdf}\\caption{Tall.}\\end{figure*}\n\\end{document}\n";
+        let ov_rows = layout_quality_rows(&[("main.tex".into(), oversized_tex.into())]);
+        assert!(
+            ov_rows
+                .iter()
+                .any(|r| r["code"] == "oversized_double_column_float" && r["severity"] == "error"),
+            "expected oversized_double_column_float error, got {ov_rows:?}"
+        );
+        // Same figure WITH `[tp]` or `\renewcommand{\dbltopfraction}{0.9}` passes.
+        let ok_dbl = "\\documentclass{article}\n\\usepackage{icml2027}\n\\renewcommand{\\dbltopfraction}{0.9}\n\\begin{document}\n\\begin{figure*}[t]\\includegraphics[height=0.72\\textheight]{tall.pdf}\\caption{Tall.}\\end{figure*}\n\\end{document}\n";
+        assert!(!layout_quality_rows(&[("main.tex".into(), ok_dbl.into())])
+            .iter()
+            .any(|r| r["code"] == "oversized_double_column_float"));
+
+        // Verify PDF MediaBox aspect-ratio detection on a 6.77x6.64 in figure (exact `fig_curves` geometry).
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join("figs")).expect("mkdir");
+        std::fs::write(
+            tmp.path().join("figs/tall_curve.pdf"),
+            b"%PDF-1.4\n1 0 obj <</Type /Page /MediaBox [ 0 0 487.22 478.40 ]>> endobj\n%%EOF\n",
+        )
+        .expect("write pdf");
+        let main_pdf_tex = "\\documentclass{article}\n\\usepackage{icml2027}\n\\begin{document}\n\\begin{figure*}[t]\\includegraphics[width=0.86\\textwidth]{figs/tall_curve}\\caption{Four-line observed recall caption describing six curves across annotation fractions and seeds with exact token interpolation and pre-registered crossover threshold markers and ceiling reference lines.}\\end{figure*}\n\\end{document}\n";
+        let pdf_rows = check_wide_figure_pdf_heights(
+            tmp.path(),
+            &[("main.tex".into(), main_pdf_tex.into())],
+            &[tmp.path().to_path_buf()],
+        );
+        assert!(
+            pdf_rows
+                .iter()
+                .any(|r| r["code"] == "oversized_double_column_float" && r["severity"] == "error"),
+            "expected PDF MediaBox oversized_double_column_float error, got {pdf_rows:?}"
+        );
+    }
+
+    #[test]
+    fn pdf_layout_bbox_flags_lonely_float_skinny_table_and_deferred_figures() {
+        let mut xml = String::from("<doc>\n");
+        // Page 1: normal dense one-column prose page ending with References heading.
+        xml.push_str("<page width=\"612\" height=\"792\">\n");
+        for i in 0..45 {
+            let y = 70.0 + (i as f64) * 14.0;
+            xml.push_str(&format!(
+                "<line>\n\
+                 <word xMin=\"55\" yMin=\"{y}\" xMax=\"120\" yMax=\"{y2}\">Normal</word>\n\
+                 <word xMin=\"125\" yMin=\"{y}\" xMax=\"200\" yMax=\"{y2}\">academic</word>\n\
+                 <word xMin=\"205\" yMin=\"{y}\" xMax=\"280\" yMax=\"{y2}\">paragraph</word>\n\
+                 <word xMin=\"285\" yMin=\"{y}\" xMax=\"350\" yMax=\"{y2}\">sentence</word>\n\
+                 <word xMin=\"355\" yMin=\"{y}\" xMax=\"420\" yMax=\"{y2}\">explaining</word>\n\
+                 <word xMin=\"425\" yMin=\"{y}\" xMax=\"480\" yMax=\"{y2}\">results</word>\n\
+                 <word xMin=\"485\" yMin=\"{y}\" xMax=\"542\" yMax=\"{y2}\">clearly</word>\n\
+                 </line>\n",
+                y2 = y + 9.0
+            ));
+        }
+        xml.push_str("<line>\n<word xMin=\"55\" yMin=\"710\" xMax=\"120\" yMax=\"722\">References</word>\n</line>\n</page>\n");
+
+        // Page 2: lonely single-float page (Figure 1 centered at y=270..515, ~38% fill)
+        // WITH 20 ICML monotonic review line numbers in left margin.
+        xml.push_str("<page width=\"612\" height=\"792\">\n");
+        xml.push_str("<line>\n<word xMin=\"188\" yMin=\"48\" xMax=\"409\" yMax=\"56\">RunningHeader</word>\n</line>\n");
+        for i in 0..20 {
+            let y = 70.0 + (i as f64) * 32.0;
+            let n = 100 + i;
+            xml.push_str(&format!(
+                "<line>\n<word xMin=\"32\" yMin=\"{y}\" xMax=\"46\" yMax=\"{y2}\">{n}</word>\n</line>\n",
+                y2 = y + 8.0
+            ));
+        }
+        xml.push_str("<line>\n<word xMin=\"180\" yMin=\"270\" xMax=\"360\" yMax=\"279\">Panel title</word>\n</line>\n");
+        xml.push_str("<line>\n<word xMin=\"55\" yMin=\"490\" xMax=\"90\" yMax=\"499\">Figure</word>\n<word xMin=\"94\" yMin=\"490\" xMax=\"104\" yMax=\"499\">1.</word>\n<word xMin=\"108\" yMin=\"490\" xMax=\"540\" yMax=\"499\">Deferred lonely figure caption.</word>\n</line>\n");
+        xml.push_str("<line>\n<word xMin=\"295\" yMin=\"740\" xMax=\"305\" yMax=\"749\">2</word>\n</line>\n</page>\n");
+
+        // Page 3: Appendix page with a centered skinny full-width Table 10 (x=210..390 -> 37% of 487pt).
+        xml.push_str("<page width=\"612\" height=\"792\">\n");
+        xml.push_str("<line>\n<word xMin=\"55\" yMin=\"72\" xMax=\"68\" yMax=\"82\">A.</word>\n<word xMin=\"72\" yMin=\"72\" xMax=\"160\" yMax=\"82\">Appendix</word>\n</line>\n");
+        xml.push_str("<line>\n<word xMin=\"55\" yMin=\"120\" xMax=\"88\" yMax=\"129\">Table</word>\n<word xMin=\"92\" yMin=\"120\" xMax=\"106\" yMax=\"129\">10.</word>\n<word xMin=\"110\" yMin=\"120\" xMax=\"542\" yMax=\"129\">Wide caption spanning the entire one-column text block.</word>\n</line>\n");
+        for r in 0..5 {
+            let y = 140.0 + (r as f64) * 11.0;
+            xml.push_str(&format!(
+                "<line>\n<word xMin=\"210\" yMin=\"{y}\" xMax=\"240\" yMax=\"{y2}\">0.1</word>\n\
+                 <word xMin=\"350\" yMin=\"{y}\" xMax=\"390\" yMax=\"{y2}\">0.95</word>\n</line>\n",
+                y2 = y + 8.0
+            ));
+        }
+        xml.push_str("</page>\n");
+
+        // Page 4: full-page textless raster figure (caption at very bottom y=700..712) -> NOT lonely.
+        xml.push_str("<page width=\"612\" height=\"792\">\n");
+        xml.push_str("<line>\n<word xMin=\"55\" yMin=\"700\" xMax=\"90\" yMax=\"710\">Figure</word>\n<word xMin=\"94\" yMin=\"700\" xMax=\"104\" yMax=\"710\">2.</word>\n<word xMin=\"108\" yMin=\"700\" xMax=\"540\" yMax=\"710\">Full-page raster visual.</word>\n</line>\n");
+        xml.push_str("</page>\n</doc>\n");
+
+        let rows = audit_pdf_layout_from_bbox_xml(&xml);
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == "lonely_float_page" && r["line"] == 2),
+            "expected lonely_float_page on page 2, got {rows:?}"
+        );
+        assert!(!rows
+            .iter()
+            .any(|r| r["code"] == "lonely_float_page" && r["line"] == 4));
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == "skinny_rendered_table" && r["line"] == 3),
+            "expected skinny_rendered_table on page 3, got {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r["code"] == "deferred_body_figures" && r["severity"] == "error"),
+            "expected deferred_body_figures error, got {rows:?}"
+        );
+        assert_eq!(
+            lonely_float_page_rows(None)[0]["code"],
+            "pdf_layout_check_failed"
+        );
+
+        // Verify `document_engine::audit_pdf_visual_geometry` delegates cleanly.
+        let vga = crate::document_engine::audit_pdf_visual_geometry(
+            &xml,
+            crate::document_engine::PdfVisualMode::ManuscriptPage {
+                two_column: false,
+                margin_left_pt: 50.0,
+                margin_right_pt: 50.0,
+                is_acl_review: false,
+            },
+        );
+        assert_eq!(vga["passed"], false);
+        assert!(vga["layout_findings"].as_array().unwrap().len() >= 3);
+    }
+
+    #[test]
+    #[ignore = "opt-in read-only check when TOFU_PAPER_BBOX_PDF is set"]
+    fn inspect_local_pdf_layout() {
+        let pdf = std::env::var("TOFU_PAPER_BBOX_PDF").expect("TOFU_PAPER_BBOX_PDF");
+        let out = std::process::Command::new("pdftotext")
+            .args(["-bbox-layout", &pdf, "-"])
+            .output()
+            .expect("pdftotext");
+        let xml = String::from_utf8_lossy(&out.stdout);
+        let rows = audit_pdf_layout_from_bbox_xml(&xml);
+        eprintln!("PDF LAYOUT {} -> {} findings:", pdf, rows.len());
+        for r in &rows {
+            eprintln!("  - {}", r);
+        }
     }
 }

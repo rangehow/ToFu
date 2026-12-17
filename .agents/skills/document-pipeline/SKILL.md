@@ -100,7 +100,7 @@ Two paths:
   3. `paper_table` — renders slit-free `booktabs` + `adjustbox` ranked tables (oracle exclusion, thin-spaced `±` std, direction-aware colored deltas, bold-best/underline-second, optional ACL `caption_below`/`footnote`) with `booktabs_table_quality_audit` and auto-attached PNG preview.
   4. `paper_algorithm` — renders balanced `algorithm`/`algorithm*` pseudocode (`Input:`/`Output:`, `▷` comments, complexity footer) or clipped-accent pure-TikZ Key Insight/Takeaway callout boxes (optional standalone PNG preview).
   5. `paper_compile` — auto-sanitizes `sections/*.tex`, compiles locally via multi-pass `pdflatex`/`bibtex`, audits overfull boxes/refs/fonts/true `body_pages`, runs `pdftotext -bbox-layout` text-overlap/margin-overflow geometry audit + per-page pixel whitespace/column-balance audit + `venue::audit_venue_conformance`, and **auto-attaches a labeled multi-page contact sheet (`pages_sheet.jpg`) to vision**.
-  6. `paper_audit` — runs the complete ACL/CCF-A submission readiness suite (syntax, tabular columns, `booktabs` table QA, strict `.bib`-year-only provenance vs. `source_files`, citations, ablation arms, figure QA, venue conformance, compiled PDF geometry audit, expanded anti-AI-slop & transition stuffing lint, empirical depth & orphan floats).
+  6. `paper_audit` — runs the complete ACL/CCF-A submission readiness suite (syntax, tabular columns, `booktabs` table QA + skinny/consecutive-table checks, strict `.bib`-year-only provenance vs. `source_files`, citations, ablation arms, figure QA, venue conformance, compiled PDF geometry audit incl. lonely-float/underfilled pages, skinny rendered tables, and deferred body figures, expanded anti-AI-slop + audit-log bookkeeping + transition stuffing lint, empirical depth, main-body figure balance, & orphan floats).
   7. For Overleaf remote compilation, `paper_build` / `paper_check` / `paper_review`
      remain available alongside `research_workspace` (`get` / `save_draft`) for
      frozen Foundry protocols.
@@ -120,6 +120,13 @@ evidence (runs/claims/selection are protected fields).
   the work exists — not that the citing sentence is supported by it.
 - No invented numbers: every number in the text must trace to a dossier fact,
   result file or figure caption.
+
+### Human-reader layout & prose standards
+
+- **Flagship figures belong in the main body:** never banish all figures to the appendix or let oversized `figure*[t]` floats (without `[p]`, height + caption `> \dbltopfraction * \textheight`) stall the entire double-column float queue and defer past References (`main_body_zero_figures`, `oversized_double_column_float`, `deferred_body_figures`, `appendix_figure_dump`). Both `frame_main_tex` and `frame_fallback_ccfa_tex` emit venue-safe float hygiene (`\topfraction`/`\dbltopfraction` = `0.9`, `\floatpagefraction` = `0.85`), and `wrap_figure_float` caps `max totalheight=0.58\textheight,keepaspectratio` on `figure*`.
+- **No lonely single-float pages:** avoid bare `[p]` half-empty pages (`lonely_float_page`); pair complementary floats or trim height so text flows underneath.
+- **No isolated skinny tables with huge blank margins:** for `<= 4` narrow columns (or tables rendering `< 50%` of `\textwidth`), use single-column `table`, pair consecutive narrow tables side-by-side inside `minipage`s, relax `\scriptsize`/`\tabcolsep`, or stretch cleanly with `tabularx`/`tabular*` + `\extracolsep{\fill}` (`skinny_table_layout`, `consecutive_skinny_tables`, `skinny_rendered_table`).
+- **Write for human reviewers, not as an audit log:** lead each section with the intuitive reader takeaway, crisp topic sentences, and clear visual hierarchy. Keep file paths, SHA256 manifests, macro-invocation counts, and checkout provenance disclaimers in a concise reproducibility note or appendix.
 
 ## 5. Conference talk
 

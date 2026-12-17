@@ -833,6 +833,20 @@ pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
         }
     }
 
+    for finding in crate::tex_diagnostics::layout_quality_rows(tables) {
+        let code = finding.get("code").and_then(Value::as_str).unwrap_or("");
+        if matches!(code, "skinny_table_layout" | "consecutive_skinny_tables") {
+            if let Some(msg) = finding.get("message").and_then(Value::as_str) {
+                let file = finding.get("file").and_then(Value::as_str).unwrap_or("");
+                if file.is_empty() {
+                    errors.push(format!("[{code}] {msg}"));
+                } else {
+                    errors.push(format!("table {file:?}: [{code}] {msg}"));
+                }
+            }
+        }
+    }
+
     json!({
         "passed": errors.is_empty(),
         "errors": errors,
@@ -1179,9 +1193,44 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
         }
     }
 
+    let mut layout_findings: Vec<Value> = Vec::new();
+    let mut layout_error_count = 0usize;
+    if matches!(mode, PdfVisualMode::ManuscriptPage { .. }) {
+        let mut lonely_pages: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for finding in crate::tex_diagnostics::audit_pdf_layout_from_bbox_xml(xml) {
+            let code = finding.get("code").and_then(Value::as_str).unwrap_or("");
+            let sev = finding
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("warning");
+            if sev == "error" {
+                layout_error_count += 1;
+            }
+            if code == "lonely_float_page" {
+                if let Some(pg) = finding.get("line").and_then(Value::as_i64) {
+                    lonely_pages.insert(pg);
+                }
+            }
+            if let Some(msg) = finding.get("message").and_then(Value::as_str) {
+                warnings.push(format!("[{code}] {msg}"));
+            }
+            layout_findings.push(finding);
+        }
+        if !lonely_pages.is_empty() {
+            warnings.retain(|w| {
+                !w.contains("appears sparsely populated")
+                    || !lonely_pages
+                        .iter()
+                        .any(|pg| w.starts_with(&format!("page {pg} ")))
+            });
+        }
+    }
+
     let total_text_overlaps = text_overlaps.len();
-    let passed =
-        total_text_overlaps == 0 && margin_overflows.is_empty() && tiny_font_words.is_empty();
+    let passed = total_text_overlaps == 0
+        && margin_overflows.is_empty()
+        && tiny_font_words.is_empty()
+        && layout_error_count == 0;
 
     json!({
         "passed": passed,
@@ -1190,6 +1239,7 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
         "text_overlaps": text_overlaps,
         "tiny_font_words": tiny_font_words,
         "margin_overflows": margin_overflows,
+        "layout_findings": layout_findings,
         "warnings": warnings,
         "pages": page_metrics,
     })

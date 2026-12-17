@@ -1035,7 +1035,11 @@ const DOSSIER_RUBRIC: &str = concat!(
     "1. **Soundness** — are claims supported by the experiments/proofs actually\n",
     "   presented? Any methodological gaps, missing baselines, unfair comparisons?\n",
     "2. **Presentation** — structure, clarity, notation consistency, figure/table\n",
-    "   quality, writing-level issues a reviewer would flag.\n",
+    "   quality, and human-reader layout polish: flag if the main body lacks figures\n",
+    "   (banished to the appendix or deferred onto float pages after References),\n",
+    "   leaves lonely single-float pages surrounded by whitespace, renders isolated\n",
+    "   skinny tables with huge blank margins, or reads like a bureaucratic audit log\n",
+    "   instead of a paper written for human reviewers.\n",
     "3. **Contribution** — significance and novelty relative to the cited prior\n",
     "   art; is the delta over the closest work made explicit?\n",
     "4. **Related work** — coverage and accuracy; are key citations missing,\n",
@@ -1352,7 +1356,13 @@ pub fn build_scaffold(title: &str, sections: &[String], bibliography: &str) -> V
          \\usepackage{{amsmath,amssymb}}\n\
          \\usepackage{{graphicx}}\n\
          \\usepackage[numbers]{{natbib}}\n\
-         \\usepackage{{hyperref}}\n\n\
+         \\usepackage{{hyperref}}\n\
+         \\renewcommand{{\\topfraction}}{{0.9}}\n\
+         \\renewcommand{{\\bottomfraction}}{{0.8}}\n\
+         \\renewcommand{{\\textfraction}}{{0.07}}\n\
+         \\renewcommand{{\\floatpagefraction}}{{0.85}}\n\
+         \\renewcommand{{\\dbltopfraction}}{{0.9}}\n\
+         \\renewcommand{{\\dblfloatpagefraction}}{{0.85}}\n\n\
          \\title{{{clean_title}}}\n\
          \\author{{Anonymous}}\n\n\
          \\begin{{document}}\n\

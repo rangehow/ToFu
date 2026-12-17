@@ -1632,6 +1632,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
     static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
+    static RE_FLOAT_SPEC: OnceLock<Option<Regex>> = OnceLock::new();
 
     let re_over = RE_OVERFULL.get_or_init(|| {
         Regex::new(r"(?m)^Overfull \\([hv])box \(([\d.]+)pt too \w+\)(.*)$")
@@ -1757,6 +1758,19 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         .map(|m| m.as_str().trim().to_string())
         .collect();
 
+    let float_specifier_warnings: Vec<String> = RE_FLOAT_SPEC
+        .get_or_init(|| {
+            Regex::new(r"(?m)^LaTeX Warning: `[!htbp]+' float specifier changed to `[^']+'\.?$")
+                .ok()
+        })
+        .as_ref()
+        .map(|re| {
+            re.find_iter(final_pass_log)
+                .map(|m| m.as_str().trim().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let bib_errors: Vec<String> = blg_text
         .map(|blg| {
             re_bib
@@ -1786,6 +1800,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "all_overfull_boxes": all_overfull,
         "overfull_vbox_count": overfull_vbox_count,
         "float_too_large": float_too_large,
+        "float_specifier_warnings": float_specifier_warnings,
         "duplicate_labels": duplicate_labels,
         "missing_characters": missing_characters,
         "undefined_references": undef_refs,
@@ -2102,6 +2117,7 @@ Latency is 12.3 ms.
                    Overfull \\hbox (0.45pt too wide) in paragraph at lines 8--9\n\
                    Overfull \\vbox (6.2pt too high) has occurred while \\output is active\n\
                    LaTeX Warning: Float too large for page by 18.4pt on input line 42.\n\
+                   LaTeX Warning: `h' float specifier changed to `ht'.\n\
                    LaTeX Warning: Label `tab:main' multiply defined.\n\
                    Missing character: There is no \u{2713} in font ptmb8t!\n\
                    )\n)";
@@ -2111,6 +2127,10 @@ Latency is 12.3 ms.
         assert_eq!(parsed["all_overfull_count"], 2);
         assert_eq!(parsed["overfull_vbox_count"], 1);
         assert_eq!(parsed["float_too_large"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parsed["float_specifier_warnings"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(parsed["duplicate_labels"], json!(["tab:main"]));
         assert_eq!(parsed["missing_characters"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["clean"], false);

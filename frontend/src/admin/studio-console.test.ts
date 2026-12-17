@@ -336,6 +336,86 @@ describe('商家开售检查', () => {
     }
     expect(ports.initKey).not.toHaveBeenCalled();
   });
+  it('never restores an expired ledger when an earlier overview arrives late', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    await ctrl.refresh();
+    ctrl.openOrders();
+    expect(root.textContent).toContain('AFD-001');
+    let finish!: (data: AdminOverview) => void;
+    ports.overview.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const oldRead = ctrl.refresh();
+    ports.overview.mockRejectedValueOnce(new ApiError('expired', { status: 401 }));
+    await ctrl.refresh();
+    expect(root.textContent).not.toContain('AFD-001');
+    finish(sampleOverview(true, [sampleRecord()]));
+    await oldRead;
+    ctrl.openOrders();
+    expect(root.textContent).not.toContain('AFD-001');
+    expect(root.textContent).toContain('重新使用管理员凭据登录');
+    expect(root.querySelector('table')).toBeNull();
+  });
+  it('keeps a new ledger when a previous session finishes a delivery update', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    const paid = { ...sampleRecord(), payment: { currency: 'CNY' as const, amount_minor: 19900 } };
+    const previous = { ...sampleOverview(true, [paid]), as_of: paid.issued_at + 1 };
+    ports.overview.mockResolvedValueOnce(previous);
+    await ctrl.refresh();
+    ctrl.openOrders();
+    let deliver!: (data: AdminOverview) => void;
+    const pending = new Promise<AdminOverview>(resolve => { deliver = resolve; });
+    ports.fulfill.mockReturnValueOnce(pending);
+    root.querySelector<HTMLButtonElement>('[data-order-action=delivered]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-confirm-order]')!.click();
+    expect(ports.fulfill).toHaveBeenCalledTimes(1);
+    ports.overview.mockRejectedValueOnce(new ApiError('forbidden', { status: 403 }));
+    await ctrl.refresh();
+    expect(root.querySelector('table')).toBeNull();
+    ports.overview.mockResolvedValueOnce(sampleOverview(true, [{ ...paid, order_ref: 'NEW-002' }]));
+    await ctrl.refresh();
+    expect(root.textContent).toContain('NEW-002');
+    deliver(previous);
+    await pending;
+    expect(root.textContent).toContain('NEW-002');
+    expect(root.textContent).not.toContain('AFD-001');
+    expect(root.textContent).not.toContain('已记录交付时间');
+    expect(ports.fulfill).toHaveBeenCalledTimes(1);
+  });
+  it('drops a late simulated issue result without fetching the expired ledger again', async () => {
+    const { root, ports, ctrl } = setup();
+    await ctrl.refresh();
+    let complete!: () => void;
+    const pending = new Promise<{ minted: IssuedLicenseRecord[] }>(resolve => {
+      complete = () => resolve({ minted: [sampleRecord()] });
+    });
+    ports.mint.mockReturnValueOnce(pending);
+    root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')!.click();
+    expect(ports.mint).toHaveBeenCalledTimes(1);
+    ctrl.expireSession();
+    ctrl.expireSession();
+    expect(root.querySelector('[data-studio-mint-submit]')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+    complete();
+    await pending;
+    expect(ports.overview).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('.sc-token-preview')).toBeNull();
+    expect(root.textContent).toContain('重新使用管理员凭据登录');
+  });
+  it('ignores an old denial after a new authorized overview has loaded', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    let rejectOld!: (error: Error) => void;
+    ports.overview.mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject; }));
+    const oldRead = ctrl.refresh();
+    ctrl.expireSession();
+    await ctrl.refresh();
+    ctrl.openOrders();
+    rejectOld(new ApiError('expired', { status: 401 }));
+    await oldRead;
+    expect(root.textContent).toContain('AFD-001');
+    expect(root.textContent).not.toContain('访问已失效');
+  });
   it('hides the ledger if an older server returns no private-mode result',async()=>{
     const {root,ports,ctrl}=setup();
     ports.overview.mockResolvedValue({...sampleOverview(true,[sampleRecord()]),preflight:undefined});

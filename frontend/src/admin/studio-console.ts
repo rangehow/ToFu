@@ -395,6 +395,9 @@ export function mountStudioAdminConsole(
   let searchQuery = '';
   let notice: { tone: 'ok' | 'error'; text: string } | null = null;
   let busy = false;
+  // Each denial retires all work started under the previous authorization.
+  // A successful recheck must never make those pending responses current again.
+  let session = 0;
   const checklist = loadChecklist();
   let draft: FormData | null = null;
   let orderNumber = '';
@@ -431,15 +434,24 @@ export function mountStudioAdminConsole(
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function clearOnDenial(error: unknown): boolean {
+  function handleFailure(started: number, error: unknown): boolean {
+    if (started !== session) return true;
     if (!(error instanceof ApiError)) return false;
     const code = String(error.problem?.code ?? error.code);
     if (![401, 403].includes(error.status) && !(error.status === 409 && code === 'issuer_key_mismatch')) return false;
-    blockConsole(accessHelp[code] ?? '访问已失效，请重新使用管理员凭据登录。');
+    blockConsole(accessHelp[code] ?? expiredMessage);
     return true;
   }
 
+  const expiredMessage = '访问已失效，请重新使用管理员凭据登录。';
+
+  function expireSession(): void {
+    blockConsole(expiredMessage);
+  }
+
   function blockConsole(message: string): void {
+    session++;
+    busy = false;
     blocked = message;
     overview = null;
     lastMinted = [];
@@ -449,7 +461,14 @@ export function mountStudioAdminConsole(
     render();
   }
 
-  function acceptOverview(next: AdminOverview): boolean {
+  function finishAction(started: number): void {
+    if (started !== session) return;
+    busy = false;
+    render();
+  }
+
+  function acceptOverview(started: number, next: AdminOverview): boolean {
+    if (started !== session) return false;
     if (next.preflight?.auth_mode !== 'private') {
       blockConsole('无法确认私有签发环境。请更新签发服务，在独立设备设置 TOFU_AUTH_MODE=private 后重新登录。');
       return false;
@@ -459,8 +478,9 @@ export function mountStudioAdminConsole(
   }
 
   async function refresh(): Promise<boolean> {
+    const started = session;
     try {
-      if (!acceptOverview(await ports.overview())) return true;
+      if (!acceptOverview(started, await ports.overview())) return true;
       blocked = '';
       lastMinted = [];
       confirmation = null;
@@ -468,7 +488,7 @@ export function mountStudioAdminConsole(
       render();
       return true;
     } catch (error) {
-      if (clearOnDenial(error)) return true;
+      if (handleFailure(started, error)) return true;
       if (overview) {
         overview.preflight = undefined;
         lastMinted = [];
@@ -483,19 +503,22 @@ export function mountStudioAdminConsole(
 
   async function recheck(): Promise<void> {
     if (busy) return;
+    const started = session;
     busy = true;
     render();
-    try { await refresh(); } finally { busy = false; render(); }
+    try { await refresh(); } finally { finishAction(started); }
   }
 
   async function handleInitKey(rotate: boolean): Promise<void> {
     if (busy || overview?.preflight?.auth_mode !== 'private' || (rotate && !canSign(overview))) return;
+    const started = session;
     busy = true;
     lastMinted = [];
     render();
     try {
       const key = await ports.initKey(rotate);
-      if (!acceptOverview(await ports.overview())) return;
+      if (started !== session) return;
+      if (!acceptOverview(started, await ports.overview())) return;
       notice = {
         tone: 'ok',
         text: rotate
@@ -503,7 +526,7 @@ export function mountStudioAdminConsole(
           : `已登记 Ed25519 公钥（${key.key_id}）。请核对发行包公钥配置。`,
       };
     } catch (error: unknown) {
-      if (clearOnDenial(error)) return;
+      if (handleFailure(started, error)) return;
       // A lost response can mean that the key changed on disk.
       if (overview) overview.preflight = undefined;
       notice = {
@@ -511,8 +534,7 @@ export function mountStudioAdminConsole(
         text: '无法确认密钥操作结果，已暂停发码。请重新检查密钥 ID 和公钥，确认前不要重复操作。',
       };
     } finally {
-      busy = false;
-      render();
+      finishAction(started);
     }
   }
 
@@ -565,12 +587,14 @@ export function mountStudioAdminConsole(
 
   async function issue(payload: Parameters<StudioConsolePorts['mint']>[0]): Promise<void> {
     if (busy || !overview || !canSign(overview) || ('afdian_order' in payload && !canLookup(overview))) return;
+    const started = session;
     busy = true;
     lastMinted = [];
     notice = null;
     render();
     try {
       const result = await ports.mint(payload);
+      if (started !== session) return;
       lastMinted = result.minted;
       renewal = null;
       filter = 'all';
@@ -578,64 +602,63 @@ export function mountStudioAdminConsole(
       draft = null;
       orderNumber = '';
       notice = { tone: 'ok', text: `已签发 ${result.minted.length} 份授权。请通过已核实的原订单渠道交付。` };
-      try { if (!acceptOverview(await ports.overview())) return; } catch (error) {
-        if (clearOnDenial(error)) return;
+      try { if (!acceptOverview(started, await ports.overview())) return; } catch (error) {
+        if (handleFailure(started, error)) return;
         notice = { tone: 'error', text: '授权已签发，台账刷新失败。请保留本次授权，刷新后核对，勿重复发码。' };
       }
     } catch (error) {
-      if (clearOnDenial(error)) return;
+      if (handleFailure(started, error)) return;
       notice = { tone: 'error', text: error instanceof Error ? error.message : '签发失败，请先查台账再重试。' };
     } finally {
-      busy = false;
-      render();
+      finishAction(started);
     }
   }
 
   async function handleToggleRevoke(licenseId: string, currentlyRevoked: boolean): Promise<void> {
-    if (busy) return;
+    if (busy || !overview) return;
+    const started = session;
     busy = true;
     render();
     try {
       const result = currentlyRevoked
         ? await ports.unrevoke(licenseId)
         : await ports.revoke(licenseId);
-      if (!acceptOverview(result)) return;
+      if (!acceptOverview(started, result)) return;
       lastMinted = [];
       notice = {
         tone: 'ok',
         text: currentlyRevoked ? `已恢复授权 ${licenseId}` : `已吊销授权 ${licenseId}。离线客户需同步吊销列表，退款须在原渠道处理。`,
       };
     } catch (error: unknown) {
-      if (clearOnDenial(error)) return;
+      if (handleFailure(started, error)) return;
       notice = {
         tone: 'error',
         text: error instanceof Error ? error.message : '操作失败',
       };
     } finally {
-      busy = false;
-      render();
+      finishAction(started);
     }
   }
 
   async function fulfill(record: IssuedLicenseRecord, action: Fulfillment): Promise<void> {
-    if (busy) return;
+    if (busy || !overview) return;
+    const started = session;
     busy = true;
     confirmation = null;
     notice = null;
     lastMinted = [];
     render();
     try {
-      if (!acceptOverview(await ports.fulfill(record.license_id, action))) return;
+      if (!acceptOverview(started, await ports.fulfill(record.license_id, action))) return;
       if (renewal?.license_id === record.license_id) renewal = null;
       notice = {tone:'ok', text: action === 'delivered'
         ? '已记录交付时间。买家可在设置中粘贴激活码。'
         : '已记录全额退款并吊销授权。请同步吊销列表和会员服务台账。'};
     } catch (error) {
-      if (clearOnDenial(error)) return;
+      if (handleFailure(started, error)) return;
       notice = {tone:'error', text:error instanceof Error ? error.message : '记录失败。请刷新台账后核对。'};
     } finally {
-      busy = false;
-      render();
+      finishAction(started);
     }
   }
 
@@ -1184,5 +1207,5 @@ export function mountStudioAdminConsole(
     render();
   }
 
-  return { refresh, openOrders };
+  return { refresh, openOrders, expireSession };
 }

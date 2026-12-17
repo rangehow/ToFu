@@ -50,6 +50,7 @@ function makeSyntheticCheckout(root) {
   for (const rel of [
     "scripts/stage_native_bundle.sh",
     "scripts/build_desktop_bundle.sh",
+    "scripts/linux_desktop_arch.mjs",
     "scripts/package_release.sh",
     "scripts/verify_macos_dmg.sh",
     "scripts/frontend_bundle_digest.mjs",
@@ -57,6 +58,7 @@ function makeSyntheticCheckout(root) {
     "desktop/tofu.desktop",
     "desktop/install-linux.sh",
     "desktop/windows/README-Windows.txt",
+    "desktop/windows/Tofu.iss",
     "desktop/windows/Create-Tofu-Shortcut.ps1",
   ]) {
     fs.copyFileSync(path.join(REPO_ROOT, rel), path.join(root, rel));
@@ -308,7 +310,7 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
   }
 });
 
-test("build_desktop_bundle.sh emits zero-duplicate Windows ZIP and valid Linux tarball", () => {
+test("build_desktop_bundle.sh builds a Windows installer, deduplicated portable ZIP and Linux tarball", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-bundle-pkg-"));
   try {
     const repo = path.join(work, "repo");
@@ -367,8 +369,51 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       { mode: 0o755 },
     );
 
+    const setupOut = path.join(work, "setup output");
+    // Exercise the Windows compiler boundary separately from the portable ZIP.
+    fs.writeFileSync(path.join(shimDir, "ISCC.exe"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const opt = prefix => args.find(arg => arg.startsWith(prefix)).slice(prefix.length);
+if (!fs.existsSync(args.at(-1))) process.exit(2);
+const stage = opt("/DStageDir=");
+if (!fs.existsSync(path.join(stage, ".tofu-prebuilt")) || !fs.existsSync(path.join(stage, "bin/tofu-fabric.exe"))) process.exit(3);
+if (opt("/DAppVersion=") !== "0.20.0" || opt("/DTargetArch=") !== "x64compatible") process.exit(4);
+fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + ".exe"));
+`, { mode: 0o755 });
+    const setupArgs = [buildScript, "--skip-build", "--bin-dir", winBins, "--out", setupOut];
+    const options = { env: { ...process.env, PATH: shimDir + ":" + process.env.PATH } };
+    execFileSync("bash", setupArgs, options);
+    const setup = path.join(setupOut, "Tofu-0.20.0-windows-x86_64.exe");
+    assert.ok(fs.existsSync(setup));
+    assert.ok(!fs.existsSync(setup.replace(/\.exe$/, ".zip")));
+    const meta = JSON.parse(fs.readFileSync(setup + ".attestation.json", "utf8"));
+    assert.equal(meta.filename, path.basename(setup));
+    assert.equal(meta.format, "exe");
+    assert.equal(meta.runtime_kind, "rust-native");
+    assert.equal(meta.sha256, sha256File(setup));
+    assert.equal(meta.size, fs.statSync(setup).size);
+    assert.equal(fs.readFileSync(setup + ".sha256", "utf8").trim(), meta.sha256 + "  " + meta.filename);
+    // A Linux cross build must package the validated PE payload as an EXE, too.
+    const cross = path.join(work, "cross shims");
+    fs.mkdirSync(cross);
+    fs.writeFileSync(path.join(cross, "uname"), '#!/bin/sh\nif [ "$1" = -m ]; then echo x86_64; else echo Linux; fi\n', { mode: 0o755 });
+    fs.copyFileSync(path.join(shimDir, "cygpath"), path.join(cross, "winepath"));
+    fs.writeFileSync(path.join(cross, "wine"), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+    const crossOut = path.join(work, "cross output");
+    execFileSync("bash", [...setupArgs.slice(0, -1), crossOut], {
+      env: { ...options.env, PATH: cross + ":" + options.env.PATH },
+    });
+    const crossSetup = path.join(crossOut, meta.filename);
+    assert.equal(sha256File(crossSetup), meta.sha256);
+    assert.equal(JSON.parse(fs.readFileSync(crossSetup + ".attestation.json", "utf8")).os, "windows");
+    fs.writeFileSync(path.join(shimDir, "ISCC.exe"), "#!/usr/bin/env bash\nexit 1\n");
+    assert.notEqual(spawnSync("bash", setupArgs, options).status, 0);
+    assert.ok(!fs.existsSync(setup + ".attestation.json"));
+
     const winOut = path.join(work, "win-out");
-    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBins, "--out", winOut], {
+    execFileSync("bash", [buildScript, "--portable-zip", "--skip-build", "--bin-dir", winBins, "--out", winOut], {
       env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
     });
 
@@ -459,7 +504,7 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       writeFakeBin(winBinsMulticall, `${name}.exe`, Math.min(sz, 4096), name, false);
     }
     const winOutMulticall = path.join(work, "win-out-multicall");
-    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBinsMulticall, "--out", winOutMulticall], {
+    execFileSync("bash", [buildScript, "--portable-zip", "--skip-build", "--bin-dir", winBinsMulticall, "--out", winOutMulticall], {
       env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
     });
     const unpackedMulticall = path.join(work, "unpacked-multicall");
@@ -499,9 +544,15 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
     // Linux desktop tarball still preserves hardlinks and includes .tofu-prebuilt + tofu.ico.
     const linBins = path.join(work, "lin-bins");
     fs.mkdirSync(linBins);
+    const arch = os.arch() === "arm64" ? "x86_64" : "aarch64";
     for (const [name, sz] of Object.entries(sizes)) {
       if (name === "tofu-manager") continue;
-      writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
+      const file = writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
+      const elf = fs.readFileSync(file);
+      elf.write("\x7fELF\x02\x01");
+      elf.writeUInt16LE(3, 16);
+      elf.writeUInt16LE(arch === "aarch64" ? 183 : 62, 18);
+      fs.writeFileSync(file, elf);
     }
     const linOut = path.join(work, "lin-out");
     // Exercise a full-size directory listing, including entries after the
@@ -511,9 +562,9 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       fs.writeFileSync(path.join(assets, `icon-${String(i).padStart(128, "0")}.svg`), "<svg/>");
     }
     execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", linBins, "--out", linOut]);
-    const arch = os.arch() === "arm64" ? "aarch64" : "x86_64";
     const tarball = path.join(linOut, `Tofu-0.20.0-linux-${arch}.tar.gz`);
     assert.ok(fs.existsSync(tarball));
+    assert.equal(JSON.parse(fs.readFileSync(tarball + ".attestation.json", "utf8")).arch, arch);
     const listing = execFileSync("tar", ["-tvzf", tarball], { encoding: "utf8" });
     const hardlinkLines = listing.split("\n").filter((l) => l.startsWith("h"));
     assert.ok(hardlinkLines.length >= 10, `expected >=10 POSIX hardlinks in tarball, got ${hardlinkLines.length}`);
@@ -521,6 +572,13 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
     assert.match(listing, /\.tofu-prebuilt/);
     assert.match(listing, /bin\/tofu-fabric/);
     assert.match(listing, /static\/icons\/tofu\.ico/);
+    const fabric = path.join(linOut, "desktop/Tofu/bin/tofu-fabric");
+    const foreignElf = fs.readFileSync(fabric);
+    foreignElf.writeUInt16LE(arch === "aarch64" ? 62 : 183, 18);
+    fs.writeFileSync(fabric, foreignElf);
+    const mixed = spawnSync("node", [path.join(repo, "scripts/linux_desktop_arch.mjs"), path.dirname(path.dirname(fabric))]);
+    assert.notEqual(mixed.status, 0);
+    assert.match(mixed.stderr.toString(), /tofu-fabric/);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

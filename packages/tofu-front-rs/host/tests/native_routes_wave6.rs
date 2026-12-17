@@ -2140,6 +2140,76 @@ async fn active_timer_cancellation_is_native_and_owner_scoped() {
 }
 
 #[tokio::test]
+async fn desktop_status_discovers_and_serves_only_attested_windows_setup() {
+    let dir = unique_scratch_dir("desktop_setup");
+    let dist = dir.join("desktop_dist");
+    std::fs::create_dir(&dist).unwrap();
+    let name = "Tofu-0.20.0-windows-x86_64.exe";
+    let mut bytes = [0u8; 128];
+    bytes[..2].copy_from_slice(b"MZ");
+    bytes[0x3c] = 0x40;
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    bytes[0x40 + 20] = 2;
+    bytes[0x40 + 22] = 2;
+    bytes[0x40 + 24..0x40 + 26].copy_from_slice(&0x10bu16.to_le_bytes());
+    let artifact = dist.join(name);
+    std::fs::write(&artifact, bytes).unwrap();
+    let attestation = json!({
+        "filename": name, "os": "windows", "arch": "x86_64", "version": "0.20.0",
+        "kind": "full", "source": "built", "runtime_kind": "rust-native", "format": "exe",
+        "size": bytes.len(), "sha256": sha256_hex(&bytes), "server_commit": "abcdef123456",
+        "build_fingerprint": "rust-native:0.20.0:abcdef123456:123456abcdef"
+    });
+    let sidecar = dist.join(format!("{name}.attestation.json"));
+    std::fs::write(&sidecar, attestation.to_string()).unwrap();
+    let srv = spawn_host(
+        Wave6MockStore::new(),
+        AuthMode::Private,
+        default_tokens(),
+        dir,
+    )
+    .await;
+    let headers = [
+        ("Authorization", "Bearer tofu_admin_1"),
+        ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"),
+    ];
+    let status = send(srv.addr, "GET", "/api/v4/desktop/status?os=all", &headers).await;
+    assert_eq!(status.status, 200);
+    let body = status.json();
+    assert_eq!(body["data"]["visitor_os"], "windows");
+    assert_eq!(body["data"]["downloads"][0]["filename"], name, "{body}");
+    assert_eq!(body["data"]["downloads"][0]["format"], "exe");
+
+    let path = format!("/api/v4/desktop/download/{name}");
+    let download = send(srv.addr, "GET", &path, &headers).await;
+    assert_eq!(download.status, 200);
+    assert_eq!(download.body, bytes);
+
+    // Even an explicit manifest cannot waive build provenance or PE validation.
+    let manifest = dist.join("manifest.json");
+    let mut incomplete = attestation.clone();
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("build_fingerprint");
+    std::fs::write(
+        &manifest,
+        json!({"artifacts": {name: incomplete}}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(send(srv.addr, "GET", &path, &headers).await.status, 410);
+    std::fs::remove_file(manifest).unwrap();
+    bytes[0x40] = 0;
+    std::fs::write(&artifact, bytes).unwrap();
+    let mut corrupt = attestation;
+    corrupt["sha256"] = json!(sha256_hex(&bytes));
+    std::fs::write(&sidecar, corrupt.to_string()).unwrap();
+    assert_eq!(send(srv.addr, "GET", &path, &headers).await.status, 409);
+    let status = send(srv.addr, "GET", "/api/v4/desktop/status?os=all", &headers).await;
+    assert_eq!(status.json()["data"]["downloads"], json!([]));
+}
+
+#[tokio::test]
 async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarantines_legacy_exe() {
     let dir = unique_scratch_dir("desktop_download");
     let dist = dir.join("desktop_dist");
@@ -2351,7 +2421,7 @@ async fn desktop_status_offers_only_attested_rust_native_windows_zip_and_quarant
     assert_eq!(bs["state"], "unavailable");
     assert_eq!(bs["execution_mode"], "external_workflow");
     assert_eq!(bs["in_process_builder"], false);
-    assert_eq!(bs["expected_format"], "zip");
+    assert_eq!(bs["expected_format"], "exe");
     assert_eq!(bs["runtime_kind"], "rust-native");
     assert!(bs["detail"].as_str().unwrap().contains("desktop.yml"));
     assert_eq!(std::fs::read_to_string(&manifest).unwrap(), manifest_before);

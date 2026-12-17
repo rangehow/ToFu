@@ -44,11 +44,11 @@ jobs:
             asset_os: linux
             asset_arch: aarch64
             rust_target: aarch64-unknown-linux-gnu
-          - runner: macos-14
+          - runner: macos-15
             asset_os: darwin
             asset_arch: arm64
             rust_target: aarch64-apple-darwin
-          - runner: macos-14
+          - runner: macos-15-intel
             asset_os: darwin
             asset_arch: x86_64
             rust_target: x86_64-apple-darwin
@@ -109,7 +109,7 @@ jobs:
           if [[ "${{ matrix.asset_os }}" == "linux" ]]; then
             asset="Tofu-${version}-linux-${{ matrix.asset_arch }}.tar.gz"
           elif [[ "${{ matrix.asset_os }}" == "windows" ]]; then
-            asset="Tofu-${version}-windows-${{ matrix.asset_arch }}.zip"
+            asset="Tofu-${version}-windows-${{ matrix.asset_arch }}.exe"
           else
             asset="Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
           fi
@@ -131,7 +131,8 @@ jobs:
           if (att.runtime_kind !== "rust-native") {
             throw new Error(`unexpected runtime_kind: ${att.runtime_kind}`);
           }
-          if (!["zip", "dmg", "tar.gz", "deb"].includes(att.format)) {
+          if (!["exe", "dmg", "tar.gz", "deb"].includes(att.format) ||
+              !assetPath.endsWith("." + att.format) || att.filename !== require("node:path").basename(assetPath)) {
             throw new Error(`unexpected format: ${att.format}`);
           }
           const actualSha = crypto.createHash("sha256").update(fs.readFileSync(assetPath)).digest("hex");
@@ -146,18 +147,26 @@ jobs:
           trap 'rm -rf "$smoke_dir"' EXIT
 
           if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
-            zip_win="$(cygpath -w "$asset")"
             out_win="$(cygpath -w "$smoke_dir")"
+            install_tofu() {
+              MSYS2_ARG_CONV_EXCL='*' "$asset" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$out_win"
+            }
+            install_tofu
+            [[ -s "$smoke_dir/Tofu.exe" && -f "$smoke_dir/.tofu-prebuilt" ]]
+            "$smoke_dir/Tofu.exe" --help >/dev/null
+            mkdir -p "$smoke_dir/data"
+            echo preserved > "$smoke_dir/data/upgrade-test"
+            install_tofu
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
             powershell -NoProfile -NonInteractive -Command "
               \$ErrorActionPreference = 'Stop'
-              Expand-Archive -LiteralPath '$zip_win' -DestinationPath '$out_win' -Force
               \$errs = \$null
               [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path '$out_win' 'Create-Tofu-Shortcut.ps1'), [ref]\$null, [ref]\$errs)
               if (\$errs -and \$errs.Count -gt 0) { throw \$errs[0].Message }
             "
             [[ -s "$smoke_dir/README-Windows.txt" ]] || { echo "missing README-Windows.txt" >&2; exit 1; }
             if find "$smoke_dir" \( -name '_internal' -o -iname '*.bmp' -o -iname '*.nsi' \) | grep -q .; then
-              echo "forbidden legacy installer/BMP artifact found in Windows ZIP" >&2
+              echo "forbidden legacy installer/BMP artifact found in Windows installation" >&2
               exit 1
             fi
             node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
@@ -205,6 +214,16 @@ jobs:
           const fabric = read("fabric.json");
           if (!fabric.ok || !fabric.commands.includes("resource-center")) throw new Error("Resource Fabric unavailable");
           NODE
+          if [[ "${{ matrix.asset_os }}" == "windows" ]]; then
+            powershell -NoProfile -NonInteractive -Command "
+              \$ErrorActionPreference = 'Stop'
+              \$uninstaller = Join-Path '$out_win' 'unins000.exe'
+              \$result = Start-Process -FilePath \$uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              exit \$result.ExitCode
+            "
+            [[ ! -e "$smoke_dir/Tofu.exe" && ! -e "$smoke_dir/bin/tofu.exe" ]]
+            [[ "$(cat "$smoke_dir/data/upgrade-test")" == preserved ]]
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

@@ -71,13 +71,6 @@ interface ClientRuntime {
 }
 const globals = () => featureRegistry as unknown as ClientRuntime;
 
-function stgFmtDlSize(bytes: unknown): string {
-  const n = Number(bytes);
-  if (!isFinite(n) || n <= 0) return '';
-  const mb = n / 1048576;
-  return (mb >= 100 ? Math.round(mb) : Math.round(mb * 10) / 10) + ' MB';
-}
-
 /* Browser architecture informs only installer presentation. macOS UA strings
  * can report Intel on Apple Silicon, so unknown stays unknown (no guessed
  * recommendation). One page-lifetime promise also coalesces pending probes. */
@@ -121,7 +114,7 @@ function stgDesktopOsIcon(osKey: string | undefined): string {
 }
 
 const platforms = {
-  windows: {name: 'Windows', formats: ['zip']},
+  windows: {name: 'Windows', formats: ['exe']},
   macos: {name: 'macOS', formats: ['dmg']},
   linux: {name: 'Linux', formats: ['tar.gz', 'deb']},
 };
@@ -134,7 +127,10 @@ function platform(os?: string): Platform | undefined {
  * release index, stale legacy response or arbitrary host URL into a download. */
 function downloadLink(p: DesktopDownloadPick, target: Platform): string {
   const {format, filename, url} = p;
-  if (!url || p.os !== target || p.runtime_kind !== 'rust-native' ||
+  if (!url || p.os !== target || p.runtime_kind !== 'rust-native' || p.older_than_server ||
+      (p.arch !== 'arm64' && p.arch !== 'x86_64') ||
+      (target === 'windows' && filename !== `Tofu-${p.version}-windows-${p.arch}.exe` &&
+        !(p.arch === 'arm64' && filename === `Tofu-${p.version}-windows-aarch64.exe`)) ||
       !format || !platforms[target].formats.includes(format) ||
       !filename?.toLowerCase().endsWith('.' + format) || /[/\\]/.test(filename) ||
       !/^[a-f\d]{64}$/i.test(p.sha256 || '')) return '';
@@ -148,55 +144,47 @@ function downloadLink(p: DesktopDownloadPick, target: Platform): string {
   }
 }
 
-function downloadRow(p: DesktopDownloadPick, link: string, recommend: boolean, d: DesktopStatus): string {
-  const facts = [p.version && 'v' + p.version, 'Rust · ' + p.format?.toUpperCase(),
-    stgFmtDlSize(p.size), 'SHA-256 ' + p.sha256?.slice(0, 8) + '…'].filter(Boolean).join(' · ');
-  const title = [p.filename, 'SHA-256 ' + p.sha256, p.server_commit].filter(Boolean).join(' · ');
-  const older = p.older_than_server
-    ? t(d.installers_refreshing ? 'settings.desktopOlderRefreshing' : 'settings.desktopOlder',
-      {version: p.version || '?', server: d.server_version || '?'}).replace(/^⚠️\s*/, '') : '';
-  return `<div><a class="stg-mobile-row stg-desktop-row" href="${escapeHtml(link)}"
-      target="_blank" rel="noopener noreferrer" title="${escapeHtml(title)}">
-    <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(p.os)}</span>
-    <span class="stg-desktop-details">
-      <span class="stg-mobile-name">${escapeHtml(platforms[p.os as Platform].name + ' · ' + (p.arch || p.filename || ''))}</span>
-      <span class="stg-mobile-version">${escapeHtml(facts)}</span>
-      ${recommend && !older ? '<span class="stg-desktop-rec">' + escapeHtml(t('settings.desktopRecommend')) + '</span>' : ''}
+function downloadRow(target: Platform, p: DesktopDownloadPick, link: string, recommend: boolean): string {
+  const arm = p.arch === 'arm64';
+  const cpu = target === 'macos' ? (arm ? 'Apple Silicon' : 'Intel') : (arm ? 'ARM64' : 'x64');
+  return `<a class="stg-mobile-row stg-desktop-row" href="${escapeHtml(link)}" download>
+    <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(target)}</span>
+    <span class="stg-mobile-name">${platforms[target].name} · ${cpu}
+      ${recommend ? '<span class="stg-desktop-rec">' + escapeHtml(t('settings.desktopRecommend')) + '</span>' : ''}
     </span>
     <span class="stg-mobile-get">${escapeHtml(t('settings.mobileDownload'))} ↓</span>
-  </a>${older ? '<p class="stg-desktop-older">' + escapeHtml(older) + '</p>' : ''}</div>`;
+  </a>`;
 }
 
 export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
   if (!d) return escapeHtml(t('settings.clientReadError'));
-  const rejected = (d.rejected_downloads ?? []).filter(r => r?.filename);
-  const picks = (d.downloads ?? []).flatMap(p => {
-    const target = platform(p?.os);
-    const link = target && downloadLink(p, target);
-    return link && !rejected.some(r => r.filename === p.filename) ? [{p, link}] : [];
-  });
+  const visitor = platform(d.visitor_os);
   const want = stgArchMatch(arch);
-  const priority = (p: DesktopDownloadPick) => p.os !== d.visitor_os ? 0 : want && p.arch === want ? 2 : 1;
-  picks.sort((a, b) => priority(b.p) - priority(a.p));
-  const html: string[] = [];
-  if (picks.length) {
-    html.push('<div class="stg-desktop-downloads">', ...picks.map(({p, link}) =>
-      downloadRow(p, link, priority(p) === 2, d)), '</div>');
-    if (picks.some(({p}) => p.os === 'windows')) {
-      html.push('<p class="stg-desktop-tip">', escapeHtml(t('settings.desktopWindowsTip')), '</p>');
+  const rejected = new Set(d.rejected_downloads?.map(r => r?.filename));
+  // The host already selects the newest valid build per format. Offer one
+  // download per CPU even if Linux also has a distribution-specific package.
+  const picks = new Map<string, {target: Platform; p: DesktopDownloadPick; link: string; priority: number}>();
+  for (const p of d.downloads ?? []) {
+    const target = platform(p?.os);
+    if (!target || !p.version || rejected.has(p.filename)) continue;
+    const link = downloadLink(p, target);
+    if (!link) continue;
+    const key = target + '/' + p.arch;
+    const previous = picks.get(key)?.p;
+    if (previous) {
+      const order = p.version.localeCompare(previous.version ?? '', 'en', {numeric: true});
+      if (order < 0 || (order === 0 && previous.format === 'tar.gz')) continue;
     }
+    const priority = target !== visitor ? 0 : p.arch === want ? 2 : 1;
+    picks.set(key, {target, p, link, priority});
   }
-  const page = clientLink(d.download_url);
-  if (rejected.length || page) {
-    html.push('<details class="stg-desktop-blocked"><summary class="ui-disclosure">',
-      escapeHtml(t('settings.desktopBlocked')), '</summary>',
-      ...rejected.map(r => '<div><code>' + escapeHtml(r.filename || '') + '</code> · ' +
-        escapeHtml(t(r.legacy ? 'settings.desktopLegacy' : 'settings.desktopInvalid')) + '</div>'));
-    if (page) html.push('<a class="stg-desktop-all" href="', escapeHtml(page),
-      '" target="_blank" rel="noopener noreferrer">', escapeHtml(t('settings.desktopDownloadAll')), '</a>');
-    html.push('</details>');
+  const sorted = [...picks.values()].sort((a, b) => b.priority - a.priority);
+  const rows = sorted.map(({target, p, link, priority}) => downloadRow(target, p, link, priority === 2));
+  if (!rows.length || (visitor && !sorted.some(item => item.target === visitor))) {
+    const name = visitor ? platforms[visitor].name + ' · ' : '';
+    rows.unshift(`<span class="stg-desktop-empty">${name}${escapeHtml(t('settings.desktopUnavailable'))}</span>`);
   }
-  return html.join('');
+  return '<div class="stg-desktop-downloads">' + rows.join('') + '</div>';
 }
 
 function resourceButton(id: string, label: string, path: string, session: SettingsReadSession | null) {

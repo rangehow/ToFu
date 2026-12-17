@@ -3442,6 +3442,47 @@ impl OwnerProviderNetwork {
     }
 }
 
+/// One connection pool per owner and network policy directory, shared by
+/// normal model calls and lazy compaction for the lifetime of this factory.
+#[derive(Default)]
+pub struct ProviderNetworks(Mutex<HashMap<(u64, PathBuf), OwnerProviderNetwork>>);
+
+impl ProviderNetworks {
+    pub fn get(
+        &self,
+        owner: u64,
+        config_dir: PathBuf,
+    ) -> Result<OwnerProviderNetwork, TransportFailure> {
+        let mut networks = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        match networks.entry((owner, config_dir)) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let network = OwnerProviderNetwork::new(owner, entry.key().1.clone())?;
+                Ok(entry.insert(network).clone())
+            }
+        }
+    }
+}
+
+/// The standalone runner and memory tools receive the data root instead of
+/// the server's policy directory. Keep the owner in the cache key.
+pub(super) fn model_transport_for_data_root(
+    owner: u64,
+    root: &std::path::Path,
+) -> Result<Arc<HttpStreamingTransport>, TransportFailure> {
+    static NETWORKS: OnceLock<ProviderNetworks> = OnceLock::new();
+    let subdir = root.join("config");
+    let dir = if subdir.is_dir() {
+        subdir
+    } else {
+        root.to_path_buf()
+    };
+    NETWORKS
+        .get_or_init(ProviderNetworks::default)
+        .get(owner, dir)
+        .map(|network| network.transport)
+}
+
 /// Build the shared `OutboundRouteService` for `tofu-engine` using the owner's
 /// `server_config.json`, captured proxy environment, vault credentials, and
 /// Mihomo exhaustion healer (`docs/NETWORK.md`).
@@ -4197,6 +4238,7 @@ pub struct HttpStreamingTransport {
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<ParsedProxy>,
     route_service: Option<EngineRouteBinding>,
+    environment: Option<ProxyEnvironment>,
     healed_proxies: Arc<Mutex<HashMap<String, ParsedProxy>>>,
     pool: Arc<Mutex<KeepAlivePool>>,
     h2_pool: Arc<H2Pool>,
@@ -4235,26 +4277,23 @@ impl HttpStreamingTransport {
 
     /// Create a direct outbound HTTP/HTTPS streaming transport with Mozilla + OS/enterprise roots.
     pub fn new() -> Result<Self, TransportFailure> {
+        Ok(Self::with_tls_config(Self::default_tls_config()?))
+    }
+
+    /// Standalone callers without a Settings directory explicitly inject
+    /// the shared resolver. Resolve bypass and scheme for every destination.
+    pub(super) fn with_environment(
+        environment: ProxyEnvironment,
+    ) -> Result<Self, TransportFailure> {
         Ok(Self {
-            tls: Self::default_tls_config()?,
-            proxy: None,
-            route_service: None,
-            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
-            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
-            h2_pool: Arc::new(H2Pool::default()),
+            environment: Some(environment),
+            ..Self::new()?
         })
     }
 
     /// Create an outbound transport verifying TLS peers against an explicit `RootCertStore`.
     pub fn with_root_certificates(roots: rustls::RootCertStore) -> Result<Self, TransportFailure> {
-        Ok(Self {
-            tls: Self::build_tls_config(roots)?,
-            proxy: None,
-            route_service: None,
-            healed_proxies: Arc::new(Mutex::new(HashMap::new())),
-            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
-            h2_pool: Arc::new(H2Pool::default()),
-        })
+        Ok(Self::with_tls_config(Self::build_tls_config(roots)?))
     }
 
     /// Create an outbound transport with a caller-supplied `rustls::ClientConfig`.
@@ -4263,6 +4302,7 @@ impl HttpStreamingTransport {
             tls,
             proxy: None,
             route_service: None,
+            environment: None,
             healed_proxies: Arc::new(Mutex::new(HashMap::new())),
             pool: Arc::new(Mutex::new(KeepAlivePool::default())),
             h2_pool: Arc::new(H2Pool::default()),
@@ -4817,7 +4857,20 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
         }
         let Some(ref binding) = self.route_service else {
-            return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
+            let proxy = if let Some(environment) = &self.environment {
+                let url = url::Url::parse(&request.url)
+                    .map_err(|_| TransportFailure::Internal("invalid model destination".into()))?;
+                environment
+                    .resolve_proxy(&url)
+                    .map_err(|err| {
+                        TransportFailure::Internal(format!("invalid proxy policy: {err:?}"))
+                    })?
+                    .map(|url| ParsedProxy::parse(url.as_str()))
+                    .transpose()?
+            } else {
+                None
+            };
+            return self.open_stream_with_proxy(&target, request, trace_id, cancel, proxy.as_ref());
         };
 
         let mut route_params = serde_json::Map::new();
@@ -9184,6 +9237,51 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
 mod context_overflow_classification_tests {
     use super::*;
     use crate::stream::{Raised, StreamOutcome};
+
+    #[test]
+    fn model_network_pool_is_scoped_to_owner_and_configuration() {
+        let networks = ProviderNetworks::default();
+        let dir = std::env::temp_dir();
+        let pool = |owner, dir| networks.get(owner, dir).unwrap().transport;
+        let first = pool(1, dir.clone());
+        assert!(Arc::ptr_eq(&first, &pool(1, dir.clone())));
+        assert!(!Arc::ptr_eq(&first, &pool(2, dir.clone())));
+        assert!(!Arc::ptr_eq(&first, &pool(1, dir.join("other"))));
+        assert!(networks.get(0, dir).is_err());
+    }
+
+    #[test]
+    fn standalone_proxy_is_applied_per_destination_and_invalid_settings_fail_closed() {
+        let environment = ProxyEnvironment::from_lookup(|name| {
+            (name == "http_proxy").then(|| "invalid://proxy".to_owned())
+        });
+        let transport = HttpStreamingTransport::with_environment(environment).unwrap();
+        let attempt = |url: &str| {
+            let request = SealedRequest {
+                url: url.to_owned(),
+                headers: vec![],
+                payload: vec![],
+                tool_names: vec![],
+            };
+            transport.open_stream(&request, "standalone", &CancelToken::new())
+        };
+        assert!(
+            matches!(attempt("http://upstream.invalid/v1"), Err(TransportFailure::Internal(msg)) if msg.contains("InvalidProxy"))
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = String::new();
+            BufReader::new(&stream).read_line(&mut head).unwrap();
+            assert!(head.starts_with("POST /v1 "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert_eq!(attempt(&url).unwrap().status, 200);
+        server.join().unwrap();
+    }
 
     #[test]
     fn owner_model_transport_declares_subscription_scope_before_probing() {

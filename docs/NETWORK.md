@@ -193,6 +193,12 @@ The server now binds each connection pool to its owner and policy directory.
 Normal rounds and lazy compaction in one factory share that pool. Compaction
 OAuth refresh also uses the same routing service. The resident engine and
 the live Paper Studio test construct the same binding with `OwnerProviderNetwork`.
+The server's headless text path (including the paper pipeline) and manual
+compaction also request subscription routing on the native HTTP client.
+Configured embeddings and standalone turns bind their actual owner and
+policy directory. A zero owner previously disabled embedding admission.
+For standalone requests without a settings root, the shared environment
+resolver applies per-destination proxy and bypass rules.
 The engine reports the signed route, route ID and original URL together so
 the authority can validate each observation. Proxy authentication failures
 count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme

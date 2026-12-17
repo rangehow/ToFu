@@ -32,7 +32,7 @@ use tofu_core_rs::engine::provider_routing::{
     ProviderDialect, RouteLookup, StorageProviderResolver,
 };
 use tofu_core_rs::engine::provider_wire::{
-    HttpStreamingTransport, OwnerProviderNetwork, ResilientStreamingProvider, RetryBackoffConfig,
+    HttpStreamingTransport, ProviderNetworks, ResilientStreamingProvider, RetryBackoffConfig,
     WireEndpointTarget,
 };
 use tofu_core_rs::engine::redaction::{ExactValueRedactor, SettlementRedactor};
@@ -104,29 +104,6 @@ pub struct NativeEnginePortsFactory {
             ),
         >,
     >,
-}
-
-/// One connection pool per owner and network policy directory, shared by
-/// normal model calls and lazy compaction for the lifetime of this factory.
-#[derive(Default)]
-struct ProviderNetworks(Mutex<HashMap<(u64, PathBuf), OwnerProviderNetwork>>);
-
-impl ProviderNetworks {
-    fn get(&self, owner: u64, config_dir: PathBuf) -> Result<OwnerProviderNetwork, HostError> {
-        let mut networks = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        match networks.entry((owner, config_dir)) {
-            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.get().clone()),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let network =
-                    OwnerProviderNetwork::new(owner, entry.key().1.clone()).map_err(|_| {
-                        HostError::LaunchFailed {
-                            detail: "provider network initialization failed".into(),
-                        }
-                    })?;
-                Ok(entry.insert(network).clone())
-            }
-        }
-    }
 }
 
 struct ProjectedProvider {
@@ -589,7 +566,10 @@ impl NativeEnginePortsFactory {
     ) -> Result<Arc<HttpStreamingTransport>, HostError> {
         Ok(self
             .provider_networks
-            .get(owner, self.model_routing_config_dir())?
+            .get(owner, self.model_routing_config_dir())
+            .map_err(|_| HostError::LaunchFailed {
+                detail: "provider network initialization failed".into(),
+            })?
             .transport)
     }
 

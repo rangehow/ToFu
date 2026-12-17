@@ -48,7 +48,9 @@ zero manual packaging:
 - **In public MIT repo (`github.com/rangehow/ToFu`):** core runtime, Studio UI,
   pure-Rust offline verifier (`packages/tofu-front-rs/host/src/licensing/`), `/admin` local issuer
   UI, and marketing site (`site/`). Only the **public** Ed25519 key
-  (`TOFU_LICENSE_PUBLIC_KEYS`) ever ships in release environments.
+  (`TOFU_DISTRIBUTION_PUBLIC_KEYS` at compile time) ships in commercial builds.
+  Keep payment credentials, the issuance ledger, account bindings and subscriber
+  content off the public site and out of the distribution.
 - **Strictly local / never committed:** the operator's Ed25519 signing private
   key (`data/licensing/issuer_key.json`, `0o600`, gitignored).
 - **Optional future private repo (`rangehow/tofu-enterprise-overlays`):** holds

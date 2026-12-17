@@ -664,11 +664,14 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
 /// The final admission check and the actual launch both validate the same
 /// image. A retained host needs no executable until it is replaced.
 pub(crate) fn verify_storage_binary(plan: &Value) -> Result<(), String> {
-    if storage_backend(plan) != "tofudb" || plan.get("binarySha256").is_none() {
+    if storage_backend(plan) == "sqlite" {
         return Ok(());
     }
     let binary = Path::new(plan["binary"].as_str().unwrap_or_default());
-    let expected = plan["binarySha256"].as_str().unwrap_or_default();
+    let expected = plan["binarySha256"]
+        .as_str()
+        .filter(|sha| crate::certification::is_sha256(sha))
+        .ok_or("Storage plan has no valid SHA-256")?;
     if !is_executable_file(binary)
         || crate::win32::canonical_path(binary) != binary
         || crate::certification::sha256_file(binary).ok().as_deref() != Some(expected)
@@ -2601,10 +2604,10 @@ impl ResidentService {
             .and_then(Value::as_str)
             .filter(|binary| !binary.is_empty())
             .ok_or("storage plan has no candidate binary")?;
+        verify_storage_binary(plan)?;
         if plan.get("binarySha256") == serving.get("binarySha256") {
             return Ok(());
         }
-        verify_storage_binary(plan)?;
         let probe_id = new_service_id().map_err(|error| error.to_string())?;
         let root = std::env::temp_dir().join(format!(
             "tofu-engine-probe-{}-{probe_id}",
@@ -2668,6 +2671,8 @@ impl ResidentService {
                 new_service_id().map_err(|error| error.to_string())?,
                 new_service_id().map_err(|error| error.to_string())?,
             );
+            // The disposable init and serve probes launch separate processes.
+            verify_storage_binary(plan)?;
             let mut serve_cmd = std::process::Command::new(binary);
             serve_cmd
                 .args(&args[1..])
@@ -3123,6 +3128,26 @@ mod tests {
     }
 
     #[test]
+    fn storage_without_a_digest_cannot_skip_the_probe_or_launch() {
+        let project = temp_dir("storage-no-digest");
+        let engine = project.join("tofu-db");
+        write_executable(&engine, "#!/bin/sh\necho ran > unprepared-ran\nexit 1\n");
+        let service = ResidentService::new(Kind::Storage, &project);
+        let plan = json!({
+            "implementation": "rust",
+            "binary": engine,
+            "dataDirectory": project.join("authority"),
+        });
+        let probe = service.probe_generation(Some(&plan), &Env::new());
+        let launch = service.ensure(&plan, &Env::new());
+        assert!(!project.join("unprepared-ran").exists());
+        assert!(probe.unwrap_err().contains("SHA-256"));
+        assert!(launch.unwrap_err().to_string().contains("SHA-256"));
+        assert!(!service.state_path.exists());
+        std::fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
     fn storage_launch_uses_the_probed_bytes_after_cargo_replaces_the_engine() {
         let project = temp_dir("storage-replaced");
         std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
@@ -3283,6 +3308,7 @@ exec -a "$0" /bin/bash -c '
         let plan = json!({
             "implementation": "rust",
             "binary": binary,
+            "binarySha256": sha256_file(&binary).unwrap(),
             "dataDirectory": project.join("authority"),
         });
         service.ensure(&plan, &Env::new()).unwrap();

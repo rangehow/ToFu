@@ -80,6 +80,14 @@ impl Preflight {
         // Older CLIs reported a digest on deployment only. A "current" or
         // "kept" decision from those CLIs can only approve unchanged bytes.
         let decision = self.engine_decision.str_of("decision");
+        if !self.ready
+            || !matches!(
+                decision,
+                "current" | "kept" | "deployed-certified" | "deployed-uncertified"
+            )
+        {
+            return Err("Storage preflight did not approve an engine".into());
+        }
         let expected = match self.engine_decision.get("deployedBinarySha256") {
             Some(digest) => digest.as_str(),
             None if matches!(decision, "current" | "kept") => {
@@ -87,6 +95,7 @@ impl Preflight {
             }
             None => None,
         }
+        .filter(|sha| crate::certification::is_sha256(sha))
         .ok_or("Storage preflight did not establish an engine SHA-256")?;
         if plan["binarySha256"] != expected {
             return Err(format!(
@@ -243,6 +252,24 @@ pub fn run_frontend_preflight_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_preflight_requires_an_affirmative_decision_even_with_the_right_digest() {
+        let sha = "a".repeat(64);
+        let plan = serde_json::json!({"binarySha256": sha});
+        for decision in ["refused", "unknown", ""] {
+            let preflight = super::Preflight {
+                ready: true,
+                error: String::new(),
+                engine_decision: serde_json::from_value(serde_json::json!({
+                    "decision": decision, "deployedBinarySha256": sha,
+                }))
+                .unwrap(),
+                previous_engine_sha256: None,
+            };
+            assert!(preflight.verify_storage_plan(&plan).is_err());
+        }
+    }
 
     #[test]
     fn the_last_decision_line_wins_and_noise_is_ignored() {

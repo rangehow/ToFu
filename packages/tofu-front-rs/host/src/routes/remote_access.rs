@@ -2007,6 +2007,10 @@ fn effective_outbound_proxy(config_dir: &Path) -> Option<String> {
     resolve_outbound_proxy(config_dir).or_else(resolve_process_env_proxy)
 }
 
+fn is_usable_lan_ip(ip: std::net::IpAddr) -> bool {
+    !(tofu_contracts::net::is_loopback_or_mapped(ip) || ip.is_unspecified())
+}
+
 fn detect_lan_url(local_port: u16) -> Option<(String, String)> {
     let bind = std::env::var("TOFU_BIND_HOST")
         .ok()
@@ -2021,7 +2025,7 @@ fn detect_lan_url(local_port: u16) -> Option<(String, String)> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
-    if ip.is_loopback() || ip.is_unspecified() {
+    if !is_usable_lan_ip(ip) {
         return None;
     }
     Some((format!("http://{ip}:{local_port}"), ip.to_string()))
@@ -4485,5 +4489,26 @@ mod tests {
             .await
             .expect("wait_cancelled must wake immediately on stop_until")
             .expect("waiter joined");
+    }
+
+    #[test]
+    fn is_usable_lan_ip_rejects_loopback_and_ipv4_mapped_loopback() {
+        let parse = |s: &str| s.parse::<std::net::IpAddr>().expect("valid ip");
+        assert!(!is_usable_lan_ip(parse("127.0.0.1")));
+        assert!(!is_usable_lan_ip(parse("127.0.0.42")));
+        assert!(!is_usable_lan_ip(parse("::1")));
+        assert!(!is_usable_lan_ip(parse("::ffff:127.0.0.1")));
+        assert_eq!(
+            is_usable_lan_ip(parse("::ffff:127.0.0.1")),
+            is_usable_lan_ip(parse("127.0.0.1"))
+        );
+        assert!(!is_usable_lan_ip(parse("0.0.0.0")));
+        assert!(!is_usable_lan_ip(parse("::")));
+        assert!(is_usable_lan_ip(parse("192.168.1.10")));
+        assert!(is_usable_lan_ip(parse("::ffff:1.1.1.1")));
+        assert_ne!(
+            is_usable_lan_ip(parse("::ffff:127.0.0.1")),
+            is_usable_lan_ip(parse("::ffff:1.1.1.1"))
+        );
     }
 }

@@ -145,6 +145,15 @@
   white-space: nowrap;
   min-width: 0;
 }
+/* Share the space left by the status and actions. Short venues yield their
+ * unused space to the title; the picker menu stays outside the ellipsis. */
+.pps-strip-left > :is(.paper-ms-picker, .pps-strip-title-btn) {
+  flex: 2;
+}
+.pps-strip-left > .pps-venue-pill {
+  flex: 1;
+  max-width: max-content;
+}
 .pps-strip-meta-group {
   display: flex;
   align-items: center;
@@ -163,12 +172,15 @@
   gap: var(--space-1);
   flex-shrink: 0;
 }
+@container (width < 820px) {
+  .pps-strip-left > .pps-venue-pill,
+  .pps-strip-brand .pps-eyebrow { display: none; }
+}
 @container (max-width: 680px) {
   .pps-strip-meta-group { display: none; }
 }
 @container (max-width: 500px) {
   .pps-strip-guide-btn { display: none; }
-  .pps-strip-brand .pps-eyebrow { display: none; }
 }
 
 /* ── Shared icon buttons ── */
@@ -453,8 +465,11 @@
 .pps-status-pill[data-status="building"] { background: var(--accent-subtle); color: var(--accent); }
 .pps-status-pill[data-status="error"] { background: var(--error-bg); color: var(--error-text); }
 .pps-venue-pill {
-  display: inline-flex;
-  align-items: center;
+  display: block;
+  align-content: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 0 var(--space-2);
   height: 20px;
   border: 1px solid var(--border);
@@ -893,7 +908,6 @@
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard);
 }
-.paper-ms-picker--compact .paper-ms-picker-trigger { max-width: min(460px, 52cqi); }
 .paper-ms-picker-trigger:hover { background: var(--surface-control-hover); border-color: var(--border-control); }
 .paper-ms-picker.is-open .paper-ms-picker-trigger { border-color: var(--accent); }
 .paper-ms-picker-trigger:focus-visible { outline: none; box-shadow: var(--focus-ring); }

@@ -1403,7 +1403,9 @@ server when `--server URL` is passed:
   * Per-turn cancellation: `HeadlessSignalGuard` + TTY `Esc`/`Ctrl-C` key
     watcher bind to the active turn's `CancelToken` so `Ctrl-C`/`Esc` cancels
     only the active generation/tool call and returns cleanly to the prompt
-    (two consecutive idle `Ctrl-C` presses exit).
+    (two consecutive idle `Ctrl-C` presses exit). The isolated SIGINT test in
+    `headless_tui_and_timemachine.rs` feeds both turns through the bounded
+    input reader and checks that the follow-up reply reaches session history.
   * Interactive commands: `/diff [NODE]`, `/rewind <NODE>`,
     `/tree [NODE] [--sync-workspace]`, `/compact` (canonical
     `packages/tofu-compaction/src/prompt.rs` `SUMMARY_SYSTEM_PROMPT` pipeline

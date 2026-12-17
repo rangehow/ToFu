@@ -13,7 +13,7 @@
 //!    non-TTY graceful degradation, real multi-turn SSE `--server`, and
 //!    single-turn `SIGINT` cancellation that returns cleanly to the prompt).
 
-use std::io::{BufRead, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -1049,39 +1049,7 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
         panic!("first Turn never reached the provider to receive SIGINT");
     });
 
-    struct ScriptedReader {
-        lines: Vec<String>,
-        pos: usize,
-    }
-    impl Read for ScriptedReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Ok(0)
-        }
-    }
-    impl BufRead for ScriptedReader {
-        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-            Ok(&[])
-        }
-        fn consume(&mut self, _amt: usize) {}
-        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
-            if self.pos >= self.lines.len() {
-                return Ok(0);
-            }
-            let line = &self.lines[self.pos];
-            self.pos += 1;
-            buf.push_str(line);
-            Ok(line.len())
-        }
-    }
-
-    let mut reader = ScriptedReader {
-        lines: vec![
-            "Stalled turn 1\n".into(),
-            "Healthy turn 2\n".into(),
-            "/exit\n".into(),
-        ],
-        pos: 0,
-    };
+    let mut reader = Cursor::new(b"Stalled turn 1\nHealthy turn 2\n/exit\n");
 
     std::env::set_var("TOFU_TEST_SIGINT_KEY", "sk-test-sigint");
     let code = run_chat_cli_with_reader(

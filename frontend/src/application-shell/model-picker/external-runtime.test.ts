@@ -201,6 +201,7 @@ describe('external runtime model picker projection', () => {
 
     const picker = createModelPicker(ports);
     picker.populate(models);
+    picker.toggle(new MouseEvent('click'));
 
     const items = list.querySelectorAll<HTMLElement>('.preset-dropdown-item');
     expect(items).toHaveLength(2);
@@ -287,6 +288,7 @@ describe('external runtime model picker projection', () => {
     });
 
     picker.populate(models);
+    picker.toggle(new MouseEvent('click'));
     expect(list.querySelector('.ps-dd-hint')?.textContent).toContain('Local CLI');
 
     const rowFor = (id: string) => list.querySelector<HTMLElement>(`.preset-dropdown-item[data-value="${id}"]`)!;
@@ -317,6 +319,7 @@ describe('external runtime model picker projection', () => {
     expect(selected[0].provider_id).toBe('deepseek_api');
 
     // Switching to an ordinary chat and reopening refreshes the picker and unlocks CLI models.
+    picker.close();
     isCoordinator = false;
     picker.toggle(new MouseEvent('click'));
     expect(rowFor('gemini-4-neon-high').querySelector<HTMLButtonElement>('button.ps-dd-model-choice')!.disabled).toBe(false);
@@ -437,6 +440,7 @@ describe('external runtime model picker projection', () => {
       openSettings: () => {},
     });
     picker.populate(rows);
+    picker.toggle(new MouseEvent('click'));
 
     const rowFor = (id: string) => list.querySelector<HTMLElement>(`.preset-dropdown-item[data-value="${id}"]`)!;
     expect(rowFor('gpt-6.3-astra').querySelector('.ps-dd-model-badge--upstream')).toBeNull();

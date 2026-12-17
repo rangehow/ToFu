@@ -149,13 +149,13 @@ fn build_reqwest_client(
         } else {
             proxy_url.to_owned()
         };
-        let proxy =
-            reqwest::Proxy::all(&upgraded).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        let proxy = reqwest::Proxy::all(&upgraded)
+            .map_err(|e| format!("Invalid proxy URL: {}", e.without_url()))?;
         builder = builder.proxy(proxy);
     }
     builder
         .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+        .map_err(|e| format!("Failed to initialize HTTP client: {}", e.without_url()))
 }
 
 fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
@@ -312,7 +312,7 @@ fn is_loopback_url(parsed: &url::Url) -> bool {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 fn parse_http_url(raw_url: &str) -> Result<url::Url, OutboundError> {
@@ -350,75 +350,7 @@ fn build_reqwest_request(
     Ok(builder)
 }
 
-fn ipv4_from_segments(hi: u16, lo: u16) -> std::net::Ipv4Addr {
-    let [a, b] = hi.to_be_bytes();
-    let [c, d] = lo.to_be_bytes();
-    std::net::Ipv4Addr::new(a, b, c, d)
-}
-
-/// Check whether an IP address is publicly routable (not loopback, private,
-/// link-local, multicast, unspecified, special-use, or wrapping a non-public IPv4).
-pub(crate) fn ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_multicast()
-                && !v4.is_unspecified()
-                && !v4.is_documentation()
-                && !(o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-                && !(o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
-                && o[0] != 0
-                && o[0] < 240
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return ip_is_public(IpAddr::V4(mapped));
-            }
-            let seg = v6.segments();
-            // Reject deprecated IPv4-compatible IPv6 (`::a.b.c.d`) unless its
-            // embedded IPv4 address is public.
-            if seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-                && (seg[6] != 0 || seg[7] > 1)
-            {
-                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[6], seg[7])));
-            }
-            // 6to4 2002::/16 (RFC 3056): validate embedded IPv4 in segments 1..=2.
-            if seg[0] == 0x2002 {
-                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[1], seg[2])));
-            }
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): validate embedded IPv4.
-            if seg[0] == 0x0064
-                && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-            {
-                return ip_is_public(IpAddr::V4(ipv4_from_segments(seg[6], seg[7])));
-            }
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (seg[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
-                && (seg[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
-                && (seg[0] & 0xffc0) != 0xfec0 // deprecated site-local fec0::/10
-                && !(seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // discard 100::/64
-                && !(seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // NAT64 local 64:ff9b:1::/48
-                && !(seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
-                && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000) // benchmarking 2001:2::/48
-                && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
-        }
-    }
-}
+pub(crate) use tofu_contracts::net::ip_is_public;
 
 const DNS_LOOKUP_TIMEOUT_SECS: u64 = 5;
 /// Matches `reqwest::redirect::Policy::default()` (10 redirects).
@@ -1263,6 +1195,17 @@ mod native_http_client_tests {
             "100::ffff:ffff:ffff:ffff",
             "2001:2::1",
             "2001:2:0:ffff::1",
+            "0.1.2.3",
+            "192.0.0.1",
+            "240.0.0.1",
+            "2001:10::1",
+            "2001:20::1",
+            "::ffff:0:8.8.8.8",
+            "::ffff:0:127.0.0.1",
+            "4000::1",
+            "5f00::1",
+            "64:ff9b:2::1",
+            "100:0:0:1::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!ip_is_public(ip), "expected {blocked} to be rejected");
@@ -1277,11 +1220,26 @@ mod native_http_client_tests {
             "2001:2:1::1",
             "2002:0101:0101::1",
             "64:ff9b::1.1.1.1",
-            "64:ff9b:2::1",
-            "100:0:0:1::1",
         ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(ip_is_public(ip), "expected {allowed} to remain public");
+        }
+    }
+
+    #[test]
+    fn build_reqwest_client_error_omits_proxy_credentials() {
+        for bad_proxy in [
+            "http://proxyuser:s3cr3t-pass@127.0.0.1:99999",
+            "http://proxyuser:s3cr3t-pass@",
+            "socks5://proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@",
+            "data:proxyuser:s3cr3t-pass:bad",
+        ] {
+            let err = build_reqwest_client(false, false, Some(bad_proxy)).unwrap_err();
+            assert!(
+                !err.contains("s3cr3t-pass") && !err.contains("proxyuser"),
+                "proxy error for {bad_proxy} leaked credentials: {err}"
+            );
         }
     }
 
@@ -1747,7 +1705,9 @@ async fn resolve_provider_target(
                 capability,
             )
             .await;
-            if free.is_ok() || !wallet_bound || !super::billing::billing_enabled(&routes.data_dir())
+            if free.is_ok()
+                || !wallet_bound
+                || !super::billing::billing_enabled_async(routes.data_dir()).await
             {
                 return free;
             }

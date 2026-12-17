@@ -227,6 +227,10 @@ fn safety_ssrf_ip_ranges_blocklist_allowlist_and_circuit_breaker() {
         "2001::1",
         "[::ffff:127.0.0.1]",
         "::ffff:10.0.0.1",
+        "",
+        "not-an-ip",
+        "127.0.0.1%eth0",
+        "0177.0.0.1",
     ] {
         assert!(
             ip_str_is_blocked(blocked),
@@ -244,11 +248,10 @@ fn safety_ssrf_ip_ranges_blocklist_allowlist_and_circuit_breaker() {
         "192.0.0.10",
         "2606:4700:4700::1111",
         "::ffff:8.8.8.8",
-        "not-an-ip",
     ] {
         assert!(
             !ip_str_is_blocked(allowed),
-            "expected global/non-IP allowance for {allowed}"
+            "expected global IP allowance for {allowed}"
         );
     }
 

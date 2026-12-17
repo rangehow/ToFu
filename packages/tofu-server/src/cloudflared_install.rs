@@ -12,7 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::IpAddr,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -923,13 +923,8 @@ fn validate_redirect_url(url: &reqwest::Url, allow_insecure_loopback: bool) -> R
         ));
     }
     match parsed_ip {
-        Some(IpAddr::V4(ip)) => {
-            if !is_public_ipv4(ip) {
-                return Err("Refused cloudflared redirect to a non-public IP address.".to_owned());
-            }
-        }
-        Some(IpAddr::V6(ip)) => {
-            if !is_public_ipv6(ip) {
+        Some(ip) => {
+            if !tofu_contracts::net::ip_is_public(ip) {
                 return Err("Refused cloudflared redirect to a non-public IP address.".to_owned());
             }
         }
@@ -946,34 +941,6 @@ fn validate_redirect_url(url: &reqwest::Url, allow_insecure_loopback: bool) -> R
         }
     }
     Ok(())
-}
-
-fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    let shared_cgnat = a == 100 && (64..=127).contains(&b);
-    !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_broadcast()
-        && !ip.is_documentation()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !shared_cgnat
-}
-
-fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_public_ipv4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    let unique_local = (seg0 & 0xfe00) == 0xfc00;
-    let link_local = (seg0 & 0xffc0) == 0xfe80;
-    !ip.is_loopback()
-        && !ip.is_unspecified()
-        && !ip.is_multicast()
-        && !unique_local
-        && !link_local
-        && IpAddr::V6(ip) != IpAddr::V6(Ipv6Addr::UNSPECIFIED)
 }
 
 fn validate_artifact_bytes(bytes: &[u8], is_tgz: bool) -> Result<(), String> {
@@ -1259,6 +1226,18 @@ mod tests {
             "https://192.168.1.1/router",
             "https://localhost/internal",
             "https://[::1]/internal",
+            "https://0.1.2.3/internal",
+            "https://192.0.0.1/internal",
+            "https://198.18.0.1/internal",
+            "https://240.0.0.1/internal",
+            "https://[2001:db8::1]/internal",
+            "https://[2001::1]/internal",
+            "https://[2001:10::1]/internal",
+            "https://[2001:20::1]/internal",
+            "https://[2002:7f00:0001::1]/internal",
+            "https://[64:ff9b::127.0.0.1]/internal",
+            "https://[::ffff:0:8.8.8.8]/internal",
+            "https://[4000::1]/internal",
         ];
         for raw in blocked_urls {
             let parsed = reqwest::Url::parse(raw).expect("parse");

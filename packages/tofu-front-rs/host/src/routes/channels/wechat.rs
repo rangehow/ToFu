@@ -163,35 +163,21 @@ fn app_headers() -> Vec<(String, String)> {
     ]
 }
 
-fn base_bot_headers(token: &str, uin: Option<String>) -> Vec<(String, String)> {
+fn base_bot_headers(token: &str, uin: String) -> Vec<(String, String)> {
     let mut headers = app_headers();
     headers.push(("AuthorizationType".to_owned(), "ilink_bot_token".to_owned()));
-    if let Some(uin) = uin {
-        headers.push(("X-WECHAT-UIN".to_owned(), uin));
-    }
+    headers.push(("X-WECHAT-UIN".to_owned(), uin));
     if !token.is_empty() {
         headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
     }
     headers
 }
 
-fn bot_headers(token: &str) -> Result<Vec<(String, String)>, String> {
-    Ok(base_bot_headers(token, Some(random_uin()?)))
-}
-
-fn post_headers_from_uin(token: &str, uin: Result<String, String>) -> Vec<(String, String)> {
-    let mut headers = base_bot_headers(token, uin.ok());
-    headers.push((
-        CONTENT_TYPE.as_str().to_owned(),
-        "application/json".to_owned(),
-    ));
-    headers
-}
-
-/// Build iLink POST headers, failing closed when the OS CSPRNG cannot produce
-/// `X-WECHAT-UIN`.
-pub(super) fn try_post_headers(token: &str) -> Result<Vec<(String, String)>, String> {
-    let mut headers = bot_headers(token)?;
+fn try_post_headers_from_uin(
+    token: &str,
+    uin: Result<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = base_bot_headers(token, uin?);
     headers.push((
         CONTENT_TYPE.as_str().to_owned(),
         "application/json".to_owned(),
@@ -199,11 +185,10 @@ pub(super) fn try_post_headers(token: &str) -> Result<Vec<(String, String)>, Str
     Ok(headers)
 }
 
-/// Compatibility wrapper for `wechat_bridge.rs` callers until migrated to
-/// [`try_post_headers`]. Omits `X-WECHAT-UIN` on CSPRNG failure rather than
-/// synthesizing an all-zero UIN (`MA==`) or panicking.
-pub(super) fn post_headers(token: &str) -> Vec<(String, String)> {
-    post_headers_from_uin(token, random_uin())
+/// Build iLink POST headers, failing closed when the OS CSPRNG cannot produce
+/// `X-WECHAT-UIN`.
+pub(super) fn try_post_headers(token: &str) -> Result<Vec<(String, String)>, String> {
+    try_post_headers_from_uin(token, random_uin())
 }
 
 fn query_encode(value: &str) -> String {
@@ -940,15 +925,17 @@ mod tests {
     }
 
     #[test]
-    fn post_headers_from_uin_omits_uin_on_csprng_error() {
-        let headers = post_headers_from_uin("tok", Err("CSPRNG read failed".to_owned()));
-        assert!(headers.iter().all(|(k, _)| k != "X-WECHAT-UIN"));
+    fn try_post_headers_fails_closed_on_csprng_error() {
+        let err =
+            try_post_headers_from_uin("tok", Err("CSPRNG read failed".to_owned())).unwrap_err();
+        assert_eq!(err, "CSPRNG read failed");
+        let headers = try_post_headers("tok").unwrap();
+        assert!(headers.iter().any(|(k, _)| k == "X-WECHAT-UIN"));
         assert!(headers
             .iter()
             .any(|(k, v)| k == "Authorization" && v == "Bearer tok"));
-        assert!(try_post_headers("tok")
-            .unwrap()
+        assert!(headers
             .iter()
-            .any(|(k, _)| k == "X-WECHAT-UIN"));
+            .any(|(k, v)| k == CONTENT_TYPE.as_str() && v == "application/json"));
     }
 }

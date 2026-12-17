@@ -10,6 +10,7 @@
 //! response.
 
 use std::fmt::Write as _;
+#[cfg(not(target_os = "linux"))]
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ impl Logger {
         let file = match file {
             Some(path) => Some(FileSink {
                 path: path.to_path_buf(),
-                file: Mutex::new(OpenOptions::new().create(true).append(true).open(path)?),
+                file: Mutex::new(open_log_file_nofollow(path)?),
             }),
             None => None,
         };
@@ -137,6 +138,51 @@ impl std::fmt::Debug for Logger {
     }
 }
 
+fn open_log_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map(std::fs::File::from)
+        .map_err(std::io::Error::from)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "log file path is not a regular file",
+                ));
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "log file path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 fn epoch_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -188,5 +234,100 @@ mod tests {
         assert!(text.contains("event=test.event"), "{text}");
         assert!(text.contains("answer=42"), "{text}");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_file_sink_rejects_symlink_fifo_and_uses_mode_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Existing symlink target must not be appended to or clobbered.
+        let victim = dir.path().join("victim.log");
+        std::fs::write(&victim, b"original\n").expect("write victim");
+        let existing_link = dir.path().join("existing.log");
+        symlink(&victim, &existing_link).expect("symlink existing");
+        assert!(
+            Logger::new(LogLevel::Info, Some(&existing_link)).is_err(),
+            "existing symlink log file must be rejected"
+        );
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"original\n");
+
+        // Dangling symlink target must not be created.
+        let missing = dir.path().join("missing.log");
+        let dangling_link = dir.path().join("dangling.log");
+        symlink(&missing, &dangling_link).expect("symlink dangling");
+        assert!(
+            Logger::new(LogLevel::Info, Some(&dangling_link)).is_err(),
+            "dangling symlink log file must be rejected"
+        );
+        assert!(!missing.exists());
+
+        // FIFO with no reader must be rejected immediately without blocking.
+        let fifo = dir.path().join("sink.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Logger::new(LogLevel::Info, Some(&fifo_clone)).map(|_| ()));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("Logger::new blocked on FIFO without reader");
+            }
+        };
+        assert!(
+            res.is_err(),
+            "FIFO log file without reader must be rejected"
+        );
+
+        // FIFO with an active reader must also be rejected via post-open is_file().
+        #[cfg(target_os = "linux")]
+        {
+            let _reader = rustix::fs::open(
+                &fifo,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .expect("open fifo reader");
+            assert!(
+                Logger::new(LogLevel::Info, Some(&fifo)).is_err(),
+                "FIFO log file with reader must be rejected"
+            );
+        }
+
+        // Fresh regular log file is created with mode 0o600 and appends cleanly.
+        let regular = dir.path().join("server.log");
+        let logger = Logger::new(LogLevel::Info, Some(&regular)).expect("open regular log");
+        let mode = std::fs::symlink_metadata(&regular)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        logger.info("first", &[]);
+        drop(logger);
+        let reopened = Logger::new(LogLevel::Info, Some(&regular)).expect("reopen regular log");
+        reopened.info("second", &[]);
+        let text = std::fs::read_to_string(&regular).expect("read log");
+        assert!(text.contains("event=first"), "{text}");
+        assert!(text.contains("event=second"), "{text}");
     }
 }

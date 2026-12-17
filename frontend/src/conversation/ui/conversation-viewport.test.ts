@@ -1154,3 +1154,231 @@ it('skips writeBottom layout reads and writes while hidden by world workspace an
   frames.splice(0).forEach(cb => cb());
   expect(scrollCalls).toEqual([{ top: 1350, behavior: 'instant' }]);
 });
+
+it('scrollToTurn clamps before writeTopInstantly and never reads scrollTop back after writing', () => {
+  const viewport = document.createElement('main');
+  const root = document.createElement('article');
+  const turn = document.createElement('section');
+  turn.dataset.turnId = 'near-end';
+  root.append(turn);
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 1000;
+  let clientHeight = 200;
+  let scrollTop = 100;
+  let turnTop = 950;
+  let wrote = false;
+  let postWriteScrollTopReads = 0;
+  let scrollHeightReads = 0;
+  let clientHeightReads = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => {
+        if (wrote) postWriteScrollTopReads += 1;
+        return scrollTop;
+      },
+      set: (value: number) => {
+        wrote = true;
+        scrollTop = Math.max(0, Math.min(value, Math.max(0, scrollHeight - clientHeight)));
+      },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    wrote = true;
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') {
+      scrollTop = Math.max(0, Math.min(options.top, Math.max(0, scrollHeight - clientHeight)));
+    }
+  }) as unknown as typeof viewport.scrollTo;
+  viewport.getBoundingClientRect = () => ({ top: 0, bottom: clientHeight } as DOMRect);
+  turn.getBoundingClientRect = () => ({ top: turnTop - scrollTop, bottom: turnTop - scrollTop + 100 } as DOMRect);
+  const frames: Array<() => void> = [];
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: (cb) => { frames.push(cb); return () => {}; },
+  });
+  cleanups.push(() => { port.dispose?.(); viewport.remove(); });
+
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  wrote = false;
+  postWriteScrollTopReads = 0;
+  expect(port.scrollToTurn?.(root, 'near-end')).toBe(true);
+  expect(scrollCalls).toEqual([{ top: 800, behavior: 'instant' }]);
+  expect(scrollTop).toBe(800);
+  expect(postWriteScrollTopReads).toBe(0);
+  expect(scrollHeightReads).toBe(1);
+  expect(clientHeightReads).toBe(1);
+
+  // Delayed native scroll event at the clamped offset must not cancel the deferred align frame.
+  viewport.dispatchEvent(new Event('scroll'));
+  scrollHeight = 1400;
+  turnTop = 920;
+  scrollCalls.length = 0;
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  wrote = false;
+  postWriteScrollTopReads = 0;
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollCalls).toEqual([{ top: 920, behavior: 'instant' }]);
+  expect(scrollTop).toBe(920);
+  expect(postWriteScrollTopReads).toBe(0);
+  expect(scrollHeightReads).toBe(1);
+  expect(clientHeightReads).toBe(1);
+
+  // Smooth inline override takes the fallback scrollTop setter path with zero post-write readback.
+  viewport.style.setProperty('scroll-behavior', 'smooth', 'important');
+  turnTop = -50;
+  clientHeight = 250;
+  wrote = false;
+  postWriteScrollTopReads = 0;
+  expect(port.scrollToTurn?.(root, 'near-end')).toBe(true);
+  expect(scrollTop).toBe(0);
+  expect(postWriteScrollTopReads).toBe(0);
+});
+
+it('restore avoids post-write scrollTop readback and reuses cached clientHeight when positive', () => {
+  const prevWorkspace = document.body.dataset.workspace;
+  const prevDock = document.body.dataset.conversationDock;
+  document.body.dataset.workspace = 'chat';
+  delete document.body.dataset.conversationDock;
+
+  const viewport = document.createElement('main');
+  const root = document.createElement('article');
+  const turn = document.createElement('section');
+  turn.dataset.turnId = 'anchor';
+  root.append(turn);
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 2000;
+  let clientHeight = 200;
+  let scrollTop = 100;
+  let turnTop = 200;
+  let wrote = false;
+  let postWriteScrollTopReads = 0;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => {
+        if (wrote) postWriteScrollTopReads += 1;
+        return scrollTop;
+      },
+      set: (value: number) => {
+        wrote = true;
+        scrollTop = Math.max(0, Math.min(value, Math.max(0, scrollHeight - clientHeight)));
+      },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    wrote = true;
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') {
+      scrollTop = Math.max(0, Math.min(options.top, Math.max(0, scrollHeight - clientHeight)));
+    }
+  }) as unknown as typeof viewport.scrollTo;
+  viewport.getBoundingClientRect = () => ({ top: 0, bottom: clientHeight } as DOMRect);
+  turn.getBoundingClientRect = () => ({ top: turnTop - scrollTop, bottom: turnTop - scrollTop + 100 } as DOMRect);
+  const port = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    if (prevWorkspace === undefined) delete document.body.dataset.workspace;
+    else document.body.dataset.workspace = prevWorkspace;
+    if (prevDock === undefined) delete document.body.dataset.conversationDock;
+    else document.body.dataset.conversationDock = prevDock;
+  });
+
+  port.suspendFollow?.();
+  const snapshot = port.capture(root);
+
+  // Natively anchored correction exceeding clientHeight / 2 reuses cached lastClientHeight (200) and skips post-write readback.
+  scrollTop = 1000;
+  turnTop = 1400; // nextOffset=400, previousOffset=100, correction=300 > 100
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  wrote = false;
+  postWriteScrollTopReads = 0;
+  scrollCalls.length = 0;
+  port.restore(root, snapshot);
+  expect(scrollCalls).toEqual([{ top: 1300, behavior: 'instant' }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(1);
+  expect(postWriteScrollTopReads).toBe(0);
+
+  // Constructed while hidden under world workspace (lastClientHeight === 0): restore reads clientHeight once and caches it.
+  port.dispose?.();
+  document.body.dataset.workspace = 'world';
+  scrollTop = 100;
+  turnTop = 200;
+  const hiddenPort = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => hiddenPort.dispose?.());
+  expect(hiddenPort.cachedClientHeight?.()).toBeNull();
+  document.body.dataset.workspace = 'chat';
+  hiddenPort.suspendFollow?.();
+  const hiddenSnap = hiddenPort.capture(root);
+  scrollTop = 1000;
+  turnTop = 1400;
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  wrote = false;
+  postWriteScrollTopReads = 0;
+  scrollCalls.length = 0;
+  hiddenPort.restore(root, hiddenSnap);
+  expect(clientHeightReads).toBe(1);
+  expect(scrollHeightReads).toBe(1);
+  expect(postWriteScrollTopReads).toBe(0);
+  expect(scrollCalls).toEqual([{ top: 1300, behavior: 'instant' }]);
+  expect(hiddenPort.cachedClientHeight?.()).toBe(200);
+});
+
+it('onScroll reads clientHeight only once per scroll event across all directions', () => {
+  const viewport = document.createElement('main');
+  document.body.append(viewport);
+  let scrollHeight = 1000;
+  let clientHeight = 200;
+  let scrollTop = 800;
+  let clientHeightReads = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => scrollHeight },
+    scrollTop: { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } },
+  });
+  const port = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => { port.dispose?.(); viewport.remove(); });
+
+  // Zero-delta scroll
+  clientHeightReads = 0;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(clientHeightReads).toBe(1);
+
+  // Upward scroll while following (checks nearBottom(1))
+  clientHeightReads = 0;
+  scrollTop = 500;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(clientHeightReads).toBe(1);
+  expect(port.following).toBe(false);
+
+  // Downward scroll (checks nearBottom())
+  clientHeightReads = 0;
+  scrollTop = 800;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(clientHeightReads).toBe(1);
+  expect(port.following).toBe(true);
+
+  // Resize reflected inside onScroll
+  clientHeightReads = 0;
+  clientHeight = 180;
+  scrollHeight = 900;
+  scrollTop = 700;
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(clientHeightReads).toBe(1);
+  expect(port.cachedClientHeight?.()).toBe(180);
+});

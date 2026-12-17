@@ -14007,6 +14007,50 @@ paths:
       operationId: licensing_admin_mint
       tags: [licensing]
       summary: Issue licenses
+      description: |
+        Admin only. Supply either an Afdian digital order number alone for verified
+        Early Bird Pro fulfillment, or the manual license parameters. A payment is
+        an operator-confirmed single order in minor units, never a wallet credit.
+        Reusing an order reference returns 409 even after revocation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [afdian_order]
+                  properties:
+                    afdian_order: { type: string, pattern: '^[0-9]+$', maxLength: 120 }
+                - type: object
+                  additionalProperties: false
+                  required: [tier]
+                  properties:
+                    tier: { type: string, enum: [pro, lab, enterprise] }
+                    owner_prefix: { type: string }
+                    display_name: { type: string }
+                    billing_email: { type: string }
+                    seats: { type: integer, minimum: 1, maximum: 10000 }
+                    max_devices: { type: integer, minimum: 1 }
+                    days: { type: integer, minimum: 0 }
+                    grace_days: { type: integer, minimum: 0, maximum: 90 }
+                    order_ref: { type: string, minLength: 1, maxLength: 120 }
+                    note: { type: string }
+                    count: { type: integer, minimum: 1, maximum: 100 }
+                    payment:
+                      type: object
+                      additionalProperties: false
+                      required: [currency, amount_minor]
+                      properties:
+                        currency: { type: string, enum: [CNY, USD] }
+                        amount_minor: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                        cost_minor: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                  if: { required: [payment] }
+                  then:
+                    required: [order_ref]
+                    properties:
+                      count: { const: 1 }
       responses:
         '200':
           description: Success

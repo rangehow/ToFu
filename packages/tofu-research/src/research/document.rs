@@ -1648,8 +1648,9 @@ pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFi
                 "Supply an opening visual or explain the text-first opening".to_string()
             });
     }
-    let caption =
-        nonblank(outline, "figure1_caption").ok_or("The opening visual needs a caption")?;
+    let caption = figures::figure_caption(
+        nonblank(outline, "figure1_caption").ok_or("The opening visual needs a caption")?,
+    );
     // Put adjacent array elements on separate lines so their separator is
     // never consumed as a thousands separator by the prose number scanner.
     let missing = unsourced_numbers(
@@ -2375,6 +2376,17 @@ mod tests {
             "title":"Performance (%)"},"figure1_caption":"Paired measurements."});
         let brief = json!({"sources_text":"A scored 71.5% and B scored 83.9%."});
         assert!(opening_figure(&plan, &brief).unwrap().unwrap().wide);
+        plan["figure1_caption"] = json!("Figure 1. Paired measurements.");
+        assert_eq!(
+            opening_figure(&plan, &brief).unwrap().unwrap().caption,
+            "Paired measurements."
+        );
+        plan["figure1_caption"] = json!("Figure 1: Gains of 98.2%.");
+        assert!(opening_figure(&plan, &brief)
+            .err()
+            .unwrap()
+            .contains("98.2"));
+        plan["figure1_caption"] = json!("Paired measurements.");
         plan["figure1_spec"]["series"][0]["values"][1] = json!(92.7);
         assert!(opening_figure(&plan, &brief)
             .err()

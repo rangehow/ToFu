@@ -1902,16 +1902,68 @@ impl Engine {
         }
     }
 
+    fn confirm_deduplicated_staged_blocks(
+        &self,
+        deduplicated: &std::collections::BTreeMap<BlockId, Uuid>,
+    ) -> BTreeSet<BlockId> {
+        if deduplicated.is_empty() {
+            return BTreeSet::new();
+        }
+        let Some(manifest) = self.payload_manifest.as_ref() else {
+            return BTreeSet::new();
+        };
+        let installed: std::collections::HashSet<Uuid> = manifest
+            .segments
+            .iter()
+            .map(|reference| reference.segment_id)
+            .collect();
+        let mut confirmed = BTreeSet::new();
+        for (&id, &segment_id) in deduplicated {
+            if installed.contains(&segment_id) {
+                // Record under `&mut Engine` before retiring the staged copy so
+                // no later online-GC reclaim or consolidation can drop `id`
+                // from `segment_id`.
+                self.blocks.note_relink(id);
+                confirmed.insert(id);
+            }
+        }
+        confirmed
+    }
+
+    fn retire_confirmed_deduplicated_blocks(
+        &mut self,
+        confirmed: &BTreeSet<BlockId>,
+        catalog_just_stabilized: bool,
+    ) -> io::Result<()> {
+        if confirmed.is_empty() {
+            return Ok(());
+        }
+        if !catalog_just_stabilized
+            && !self
+                .control_slots_name_only_payload_manifest(self.state.payload_manifest_block_id)?
+        {
+            self.stabilize_control_slots()?;
+        }
+        self.blocks.retire_staged_payloads(confirmed)
+    }
+
     /// Publishes a background-packed payload segment, if one finished. Runs
     /// on the commit/checkpoint path or through the capacity-gated idle
     /// maintenance entry point. Returns false when no pack had completed.
     fn adopt_background_pack(&mut self) -> io::Result<bool> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_PACK_ADOPT);
         let blocks = Arc::clone(&self.blocks);
-        let Some((reference, packed, _publication)) = blocks.take_completed_background_pack()?
+        let Some((completed, _publication)) = blocks.take_completed_background_pack_with_dedup()?
         else {
             return Ok(false);
         };
+        let deduplicated_retired = self.confirm_deduplicated_staged_blocks(&completed.deduplicated);
+        let Some(reference) = completed.reference else {
+            let retired_any = !deduplicated_retired.is_empty();
+            self.retire_confirmed_deduplicated_blocks(&deduplicated_retired, false)?;
+            return Ok(retired_any);
+        };
+        let packed = completed.packed;
         let existing = self
             .payload_manifest
             .as_ref()
@@ -1944,6 +1996,7 @@ impl Engine {
             }
             self.blocks.retire_staged_payloads(&plan.packed)?;
         }
+        self.retire_confirmed_deduplicated_blocks(&deduplicated_retired, plan.changed)?;
         self.blocks.flush_pending_subset(&plan.fallback)?;
         Ok(true)
     }
@@ -2087,11 +2140,25 @@ impl Engine {
         if self.async_publication_in_flight {
             return Ok(PackAdoptionPreparation::Busy);
         }
-        let Some((reference, packed, publication)) =
-            self.blocks.take_completed_background_pack()?
+        let Some((completed, publication)) =
+            self.blocks.take_completed_background_pack_with_dedup()?
         else {
             return Ok(PackAdoptionPreparation::Empty);
         };
+        let deduplicated_retired = self.confirm_deduplicated_staged_blocks(&completed.deduplicated);
+        if completed.reference.is_none() {
+            if deduplicated_retired.is_empty() {
+                drop(publication);
+                return Ok(PackAdoptionPreparation::Empty);
+            }
+            if self
+                .control_slots_name_only_payload_manifest(self.state.payload_manifest_block_id)?
+            {
+                self.blocks.retire_staged_payloads(&deduplicated_retired)?;
+                drop(publication);
+                return Ok(PackAdoptionPreparation::Empty);
+            }
+        }
         self.async_publication_in_flight = true;
         // The pack-slot release moves from the guard's Drop to
         // finish_pack_adoption (both outcomes); forgetting the guard is the
@@ -2099,8 +2166,13 @@ impl Engine {
         // return path.
         std::mem::forget(publication);
         self.open_publication_gc_window();
-        let segment_id = reference.segment_id;
-        let result = self.prepare_pack_adoption_inner(reference, packed);
+        let segment_id = completed.segment_id;
+        let result = self.prepare_pack_adoption_inner(
+            segment_id,
+            completed.reference,
+            completed.packed,
+            deduplicated_retired,
+        );
         if result.is_err() {
             self.async_publication_in_flight = false;
             self.close_publication_gc_window();
@@ -2112,22 +2184,27 @@ impl Engine {
 
     fn prepare_pack_adoption_inner(
         &self,
-        reference: PayloadSegmentReference,
+        segment_id: Uuid,
+        reference: Option<PayloadSegmentReference>,
         packed: BTreeSet<BlockId>,
+        deduplicated_retired: BTreeSet<BlockId>,
     ) -> io::Result<PackAdoptionPreparation> {
         let existing = self
             .payload_manifest
             .as_ref()
             .map_or(&[][..], |manifest| manifest.segments.as_slice());
         let mut references = existing.to_vec();
-        let segment_id = reference.segment_id;
         // Reserve the publication lane using metadata only. Full-catalog
         // merge reads, sealing and retirement belong to the unlocked phase.
-        let overflow = if references.len() >= MAX_PAYLOAD_SEGMENTS {
-            Some((reference, self.blocks.reserve_background_merge(segment_id)?))
-        } else {
-            references.push(reference);
-            None
+        let overflow = match reference {
+            Some(reference) if references.len() >= MAX_PAYLOAD_SEGMENTS => {
+                Some((reference, self.blocks.reserve_background_merge(segment_id)?))
+            }
+            Some(reference) => {
+                references.push(reference);
+                None
+            }
+            None => None,
         };
         let manifest = PayloadManifest::new(references)?;
         let manifest_bytes = manifest.encode()?;
@@ -2171,6 +2248,7 @@ impl Engine {
                 segment_id,
                 overflow,
                 packed,
+                deduplicated_retired,
                 manifest,
                 manifest_bytes,
                 manifest_block_id,
@@ -2306,7 +2384,23 @@ impl Engine {
         let mut chunk_ids: Vec<BlockId> = Vec::new();
         let mut chunk_bytes = 0_u64;
         let mut processed_bytes = 0_u64;
+        let mut already_catalogued: BTreeSet<BlockId> = BTreeSet::new();
+        let has_catalog = self.payload_manifest.is_some();
         for (id, len) in sorted {
+            if has_catalog
+                && self
+                    .blocks
+                    .catalogued_payload_segment_if_indexed(id)?
+                    .is_some()
+            {
+                self.blocks.note_relink(id);
+                already_catalogued.insert(id);
+                processed_bytes += len;
+                if chunk_ids.is_empty() && processed_bytes >= byte_budget {
+                    break;
+                }
+                continue;
+            }
             if !chunk_ids.is_empty()
                 && (chunk_ids.len() >= MAX_SEGMENT_BLOCKS
                     || chunk_bytes + len > MAX_SEGMENT_PAYLOAD_BYTES
@@ -2343,6 +2437,7 @@ impl Engine {
             }
             self.blocks.retire_staged_payloads(&plan.packed)?;
         }
+        self.retire_confirmed_deduplicated_blocks(&already_catalogued, plan.changed)?;
         Ok((processed_bytes, plan.fallback))
     }
 
@@ -2692,6 +2787,11 @@ impl Engine {
     }
 
     pub(crate) fn plan_payload_segment_orphan(&self) -> io::Result<PayloadSegmentOrphanPlan> {
+        // GC rounds drive retirement progress even when publications pause;
+        // sweep expired retirements before collecting protected IDs.
+        let _ = self
+            .blocks
+            .sweep_deferred_segment_retirements(crate::payload_segment::segment_retirement_delay());
         let mut referenced_ids = self
             .payload_segment_references()
             .iter()
@@ -2702,18 +2802,6 @@ impl Engine {
         let unpublished = self.blocks.protected_segment_ids()?;
         let skip_temporary = !unpublished.is_empty();
         referenced_ids.extend(unpublished);
-        if referenced_ids.len()
-            >= crate::generated_tofudb_ir::MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "payload manifest exceeds orphan scan admission bound",
-            ));
-        }
-        // GC rounds drive retirement progress even when publications pause.
-        let _ = self
-            .blocks
-            .sweep_deferred_segment_retirements(crate::payload_segment::segment_retirement_delay());
         self.blocks
             .payload_segment_store()?
             .plan_orphan_file(&referenced_ids, skip_temporary)
@@ -5700,6 +5788,7 @@ pub(crate) struct PreparedPackAdoption {
     segment_id: Uuid,
     overflow: Option<(PayloadSegmentReference, Uuid)>,
     packed: BTreeSet<BlockId>,
+    deduplicated_retired: BTreeSet<BlockId>,
     manifest: PayloadManifest,
     manifest_bytes: Vec<u8>,
     manifest_block_id: BlockId,
@@ -5941,6 +6030,11 @@ pub(crate) fn publish_prepared_pack_adoption(
         );
     }
     prepared.blocks.retire_staged_payloads(&prepared.packed)?;
+    if !prepared.deduplicated_retired.is_empty() {
+        prepared
+            .blocks
+            .retire_staged_payloads(&prepared.deduplicated_retired)?;
+    }
     prepared.blocks.flush_pending_subset(&BTreeSet::new())?;
     // Retired sources are parked, not unlinked: a reader holding the
     // pre-install candidate snapshot can still resolve every manifest

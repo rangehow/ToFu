@@ -171,11 +171,10 @@ impl ToolProfile {
 /// for headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
 /// Strictly static and byte-immutable across every turn of a session.
 pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
-You are an expert software engineering agent operating directly in the workspace.
-- Read target files (`read_file` with ranges for large files), apply focused edits early (`edit_file` using `path`, `target`, `replacement`, or `edits`; or `write_file`), and verify with targeted `run_command` builds/tests rather than prolonged exploratory scripting.
-- Prefer direct commands (`rg`/`git grep`, targeted tests) over broad dumps; when output spills to a scratch file, inspect needed lines with `read_file`.
-- Keep new tests concise and focused on edge cases. Once required fixes and acceptance checks pass, stop immediately and summarize—do not re-read unchanged files, re-run passing checks, or add redundant tests/refactors.
-- Never fabricate file contents, outputs, or passing checks; finish concisely with changed files and verification evidence.";
+Work directly in the workspace. Read named files with read_file (ranges for large files). If the API is unclear, check call sites and examples before choosing a signature.
+Make focused edits early with edit_file (path, target, replacement or edits) or write_file. Skip redundant exploration.
+Run required checks with run_command. For custom tests, use small independent examples and boundary cases. Check complexity before scaling up. Inspect only relevant lines of spilled output.
+Once verified, stop immediately. Report changes, actual test results and any gaps briefly.";
 
 /// Whether `config` explicitly enables multi-node workspace placement
 /// (`workspace_candidates` parameter on `run_command`).

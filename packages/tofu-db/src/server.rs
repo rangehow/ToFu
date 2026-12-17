@@ -1360,6 +1360,7 @@ impl DispatchWorkerPool {
 
     fn worker_loop(state: Arc<(Mutex<DispatchPoolState>, Condvar)>, idle_timeout: Duration) {
         let (lock, cv) = &*state;
+        let mut ran_task = false;
         loop {
             let task = {
                 let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1371,6 +1372,14 @@ impl DispatchWorkerPool {
                         cv.notify_all();
                     }
                     return;
+                } else if ran_task {
+                    // Release the pool lock before running thread-local
+                    // `mi_collect`, then re-check the queue/closing flag so no
+                    // concurrent wakeup is ever missed.
+                    drop(guard);
+                    ran_task = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    continue;
                 } else {
                     guard.sleeping += 1;
                     let waited = cv
@@ -1396,6 +1405,7 @@ impl DispatchWorkerPool {
             };
             if let Some(task) = task {
                 task();
+                ran_task = true;
             }
         }
     }

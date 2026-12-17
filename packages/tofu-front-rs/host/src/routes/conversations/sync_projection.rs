@@ -89,10 +89,7 @@ async fn build_bounded_page_sync_fallback(
     conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
 
     let mut queue_payload = Map::new();
-    queue_payload.insert(
-        "conversation_id".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
+    queue_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     queue_payload.insert("user_id".to_owned(), Value::from(user_id));
 
     let (conv_res, queue_res) = tokio::join!(
@@ -115,9 +112,8 @@ async fn build_bounded_page_sync_fallback(
             return Err(conv_err);
         }
     };
-    let queue_items = queue_res
-        .ok()
-        .map(|raw| match raw {
+    let queue_items = match queue_res {
+        Ok(raw) => match raw {
             Value::Array(items) => items,
             Value::Object(obj) => obj
                 .get("items")
@@ -126,8 +122,15 @@ async fn build_bounded_page_sync_fallback(
                 .cloned()
                 .unwrap_or_default(),
             _ => Vec::new(),
-        })
-        .unwrap_or_default();
+        },
+        Err(queue_err) => {
+            eprintln!(
+                "[sync_projection] queue.list failed in bounded fallback user_id={user_id} conv_id={conv_id} code={} retryable={} detail={}",
+                queue_err.code, queue_err.retryable, queue_err.message
+            );
+            return Err(queue_err);
+        }
+    };
 
     let next_before_ordinal = page_obj.remove("nextBeforeOrdinal").unwrap_or(Value::Null);
     let has_more = page_obj
@@ -647,9 +650,16 @@ mod tests {
         Error(RouteStorageError),
     }
 
+    enum QueueListBehavior {
+        RequireConvId(Value),
+        Error(RouteStorageError),
+    }
+
     struct FallbackMockStore {
         conv_get: ConvGetBehavior,
         conv_get_payloads: Mutex<Vec<Map<String, Value>>>,
+        queue_list: QueueListBehavior,
+        queue_list_payloads: Mutex<Vec<Map<String, Value>>>,
     }
 
     impl ApiStoragePort for FallbackMockStore {
@@ -699,7 +709,30 @@ mod tests {
                         ConvGetBehavior::Error(err) => Err(err.clone()),
                     }
                 }
-                "queue.list" => Ok(Value::Array(Vec::new())),
+                "queue.list" => {
+                    self.queue_list_payloads
+                        .lock()
+                        .unwrap()
+                        .push(payload.clone());
+                    match &self.queue_list {
+                        QueueListBehavior::RequireConvId(items) => {
+                            if payload.get("conv_id").and_then(Value::as_str).is_some()
+                                && !payload.contains_key("conversation_id")
+                            {
+                                Ok(items.clone())
+                            } else {
+                                Err(RouteStorageError::new(
+                                    "database_invalid_payload",
+                                    "queue.list: missing conv_id",
+                                    false,
+                                    None,
+                                    Some("queue.list".to_owned()),
+                                ))
+                            }
+                        }
+                        QueueListBehavior::Error(err) => Err(err.clone()),
+                    }
+                }
                 other => Err(RouteStorageError::new(
                     "database_unsupported",
                     format!("unexpected op: {other}"),
@@ -758,6 +791,8 @@ mod tests {
                 }
             })),
             conv_get_payloads: Mutex::new(Vec::new()),
+            queue_list: QueueListBehavior::RequireConvId(Value::Array(Vec::new())),
+            queue_list_payloads: Mutex::new(Vec::new()),
         });
         let routes = NativeRoutes::with_store(store.clone());
         let principal = owner_principal(7);
@@ -797,6 +832,8 @@ mod tests {
                 Some("conversation.get".to_owned()),
             )),
             conv_get_payloads: Mutex::new(Vec::new()),
+            queue_list: QueueListBehavior::RequireConvId(Value::Array(Vec::new())),
+            queue_list_payloads: Mutex::new(Vec::new()),
         });
         let routes = NativeRoutes::with_store(store);
         let principal = owner_principal(7);
@@ -822,6 +859,8 @@ mod tests {
         let store = Arc::new(FallbackMockStore {
             conv_get: ConvGetBehavior::Null,
             conv_get_payloads: Mutex::new(Vec::new()),
+            queue_list: QueueListBehavior::RequireConvId(Value::Array(Vec::new())),
+            queue_list_payloads: Mutex::new(Vec::new()),
         });
         let routes = NativeRoutes::with_store(store);
         let principal = owner_principal(7);
@@ -838,5 +877,75 @@ mod tests {
         .expect("sync response");
         let (status, body) = read_json(resp).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "body={body}");
+    }
+
+    #[tokio::test]
+    async fn bounded_page_fallback_queue_list_uses_conv_id_and_keeps_items() {
+        let store = Arc::new(FallbackMockStore {
+            conv_get: ConvGetBehavior::RequireConvId(json!({ "metadata": { "settings": {} } })),
+            conv_get_payloads: Mutex::new(Vec::new()),
+            queue_list: QueueListBehavior::RequireConvId(json!([
+                { "id": "q-1", "content": "queued follow-up" }
+            ])),
+            queue_list_payloads: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = owner_principal(7);
+
+        let resp = handle_sync_snapshot(
+            &routes,
+            "conv-42",
+            &Method::GET,
+            Some("turnWindow=tail-96&windowLimit=1"),
+            Some(&principal),
+            "req-sync-queue-ok",
+        )
+        .await
+        .expect("sync response");
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(
+            body["queueItems"],
+            json!([{ "id": "q-1", "content": "queued follow-up" }])
+        );
+
+        let payloads = store.queue_list_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].get("conv_id"), Some(&json!("conv-42")));
+        assert!(!payloads[0].contains_key("conversation_id"));
+        assert_eq!(payloads[0].get("user_id"), Some(&json!(7)));
+    }
+
+    #[tokio::test]
+    async fn bounded_page_fallback_surfaces_queue_list_error() {
+        let store = Arc::new(FallbackMockStore {
+            conv_get: ConvGetBehavior::RequireConvId(json!({ "metadata": { "settings": {} } })),
+            conv_get_payloads: Mutex::new(Vec::new()),
+            queue_list: QueueListBehavior::Error(RouteStorageError::new(
+                "database_unavailable",
+                "queue store temporarily offline",
+                true,
+                Some(250),
+                Some("queue.list".to_owned()),
+            )),
+            queue_list_payloads: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let principal = owner_principal(7);
+
+        let resp = handle_sync_snapshot(
+            &routes,
+            "conv-42",
+            &Method::GET,
+            Some("turnWindow=tail-96&windowLimit=1"),
+            Some(&principal),
+            "req-sync-queue-err",
+        )
+        .await
+        .expect("sync response");
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["storageCode"], json!("database_unavailable"));
     }
 }

@@ -43,7 +43,7 @@ pub(in crate::routes) const PAYROLL_DAY_PROJECTION_NAMESPACE: &str =
 /// Existing storage protocol document limit (`MAX_LEGACY_DOCUMENT_BYTES` in
 /// `contracts/tofudb_ir_v1.json`: 8 MiB).
 const MAX_PERSISTED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
-const PROJECTION_SCHEMA_VERSION: u32 = 3;
+pub(in crate::routes) const PROJECTION_SCHEMA_VERSION: u32 = 3;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -174,7 +174,7 @@ pub(in crate::routes) struct PersistedConvEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::routes) struct PersistedDayProjection {
-    pub(in crate::routes) v: u32,
+    v: u32,
     #[serde(rename = "ownerId")]
     pub(in crate::routes) owner_id: i64,
     pub(in crate::routes) date: String,
@@ -189,6 +189,25 @@ pub(in crate::routes) struct PersistedDayProjection {
 }
 
 impl PersistedDayProjection {
+    pub(in crate::routes) fn new(
+        owner_id: i64,
+        date: String,
+        day_start_ms: i64,
+        day_end_ms: i64,
+        pricing_hash: String,
+        entries: BTreeMap<String, PersistedConvEntry>,
+    ) -> Self {
+        Self {
+            v: PROJECTION_SCHEMA_VERSION,
+            owner_id,
+            date,
+            day_start_ms,
+            day_end_ms,
+            pricing_hash,
+            entries,
+        }
+    }
+
     pub(in crate::routes) fn matches_scope(
         &self,
         owner_id: i64,
@@ -729,11 +748,7 @@ fn json_i64(val: Option<&Value>) -> i64 {
     }
 }
 
-pub(in crate::routes) fn add_priced_cost_struct(
-    totals: &mut ConvDayTotals,
-    model: &str,
-    c: &pricing::ComputedCost,
-) {
+fn add_priced_cost_struct(totals: &mut ConvDayTotals, model: &str, c: &pricing::ComputedCost) {
     let cost_cny = c.cost_cny.max(0.0);
     let cost_usd = c.cost_usd.max(0.0);
     let cache_savings_cny = c.cache_savings_cny.max(0.0);
@@ -786,7 +801,7 @@ pub(in crate::routes) fn add_priced_cost_struct(
     entry.rounds = entry.rounds.saturating_add(1);
 }
 
-pub(in crate::routes) fn add_fallback_recorded_cost(
+fn add_fallback_recorded_cost(
     totals: &mut ConvDayTotals,
     model: &str,
     recorded: &Map<String, Value>,
@@ -912,9 +927,50 @@ fn record_billing_channel(
     }
 }
 
+/// Price a single `apiRounds` entry (when `fallback_usd_to_cny` is `Some`) or
+/// turn-level usage row (when `None`) and attribute both its totals and v3
+/// subscription-vs-API-cash billing channel split into `totals`.
+pub(in crate::routes) fn attribute_round_cost(
+    totals: &mut ConvDayTotals,
+    round_or_turn: &Map<String, Value>,
+    model: &str,
+    provider: Option<&str>,
+    pricing_data: &Map<String, Value>,
+    fallback_usd_to_cny: Option<f64>,
+    plan_ids: &BTreeSet<String>,
+) -> bool {
+    let priced = round_or_turn
+        .get("usage")
+        .and_then(Value::as_object)
+        .filter(|u| !u.is_empty())
+        .and_then(|usage| pricing::compute_cost_struct(usage, model, provider, pricing_data));
+    if let Some(cost) = priced {
+        let is_sub = is_subscription_billing_round(round_or_turn, provider, plan_ids);
+        add_priced_cost_struct(totals, model, &cost);
+        record_billing_channel(totals, is_sub, cost.cost_cny, cost.cost_usd);
+        return true;
+    }
+    let Some(usd_to_cny) = fallback_usd_to_cny else {
+        return false;
+    };
+    let Some(recorded) = round_or_turn.get("cost").and_then(Value::as_object) else {
+        return false;
+    };
+    let prev_cny = totals.cost_cny;
+    let prev_usd = totals.cost_usd;
+    if add_fallback_recorded_cost(totals, model, recorded, usd_to_cny) {
+        let is_sub = is_subscription_billing_round(round_or_turn, provider, plan_ids);
+        let delta_cny = totals.cost_cny - prev_cny;
+        let delta_usd = totals.cost_usd - prev_usd;
+        record_billing_channel(totals, is_sub, delta_cny, delta_usd);
+        return true;
+    }
+    false
+}
+
 /// Price one conversation's `conversation.turn_usage` rows for a single local day
 /// without double-counting turns that carry per-round `apiRounds` receipts.
-fn compile_turns_day_cost(
+pub(in crate::routes) fn compile_turns_day_cost(
     turns: &[Value],
     conv_fallback_model: &str,
     pricing_data: &Map<String, Value>,
@@ -942,46 +998,32 @@ fn compile_turns_day_cost(
                 );
                 let provider =
                     non_empty_str(round_obj, &["providerId", "provider_id"]).or(turn_provider);
-                let is_sub = is_subscription_billing_round(round_obj, provider, plan_ids);
-                let priced = round_obj
-                    .get("usage")
-                    .and_then(Value::as_object)
-                    .filter(|u| !u.is_empty())
-                    .and_then(|usage| {
-                        pricing::compute_cost_struct(usage, model, provider, pricing_data)
-                    });
-                if let Some(cost) = priced {
-                    add_priced_cost_struct(&mut totals, model, &cost);
-                    record_billing_channel(&mut totals, is_sub, cost.cost_cny, cost.cost_usd);
+                if attribute_round_cost(
+                    &mut totals,
+                    round_obj,
+                    model,
+                    provider,
+                    pricing_data,
+                    Some(usd_to_cny),
+                    plan_ids,
+                ) {
                     turn_counted = true;
-                } else if let Some(recorded) = round_obj.get("cost").and_then(Value::as_object) {
-                    let prev_cny = totals.cost_cny;
-                    let prev_usd = totals.cost_usd;
-                    if add_fallback_recorded_cost(&mut totals, model, recorded, usd_to_cny) {
-                        let delta_cny = totals.cost_cny - prev_cny;
-                        let delta_usd = totals.cost_usd - prev_usd;
-                        record_billing_channel(&mut totals, is_sub, delta_cny, delta_usd);
-                        turn_counted = true;
-                    }
                 }
             }
         }
 
-        if !turn_counted {
-            if let Some(usage) = turn_obj
-                .get("usage")
-                .and_then(Value::as_object)
-                .filter(|u| !u.is_empty())
-            {
-                let is_sub = is_subscription_billing_round(turn_obj, turn_provider, plan_ids);
-                if let Some(cost) =
-                    pricing::compute_cost_struct(usage, turn_model, turn_provider, pricing_data)
-                {
-                    add_priced_cost_struct(&mut totals, turn_model, &cost);
-                    record_billing_channel(&mut totals, is_sub, cost.cost_cny, cost.cost_usd);
-                    turn_counted = true;
-                }
-            }
+        if !turn_counted
+            && attribute_round_cost(
+                &mut totals,
+                turn_obj,
+                turn_model,
+                turn_provider,
+                pricing_data,
+                None,
+                plan_ids,
+            )
+        {
+            turn_counted = true;
         }
 
         if turn_counted {
@@ -1539,15 +1581,14 @@ async fn read_office_payroll(
                         )
                     })
                     .collect();
-                let doc = PersistedDayProjection {
-                    v: PROJECTION_SCHEMA_VERSION,
+                let doc = PersistedDayProjection::new(
                     owner_id,
-                    date: date_str.to_owned(),
+                    date_str.to_owned(),
                     day_start_ms,
                     day_end_ms,
                     pricing_hash,
                     entries,
-                };
+                );
                 (doc, expected_ver, pruned_ids)
             })
         } else {

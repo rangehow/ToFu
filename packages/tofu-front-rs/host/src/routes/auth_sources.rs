@@ -9,7 +9,7 @@
 //!   through to Python).
 
 use crate::auth::AuthContext;
-use crate::routes::site_packs::pack_auth_catalog;
+use crate::routes::site_packs::pack_auth_catalog_async;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
@@ -37,6 +37,7 @@ const UPSERT_EXACT_FIELDS: &[&str] = &[
     "proxy",
 ];
 
+// TODO(enterprise): scope auth_sources.json per owner/tenant instead of a host-global config file.
 fn store_path(routes: &NativeRoutes) -> PathBuf {
     routes.config_dir().join("auth_sources.json")
 }
@@ -452,7 +453,14 @@ pub async fn handle(
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
         }
-        let catalog = pack_auth_catalog(routes);
+        let Some(catalog) = pack_auth_catalog_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
         let mut rows = read_merged_rows_async(store_path(routes), &catalog).await;
         rows.sort_by(|a, b| {
             let a_en = a.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -503,7 +511,14 @@ pub async fn handle(
                     else {
                         return Some(v4_unauthorized(method, path, request_id));
                     };
-                    let catalog = pack_auth_catalog(routes);
+                    let Some(catalog) = pack_auth_catalog_async(routes).await else {
+                        return Some(v4_internal_error(
+                            method,
+                            "Failed to load site packs",
+                            path,
+                            request_id,
+                        ));
+                    };
                     let rows = read_merged_rows_async(store_path(routes), &catalog).await;
                     let spec = find_spec(&domain, &catalog, &rows);
                     let fields: Vec<_> = spec
@@ -585,6 +600,9 @@ pub async fn handle(
 
     // POST /api/v4/auth-sources
     if path == "/api/v4/auth-sources" && *method == Method::POST {
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
         let data = match parse_json_body(body, headers, false, false, Some(UPSERT_EXACT_FIELDS)) {
             Ok(m) => m,
             Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -711,7 +729,14 @@ pub async fn handle(
                 None
             };
 
-        let catalog = pack_auth_catalog(routes);
+        let Some(catalog) = pack_auth_catalog_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
         let existing_rows = read_merged_rows_async(store_path(routes), &catalog).await;
         if let Some(ref cookies) = parsed_cookies {
             if !cookies.is_empty() {
@@ -910,6 +935,9 @@ pub async fn handle(
         if let Some(rest) = path.strip_prefix("/api/v4/auth-sources/") {
             if let Some(raw_dom) = rest.strip_suffix("/toggle") {
                 if !raw_dom.is_empty() && !raw_dom.contains('/') {
+                    if require_owner_id(principal).is_none() {
+                        return Some(v4_unauthorized(method, path, request_id));
+                    }
                     let domain = percent_decode_segment(raw_dom)?;
                     let data =
                         match parse_json_body(body, headers, false, false, Some(&["enabled"])) {
@@ -927,7 +955,14 @@ pub async fn handle(
                         Some(_) => true,
                     };
                     let dom = normalize_domain(&domain);
-                    let catalog = pack_auth_catalog(routes);
+                    let Some(catalog) = pack_auth_catalog_async(routes).await else {
+                        return Some(v4_internal_error(
+                            method,
+                            "Failed to load site packs",
+                            path,
+                            request_id,
+                        ));
+                    };
                     let spath = store_path(routes);
                     let res = crate::spawn_blocking(move || {
                         update_json_file_atomic(
@@ -1027,9 +1062,19 @@ pub async fn handle(
     if *method == Method::DELETE {
         if let Some(raw_dom) = path.strip_prefix("/api/v4/auth-sources/") {
             if !raw_dom.is_empty() && !raw_dom.contains('/') {
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
                 let domain = percent_decode_segment(raw_dom)?;
                 let dom = normalize_domain(&domain);
-                let catalog = pack_auth_catalog(routes);
+                let Some(catalog) = pack_auth_catalog_async(routes).await else {
+                    return Some(v4_internal_error(
+                        method,
+                        "Failed to load site packs",
+                        path,
+                        request_id,
+                    ));
+                };
                 let spath = store_path(routes);
                 let res = crate::spawn_blocking(move || {
                     update_json_file_atomic(
@@ -1214,7 +1259,14 @@ pub async fn handle(
                                 .map(|s| s.trim().to_owned())
                                 .filter(|s| !s.is_empty())
                         });
-                    let catalog = pack_auth_catalog(routes);
+                    let Some(catalog) = pack_auth_catalog_async(routes).await else {
+                        return Some(v4_internal_error(
+                            method,
+                            "Failed to load site packs",
+                            path,
+                            request_id,
+                        ));
+                    };
                     let rows = read_merged_rows_async(store_path(routes), &catalog).await;
                     let spec = find_spec(&domain, &catalog, &rows);
                     let login_url = obj
@@ -1521,5 +1573,85 @@ mod tests {
         .await
         .expect("route matched");
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn mutations_require_owner_id() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        let ownerless_admin = AuthContext {
+            key_id: "k-admin".to_owned(),
+            name: "admin-no-owner".to_owned(),
+            scopes: BTreeSet::from(["admin".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: None,
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+
+        for principal in [None, Some(&ownerless_admin)] {
+            for (method, path, body) in [
+                (
+                    Method::POST,
+                    "/api/v4/auth-sources",
+                    br#"{"domain":"example.org"}"#.as_slice(),
+                ),
+                (
+                    Method::POST,
+                    "/api/v4/auth-sources/example.org/toggle",
+                    br#"{"enabled":false}"#.as_slice(),
+                ),
+                (
+                    Method::DELETE,
+                    "/api/v4/auth-sources/example.org",
+                    b"".as_slice(),
+                ),
+            ] {
+                let resp = handle(
+                    &routes,
+                    &method,
+                    path,
+                    None,
+                    &headers,
+                    body,
+                    principal,
+                    "req-no-owner",
+                )
+                .await
+                .expect("route matched");
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} principal_some={} must return 401",
+                    principal.is_some()
+                );
+            }
+        }
     }
 }

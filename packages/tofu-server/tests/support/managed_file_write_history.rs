@@ -941,7 +941,48 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert_eq!(record["existed"], false, "{record}");
         assert!(record["originalContent"].is_null(), "{record}");
         assert_eq!(file["action"], "created", "{block}");
-        assert_eq!(block["undoAvailable"], false, "{block}");
+        assert_eq!(block["undoAvailable"], true, "{block}");
+        assert_eq!(
+            public_file_changes(&server, token, conversation, turn_id)["undoAvailable"],
+            true
+        );
+        let apply = |operation: &str, revision: &Value| {
+            let endpoint = format!(
+                "/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/{operation}"
+            );
+            let request = json!({
+                "commandId": format!("{operation}-synthetic-file-create"),
+                "expectedProjectionRevision": revision,
+            });
+            json_response(
+                &request_with_body(
+                    server.address,
+                    "POST",
+                    &endpoint,
+                    Some(token),
+                    &request.to_string(),
+                ),
+                200,
+            )
+        };
+        let created = workspace.join("synthetic-notes.txt");
+        let undone = apply("undo", &turn["projectionRevision"]);
+        assert_eq!(undone["effect"]["undone"], 1, "{undone}");
+        assert_eq!(
+            undone["turn"]["projection"]["fileChanges"]["state"],
+            "undone"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&created).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let redone = apply("redo", &undone["turn"]["projectionRevision"]);
+        assert_eq!(redone["effect"]["redone"], 1, "{redone}");
+        assert_eq!(
+            redone["turn"]["projection"]["fileChanges"]["state"],
+            "applied"
+        );
+        assert_eq!(std::fs::read(created).unwrap(), b"updated fixture line\n");
     }
     if matches!(
         confirmation,

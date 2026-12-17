@@ -55,6 +55,15 @@ tofu update status       # show active/previous/staged slot versions and rollbac
   an automatic pre-upgrade `data/tofudb-authority` backup when `tofu-db` changes,
   run a `tofu --version` ABI preflight before activation, and automatically roll
   back to `previous` if post-restart health verification fails.
+- **Windows and macOS architecture checks.** A checksum alone can describe
+  an archive built for the wrong CPU. `scripts/package_release.sh bundle`
+  passes the requested platform to `scripts/stage_native_bundle.sh` before
+  creating archives, checksums or release metadata. Windows targets require
+  matching PE32+ executables and Darwin targets require matching thin 64-bit
+  Mach-O executables. This includes a standalone `tofu-manager` when present.
+  Both `arm64` and `aarch64` name the same CPU. The target can differ from
+  the build host. Run `node --test tests/windows_desktop_packaging.test.cjs`
+  for synthetic matching, mislabeled and mixed-architecture fixtures.
 - **Alternatives considered:** In-place binary overwrite (rejected: unsafe under
   crash/file locks and lacks rollback); bundling `tofu-db` into `tofu-server`
   (rejected: violates the workspace dependency boundary keeping `tofu-db`

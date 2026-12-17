@@ -7,6 +7,36 @@ type Translate = (key: string, vars?: Record<string, string | number>) => string
 
 export const PROJECT_LOCATION_SEP = ' · ';
 
+/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while `#/world`
+ * hides classic chat chrome (no docked chat), `.chat-wrapper` is `display: none`. */
+function isHiddenByWorldWorkspace(element: HTMLElement): boolean {
+  const doc = element.ownerDocument;
+  const body = doc?.body;
+  if (!body || body.dataset.conversationDock === 'chat') return false;
+  if (element.closest?.('#worldPageContainer')) return false;
+  const workspace = body.dataset.workspace;
+  if (workspace) return workspace === 'world';
+  if (doc.documentElement?.dataset.landing === 'world') return true;
+  const hash = doc.defaultView?.location?.hash ?? '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+
+function setStableText(node: Node, value: string): void {
+  if (node.textContent !== value) node.textContent = value;
+}
+function setStableAttribute(node: Element, name: string, value: string): void {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+function removeStableAttribute(node: Element, name: string): void {
+  if (node.hasAttribute(name)) node.removeAttribute(name);
+}
+function setStableHidden(node: HTMLElement, hidden: boolean): void {
+  if (node.hidden !== hidden) node.hidden = hidden;
+}
+function setStableData(node: HTMLElement, key: string, value: string): void {
+  if (node.dataset[key] !== value) node.dataset[key] = value;
+}
+
 export function fitProjectLocationNames(
   names: readonly string[],
   available: number,
@@ -54,6 +84,9 @@ export function createProjectContext(ports: {
   let fingerprint = '';
   let disposed = false;
   let frame = 0;
+  let pendingPaint = false;
+  let revealObserver: MutationObserver | undefined;
+  let watchingReveal = false;
   const shortName = (path: string): string => path.startsWith('remote:')
     ? path.slice(7) : (path.split(/[\\/]/).filter(Boolean).pop() || path);
   function gapOf(el: HTMLElement): number {
@@ -136,20 +169,63 @@ export function createProjectContext(ports: {
     count.textContent = previous;
     return width + gap;
   }
+  function stopWatchingReveal(): void {
+    if (!watchingReveal) return;
+    watchingReveal = false;
+    revealObserver?.disconnect();
+    win?.removeEventListener('hashchange', handleRevealCheck);
+    win?.removeEventListener('popstate', handleRevealCheck);
+  }
+  function handleRevealCheck(): void {
+    if (disposed || !pendingPaint || isHiddenByWorldWorkspace(bar)) return;
+    stopWatchingReveal();
+    schedulePaint();
+  }
+  function watchReveal(): void {
+    if (disposed || watchingReveal) return;
+    watchingReveal = true;
+    win?.addEventListener('hashchange', handleRevealCheck);
+    win?.addEventListener('popstate', handleRevealCheck);
+    if (win && 'MutationObserver' in win) {
+      if (!revealObserver) revealObserver = new win.MutationObserver(handleRevealCheck);
+      if (doc.body) {
+        revealObserver.observe(doc.body, {
+          attributes: true,
+          attributeFilter: ['data-workspace', 'data-conversation-dock'],
+        });
+      }
+      if (doc.documentElement) {
+        revealObserver.observe(doc.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-landing'],
+        });
+      }
+    }
+  }
   function paintLocation(): void {
     if (disposed) return;
+    if (isHiddenByWorldWorkspace(bar)) {
+      pendingPaint = true;
+      watchReveal();
+      return;
+    }
+    pendingPaint = false;
+    stopWatchingReveal();
+    if (frame && win) { win.cancelAnimationFrame(frame); frame = 0; }
     const active = roots.length > 0;
-    bar.dataset.active = String(active);
-    auto.hidden = !active;
-    name.removeAttribute('data-i18n');
-    trigger.removeAttribute('data-i18n-aria-label');
-    trigger.dataset.readOnly = String(active && roots[0].readOnly);
-    trigger.title = active ? roots.map(root => root.path).join('\n') : t('conversationBar.attachProject');
+    const attachLabel = active ? '' : t('conversationBar.attachProject');
+    setStableData(bar, 'active', String(active));
+    setStableHidden(auto, !active);
+    removeStableAttribute(name, 'data-i18n');
+    removeStableAttribute(trigger, 'data-i18n-aria-label');
+    setStableData(trigger, 'readOnly', String(active && roots[0].readOnly));
+    const nextTitle = active ? roots.map(root => root.path).join('\n') : attachLabel;
+    if (trigger.title !== nextTitle) trigger.title = nextTitle;
     if (!active) {
-      name.textContent = t('conversationBar.attachProject');
-      count.textContent = '';
-      count.hidden = true;
-      trigger.setAttribute('aria-label', t('conversationBar.attachProject'));
+      setStableText(name, attachLabel);
+      setStableText(count, '');
+      setStableHidden(count, true);
+      setStableAttribute(trigger, 'aria-label', attachLabel);
       return;
     }
     const names = roots.map(root => shortName(root.path));
@@ -163,9 +239,9 @@ export function createProjectContext(ports: {
     // actually grants. Refit against the granted width; never let CSS ellipsize
     // a name a shorter fitted label would have shown whole.
     for (let guard = 0; guard < 3; guard += 1) {
-      name.textContent = fitted.label;
-      count.textContent = fitted.overflow ? `+${fitted.overflow}` : '';
-      count.hidden = fitted.overflow < 1;
+      setStableText(name, fitted.label);
+      setStableText(count, fitted.overflow ? `+${fitted.overflow}` : '');
+      setStableHidden(count, fitted.overflow < 1);
       if (!win || names.length < 2) break;
       const granted = name.clientWidth;
       if (name.scrollWidth <= granted + 1) break;
@@ -175,10 +251,15 @@ export function createProjectContext(ports: {
       if (next.label === fitted.label && next.overflow === fitted.overflow) break;
       fitted = next;
     }
-    trigger.setAttribute('aria-label', t('conversationBar.projectLabel', { name: names.join(PROJECT_LOCATION_SEP) }));
+    setStableAttribute(trigger, 'aria-label', t('conversationBar.projectLabel', { name: names.join(PROJECT_LOCATION_SEP) }));
   }
   function schedulePaint(): void {
     if (disposed || frame) return;
+    if (isHiddenByWorldWorkspace(bar)) {
+      pendingPaint = true;
+      watchReveal();
+      return;
+    }
     if (!win) { paintLocation(); return; }
     frame = win.requestAnimationFrame(() => { frame = 0; if (!disposed) paintLocation(); });
   }
@@ -243,26 +324,50 @@ export function createProjectContext(ports: {
     else { renderPanel(); disclosure.open(); }
   }
   trigger.addEventListener('click', toggle);
-  const Observer = win && 'ResizeObserver' in win ? win.ResizeObserver : undefined;
-  const resizeObserver = Observer ? new Observer(schedulePaint) : undefined;
-  const row = bar.parentElement;
-  resizeObserver?.observe(bar);
-  if (row && row !== bar) {
-    resizeObserver?.observe(row);
-    for (const child of Array.from(row.children)) {
-      if (child !== bar) resizeObserver?.observe(child);
-    }
+  let resizeObserver: ResizeObserver | undefined;
+  let mutationObserver: MutationObserver | undefined;
+  let observingResize = false;
+  let observedRow: HTMLElement | null = null;
+  function disconnectResize(): void {
+    if (!observingResize) return;
+    observingResize = false;
+    observedRow = null;
+    resizeObserver?.disconnect();
+    mutationObserver?.disconnect();
   }
-  const mutationObserver = win && row && row !== bar && 'MutationObserver' in win
-    ? new win.MutationObserver((records) => {
-      for (const record of records) {
-        for (const node of Array.from(record.addedNodes)) {
-          if (node.nodeType === 1) resizeObserver?.observe(node as Element);
-        }
+  function syncResizeObservation(): void {
+    if (disposed || roots.length < 2) {
+      disconnectResize();
+      return;
+    }
+    if (!win) return;
+    const row = bar.parentElement;
+    if (observingResize && observedRow === row) return;
+    if (observingResize) disconnectResize();
+    const Observer = 'ResizeObserver' in win ? win.ResizeObserver : undefined;
+    if (!resizeObserver && Observer) resizeObserver = new Observer(schedulePaint);
+    resizeObserver?.observe(bar);
+    if (row && row !== bar) {
+      resizeObserver?.observe(row);
+      for (const child of Array.from(row.children)) {
+        if (child !== bar) resizeObserver?.observe(child);
       }
-      schedulePaint();
-    }) : undefined;
-  if (row && row !== bar) mutationObserver?.observe(row, { childList: true });
+      if (!mutationObserver && 'MutationObserver' in win) {
+        mutationObserver = new win.MutationObserver((records) => {
+          if (!observingResize || disposed) return;
+          for (const record of records) {
+            for (const node of Array.from(record.addedNodes)) {
+              if (node.nodeType === 1 && node !== bar) resizeObserver?.observe(node as Element);
+            }
+          }
+          schedulePaint();
+        });
+      }
+      mutationObserver?.observe(row, { childList: true });
+    }
+    observingResize = Boolean(resizeObserver || mutationObserver);
+    observedRow = observingResize ? row : null;
+  }
 
   const refreshLanguage = (): void => { fingerprint = ''; view.update({ roots, status }); };
   win?.addEventListener('tofu:language-change', refreshLanguage);
@@ -273,14 +378,16 @@ export function createProjectContext(ports: {
       status = value.status || '';
       const next = JSON.stringify([roots, status, t('conversationBar.attachProject')]);
       if (next !== fingerprint) { disclosure.close(true); fingerprint = next; }
+      syncResizeObservation();
       paintLocation();
     },
     destroy(): void {
       disposed = true;
+      pendingPaint = false;
+      stopWatchingReveal();
       if (frame && win) win.cancelAnimationFrame(frame);
       frame = 0;
-      resizeObserver?.disconnect();
-      mutationObserver?.disconnect();
+      disconnectResize();
       disclosure.destroy(); trigger.removeEventListener('click', toggle);
       win?.removeEventListener('tofu:language-change', refreshLanguage);
     },

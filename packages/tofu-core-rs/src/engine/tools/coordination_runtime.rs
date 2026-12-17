@@ -7334,7 +7334,7 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
             is_error: true,
         };
     };
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::{SocketAddr, TcpStream};
     let body = json!({
         "source": "global_router_tool",
@@ -7369,9 +7369,7 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
             is_error: true,
         };
     }
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    let status_line = raw.lines().next().unwrap_or("");
+    let status_line = read_supervisor_restart_status_line(&mut stream);
     let ok = status_line.contains(" 200 ") || status_line.contains(" 202 ");
     append_restart_audit_record(
         cc,
@@ -7395,6 +7393,19 @@ pub(super) fn tool_restart_server(cc: &CoordinationContext<'_>, args: &Value) ->
         .to_string(),
         is_error: !ok,
     }
+}
+
+fn read_supervisor_restart_status_line(reader: &mut impl std::io::Read) -> String {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let _ = reader
+        .take(tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES as u64)
+        .read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned()
 }
 
 // ── Conversation inspection & control ────────────────────────────────────────
@@ -13148,5 +13159,78 @@ mod supply_and_liveness_tests {
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
             }
         }
+    }
+
+    #[test]
+    fn supervisor_restart_status_line_stops_at_header_cap_and_handles_split_utf8() {
+        use super::read_supervisor_restart_status_line;
+        use std::io::Read;
+        use tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            read_bytes: usize,
+        }
+
+        impl CountingReader {
+            fn new(data: Vec<u8>) -> Self {
+                Self {
+                    data,
+                    pos: 0,
+                    read_bytes: 0,
+                }
+            }
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                self.read_bytes += n;
+                Ok(n)
+            }
+        }
+
+        // Normal short response.
+        let mut short =
+            CountingReader::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec());
+        assert_eq!(
+            read_supervisor_restart_status_line(&mut short),
+            "HTTP/1.1 200 OK"
+        );
+
+        // Oversized response stops at MAX_HEADER_BYTES while preserving status line.
+        let mut oversized_data = b"HTTP/1.1 202 Accepted\r\n\r\n".to_vec();
+        oversized_data.resize(MAX_HEADER_BYTES * 4, b'x');
+        let mut oversized = CountingReader::new(oversized_data);
+        assert_eq!(
+            read_supervisor_restart_status_line(&mut oversized),
+            "HTTP/1.1 202 Accepted"
+        );
+        assert_eq!(oversized.read_bytes, MAX_HEADER_BYTES);
+
+        // Multi-byte UTF-8 character straddling MAX_HEADER_BYTES does not drop the status line.
+        let mut split_utf8_data = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        split_utf8_data.resize(MAX_HEADER_BYTES - 1, b'a');
+        split_utf8_data.extend_from_slice("中".as_bytes());
+        split_utf8_data.extend_from_slice(b"tail");
+        let mut split_utf8 = CountingReader::new(split_utf8_data);
+        assert_eq!(
+            read_supervisor_restart_status_line(&mut split_utf8),
+            "HTTP/1.1 200 OK"
+        );
+        assert_eq!(split_utf8.read_bytes, MAX_HEADER_BYTES);
+
+        // Trailing truncated UTF-8 within cap also preserves the status line.
+        let mut truncated_utf8_data = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        truncated_utf8_data.push(0xE4);
+        let mut truncated_utf8 = CountingReader::new(truncated_utf8_data);
+        assert_eq!(
+            read_supervisor_restart_status_line(&mut truncated_utf8),
+            "HTTP/1.1 200 OK"
+        );
     }
 }

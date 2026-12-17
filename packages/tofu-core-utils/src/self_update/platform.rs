@@ -8,6 +8,9 @@
 use std::path::Path;
 use std::process::Command;
 
+use super::slots::run_bounded_probe_command;
+use crate::network_auth::route_health::PROBE_READ_TIMEOUT;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPlatform {
     pub os: String,
@@ -146,7 +149,9 @@ fn detect_linux_musl() -> bool {
     {
         return true;
     }
-    if let Ok(output) = Command::new("ldd").arg("--version").output() {
+    if let Ok(output) =
+        run_bounded_probe_command(Command::new("ldd").arg("--version"), PROBE_READ_TIMEOUT)
+    {
         let combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
@@ -160,7 +165,10 @@ fn detect_linux_musl() -> bool {
 }
 
 fn detect_linux_glibc_version() -> Option<(u32, u32)> {
-    if let Ok(output) = Command::new("getconf").arg("GNU_LIBC_VERSION").output() {
+    if let Ok(output) = run_bounded_probe_command(
+        Command::new("getconf").arg("GNU_LIBC_VERSION"),
+        PROBE_READ_TIMEOUT,
+    ) {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout);
             for token in text.split_whitespace() {
@@ -170,7 +178,9 @@ fn detect_linux_glibc_version() -> Option<(u32, u32)> {
             }
         }
     }
-    if let Ok(output) = Command::new("ldd").arg("--version").output() {
+    if let Ok(output) =
+        run_bounded_probe_command(Command::new("ldd").arg("--version"), PROBE_READ_TIMEOUT)
+    {
         let first_line = String::from_utf8_lossy(&output.stdout)
             .lines()
             .next()
@@ -242,5 +252,12 @@ mod tests {
             win_arm.candidate_targets(),
             vec!["windows-arm64", "windows-aarch64", "windows-x86_64"]
         );
+    }
+
+    #[test]
+    fn host_platform_detect_runs_with_bounded_probes() {
+        let host = HostPlatform::detect();
+        assert!(!host.os.is_empty());
+        assert!(!host.arch.is_empty());
     }
 }

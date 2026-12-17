@@ -1156,8 +1156,140 @@ pub(super) struct CommandInputEvents<'a> {
     pub(super) registry: &'a Arc<super::command_stdin::CommandStdinRegistry>,
     pub(super) owner: u64,
     pub(super) operation_id: &'a str,
+    pub(super) take_prompt: &'a dyn Fn() -> Option<String>,
     pub(super) publish: &'a dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>>,
 }
+
+#[cfg(target_os = "linux")]
+mod prompt {
+    use super::*;
+    use rustix::event::{poll, PollFd, PollFlags};
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+
+    #[derive(Default)]
+    pub(super) struct Preview {
+        pipe: std::sync::Weak<File>,
+        latest: String,
+        remaining: Option<u64>,
+        captured: Option<String>,
+    }
+    type Slot = Option<Arc<Mutex<Preview>>>;
+
+    enum Reader<R> {
+        Direct(R),
+        Watched {
+            pipe: Arc<File>,
+            preview: Arc<Mutex<Preview>>,
+            wake: Arc<ForegroundWake>,
+        },
+    }
+
+    pub(super) fn prompt_pipe<R: Read + Into<OwnedFd>>(
+        reader: R,
+        slot: &mut Slot,
+        wake: &Arc<ForegroundWake>,
+        interactive: bool,
+    ) -> impl Read {
+        if !interactive {
+            return Reader::Direct(reader);
+        }
+        let pipe = Arc::new(File::from(reader.into()));
+        let preview = Arc::new(Mutex::new(Preview {
+            pipe: Arc::downgrade(&pipe),
+            ..Preview::default()
+        }));
+        *slot = Some(preview.clone());
+        Reader::Watched {
+            pipe,
+            preview,
+            wake: wake.clone(),
+        }
+    }
+
+    impl<R: Read> Read for Reader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let (pipe, preview, wake) = match self {
+                Self::Direct(reader) => return reader.read(buf),
+                Self::Watched {
+                    pipe,
+                    preview,
+                    wake,
+                } => (pipe, preview, wake),
+            };
+            // The drainer is the only consumer. Wait outside the lock, then
+            // make removal from the pipe and preview publication indivisible.
+            poll(&mut [PollFd::new(pipe.as_ref(), PollFlags::IN)], None)?;
+            let mut state = preview.lock().unwrap_or_else(|e| e.into_inner());
+            let count = pipe.as_ref().read(buf)?;
+            if count != 0 {
+                state.latest = String::from_utf8_lossy(&buf[..count]).into_owned();
+                if let Some(left) = state.remaining {
+                    if left > count as u64 {
+                        state.remaining = Some(left - count as u64);
+                    } else {
+                        state.remaining = None;
+                        state.captured =
+                            Some(String::from_utf8_lossy(&buf[..left as usize]).into_owned());
+                        drop(state);
+                        wake.notify();
+                    }
+                }
+            }
+            Ok(count)
+        }
+    }
+
+    impl<R> Drop for Reader<R> {
+        fn drop(&mut self) {
+            if let Self::Watched { preview, wake, .. } = self {
+                let mut state = preview.lock().unwrap_or_else(|e| e.into_inner());
+                state.pipe = Default::default();
+                if state.remaining.take().is_some() {
+                    drop(state);
+                    wake.notify();
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_prompt(previews: &[Slot; 2]) -> Option<String> {
+        let mut streams: Vec<_> = previews
+            .iter()
+            .flatten()
+            .map(|p| p.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        // Freeze both byte counts once, even when only one stream is ready.
+        // Later writes cannot postpone the request or replace its prompt.
+        for state in &mut streams {
+            if state.remaining.is_none() && state.captured.is_none() {
+                let queued = state
+                    .pipe
+                    .upgrade()
+                    .and_then(|pipe| rustix::io::ioctl_fionread(pipe.as_ref()).ok())
+                    .unwrap_or(0);
+                if queued == 0 {
+                    state.captured = Some(state.latest.clone());
+                } else {
+                    state.remaining = Some(queued);
+                }
+            }
+        }
+        if streams.iter().any(|state| state.remaining.is_some()) {
+            return None;
+        }
+        let mut preview = String::new();
+        for state in &mut streams {
+            preview.push_str(&state.captured.take()?);
+        }
+        drop(streams);
+        let mut lines: Vec<_> = preview.trim_end().lines().rev().take(5).collect();
+        lines.reverse();
+        Some(lines.join("\n"))
+    }
+}
+#[cfg(target_os = "linux")]
+use prompt::{prompt_pipe, take_prompt};
 
 /// Drain a child stdout/stderr pipe to EOF using a tail-preserving ring buffer
 /// bounded at `max_capture_bytes`. When output exceeds `max_capture_bytes`,
@@ -1166,7 +1298,6 @@ pub(super) struct CommandInputEvents<'a> {
 /// and the model can inspect earlier sections with `read_file`.
 fn spawn_pipe_drainer_with_spill<R: Read + Send + 'static>(
     mut reader: R,
-    preview: Option<Arc<Mutex<String>>>,
     on_eof: Option<Arc<ForegroundWake>>,
     max_capture_bytes: usize,
     spill_path: Option<PathBuf>,
@@ -1189,10 +1320,6 @@ fn spawn_pipe_drainer_with_spill<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     let chunk = &buf[..n];
-                    if let Some(preview) = &preview {
-                        *preview.lock().unwrap_or_else(|e| e.into_inner()) =
-                            String::from_utf8_lossy(chunk).into_owned();
-                    }
                     total_bytes = total_bytes.saturating_add(n);
                     if !truncated && total_bytes > cap {
                         truncated = true;
@@ -2163,10 +2290,6 @@ fn execute_prepared_command_with_background(
             registry.command_events(spec.owner_user_id, &spec.task_id, &spec.tool_call_id)
         })
         .filter(|_| background.is_none() && cfg!(target_os = "linux"));
-    let stdout_prompt = events.as_ref().map(|_| Arc::new(Mutex::new(String::new())));
-    let stderr_prompt = stdout_prompt
-        .as_ref()
-        .map(|_| Arc::new(Mutex::new(String::new())));
     let disk_capture = background
         .as_ref()
         .is_some_and(|start| start.uses_launch_gate());
@@ -2282,8 +2405,8 @@ fn execute_prepared_command_with_background(
     let wake = Arc::new(ForegroundWake::default());
     let pipe_eof_wake = background.is_none().then(|| Arc::clone(&wake));
     let mut pipes_expected: u8 = 0;
-    let stdout_preview = stdout_prompt.clone();
-    let stderr_preview = stderr_prompt.clone();
+    #[cfg(target_os = "linux")]
+    let mut previews = [None, None];
     let spill_base = spec
         .extra_env
         .get("TMPDIR")
@@ -2309,9 +2432,10 @@ fn execute_prepared_command_with_background(
     };
     let stdout_handle = child.stdout.take().map(|pipe| {
         pipes_expected += 1;
+        #[cfg(target_os = "linux")]
+        let pipe = prompt_pipe(pipe, &mut previews[0], &wake, events.is_some());
         spawn_pipe_drainer_with_spill(
             pipe,
-            stdout_preview,
             pipe_eof_wake.clone(),
             MAX_CAPTURE_BYTES,
             Some(spill_base.join(format!("cmd_{spill_tag}_stdout.log"))),
@@ -2320,9 +2444,10 @@ fn execute_prepared_command_with_background(
     });
     let stderr_handle = child.stderr.take().map(|pipe| {
         pipes_expected += 1;
+        #[cfg(target_os = "linux")]
+        let pipe = prompt_pipe(pipe, &mut previews[1], &wake, events.is_some());
         spawn_pipe_drainer_with_spill(
             pipe,
-            stderr_preview,
             pipe_eof_wake,
             MAX_CAPTURE_BYTES,
             Some(spill_base.join(format!("cmd_{spill_tag}_stderr.log"))),
@@ -2630,21 +2755,6 @@ fn execute_prepared_command_with_background(
                 {
                     let send_event = |kind, mut fields: Value| {
                         if kind == "stdin_request" {
-                            let stdout = stdout_prompt
-                                .as_ref()
-                                .expect("stdout preview")
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let stderr = stderr_prompt
-                                .as_ref()
-                                .expect("stderr preview")
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let preview = format!("{stdout}{stderr}");
-                            let mut lines: Vec<_> =
-                                preview.trim_end().lines().rev().take(5).collect();
-                            lines.reverse();
-                            fields["prompt"] = json!(lines.join("\n"));
                             fields["command"] = json!(crate::pyjson::py_prefix(
                                 &spec.command,
                                 crate::engine::session::ARGUMENT_PREVIEW_CHARS
@@ -2656,6 +2766,7 @@ fn execute_prepared_command_with_background(
                         registry: &registry.command_stdin,
                         owner: spec.owner_user_id,
                         operation_id,
+                        take_prompt: &|| take_prompt(&previews),
                         publish: &send_event,
                     };
                     if !command_input.tick(&mut stream, cancel, &interrupt) {
@@ -2675,7 +2786,7 @@ fn execute_prepared_command_with_background(
             #[cfg(target_os = "linux")]
             if let Some(cmd_input) = input.as_ref() {
                 if cmd_input.is_waiting() {
-                    if !cmd_input.is_awaiting_human() {
+                    if !cmd_input.can_park() {
                         let poll = Duration::from_millis(COMMAND_POLL_MS);
                         next_wake = Some(next_wake.map_or(poll, |cur| cur.min(poll)));
                     }
@@ -3777,6 +3888,41 @@ mod stdin_tests {
     use std::sync::mpsc;
 
     #[test]
+    fn stdin_prompt_covers_queued_bytes_and_never_waits_for_future_output() {
+        use std::io::Write;
+        let (pipe, mut writer) = std::io::pipe().unwrap();
+        let (errors, mut error_writer) = std::io::pipe().unwrap();
+        let wake = Arc::new(ForegroundWake::default());
+        let mut previews = [None, None];
+        let mut reader = prompt_pipe(pipe, &mut previews[0], &wake, true);
+        let mut error_reader = prompt_pipe(errors, &mut previews[1], &wake, true);
+        // A silent read still requests input while the writer remains open.
+        assert_eq!(take_prompt(&previews).as_deref(), Some(""));
+        writer.write_all(b"first prompt: ").unwrap();
+        error_writer.write_all(b"[yes/no]").unwrap();
+        let (before, _) = wake.snapshot_seq();
+        // The stdin probe has run before this output drainer gets scheduled.
+        assert_eq!(take_prompt(&previews), None);
+        let mut buf = [0; 14];
+        reader.read_exact(&mut buf).unwrap();
+        assert_ne!(wake.snapshot_seq().0, before);
+        assert_eq!(&buf, b"first prompt: ");
+        assert_eq!(take_prompt(&previews), None);
+        writer.write_all(b"next output").unwrap();
+        reader.read_exact(&mut [0; 11]).unwrap();
+        error_reader.read_exact(&mut [0; 8]).unwrap();
+        assert_eq!(
+            take_prompt(&previews).as_deref(),
+            Some("first prompt: [yes/no]")
+        );
+        writer.write_all(b"last prompt").unwrap();
+        assert_eq!(take_prompt(&previews), None);
+        // Losing a drainer must release the foreground wait as well.
+        drop(reader);
+        assert!(take_prompt(&previews).is_some());
+    }
+
+    #[test]
     fn real_command_takes_owned_input_then_eof() {
         let registry = ActiveTurnRegistry::new();
         let cancel = CancelToken::new();
@@ -3830,6 +3976,7 @@ mod stdin_tests {
         assert_eq!(resolved["stdinId"], first_id);
         let (kind, second) = prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
+        assert!(second["prompt"].as_str().unwrap().contains("second prompt"));
         let second_id = second["stdinId"].as_str().unwrap();
         assert_ne!(first_id, second_id);
         assert!(registry.respond_to_command_stdin(7, second_id, None));
@@ -3889,6 +4036,7 @@ mod stdin_tests {
         let (kind, request, _pending_publication) =
             prompts.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(kind, "stdin_request");
+        assert_eq!(request["prompt"], "");
         cancel.cancel("user_abort");
         let id = request["stdinId"].as_str().unwrap();
         assert!(!registry.respond_to_command_stdin(7, id, Some("too late")));

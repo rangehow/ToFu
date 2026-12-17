@@ -4686,56 +4686,8 @@ impl ProductionToolPort {
             );
             drop(publish);
             let is_error = outcome.status == "error";
-            // Model-facing PTC tool result: return ONLY what the script explicitly
-            // returned/observed/kept (plus compact failed call summaries on error),
-            // never re-dumping every successful child call's raw unfiltered output
-            // back into the LLM context window. Live UI events already received all
-            // child call receipts and telemetry above.
-            let mut model_payload = Map::new();
-            model_payload.insert("status".into(), Value::String(outcome.status.to_owned()));
-            if let Some(reason) = &outcome.observe_reason {
-                model_payload.insert("reason".into(), Value::String(reason.clone()));
-                model_payload.insert("data".into(), outcome.value.clone());
-            } else if let Some(err) = &outcome.error {
-                model_payload.insert("error".into(), Value::String(err.clone()));
-                if err.contains("is not a function")
-                    || err.contains("tools.parallel")
-                    || err.contains("tools.callMany")
-                {
-                    model_payload.insert(
-                        "hint".into(),
-                        Value::String(
-                            "Use await tools.invoke(name, args) for a tool call. Batch independent reads with await Promise.all([tools.invoke(n1, a1), ...]) or await tools.parallel([{name, arguments}])."
-                                .into(),
-                        ),
-                    );
-                }
-            } else {
-                model_payload.insert("result".into(), outcome.value.clone());
-            }
-            if !outcome.kept.is_empty() {
-                model_payload.insert("kept".into(), Value::Array(outcome.kept.clone()));
-            }
-            model_payload.insert(
-                "stats".into(),
-                json!({
-                    "outcome": outcome.stats.outcome,
-                    "tool_calls": outcome.stats.tool_calls,
-                }),
-            );
-            if is_error {
-                let failed_calls: Vec<Value> = outcome
-                    .child_calls
-                    .iter()
-                    .filter(|c| c.get("is_error").and_then(Value::as_bool) == Some(true))
-                    .cloned()
-                    .collect();
-                if !failed_calls.is_empty() {
-                    model_payload.insert("failedCalls".into(), Value::Array(failed_calls));
-                }
-            }
             return ToolRun::Finished {
-                output: Value::Object(model_payload).to_string(),
+                output: outcome.model_payload().to_string(),
                 is_error,
             };
         }

@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+mod builtins;
+use builtins::{JsDate, JsSet};
 use regex::RegexBuilder;
 use serde_json::{json, Map, Value};
 
@@ -140,6 +142,71 @@ pub struct PtcExecutionResult {
 }
 
 impl PtcExecutionResult {
+    pub(super) fn model_payload(&self) -> Value {
+        let is_error = self.status == "error";
+        // Only the program's selection enters context. On failure expose progress
+        // without copying successful arguments or unfiltered results into the prompt.
+        let mut model_payload = Map::new();
+        model_payload.insert("status".into(), Value::String(self.status.to_owned()));
+        if let Some(reason) = &self.observe_reason {
+            model_payload.insert("reason".into(), Value::String(reason.clone()));
+            model_payload.insert("data".into(), self.value.clone());
+        } else if let Some(err) = &self.error {
+            model_payload.insert("error".into(), Value::String(err.clone()));
+            if err.starts_with("Child tool '")
+                || err.contains("cannot call method 'catch'")
+                || err.starts_with("tools.value on failed receipt")
+            {
+                model_payload.insert("hint".into(), json!("tools.invoke stops on failure, even inside try/catch. For independent optional lookups use const r = await tools.call(name,args); if (r.status === 'ok') return await tools.value(r); return r.output; Treat unavailable evidence as unknown. Check prior effects before continuing."));
+            } else if err.contains("is not a function")
+                || err.contains("tools.parallel")
+                || err.contains("tools.callMany")
+            {
+                model_payload.insert(
+                    "hint".into(),
+                    Value::String(
+                        "Use await tools.invoke(name, args) for a tool call. Batch independent reads with await Promise.all([tools.invoke(n1, a1), ...]) or await tools.parallel([{name, arguments}])."
+                            .into(),
+                    ),
+                );
+            }
+        } else {
+            model_payload.insert("result".into(), self.value.clone());
+        }
+        if !self.kept.is_empty() {
+            model_payload.insert("kept".into(), Value::Array(self.kept.clone()));
+        }
+        model_payload.insert(
+            "stats".into(),
+            json!({
+                "outcome": self.stats.outcome,
+                "tool_calls": self.stats.tool_calls,
+            }),
+        );
+        if is_error {
+            let completed: Vec<Value> = self
+                .child_calls
+                .iter()
+                .filter(|c| c["is_error"] == false)
+                .map(|c| json!({"call_id":c["call_id"], "name":c["name"]}))
+                .collect();
+            if !completed.is_empty() {
+                model_payload.insert("completedCalls".into(), Value::Array(completed));
+                model_payload.insert("recovery".into(), json!("Completed calls were not rolled back. Verify uncertain outcomes before further writes. Do not repeat completed actions."));
+            }
+            let failed_calls: Vec<Value> = self
+                .child_calls
+                .iter()
+                .filter(|c| c.get("is_error").and_then(Value::as_bool) == Some(true))
+                .cloned()
+                .collect();
+            if !failed_calls.is_empty() {
+                model_payload.insert("failedCalls".into(), Value::Array(failed_calls));
+            }
+        }
+        Value::Object(model_payload)
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("status".into(), Value::String(self.status.to_owned()));
@@ -224,6 +291,8 @@ enum JsValue {
     Array(Vec<JsValue>),
     Object(BTreeMap<String, JsValue>),
     Function(JsFunc),
+    Date(JsDate),
+    Set(JsSet),
     /// Host namespace object (`tools`, `catalog`, `Math`, `JSON`, `Object`, `Array`, `Promise`).
     HostObject(&'static str),
     /// Deferred child call created inside `Promise.all([...])` array literal so
@@ -245,7 +314,7 @@ enum PendingMode {
 
 #[derive(Debug, Clone)]
 struct JsFunc {
-    params: Vec<String>,
+    params: Vec<Pattern>,
     body: Vec<Stmt>,
     captured: HashMap<String, JsValue>,
 }
@@ -349,6 +418,8 @@ impl JsValue {
                 }
                 Ok(Value::Object(out))
             }
+            Self::Date(_) => Err("Convert Date with toISOString() or getTime() before returning JSON".into()),
+            Self::Set(_) => Err("Convert Set to Array.from(set) before returning JSON".into()),
             Self::Function(_) | Self::HostObject(_) => Ok(Value::Null),
             Self::PendingCall { .. } | Self::PendingSearch(_) => {
                 Err("Promise was not awaited before serialization".into())
@@ -365,6 +436,8 @@ impl JsValue {
             Self::String(s) => !s.is_empty(),
             Self::Array(_)
             | Self::Object(_)
+            | Self::Set(_)
+            | Self::Date(_)
             | Self::Function(_)
             | Self::HostObject(_)
             | Self::PendingCall { .. }
@@ -395,6 +468,8 @@ impl JsValue {
                 .map(Self::to_js_string)
                 .collect::<Vec<_>>()
                 .join(","),
+            Self::Date(date) => date.display(),
+            Self::Set(_) => "[object Set]".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Function(_) => "[Function]".into(),
             Self::HostObject(name) => format!("[object {name}]"),
@@ -415,6 +490,7 @@ impl JsValue {
             }
             Self::Number(n) => *n,
             Self::BigInt(b) => *b as f64,
+            Self::Date(date) => date.millis(),
             Self::String(s) => {
                 let t = s.trim();
                 if t.is_empty() {
@@ -430,7 +506,12 @@ impl JsValue {
     fn type_of(&self) -> &'static str {
         match self {
             Self::Undefined => "undefined",
-            Self::Null | Self::Array(_) | Self::Object(_) | Self::HostObject(_) => "object",
+            Self::Null
+            | Self::Array(_)
+            | Self::Object(_)
+            | Self::HostObject(_)
+            | Self::Set(_)
+            | Self::Date(_) => "object",
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::BigInt(_) => "bigint",
@@ -1003,13 +1084,10 @@ enum Pattern {
 
 #[derive(Debug, Clone)]
 enum Stmt {
-    VarDecl {
-        pattern: Pattern,
-        init: Option<Expr>,
-    },
+    VarDecl(Vec<(Pattern, Option<Expr>)>),
     FuncDecl {
         name: String,
-        params: Vec<String>,
+        params: Vec<Pattern>,
         body: Vec<Stmt>,
     },
     Block(Vec<Stmt>),
@@ -1061,7 +1139,7 @@ enum Expr {
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectItem>),
     Arrow {
-        params: Vec<String>,
+        params: Vec<Pattern>,
         body: Vec<Stmt>,
     },
     Unary {
@@ -1094,6 +1172,7 @@ enum Expr {
         optional: bool,
     },
     Call {
+        construct: bool,
         callee: Box<Expr>,
         args: Vec<Expr>,
     },
@@ -1312,14 +1391,22 @@ impl Parser {
         }
         if self.is_kw("const") || self.is_kw("let") || self.is_kw("var") {
             self.pos += 1;
-            let pattern = self.parse_pattern()?;
-            let init = if matches!(self.peek(), Token::Assign) {
+            let mut declarations = Vec::new();
+            loop {
+                let pattern = self.parse_pattern()?;
+                let init = if matches!(self.peek(), Token::Assign) {
+                    self.pos += 1;
+                    Some(self.parse_assign()?)
+                } else {
+                    None
+                };
+                declarations.push((pattern, init));
+                if !matches!(self.peek(), Token::Comma) {
+                    break;
+                }
                 self.pos += 1;
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            return Ok(Stmt::VarDecl { pattern, init });
+            }
+            return Ok(Stmt::VarDecl(declarations));
         }
         if self.is_kw("async") && matches!(self.peek_at(1), Token::Ident(s) if s == "function") {
             self.pos += 1;
@@ -1459,20 +1546,18 @@ impl Parser {
         Ok(Stmt::Expr(self.parse_expr()?))
     }
 
-    fn parse_param_list(&mut self) -> Result<Vec<String>, String> {
+    fn parse_param_list(&mut self) -> Result<Vec<Pattern>, String> {
         self.expect(&Token::LParen)?;
         let mut params = Vec::new();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
             if matches!(self.peek(), Token::DotDotDot) {
                 self.pos += 1;
             }
-            let Token::Ident(p) = self.next() else {
-                return Err("SyntaxError: expected parameter identifier".into());
-            };
-            params.push(p);
-            if matches!(self.peek(), Token::Comma) {
-                self.pos += 1;
+            params.push(self.parse_pattern()?);
+            if !matches!(self.peek(), Token::Comma) {
+                break;
             }
+            self.pos += 1;
         }
         self.expect(&Token::RParen)?;
         Ok(params)
@@ -1495,7 +1580,7 @@ impl Parser {
                     vec![Stmt::Return(Some(self.parse_assign()?))]
                 };
                 return Ok(Some(Expr::Arrow {
-                    params: vec![p],
+                    params: vec![Pattern::Ident(p)],
                     body,
                 }));
             }
@@ -1708,8 +1793,7 @@ impl Parser {
             });
         }
         if self.eat_kw("new") {
-            // Treat `new Error(msg)` / `new RegExp(p, f)` like a regular call.
-            return self.parse_postfix();
+            return self.parse_postfix(true);
         }
         match self.peek() {
             Token::Minus => {
@@ -1733,11 +1817,11 @@ impl Parser {
                     expr: Box::new(self.parse_unary()?),
                 })
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_postfix(false),
         }
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, String> {
+    fn parse_postfix(&mut self, mut construct: bool) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
         loop {
             match self.peek() {
@@ -1795,6 +1879,7 @@ impl Parser {
                     }
                     self.expect(&Token::RParen)?;
                     expr = Expr::Call {
+                        construct: std::mem::take(&mut construct),
                         callee: Box::new(expr),
                         args,
                     };
@@ -1914,6 +1999,13 @@ enum EvalSignal {
 
 type EvalResult<T> = Result<T, EvalSignal>;
 
+// A resolved location in the VM's value-based environment. Replaying an
+// index expression to write a result back could dispatch a child tool twice.
+struct Location {
+    root: String,
+    keys: Vec<String>,
+}
+
 struct Vm<'a> {
     host: &'a dyn PtcHostBridge,
     scopes: Vec<HashMap<String, JsValue>>,
@@ -1976,6 +2068,8 @@ impl<'a> Vm<'a> {
         match name {
             "tools" => JsValue::HostObject("tools"),
             "catalog" => JsValue::HostObject("catalog"),
+            "Date" => JsValue::HostObject("Date"),
+            "Set" => JsValue::HostObject("Set"),
             "Math" => JsValue::HostObject("Math"),
             "JSON" => JsValue::HostObject("JSON"),
             "Object" => JsValue::HostObject("Object"),
@@ -2053,12 +2147,15 @@ impl<'a> Vm<'a> {
     fn exec_stmt(&mut self, stmt: &Stmt) -> EvalResult<()> {
         self.tick()?;
         match stmt {
-            Stmt::VarDecl { pattern, init } => {
-                let val = match init {
-                    Some(e) => self.eval_expr(e)?,
-                    None => JsValue::Undefined,
-                };
-                self.bind_pattern(pattern, val);
+            Stmt::VarDecl(declarations) => {
+                // Bind in declaration order in the surrounding scope, including loop initializers.
+                for (pattern, init) in declarations {
+                    let val = match init {
+                        Some(e) => self.eval_expr(e)?,
+                        None => JsValue::Undefined,
+                    };
+                    self.bind_pattern(pattern, val);
+                }
                 Ok(())
             }
             Stmt::FuncDecl { name, params, body } => {
@@ -2150,6 +2247,7 @@ impl<'a> Vm<'a> {
                 } else {
                     match collection {
                         JsValue::Array(a) => a,
+                        JsValue::Set(set) => set.values(),
                         JsValue::String(s) => {
                             s.chars().map(|c| JsValue::String(c.to_string())).collect()
                         }
@@ -2294,6 +2392,7 @@ impl<'a> Vm<'a> {
                         ArrayItem::Expr(e) => out.push(self.eval_expr(e)?),
                         ArrayItem::Spread(e) => match self.eval_expr(e)? {
                             JsValue::Array(a) => out.extend(a),
+                            JsValue::Set(set) => out.extend(set.values()),
                             other => out.push(other),
                         },
                     }
@@ -2347,17 +2446,18 @@ impl<'a> Vm<'a> {
                 }
             }
             Expr::Assign { target, op, value } => {
-                let rhs = self.eval_expr(value)?;
-                self.eval_assign(target, *op, rhs)
+                self.eval_assign(target, *op, value).map(|(v, _)| v)
             }
             Expr::PostfixUpdate { target, inc } => {
-                let cur = self.eval_expr(target)?;
+                let (cur, location) = self.eval_location(target)?;
                 let delta = if *inc { 1.0 } else { -1.0 };
                 let next = match &cur {
-                    JsValue::BigInt(b) => JsValue::BigInt(b + if *inc { 1 } else { -1 }),
+                    JsValue::BigInt(b) => {
+                        JsValue::BigInt(b.wrapping_add(if *inc { 1 } else { -1 }))
+                    }
                     other => JsValue::Number(other.to_number() + delta),
                 };
-                self.eval_assign(target, AssignOp::Set, next)?;
+                self.write_location(&location.ok_or_else(Self::invalid_target)?, next)?;
                 Ok(cur)
             }
             Expr::Member {
@@ -2381,13 +2481,28 @@ impl<'a> Vm<'a> {
                     return Ok(JsValue::Undefined);
                 }
                 let idx = self.eval_expr(index)?;
-                Ok(self.get_index(&obj, &idx))
+                Ok(self.get_prop(&obj, &idx.to_js_string()))
             }
             Expr::Await(inner) => {
                 let val = self.eval_expr(inner)?;
                 self.resolve_pending(val)
             }
-            Expr::Call { callee, args } => self.eval_call(callee, args),
+            Expr::Call {
+                callee,
+                args,
+                construct,
+            } => {
+                if let (true, Expr::Ident(name)) = (construct, callee.as_ref()) {
+                    if let JsValue::HostObject(kind @ ("Date" | "Set")) = self.lookup(name) {
+                        let args = args
+                            .iter()
+                            .map(|arg| self.eval_expr(arg))
+                            .collect::<EvalResult<Vec<_>>>()?;
+                        return builtins::construct(kind, args);
+                    }
+                }
+                self.eval_call(callee, args)
+            }
         }
     }
 
@@ -2486,7 +2601,105 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn eval_assign(&mut self, target: &Expr, op: AssignOp, rhs: JsValue) -> EvalResult<JsValue> {
+    fn invalid_target() -> EvalSignal {
+        EvalSignal::Fatal(
+            "Invalid assignment target: expected a variable or existing object/array path".into(),
+        )
+    }
+
+    fn eval_location(&mut self, expr: &Expr) -> EvalResult<(JsValue, Option<Location>)> {
+        match expr {
+            Expr::Ident(name) => Ok((
+                self.eval_expr(expr)?,
+                Some(Location {
+                    root: name.clone(),
+                    keys: Vec::new(),
+                }),
+            )),
+            Expr::Member {
+                object, optional, ..
+            }
+            | Expr::Index {
+                object, optional, ..
+            } => {
+                self.tick()?;
+                let (obj, mut location) = self.eval_location(object)?;
+                if *optional && matches!(obj, JsValue::Null | JsValue::Undefined) {
+                    return Ok((JsValue::Undefined, None));
+                }
+                let key = match expr {
+                    Expr::Member { prop, .. } => prop.clone(),
+                    Expr::Index { index, .. } => self.eval_expr(index)?.to_js_string(),
+                    _ => unreachable!(),
+                };
+                let value = self.get_prop(&obj, &key);
+                // A read may yield undefined, but an assignment must reject a
+                // missing parent or unsupported array key before evaluating its RHS.
+                let writable = match &obj {
+                    JsValue::Object(_) => true,
+                    JsValue::Array(a) => Self::index(&key).is_some_and(|i| i <= a.len()),
+                    _ => false,
+                };
+                if !writable {
+                    return Ok((value, None));
+                }
+                if let Some(loc) = &mut location {
+                    loc.keys.push(key);
+                }
+                Ok((value, location))
+            }
+            Expr::Assign { target, op, value } => {
+                self.tick()?;
+                self.eval_assign(target, *op, value)
+            }
+            _ => Ok((self.eval_expr(expr)?, None)),
+        }
+    }
+
+    fn write_location(&mut self, loc: &Location, value: JsValue) -> EvalResult<()> {
+        if loc.keys.is_empty() {
+            self.assign_var(&loc.root, value);
+            return Ok(());
+        }
+        let mut slot = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(&loc.root))
+            .ok_or_else(Self::invalid_target)?;
+        for (pos, key) in loc.keys.iter().enumerate() {
+            let leaf = pos + 1 == loc.keys.len();
+            slot = match slot {
+                JsValue::Object(map) => {
+                    if leaf {
+                        map.entry(key.clone()).or_insert(JsValue::Undefined)
+                    } else {
+                        map.get_mut(key).ok_or_else(Self::invalid_target)?
+                    }
+                }
+                JsValue::Array(arr) => {
+                    let idx = Self::index(key).ok_or_else(Self::invalid_target)?;
+                    if leaf && idx == arr.len() {
+                        arr.push(JsValue::Undefined);
+                    }
+                    arr.get_mut(idx).ok_or_else(Self::invalid_target)?
+                }
+                _ => return Err(Self::invalid_target()),
+            };
+        }
+        *slot = value;
+        Ok(())
+    }
+
+    fn eval_assign(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+    ) -> EvalResult<(JsValue, Option<Location>)> {
+        let (cur, location) = self.eval_location(target)?;
+        let loc = location.ok_or_else(Self::invalid_target)?;
+        let rhs = self.eval_expr(value)?;
         let combine = |cur: JsValue, rhs: JsValue| -> JsValue {
             match op {
                 AssignOp::Set => rhs,
@@ -2502,95 +2715,32 @@ impl<'a> Vm<'a> {
                 AssignOp::Div => JsValue::Number(cur.to_number() / rhs.to_number()),
             }
         };
-        match target {
-            Expr::Ident(name) => {
-                let cur = self.lookup(name);
-                let next = combine(cur, rhs);
-                self.assign_var(name, next.clone());
-                Ok(next)
-            }
-            Expr::Member { object, prop, .. } => {
-                let Expr::Ident(root_name) = object.as_ref() else {
-                    return Ok(rhs);
-                };
-                let mut root = self.lookup(root_name);
-                if let JsValue::Object(ref mut m) = root {
-                    let cur = m.get(prop).cloned().unwrap_or(JsValue::Undefined);
-                    let next = combine(cur, rhs);
-                    m.insert(prop.clone(), next.clone());
-                    self.assign_var(root_name, root);
-                    return Ok(next);
-                }
-                Ok(rhs)
-            }
-            Expr::Index { object, index, .. } => {
-                let idx = self.eval_expr(index)?;
-                let Expr::Ident(root_name) = object.as_ref() else {
-                    return Ok(rhs);
-                };
-                let mut root = self.lookup(root_name);
-                match &mut root {
-                    JsValue::Object(m) => {
-                        let key = idx.to_js_string();
-                        let cur = m.get(&key).cloned().unwrap_or(JsValue::Undefined);
-                        let next = combine(cur, rhs);
-                        m.insert(key, next.clone());
-                        self.assign_var(root_name, root);
-                        Ok(next)
-                    }
-                    JsValue::Array(a) => {
-                        let i = idx.to_number() as usize;
-                        if i < a.len() {
-                            let cur = a[i].clone();
-                            let next = combine(cur, rhs);
-                            a[i] = next.clone();
-                            self.assign_var(root_name, root);
-                            Ok(next)
-                        } else {
-                            Ok(rhs)
-                        }
-                    }
-                    _ => Ok(rhs),
-                }
-            }
-            _ => Err(EvalSignal::Fatal("Invalid assignment target".into())),
+        let next = combine(cur, rhs);
+        self.write_location(&loc, next.clone())?;
+        Ok((next, Some(loc)))
+    }
+
+    fn index(key: &str) -> Option<usize> {
+        if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+            return None;
         }
+        key.parse().ok()
     }
 
     fn get_prop(&self, obj: &JsValue, prop: &str) -> JsValue {
         match obj {
             JsValue::Object(m) => m.get(prop).cloned().unwrap_or(JsValue::Undefined),
+            JsValue::Set(set) if prop == "size" => JsValue::Number(set.len() as f64),
             JsValue::Array(a) if prop == "length" => JsValue::Number(a.len() as f64),
             JsValue::String(s) if prop == "length" => JsValue::Number(s.chars().count() as f64),
-            _ => JsValue::Undefined,
-        }
-    }
-
-    fn get_index(&self, obj: &JsValue, idx: &JsValue) -> JsValue {
-        match obj {
-            JsValue::Array(a) => {
-                let i = idx.to_number();
-                if i.is_finite() && i >= 0.0 && (i as usize) < a.len() {
-                    a[i as usize].clone()
-                } else {
-                    JsValue::Undefined
-                }
-            }
-            JsValue::Object(m) => m
-                .get(&idx.to_js_string())
+            JsValue::Array(a) => Self::index(prop)
+                .and_then(|i| a.get(i))
                 .cloned()
                 .unwrap_or(JsValue::Undefined),
-            JsValue::String(s) => {
-                let i = idx.to_number();
-                if i.is_finite() && i >= 0.0 {
-                    s.chars()
-                        .nth(i as usize)
-                        .map(|c| JsValue::String(c.to_string()))
-                        .unwrap_or(JsValue::Undefined)
-                } else {
-                    JsValue::Undefined
-                }
-            }
+            JsValue::String(s) => Self::index(prop)
+                .and_then(|i| s.chars().nth(i))
+                .map(|c| JsValue::String(c.to_string()))
+                .unwrap_or(JsValue::Undefined),
             _ => JsValue::Undefined,
         }
     }
@@ -2836,14 +2986,11 @@ impl<'a> Vm<'a> {
         }
         self.depth += 1;
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![func.captured.clone()]);
-        let mut local = HashMap::new();
-        for (i, param) in func.params.iter().enumerate() {
-            local.insert(
-                param.clone(),
-                args.get(i).cloned().unwrap_or(JsValue::Undefined),
-            );
+        self.scopes.push(HashMap::new());
+        let mut args = args.into_iter();
+        for pattern in &func.params {
+            self.bind_pattern(pattern, args.next().unwrap_or(JsValue::Undefined));
         }
-        self.scopes.push(local);
         let res = self.exec_stmts(&func.body);
         self.scopes = saved_scopes;
         self.depth -= 1;
@@ -2862,7 +3009,7 @@ impl<'a> Vm<'a> {
             optional,
         } = callee
         {
-            let recv = self.eval_expr(object)?;
+            let (recv, location) = self.eval_location(object)?;
             if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
                 return Ok(JsValue::Undefined);
             }
@@ -2876,7 +3023,7 @@ impl<'a> Vm<'a> {
                     return self.call_user_fn(f, args);
                 }
             }
-            return self.eval_method_call(object, recv, prop, args);
+            return self.eval_method_call(location, recv, prop, args);
         }
 
         // Direct global / closure call
@@ -2985,7 +3132,7 @@ impl<'a> Vm<'a> {
                     .collect::<EvalResult<Vec<_>>>()?;
                 return self.eval_tools_method(&key.to_js_string(), args);
             }
-            self.get_index(&recv, &key)
+            self.get_prop(&recv, &key.to_js_string())
         } else {
             self.eval_expr(callee)?
         };
@@ -3004,7 +3151,7 @@ impl<'a> Vm<'a> {
 
     fn eval_method_call(
         &mut self,
-        recv_expr: &Expr,
+        location: Option<Location>,
         recv: JsValue,
         method: &str,
         args: Vec<JsValue>,
@@ -3025,6 +3172,12 @@ impl<'a> Vm<'a> {
                     "TypeError: catalog.{method} is not a function"
                 ))),
             },
+            JsValue::HostObject("Date") if method == "parse" => Ok(JsValue::Number(
+                JsDate::parse(&args.first().map(JsValue::to_js_string).unwrap_or_default())
+                    .millis(),
+            )),
+            JsValue::Date(date) => date.method(method),
+            JsValue::Set(set) => set.method(method, args),
             JsValue::HostObject("Promise") => match method {
                 "all" => {
                     let JsValue::Array(items) = args
@@ -3134,6 +3287,7 @@ impl<'a> Vm<'a> {
                     Some(JsValue::Array(_))
                 ))),
                 "from" => match args.first() {
+                    Some(JsValue::Set(set)) => Ok(JsValue::Array(set.values())),
                     Some(JsValue::Array(a)) => Ok(JsValue::Array(a.clone())),
                     Some(JsValue::String(s)) => Ok(JsValue::Array(
                         s.chars().map(|c| JsValue::String(c.to_string())).collect(),
@@ -3147,6 +3301,7 @@ impl<'a> Vm<'a> {
             JsValue::HostObject("Math") => {
                 let nums: Vec<f64> = args.iter().map(JsValue::to_number).collect();
                 let res = match method {
+                    "min" | "max" if nums.iter().any(|n| n.is_nan()) => f64::NAN,
                     "min" => nums.into_iter().fold(f64::INFINITY, f64::min),
                     "max" => nums.into_iter().fold(f64::NEG_INFINITY, f64::max),
                     "floor" => nums.first().copied().unwrap_or(f64::NAN).floor(),
@@ -3434,8 +3589,8 @@ impl<'a> Vm<'a> {
                     }
                 };
                 if mutated {
-                    if let Expr::Ident(name) = recv_expr {
-                        self.assign_var(name, JsValue::Array(arr));
+                    if let Some(loc) = location {
+                        self.write_location(&loc, JsValue::Array(arr))?;
                     }
                 }
                 Ok(result)
@@ -4010,6 +4165,170 @@ mod tests {
     use super::*;
 
     struct MockBridge;
+
+    #[test]
+    fn ptc_workflow_nested_updates_keep_grouped_rows_and_evaluate_keys_once() {
+        let result = execute_ptc_program(
+            r#"
+            const report = {groups:{}, tally:[{count:0}]};
+            const rows = ["a","b","a"];
+            let n = 0;
+            for(const key of rows) {
+                (report.groups[key] = report.groups[key] || []).push(n++);
+                report.tally[0].count += 1;
+            }
+            let i = 0;
+            report.groups.a[i++]++;
+            report.groups.a.push((await tools.invoke("echo_num",{n:1})).v);
+            return [report,i,n];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!([{"groups":{"a":[1,2,10],"b":[1]},"tally":[{"count":3}]},1,3]),
+            "{:?}",
+            result.error
+        );
+        assert_eq!(result.stats.tool_calls, 1);
+        let unknown = execute_ptc_program("let o={}; o.missing.rows = [1]; return o;", &MockBridge);
+        assert_eq!(unknown.status, "error");
+    }
+
+    #[test]
+    fn ptc_workflow_resolves_writable_locations_before_child_effects() {
+        let updated = execute_ptc_program(
+            r#"
+            const groups = {"10":[]};
+            groups[(await tools.invoke("echo_num", {n:1})).v].push("kept");
+            const cells = [4]; cells[cells.length] = 7;
+            return [groups, cells, cells[0.5] === undefined, cells["01"] === undefined];
+            "#,
+            &MockBridge,
+        );
+        assert_eq!(updated.stats.tool_calls, 1);
+        assert_eq!(updated.value, json!([{"10":["kept"]}, [4,7], true, true]));
+        for target in ["x.missing.rows", "x.a[2]", "x.a[0.5]", "x.a['01']"] {
+            let program = format!(
+                r#"let x={{a:[0]}}; {target} = await tools.invoke("echo_num", {{n:1}}); return x;"#
+            );
+            let failed = execute_ptc_program(&program, &MockBridge);
+            assert_eq!(failed.status, "error", "{target}");
+            assert_eq!(failed.stats.tool_calls, 0, "{target}");
+        }
+    }
+
+    #[test]
+    fn ptc_workflow_declarations_and_callback_bindings_share_patterns() {
+        let result = execute_ptc_program(
+            r#"
+            const orders = [{id:1,qty:2}, {id:2,qty:5}], min = orders[0].qty;
+            let selected = 0, total = 0;
+            for (let i=0, end=orders.length; i<end; i++) total += orders[i].qty;
+            const above = orders.filter(({qty:q}) => q>min).map(({id})=>id);
+            const pairs = Object.entries({a: [1], b: [1,2]});
+            return [total, above, pairs.filter(([,v]) => v.length>1).map(([k,v]) => k+v.length)];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(result.value, json!([7, [2], ["b2"]]), "{:?}", result.error);
+    }
+
+    #[test]
+    fn ptc_workflow_deterministic_time_and_window_arithmetic() {
+        let result = execute_ptc_program(
+            r#"
+            const a = new Date("2024-02-29T23:30:00-05:00");
+            const b = new Date("2024-03-01T07:00:00Z");
+            const start = Math.max(a, Date.parse("2024-03-01T03:00:00Z"));
+            return [a.toISOString(), (b-start)/60000, a < b,
+                new Date(a.getTime()).getTime() === Date.parse("2024-03-01T04:30:00.000Z"),
+                isNaN(Date.parse("not a timestamp")), Date.parse("1970-01-01")];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!(["2024-03-01T04:30:00.000Z", 150, true, true, true, 0]),
+            "{:?}",
+            result.error
+        );
+        for code in [
+            "return new Date();",
+            "return Date.now();",
+            "return new Date(0);",
+            "return new Date('invalid').toISOString();",
+        ] {
+            assert_eq!(
+                execute_ptc_program(code, &MockBridge).status,
+                "error",
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn ptc_workflow_set_membership_and_unique_order() {
+        let result = execute_ptc_program(
+            r#"
+            const excluded = new Set(["red", "blue", "red", 1, "1"]);
+            const keep = ["red","white","blue"].filter(v => !excluded.has(v));
+            return [keep, excluded.size, [...excluded], Array.from(new Set([2,2,1]))];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!([["white"], 4, ["red", "blue", 1, "1"], [2, 1]]),
+            "{:?}",
+            result.error
+        );
+    }
+
+    #[test]
+    fn ptc_workflow_receipts_keep_success_and_invoke_still_stops() {
+        let result = execute_ptc_program(
+            r#"
+            const rows = await Promise.all([tools.call("echo_num",{n:3}),tools.call("missing",{})]);
+            return [await tools.value(rows[0]), rows[1].status];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!([{"v":30},"error"]),
+            "{:?}",
+            result.error
+        );
+        let failed = execute_ptc_program(
+            r#"
+            await tools.invoke("echo_num",{n:1});
+            try { await tools.invoke("missing",{}); } catch (e) { return "ignored"; }
+            await tools.invoke("echo_num",{n:2});
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(failed.status, "error");
+        assert_eq!(failed.stats.tool_calls, 2);
+        let payload = failed.model_payload();
+        assert_eq!(payload["completedCalls"][0]["name"], "echo_num");
+        assert_eq!(
+            payload["completedCalls"][0]["call_id"],
+            failed.child_calls[0]["call_id"]
+        );
+        assert!(payload["completedCalls"][0].get("output").is_none());
+        assert_eq!(payload["failedCalls"][0]["name"], "missing");
+        assert!(payload["hint"].as_str().unwrap().contains("tools.call"));
+        let wrong = execute_ptc_program(
+            r#"return await tools.invoke("missing",{}).catch(e=>null);"#,
+            &MockBridge,
+        );
+        assert_eq!(wrong.stats.tool_calls, 0);
+        assert!(wrong.model_payload()["hint"]
+            .as_str()
+            .unwrap()
+            .contains("tools.call"));
+    }
     #[test]
     fn ptc_computed_tool_calls_share_dispatch_order_and_receipts() {
         let code = r#"

@@ -272,6 +272,19 @@ still search for an existing owned lane. Branch locks retire after the final
 holder or waiter leaves. Coordinator workers pin the base before taking the
 registration lock. Swarm uses the commit returned by lane creation.
 
+Default lane creation previously read the current branch and its commit in
+separate processes. A single `rev-parse` now returns the commit and the full
+branch name before registration. Ambiguous or incomplete replies use the
+original symbolic-ref and verification checks. A detached HEAD still requires
+an explicit base. Each request reads fresh Git state because the branch can
+advance between workers.
+
+For `swarm/` and `dag/` names with nonempty components containing only ASCII
+letters, digits, underscores and hyphens, Git validates the name at branch
+creation without a separate `check-ref-format` process. Other names retain
+the preliminary check. The engine's worktree check, registration lock,
+duplicate and spare checks, and worker retirement rules are unchanged.
+
 Landing, lane and checkpoint Git calls drain both output pipes while sending
 batch input. Writing the full input first can deadlock if Git fills its output
 pipe before consuming the remaining requests. The shared blob decoder checks

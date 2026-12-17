@@ -1766,7 +1766,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             }
         }
     }
-    let table_audit = document_engine::booktabs_table_quality_audit(&tables_vec);
+    let table_audit = document_engine::booktabs_table_quality_audit_in_project(
+        &tables_vec,
+        sections_map.values().map(String::as_str),
+    );
     if let Some(arr) = table_audit["errors"].as_array() {
         for e in arr {
             if let Some(s) = e.as_str() {

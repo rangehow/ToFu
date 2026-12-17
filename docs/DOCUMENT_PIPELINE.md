@@ -29,6 +29,13 @@ Report whether the effect persists outside a previously sampled prefix.
 Changing the accelerator or model creates another comparison and cannot
 fill an unmeasured cell of the original study.
 
+When auditing an existing TeX project, check an included table fragment's
+label in its enclosing table or table* in the section sources. A labelled
+float elsewhere cannot vouch for an unlabelled occurrence. The prose
+check ignores label keys, including the page-count marker. Only assess
+missing method equations when the section can actually be identified.
+An unsplit main file gives no such section-level count.
+
 **Problem.** A project synopsis could reach the ordinary report writer
 under a review key. A cached primary review could then appear on sibling
 manuscripts. Literal PDF strings missed the actual content of compressed

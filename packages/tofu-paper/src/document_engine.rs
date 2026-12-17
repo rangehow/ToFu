@@ -772,6 +772,15 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
 /// Checks: zero vertical rules (`|`), `booktabs` (`\toprule`/`\bottomrule`, no `\hline`),
 /// shrink-only `adjustbox` on wide tables (`>= 5` columns), `\label`, and caption terminal punctuation.
 pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
+    booktabs_table_quality_audit_in_project(tables, [])
+}
+
+/// Table names here are relative to the project's tables directory.
+pub fn booktabs_table_quality_audit_in_project<'a>(
+    tables: &[(String, String)],
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Value {
+    let labelled_inputs = crate::tex_diagnostics::labelled_table_inputs(sources);
     static TABULAR_SPEC_RE: OnceLock<Regex> = OnceLock::new();
     static CAPTION_RE: OnceLock<Regex> = OnceLock::new();
     let tab_re = TABULAR_SPEC_RE.get_or_init(|| {
@@ -820,7 +829,7 @@ pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
                 "table {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up narrow tables; prefer \\begin{{adjustbox}}{{max width=\\linewidth}}"
             ));
         }
-        if !tex.contains("\\label{") {
+        if !labelled_inputs.contains(name) && !crate::tex_diagnostics::has_tex_label(tex) {
             warnings.push(format!("table {name:?}: missing \\label{{tab:...}}"));
         }
         if let Some(cap) = cap_re.captures(tex) {
@@ -1786,6 +1795,25 @@ Ours & Stable & 91.2 \\
                 .any(|e| e.starts_with("[deferred_body_figures]")),
             "expected [deferred_body_figures] in blocking_errors: {deferred_blocking:?}"
         );
+    }
+
+    #[test]
+    fn review_source_matches_labels_to_the_enclosing_table_only() {
+        let tab = r"\begin{tabular}{lr}\toprule A&B\\\bottomrule\end{tabular}";
+        let tables =
+            ["one.tex", "two.tex", "three.tex", "four.tex"].map(|s| (s.to_owned(), tab.to_owned()));
+        let main = r"\begin{table*}\input{./tables/one}\caption{A.}\label{tab:a}\end{table*}
+            \begin{table}\input{tables/two.tex}% \label{tab:invisible}
+            \end{table}
+            \begin{figure}\input{tables/three}\label{fig:f}\end{figure}
+            \begin{table}\input{tables/four.tex}\label{tab:b}\end{table}
+            \begin{table}\input{tables/four}\end{table}";
+        let audit = booktabs_table_quality_audit_in_project(&tables, [main]);
+        let findings = audit["warnings"].to_string();
+        assert!(!findings.contains("one.tex"), "{findings}");
+        for name in ["two.tex", "three.tex", "four.tex"] {
+            assert!(findings.contains(name), "{findings}");
+        }
     }
 
     #[test]

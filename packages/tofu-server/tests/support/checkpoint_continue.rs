@@ -100,6 +100,9 @@ fn resident_child() {
         return;
     };
     let root = PathBuf::from(root);
+    // Serial libtest leaves its "test ... " banner unterminated on stdout.
+    // Start the resident's JSON lines on a fresh line for every parent fixture.
+    println!();
     run_serve(&ServeConfig {
         storage_config: root.join("resident-storage.json"),
         data_root: root.join("data"),

@@ -157,6 +157,17 @@ pub(crate) struct BehaviorPlan {
 }
 
 impl BehaviorPlan {
+    // Deletions still affect owners and their dependent gates. Only drop
+    // direct invocations of vanished files, never a required indirect test.
+    fn retain_checkout_targets(&mut self, root: &Path) {
+        let runnable = |path: &String| {
+            self.changed_files.binary_search(path).is_err()
+                || !matches!(root.join(path).try_exists(), Ok(false))
+        };
+        self.shell_syntax_checks.retain(runnable);
+        self.node_tests.retain(runnable);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         !self.full_workspace
             && self.rust_packages.is_empty()
@@ -333,15 +344,17 @@ pub(crate) fn plan_behavior(
     transitive_dependents: bool,
     direct_only: bool,
 ) -> BehaviorPlan {
-    let mut plan = BehaviorPlan::default();
     // Explicit CLI paths are normalized at parsing time. Git paths are literal.
-    plan.changed_files = changed_files
-        .iter()
-        .filter(|p| !p.is_empty())
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut plan = BehaviorPlan {
+        changed_files: changed_files
+            .iter()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        ..BehaviorPlan::default()
+    };
     let mut reasons: BTreeSet<String> = BTreeSet::new();
 
     for path in &plan.changed_files {
@@ -834,12 +847,15 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     } else {
         detect_changed_files(root, opts.base.as_deref())?
     };
-    let plan = plan_behavior(
+    let mut plan = plan_behavior(
         &graph,
         &changed,
         opts.transitive_dependents,
         opts.direct_only,
     );
+    if opts.files.is_empty() {
+        plan.retain_checkout_targets(root);
+    }
 
     if opts.json {
         println!(
@@ -1432,6 +1448,37 @@ mod tests {
             parse_cli_args(&["--files".into()]).unwrap_err(),
             "test-behavior: --files requires comma-separated paths"
         );
+    }
+
+    #[test]
+    fn moves_keep_dependent_gates_but_only_invoke_surviving_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("scripts/new.sh"), "true").unwrap();
+        std::fs::write(root.join("tests/new.test.cjs"), "").unwrap();
+        let files = [
+            "scripts/deploy_old.sh".into(),
+            "scripts/new.sh".into(),
+            "tests/old.test.cjs".into(),
+            "tests/new.test.cjs".into(),
+            "vite.config.mjs".into(),
+        ];
+        let mut plan = plan_behavior(&sample_graph(), &files, false, false);
+        plan.retain_checkout_targets(root);
+        assert_eq!(
+            plan.shell_syntax_checks,
+            BTreeSet::from(["scripts/new.sh".into()])
+        );
+        assert_eq!(
+            plan.node_tests,
+            BTreeSet::from([
+                "tests/new.test.cjs".into(),
+                "tests/vite_asset_publication.test.cjs".into(),
+            ])
+        );
+        assert!(plan.rust_targets["tofu-manager"].contains("deploy_restart_gate"));
     }
 
     #[test]

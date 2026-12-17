@@ -70,7 +70,9 @@ The test and ship planners read NUL-delimited Git paths and request both
 sides of a move. Parsing display text loses quoted filenames and can drop
 the original owner of a renamed source file. A clean test checkout without
 an explicit base compares HEAD to its first parent, or to the empty tree
-for a root commit. Shipping tracks committed and dirty tracked paths.
+for a root commit. Removed scripts still select dependent gates. Direct
+shell and Node invocations use the files that remain in the checkout.
+Shipping tracks committed and dirty tracked paths.
 An unknown running revision requires a full build. An unreadable Git diff
 fails planning so that it cannot authorize reuse of stale binaries.
 

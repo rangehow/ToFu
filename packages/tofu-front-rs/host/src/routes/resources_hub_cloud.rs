@@ -54,6 +54,11 @@ const UNSUPPORTED_KNOWLEDGE_FORMAT_MSG: &str = "This document format has no nati
 const SYMLINK_FORBIDDEN_MSG: &str =
     "Symlink traversal is not permitted inside mounted directories.";
 const NON_REGULAR_FILE_MSG: &str = "Only regular files can be accessed inside mounted directories.";
+const MOUNT_FORBIDDEN_MSG: &str =
+    "Mounted storage resources cannot access restricted Tofu server directories.";
+const MOUNT_FORBIDDEN_MULTITENANT_MSG: &str =
+    "Mounted directory is outside the caller's tenant storage root.";
+const PROBE_MOUNT_FORBIDDEN_DETAIL: &str = "Mount path is not permitted by server policy";
 
 #[cfg(unix)]
 const DIR_OFLAGS: OFlags = OFlags::RDONLY
@@ -189,10 +194,10 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-fn stat_disk_bytes(path: &Path) -> Option<(u64, u64)> {
+fn stat_disk_bytes(dir: &LocalDirHandle) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
-        rustix::fs::statvfs(path).ok().map(|st| {
+        rustix::fs::fstatvfs(dir).ok().map(|st| {
             let total = (st.f_blocks).saturating_mul(st.f_frsize);
             let free = (st.f_bavail).saturating_mul(st.f_frsize);
             let used = total.saturating_sub(free);
@@ -201,7 +206,7 @@ fn stat_disk_bytes(path: &Path) -> Option<(u64, u64)> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = dir;
         None
     }
 }
@@ -256,9 +261,10 @@ fn format_upload_ceiling_error(max_bytes: usize) -> String {
     }
 }
 
-/// Resolve a protected server directory (`config_dir`, `data_dir`, `logs_dir`)
-/// to its canonical path, falling back to its deepest existing ancestor ONLY
-/// when the missing suffix genuinely does not exist. Any unexpected error
+/// Resolve a policy path (protected server directories `config_dir`,
+/// `data_dir`, `logs_dir`, `uploads_dir`, or a candidate local mount root) to
+/// its canonical path, falling back to its deepest existing ancestor ONLY when
+/// the missing suffix genuinely does not exist. Any unexpected error
 /// (including `EACCES`, `ELOOP`, `ENOTDIR`, dangling symlinks, or `..` above a
 /// missing segment) returns `Err` so callers fail closed.
 fn canonicalize_for_policy(path: &Path) -> io::Result<PathBuf> {
@@ -837,53 +843,89 @@ fn open_confined_import_target(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolvedMountPath {
+    Existing(PathBuf),
+    Missing,
+}
+
+fn resolve_allowed_mount_path_blocking(
+    expanded: &Path,
+    protected_dirs: &[(&'static str, PathBuf)],
+    tenant_scope: Option<&Path>,
+) -> Result<ResolvedMountPath, (StatusCode, &'static str, String)> {
+    let scope_err = || {
+        if tenant_scope.is_some() {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                MOUNT_FORBIDDEN_MULTITENANT_MSG.to_owned(),
+            )
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                MOUNT_FORBIDDEN_MSG.to_owned(),
+            )
+        }
+    };
+    let (policy_root, exists) = match std::fs::canonicalize(expanded) {
+        Ok(canonical) => (canonical, true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let resolved = canonicalize_for_policy(expanded).map_err(|_| scope_err())?;
+            (resolved, false)
+        }
+        Err(_) => return Err(scope_err()),
+    };
+    // Enforce tenant confinement before server-directory boundaries so a
+    // multi-tenant caller receives an identical forbidden response for every
+    // path outside `<TOFU_TENANT_MOUNTS_ROOT>/<tenant_id>/u<owner>`.
+    if let Some(scoped_root) = tenant_scope {
+        let canonical_tenant_root = std::fs::canonicalize(scoped_root).map_err(|_| scope_err())?;
+        if !policy_root.starts_with(&canonical_tenant_root) {
+            return Err(scope_err());
+        }
+    }
+    for (_label, protected_raw) in protected_dirs {
+        let protected = canonicalize_for_policy(protected_raw).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                MOUNT_FORBIDDEN_MSG.to_owned(),
+            )
+        })?;
+        if policy_root.starts_with(&protected) || protected.starts_with(&policy_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                MOUNT_FORBIDDEN_MSG.to_owned(),
+            ));
+        }
+    }
+    Ok(if exists {
+        ResolvedMountPath::Existing(policy_root)
+    } else {
+        ResolvedMountPath::Missing
+    })
+}
+
 fn open_mount_root_blocking(
     expanded: &Path,
     raw_mount: &str,
     protected_dirs: &[(&'static str, PathBuf)],
     tenant_scope: Option<&Path>,
 ) -> Result<LocalMountRoot, (StatusCode, &'static str, String)> {
-    let canonical_root = std::fs::canonicalize(expanded).map_err(|err| {
-        (
-            StatusCode::BAD_GATEWAY,
-            "mount_unavailable",
-            format!("Mounted directory '{raw_mount}' is unreachable: {err}"),
-        )
-    })?;
-    for (label, protected_raw) in protected_dirs {
-        let protected = canonicalize_for_policy(protected_raw).map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                format!(
-                    "Unable to verify Tofu server {label} directory boundary for mounted storage."
-                ),
-            )
-        })?;
-        if canonical_root.starts_with(&protected) || protected.starts_with(&canonical_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                format!("Mounted storage resources cannot access Tofu server {label} directories."),
-            ));
-        }
-    }
-    if let Some(scoped_root) = tenant_scope {
-        let canonical_tenant_root = std::fs::canonicalize(scoped_root).map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                "Mounted directory is outside the caller's tenant storage root.".into(),
-            )
-        })?;
-        if !canonical_root.starts_with(&canonical_tenant_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                "Mounted directory escapes the caller's tenant storage root.".into(),
-            ));
-        }
-    }
+    let canonical_root =
+        match resolve_allowed_mount_path_blocking(expanded, protected_dirs, tenant_scope)? {
+            ResolvedMountPath::Existing(path) => path,
+            ResolvedMountPath::Missing => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "mount_unavailable",
+                    format!("Mounted directory '{raw_mount}' is unreachable."),
+                ));
+            }
+        };
     let dir = open_root_dir(&canonical_root).map_err(|err| match err {
         ConfinedFsError::NotADirectory => (
             StatusCode::BAD_GATEWAY,
@@ -905,30 +947,27 @@ fn open_mount_root_blocking(
     Ok(LocalMountRoot { dir })
 }
 
-async fn open_local_mount_root(
+async fn open_local_mount_path(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     owner: i64,
-    record: &CustomResourceRecord,
+    mount_path: &str,
 ) -> Result<LocalMountRoot, (StatusCode, &'static str, String)> {
-    let Some(raw_mount) = record
-        .mount_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let raw_mount = mount_path.trim();
+    if raw_mount.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "mount_path_missing",
             "This resource has no local mount_path or native cloud driver configured.".into(),
         ));
-    };
+    }
     let expanded = expand_tilde(raw_mount);
     let raw_mount_owned = raw_mount.to_owned();
     let protected_dirs = vec![
         ("configuration", routes.config_dir()),
         ("data", routes.data_dir()),
         ("log", routes.logs_dir()),
+        ("uploads", routes.uploads_dir()),
     ];
     // Enterprise multi-tenant isolation (default-deny): host-local workstation
     // paths are permitted only for single-tenant personal requests unless the
@@ -991,9 +1030,42 @@ async fn open_local_mount_root(
     })?
 }
 
+async fn open_local_mount_root(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    record: &CustomResourceRecord,
+) -> Result<LocalMountRoot, (StatusCode, &'static str, String)> {
+    open_local_mount_path(
+        routes,
+        principal,
+        owner,
+        record.mount_path.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+/// Validate a caller-supplied local `mount_path` against protected server
+/// directories (`config_dir`, `data_dir`, `logs_dir`, `uploads_dir`) and
+/// `TOFU_TENANT_MOUNTS_ROOT` confinement via the shared `open_local_mount_path`
+/// boundary. Allows registering an allowed path that is not currently mounted
+/// while rejecting every policy violation with `403`.
+pub(super) async fn validate_local_mount_path(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    mount_path: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    match open_local_mount_path(routes, principal, owner, mount_path).await {
+        Ok(_) | Err((StatusCode::BAD_GATEWAY, "mount_unavailable" | "mount_not_dir", _)) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Protocol-aware live health + account + storage quota probe for any custom resource item.
 pub(super) async fn probe_custom_record(
     routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
     owner: i64,
     record: &CustomResourceRecord,
 ) -> HubProbeSnapshot {
@@ -1218,18 +1290,20 @@ pub(super) async fn probe_custom_record(
     }
 
     // 4. Local mounted directory reachability + disk capacity stats
-    if let Some(mount) = record.mount_path.as_deref() {
-        let expanded = expand_tilde(mount);
-        return match tokio::fs::metadata(&expanded).await {
-            Ok(meta) if meta.is_dir() => {
-                let expanded_for_stat = expanded.clone();
-                let (used, total) =
-                    crate::spawn_blocking(move || stat_disk_bytes(&expanded_for_stat))
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(u, t)| (Some(u), Some(t)))
-                        .unwrap_or((None, None));
+    if record
+        .mount_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return match open_local_mount_root(routes, principal, owner, record).await {
+            Ok(root) => {
+                let (used, total) = crate::spawn_blocking(move || stat_disk_bytes(&root.dir))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(u, t)| (Some(u), Some(t)))
+                    .unwrap_or((None, None));
                 HubProbeSnapshot {
                     status: HubHealthStatus::Online,
                     probed_at_ms: now_ms,
@@ -1242,7 +1316,18 @@ pub(super) async fn probe_custom_record(
                     remote_drive_id: None,
                 }
             }
-            Ok(_) => HubProbeSnapshot {
+            Err((StatusCode::FORBIDDEN, _, _)) => HubProbeSnapshot {
+                status: HubHealthStatus::Attention,
+                probed_at_ms: now_ms,
+                latency_ms: None,
+                http_status: None,
+                detail: Some(PROBE_MOUNT_FORBIDDEN_DETAIL.into()),
+                account_label: None,
+                storage_used_bytes: None,
+                storage_total_bytes: None,
+                remote_drive_id: None,
+            },
+            Err((StatusCode::BAD_GATEWAY, "mount_not_dir", _)) => HubProbeSnapshot {
                 status: HubHealthStatus::Degraded,
                 probed_at_ms: now_ms,
                 latency_ms: Some(started.elapsed().as_millis() as u64),
@@ -2965,5 +3050,97 @@ mod resources_hub_cloud_tests {
         assert_eq!(preview.bytes, vec![b'B'; 256]);
         assert!(preview.truncated);
         assert_eq!(preview.size_bytes, len_1gib);
+    }
+
+    #[test]
+    fn resolve_allowed_mount_path_blocks_uploads_and_avoids_existence_oracle() {
+        let base = tempfile::tempdir().unwrap();
+        let data_dir = base.path().join("data");
+        let config_dir = data_dir.join("config");
+        let logs_dir = base.path().join("logs");
+        let uploads_dir = base.path().join("uploads");
+        let ok_dir = base.path().join("ok");
+        let tenant_root = base.path().join("tenants").join("acme").join("u7");
+        let tenant_drive = tenant_root.join("drive");
+        for dir in [&config_dir, &logs_dir, &uploads_dir, &ok_dir, &tenant_drive] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let data_file = data_dir.join("secret.db");
+        std::fs::write(&data_file, b"secret").unwrap();
+
+        let protected = vec![
+            ("configuration", config_dir),
+            ("data", data_dir.clone()),
+            ("log", logs_dir),
+            ("uploads", uploads_dir.clone()),
+        ];
+
+        assert_eq!(
+            resolve_allowed_mount_path_blocking(&ok_dir, &protected, None).unwrap(),
+            ResolvedMountPath::Existing(std::fs::canonicalize(&ok_dir).unwrap())
+        );
+        assert_eq!(
+            resolve_allowed_mount_path_blocking(&ok_dir.join("absent"), &protected, None).unwrap(),
+            ResolvedMountPath::Missing
+        );
+
+        let expected_single = (
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+            MOUNT_FORBIDDEN_MSG.to_owned(),
+        );
+        for candidate in [
+            data_dir.clone(),
+            data_dir.join("absent"),
+            data_file.clone(),
+            data_file.join("child"),
+            uploads_dir.clone(),
+            uploads_dir.join("absent"),
+            base.path().to_path_buf(),
+        ] {
+            assert_eq!(
+                resolve_allowed_mount_path_blocking(&candidate, &protected, None),
+                Err(expected_single.clone()),
+                "single-tenant mismatch for {}",
+                candidate.display()
+            );
+        }
+
+        let expected_tenant = (
+            StatusCode::FORBIDDEN,
+            "mount_forbidden_multitenant",
+            MOUNT_FORBIDDEN_MULTITENANT_MSG.to_owned(),
+        );
+        for candidate in [
+            ok_dir.clone(),
+            ok_dir.join("absent"),
+            data_dir.clone(),
+            data_dir.join("absent"),
+            data_file.join("child"),
+            base.path().join("tenants").join("acme").join("u70"),
+        ] {
+            assert_eq!(
+                resolve_allowed_mount_path_blocking(&candidate, &protected, Some(&tenant_root)),
+                Err(expected_tenant.clone()),
+                "multi-tenant mismatch for {}",
+                candidate.display()
+            );
+        }
+        assert_eq!(
+            resolve_allowed_mount_path_blocking(&tenant_drive, &protected, Some(&tenant_root))
+                .unwrap(),
+            ResolvedMountPath::Existing(std::fs::canonicalize(&tenant_drive).unwrap())
+        );
+
+        // Even when a protected dir sits inside the tenant root, it stays forbidden.
+        let nested_protected = vec![("uploads", tenant_root.join("uploads"))];
+        assert_eq!(
+            resolve_allowed_mount_path_blocking(
+                &tenant_root.join("uploads").join("x"),
+                &nested_protected,
+                Some(&tenant_root),
+            ),
+            Err(expected_single)
+        );
     }
 }

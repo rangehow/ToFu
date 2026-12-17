@@ -1,18 +1,32 @@
-//! Private atomic JSON replacement for owners that serialize their mutations.
+//! Private atomic file and JSON replacement for owners that serialize their mutations.
 
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-/// Replace a JSON document after flushing a private file in the same directory.
-/// The caller holds any lock needed for a read-modify-write transaction.
-pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to replace symlink at private file path",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Write `bytes` verbatim to a newly created owner-only temporary file
+/// (`0o600` + `O_NOFOLLOW` on Unix), flush it, refuse any symlink at `path`,
+/// atomically rename it into place, and sync the parent directory.
+pub fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "JSON store path has no parent")
     })?;
+    reject_symlink(path)?;
     // Create missing parents with owner-only access (existing directories
-    // are left untouched); the store file itself is 0o600 below. A bare
+    // are left untouched); the target file itself is 0o600 below. A bare
     // relative filename has an empty parent that already exists (cwd).
     if !parent.as_os_str().is_empty() {
         #[cfg(unix)]
@@ -26,7 +40,6 @@ pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Resul
         #[cfg(not(unix))]
         fs::create_dir_all(parent)?;
     }
-    let encoded = serde_json::to_vec_pretty(value)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -36,16 +49,18 @@ pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Resul
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32);
     }
     let mut file = options.open(&temporary)?;
-    let result = file
-        .write_all(&encoded)
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all());
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = result.and_then(|()| fs::rename(&temporary, path));
+    let result = result
+        .and_then(|()| reject_symlink(path))
+        .and_then(|()| fs::rename(&temporary, path));
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
         return result;
@@ -55,6 +70,20 @@ pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Resul
     // Syncing the parent directory makes the replacement durable before
     // success is reported.
     sync_parent_dir(parent)
+}
+
+/// Replace a JSON document after flushing a private file in the same directory.
+/// The caller holds any lock needed for a read-modify-write transaction.
+pub fn replace_json_atomically(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    if path.parent().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSON store path has no parent",
+        ));
+    }
+    let mut encoded = serde_json::to_vec_pretty(value)?;
+    encoded.push(b'\n');
+    write_private_bytes_atomic(path, &encoded)
 }
 
 #[cfg(unix)]
@@ -182,5 +211,65 @@ mod tests {
             "stranded: {:?}",
             temp_leftovers(dir.path())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_target_and_leaves_no_temporary_files() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.json");
+        fs::write(&victim, b"original").unwrap();
+        let link = dir.path().join("store.json");
+        symlink(&victim, &link).unwrap();
+
+        let err = replace_json_atomically(&link, &json!({"secret": true})).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+        assert!(temp_leftovers(dir.path()).is_empty());
+
+        let dangling = dir.path().join("dangling.json");
+        symlink(dir.path().join("missing.json"), &dangling).unwrap();
+        let err = replace_json_atomically(&dangling, &json!({"secret": true})).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_bytes_atomic_writes_verbatim_owner_only_and_refuses_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("token");
+        write_private_bytes_atomic(&path, b"raw-bytes-without-newline").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"raw-bytes-without-newline");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(temp_leftovers(dir.path()).is_empty());
+
+        let link = dir.path().join("token-link");
+        symlink(&path, &link).unwrap();
+        let err = write_private_bytes_atomic(&link, b"overwrite").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), b"raw-bytes-without-newline");
+        assert!(temp_leftovers(dir.path()).is_empty());
     }
 }

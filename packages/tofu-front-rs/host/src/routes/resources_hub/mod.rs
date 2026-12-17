@@ -340,11 +340,14 @@ pub(super) fn sanitize_proxy_url(raw: &str) -> String {
         return String::new();
     }
     if let Ok(mut parsed) = url::Url::parse(trimmed) {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        return parsed.to_string();
+        if parsed.set_username("").is_ok()
+            && parsed.set_password(None).is_ok()
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+        {
+            return parsed.to_string();
+        }
     }
-    trimmed.to_owned()
+    "[redacted-url]".to_owned()
 }
 
 pub(super) fn stat_home_disk(data_dir: &std::path::Path) -> Option<(f64, f64)> {

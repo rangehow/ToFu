@@ -2490,7 +2490,7 @@ pub(crate) async fn handle(
                 let mut roots: Vec<std::path::PathBuf> = Vec::new();
                 if let Some(root) = settings.get("projectPath").and_then(Value::as_str) {
                     if !root.starts_with("remote:") {
-                        if let Ok(path) = std::fs::canonicalize(root) {
+                        if let Ok(path) = tokio::fs::canonicalize(root).await {
                             roots.push(path);
                         }
                     }
@@ -2503,7 +2503,7 @@ pub(crate) async fn handle(
                     .filter_map(Value::as_str)
                 {
                     if !root.starts_with("remote:") {
-                        if let Ok(path) = std::fs::canonicalize(root) {
+                        if let Ok(path) = tokio::fs::canonicalize(root).await {
                             roots.push(path);
                         }
                     }
@@ -2511,7 +2511,7 @@ pub(crate) async fn handle(
                 let requested_root = non_empty_str(&parsed, "project_root")
                     .or_else(|| non_empty_str(&parsed, "project_path"));
                 let project_root = match requested_root {
-                    Some(raw) => match std::fs::canonicalize(raw) {
+                    Some(raw) => match tokio::fs::canonicalize(raw).await {
                         Ok(path) if roots.iter().any(|root| root == &path) => path,
                         _ => {
                             return Some(v4_problem_with_code(

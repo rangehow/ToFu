@@ -4029,7 +4029,10 @@ impl Engine {
         let remaining = &self.committed[self.staged_history_transactions..];
         if !remaining.is_empty() {
             visit_segments(remaining, parent_hash, |segment| {
-                let block_id = self.blocks.put(&segment.encoded)?;
+                // The pending drain already ran. A retry may see a renamed
+                // segment whose directory sync failed, so publish its name
+                // now before CONTROL can retire the only durable WAL copy.
+                let block_id = self.blocks.put_loose(&segment.encoded)?;
                 new_references.push(HistorySegmentReference {
                     block_id,
                     payload_index_block_id: None,

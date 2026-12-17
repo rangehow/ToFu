@@ -1413,6 +1413,37 @@
     }
 
     #[test]
+    fn raw_checkpoint_republishes_a_visible_history_segment_after_reopen() {
+        let (vfs, mut engine) = initialized_simulated_engine();
+        prepare_fault_shards(&vfs);
+        engine.commit(b"checkpoint me").unwrap();
+        // With the shard names already durable and no pending payloads,
+        // the first directory sync publishes the renamed history segment.
+        vfs.arm_operation_fault(
+            Operation::SyncDirectory,
+            1,
+            FaultAction::ErrorBefore(io::ErrorKind::Interrupted),
+        )
+        .unwrap();
+        assert_eq!(engine.checkpoint().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(vfs.operation_fault_fired().unwrap());
+        assert!(vfs.trace().unwrap().contains(&Operation::Rename));
+        drop(engine);
+
+        vfs.arm_fault(None).unwrap();
+        let mut retry = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        assert_eq!(retry.checkpoint().unwrap(), 1);
+        drop(retry);
+        vfs.crash().unwrap();
+        let recovered = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+        assert_eq!(recovered.state().checkpoint_sequence, 1);
+        assert_eq!(
+            recovered.transaction_snapshot().unwrap()[0].envelope.inline_payload,
+            b"checkpoint me"
+        );
+    }
+
+    #[test]
     fn every_checkpoint_io_error_recovers_the_same_complete_prefix() {
         let (baseline_vfs, mut baseline) = initialized_simulated_engine();
         baseline.commit(b"checkpoint me").unwrap();

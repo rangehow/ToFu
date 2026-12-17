@@ -35,7 +35,10 @@ fn load_front_embedding_config(data_dir: &Path) -> Option<FrontEmbeddingConfig> 
         data_dir.join("server_config.json"),
     ];
     for path in &candidates {
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = crate::routes::database_panel::read_regular_nofollow_to_string_bounded(
+            path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -360,12 +363,13 @@ fn flat_memory_sync_command_id(
         }
     }
     let candidate = format!("front-mem-sync:{owner_u64}:{id}:{now_ms}:{}", &digest[..16]);
-    let cmd_id =
-        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
-            candidate
-        } else {
-            format!("front-mem-sync:{owner_u64}:{now_ms}:{digest}")
-        };
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("front-mem-sync:{owner_u64}:{now_ms}:{digest}")
+    };
     (payload_out, cmd_id)
 }
 
@@ -2859,6 +2863,137 @@ mod search_query_tests {
             let id = flat_memory_delete_command_id(7, bad, 0, ts);
             assert!(id.len() <= max_len, "{id:?}");
             assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn flat_memory_sync_command_id_hashes_ascii_control_bytes() {
+        let mut payload = Map::new();
+        payload.insert("namespace".into(), json!(OWNER_MEMORY_NAMESPACE));
+        payload.insert("key".into(), json!("7:mem-safe"));
+        payload.insert("value".into(), json!({"id": "mem-safe", "body": "ok"}));
+        let ts = 1_765_967_755_118u64;
+
+        let (_, ok_id) = flat_memory_sync_command_id(7, "mem-safe", ts, payload.clone());
+        let ok_suffix = ok_id
+            .strip_prefix("front-mem-sync:7:mem-safe:1765967755118:")
+            .expect("valid short ASCII id must be preserved verbatim");
+        assert_eq!(ok_suffix.len(), 16);
+        assert!(ok_suffix
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+        for bad in ["mem\n1", "mem\r1", "mem\x001", "mem\x7f1"] {
+            let (_, cmd_id) = flat_memory_sync_command_id(7, bad, ts, payload.clone());
+            assert!(cmd_id.len() <= 200, "bad={bad:?} cmd_id={cmd_id:?}");
+            assert!(
+                !cmd_id.bytes().any(|b| b.is_ascii_control()),
+                "bad={bad:?} cmd_id={cmd_id:?}"
+            );
+            assert!(!cmd_id.contains(bad), "bad={bad:?} cmd_id={cmd_id:?}");
+            let digest = cmd_id
+                .strip_prefix("front-mem-sync:7:1765967755118:")
+                .unwrap_or_else(|| panic!("bad={bad:?} must use hashed fallback, got {cmd_id:?}"));
+            assert_eq!(digest.len(), 64, "bad={bad:?} cmd_id={cmd_id:?}");
+            assert!(digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn load_front_embedding_config_rejects_symlink_and_oversized_and_reads_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(data_dir.join("config")).unwrap();
+
+        // Missing files return None.
+        assert!(load_front_embedding_config(&data_dir).is_none());
+
+        let valid_json = r#"{"embedding_base_url":"https://embed.example/v1/","embedding_model":"text-embed-3","embedding_api_key":"secret"}"#;
+
+        // Normal file in config/server_config.json loads cleanly.
+        let cfg_path = data_dir.join("config").join("server_config.json");
+        std::fs::write(&cfg_path, valid_json).unwrap();
+        let loaded = load_front_embedding_config(&data_dir).expect("normal config must load");
+        assert_eq!(loaded.base_url, "https://embed.example/v1");
+        assert_eq!(loaded.model, "text-embed-3");
+        assert_eq!(loaded.api_key.as_deref(), Some("secret"));
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        // Fallback data_dir/server_config.json loads when config/server_config.json is absent.
+        let root_cfg = data_dir.join("server_config.json");
+        std::fs::write(&root_cfg, valid_json).unwrap();
+        assert!(load_front_embedding_config(&data_dir).is_some());
+        std::fs::remove_file(&root_cfg).unwrap();
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) valid JSON is rejected.
+        let prefix =
+            r#"{"embedding_base_url":"https://embed.example/v1","embedding_model":"m","pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&cfg_path, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(
+            load_front_embedding_config(&data_dir).is_none(),
+            "oversized server_config.json must be rejected"
+        );
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        // Symlinked config files are rejected.
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("outside.json");
+            std::fs::write(&target, valid_json).unwrap();
+            std::os::unix::fs::symlink(&target, &cfg_path).unwrap();
+            assert!(
+                load_front_embedding_config(&data_dir).is_none(),
+                "symlinked config/server_config.json must be rejected"
+            );
+            std::fs::remove_file(&cfg_path).unwrap();
+
+            std::os::unix::fs::symlink(&target, &root_cfg).unwrap();
+            assert!(
+                load_front_embedding_config(&data_dir).is_none(),
+                "symlinked server_config.json must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_front_embedding_config_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let fifo = cfg_dir.join("server_config.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let data_dir = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(load_front_embedding_config(&data_dir).is_none());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_none) => {
+                let _ = handle.join();
+                assert!(is_none, "FIFO server_config.json must be rejected");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("load_front_embedding_config blocked on FIFO");
+            }
         }
     }
 }

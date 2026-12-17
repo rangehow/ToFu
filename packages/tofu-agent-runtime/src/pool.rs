@@ -108,50 +108,49 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
         if conversation_id.trim().is_empty() {
             return Err(RuntimeError::invalid("conversation_id is required"));
         }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let existing_alive = guard
-            .slots
-            .get(&key)
-            .is_some_and(|slot| slot.runtime.is_alive());
-
-        if existing_alive {
-            let slot = guard.slots.get_mut(&key).expect("checked live slot");
-            slot.attached
-                .entry(conversation_id.to_string())
-                .or_insert(None);
-            return Ok(PoolAttachment {
-                key,
-                generation: slot.generation,
-                reused_process: true,
-                runtime: Arc::clone(&slot.runtime),
-            });
-        }
-
-        // Remove any dead slot before spawning its replacement.
-        if let Some(dead) = guard.slots.remove(&key) {
+        let dead = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.slots.get_mut(&key) {
+                if slot.runtime.is_alive() {
+                    slot.attached
+                        .entry(conversation_id.to_string())
+                        .or_insert(None);
+                    return Ok(PoolAttachment {
+                        key,
+                        generation: slot.generation,
+                        reused_process: true,
+                        runtime: Arc::clone(&slot.runtime),
+                    });
+                }
+            }
+            // Remove any dead slot before dropping the lock and spawning its replacement.
+            guard.slots.remove(&key)
+        };
+        if let Some(dead) = dead {
             dead.runtime.shutdown();
         }
-        drop(guard);
 
         // Spawn outside the pool lock so other owners/instances never stall.
         let fresh = spawn()?;
         let runtime = Arc::new(fresh);
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Check whether a peer won the race while we spawned; if so, shut down
-        // the redundant process and attach to the live winner.
+        // Check whether a peer won the race while we spawned; if so, attach to
+        // the live winner and shut down the redundant process after unlocking.
         if let Some(slot) = guard.slots.get_mut(&key) {
             if slot.runtime.is_alive() {
-                runtime.shutdown();
                 slot.attached
                     .entry(conversation_id.to_string())
                     .or_insert(None);
-                return Ok(PoolAttachment {
+                let attachment = PoolAttachment {
                     key,
                     generation: slot.generation,
                     reused_process: true,
                     runtime: Arc::clone(&slot.runtime),
-                });
+                };
+                drop(guard);
+                runtime.shutdown();
+                return Ok(attachment);
             }
         }
 
@@ -159,7 +158,7 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
         let generation = guard.next_generation;
         let mut attached = BTreeMap::new();
         attached.insert(conversation_id.to_string(), None);
-        guard.slots.insert(
+        let replaced = guard.slots.insert(
             key.clone(),
             PoolSlot {
                 generation,
@@ -167,6 +166,10 @@ impl<R: PooledRuntime> RuntimeSessionPool<R> {
                 attached,
             },
         );
+        drop(guard);
+        if let Some(dead) = replaced {
+            dead.runtime.shutdown();
+        }
         Ok(PoolAttachment {
             key,
             generation,
@@ -354,5 +357,195 @@ mod tests {
         assert_eq!(pool.retire_instance("owner-2", "codex-a"), 1);
         assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
         assert_eq!(pool.live_daemon_count(), 0);
+    }
+
+    struct BlockingShutdownDaemon {
+        alive: Arc<AtomicBool>,
+        shutdown_entered: Option<Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>>,
+        shutdown_release: Option<Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl BlockingShutdownDaemon {
+        fn fast(alive: bool, shutdowns: Arc<AtomicUsize>) -> Self {
+            Self {
+                alive: Arc::new(AtomicBool::new(alive)),
+                shutdown_entered: None,
+                shutdown_release: None,
+                shutdowns,
+            }
+        }
+
+        fn blocking(
+            alive: bool,
+            shutdowns: Arc<AtomicUsize>,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    alive: Arc::new(AtomicBool::new(alive)),
+                    shutdown_entered: Some(Arc::new(Mutex::new(Some(entered_tx)))),
+                    shutdown_release: Some(Arc::new(Mutex::new(Some(release_rx)))),
+                    shutdowns,
+                },
+                entered_rx,
+                release_tx,
+            )
+        }
+    }
+
+    impl PooledRuntime for BlockingShutdownDaemon {
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn detach_session(&self, _session: &RuntimeSession) {}
+
+        fn shutdown(&self) {
+            self.alive.store(false, Ordering::SeqCst);
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = &self.shutdown_entered {
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            if let Some(release) = &self.shutdown_release {
+                if let Some(rx) = release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attach_releases_pool_lock_during_dead_slot_shutdown() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pool = Arc::new(RuntimeSessionPool::<BlockingShutdownDaemon>::new());
+        let key_a = PoolKey::new("owner-a", "codex", "local").unwrap();
+        let key_b = PoolKey::new("owner-b", "codex", "local").unwrap();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+
+        let (initial, entered_rx, release_tx) =
+            BlockingShutdownDaemon::blocking(true, Arc::clone(&shutdowns));
+        let initial_alive = Arc::clone(&initial.alive);
+        pool.attach(key_a.clone(), "conv-1", move || Ok(initial))
+            .unwrap();
+        // Mark the slot dead so the next attach for key_a replaces it.
+        initial_alive.store(false, Ordering::SeqCst);
+
+        let pool_a = Arc::clone(&pool);
+        let key_a_thread = key_a.clone();
+        let shutdowns_a = Arc::clone(&shutdowns);
+        let replacer = std::thread::spawn(move || {
+            pool_a
+                .attach(key_a_thread, "conv-2", move || {
+                    Ok(BlockingShutdownDaemon::fast(true, shutdowns_a))
+                })
+                .unwrap()
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dead-slot shutdown should start");
+
+        let pool_b = Arc::clone(&pool);
+        let shutdowns_b = Arc::clone(&shutdowns);
+        let (other_done_tx, other_done_rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let res = pool_b.attach(key_b, "conv-other", move || {
+                Ok(BlockingShutdownDaemon::fast(true, shutdowns_b))
+            });
+            let _ = other_done_tx.send(res.is_ok());
+        });
+
+        let concurrent_ok = other_done_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let attached_a = replacer.join().unwrap();
+        other.join().unwrap();
+
+        assert_eq!(
+            concurrent_ok,
+            Ok(true),
+            "attach on unrelated PoolKey must not block while dead slot shuts down"
+        );
+        assert!(!attached_a.reused_process);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn attach_releases_pool_lock_during_race_loser_shutdown() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let pool = Arc::new(RuntimeSessionPool::<BlockingShutdownDaemon>::new());
+        let key_a = PoolKey::new("owner-a", "codex", "local").unwrap();
+        let key_b = PoolKey::new("owner-b", "codex", "local").unwrap();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+
+        let (spawn_started_tx, spawn_started_rx) = mpsc::channel();
+        let (allow_finish_tx, allow_finish_rx) = mpsc::channel();
+        let (loser, entered_rx, release_tx) =
+            BlockingShutdownDaemon::blocking(true, Arc::clone(&shutdowns));
+
+        let pool_loser = Arc::clone(&pool);
+        let key_loser = key_a.clone();
+        let loser_thread = std::thread::spawn(move || {
+            pool_loser
+                .attach(key_loser, "conv-loser", move || {
+                    let _ = spawn_started_tx.send(());
+                    let _ = allow_finish_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(loser)
+                })
+                .unwrap()
+        });
+
+        spawn_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("loser spawn should begin");
+
+        // Winner attaches while loser is spawning outside the pool lock.
+        let shutdowns_w = Arc::clone(&shutdowns);
+        let winner = pool
+            .attach(key_a, "conv-winner", move || {
+                Ok(BlockingShutdownDaemon::fast(true, shutdowns_w))
+            })
+            .unwrap();
+        assert!(!winner.reused_process);
+
+        let _ = allow_finish_tx.send(());
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("race-loser shutdown should start");
+
+        let pool_b = Arc::clone(&pool);
+        let shutdowns_b = Arc::clone(&shutdowns);
+        let (other_done_tx, other_done_rx) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let res = pool_b.attach(key_b, "conv-other", move || {
+                Ok(BlockingShutdownDaemon::fast(true, shutdowns_b))
+            });
+            let _ = other_done_tx.send(res.is_ok());
+        });
+
+        let concurrent_ok = other_done_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        let loser_attachment = loser_thread.join().unwrap();
+        other.join().unwrap();
+
+        assert_eq!(
+            concurrent_ok,
+            Ok(true),
+            "attach on unrelated PoolKey must not block while race loser shuts down"
+        );
+        assert!(loser_attachment.reused_process);
+        assert_eq!(loser_attachment.generation, winner.generation);
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
     }
 }

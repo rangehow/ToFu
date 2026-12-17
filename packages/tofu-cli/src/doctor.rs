@@ -1887,7 +1887,10 @@ pub fn build_doctor_report(opts: &DoctorOptions) -> Value {
         &lock,
     );
 
-    let guard_flag_disabled = project.join("data/.tofu_guard_disabled").exists();
+    let guard_flag_disabled = project
+        .join("data")
+        .join(datapaths::LEGACY_GUARD_DISABLED_FILE)
+        .exists();
     let guard_loops: Vec<String> =
         matching_proc_pids_and_lines("tofu_guard.sh --loop", &project_text)
             .into_iter()

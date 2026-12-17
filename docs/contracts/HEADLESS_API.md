@@ -1353,6 +1353,9 @@ server when `--server URL` is passed:
     This removes repeated tree listings and separate status scans while
     retaining fresh staging, atomic writes and rewind data. A failed diff
     or Git ref update cannot publish a successful checkpoint in the manifest.
+    Only an absent manifest starts an empty history. A malformed, unreadable
+    or non-regular manifest fails listing, comparison, rewind and capture.
+    Capture checks this before initializing the store or updating Git refs.
   * Time-machine flags on `tofu run`:
     * `--diff [NODE|CP]` (or prompt `/diff [NODE]`): print the real net unified
       diff between a session node / checkpoint and the current workspace.

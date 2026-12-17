@@ -6,7 +6,7 @@ import { projectDisabledProviderSummaries } from './catalog';
 import { createModelPickerFilter } from './filter';
 import { SEARCH_CLEAR } from './glyphs';
 import { planModelPicker } from './plan';
-import { computePopoverPlacement, type BoxRect } from './position';
+import { computePopoverPlacement, type BoxRect, type PopoverPlacement } from './position';
 import { createProviderMenu } from './provider-menu';
 import { renderModelRow, type ModelRowView, type RowProviderHandlers } from './row';
 import { renderModelUnit, type DeferredFoldHost } from './unit';
@@ -99,6 +99,76 @@ function toBoxRect(rect: DOMRect | DOMRectReadOnly): BoxRect {
   };
 }
 
+type DropdownStyleProp = 'top' | 'bottom' | 'left' | 'width' | 'maxHeight';
+type AppliedPopoverPlacement = PopoverPlacement & {
+  readonly vh: number;
+  readonly containingBlockKey: string;
+};
+
+const FIXED_CONTAINING_BLOCK_PROPS: ReadonlyArray<readonly [string, string]> = [
+  ['transform', 'transform'],
+  ['perspective', 'perspective'],
+  ['filter', 'filter'],
+  ['backdropFilter', 'backdrop-filter'],
+  ['translate', 'translate'],
+  ['scale', 'scale'],
+  ['rotate', 'rotate'],
+];
+const CONTAIN_FIXED_BLOCK_RE = /(?:^|\s)(?:layout|paint|strict|content)(?:\s|$)/i;
+const WILL_CHANGE_FIXED_BLOCK_RE = /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|translate|scale|rotate)(?:[\s,]|$)/i;
+
+function setDropdownStyle(style: CSSStyleDeclaration, prop: DropdownStyleProp, value: string): boolean {
+  if (style[prop] === value) return false;
+  style[prop] = value;
+  return true;
+}
+
+function readComputedProperty(style: CSSStyleDeclaration, camel: string, kebab: string): string {
+  const direct = (style as unknown as Record<string, unknown>)[camel];
+  if (typeof direct === 'string') {
+    const trimmed = direct.trim();
+    if (trimmed) return trimmed;
+  }
+  if (typeof style.getPropertyValue === 'function') {
+    return style.getPropertyValue(kebab).trim();
+  }
+  return '';
+}
+
+/** Returns a non-empty signature when any ancestor strictly between `element` and `body`/`documentElement`
+ * establishes a containing block for `position: fixed` descendants; empty string otherwise. */
+function fixedContainingBlockKey(element: HTMLElement, win: Window): string {
+  if (typeof win.getComputedStyle !== 'function') return '';
+  const doc = element.ownerDocument;
+  const body = doc?.body ?? null;
+  const rootEl = doc?.documentElement ?? null;
+  let key = '';
+  let depth = 0;
+  let cur = element.parentElement;
+  while (cur && cur !== body && cur !== rootEl) {
+    depth += 1;
+    const cs = win.getComputedStyle(cur);
+    if (cs) {
+      for (const [camel, kebab] of FIXED_CONTAINING_BLOCK_PROPS) {
+        const value = readComputedProperty(cs, camel, kebab);
+        if (value && value.toLowerCase() !== 'none') {
+          key += `${depth}:${kebab}=${value};`;
+        }
+      }
+      const contain = readComputedProperty(cs, 'contain', 'contain');
+      if (contain && CONTAIN_FIXED_BLOCK_RE.test(contain)) {
+        key += `${depth}:contain=${contain};`;
+      }
+      const willChange = readComputedProperty(cs, 'willChange', 'will-change');
+      if (willChange && WILL_CHANGE_FIXED_BLOCK_RE.test(willChange)) {
+        key += `${depth}:will-change=${willChange};`;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return key;
+}
+
 export function createModelPicker(ports: ModelPickerPorts) {
   const document = ports.document, scope = createLifecycleScope(ports.window);
   const wrapper = document.getElementById('presetWrapper');
@@ -141,6 +211,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
   let highlightedRow: HTMLElement | null = null;
   let openScope: ReturnType<typeof createLifecycleScope> | null = null;
   let repositionRaf: number | null = null;
+  let lastPlaced: AppliedPopoverPlacement | null = null;
   let badgeMeasureRaf: number | null = null;
   let lastPointerX = Number.NaN;
   let lastPointerY = Number.NaN;
@@ -190,13 +261,14 @@ export function createModelPicker(ports: ModelPickerPorts) {
   }
 
   function clearDropdownGeometry(): void {
+    lastPlaced = null;
     if (!dropdown) return;
-    dropdown.style.top = '';
-    dropdown.style.bottom = '';
-    dropdown.style.left = '';
-    dropdown.style.width = '';
-    dropdown.style.maxHeight = '';
-    delete dropdown.dataset.placement;
+    setDropdownStyle(dropdown.style, 'top', '');
+    setDropdownStyle(dropdown.style, 'bottom', '');
+    setDropdownStyle(dropdown.style, 'left', '');
+    setDropdownStyle(dropdown.style, 'width', '');
+    setDropdownStyle(dropdown.style, 'maxHeight', '');
+    if ('placement' in dropdown.dataset) delete dropdown.dataset.placement;
   }
 
   function positionDropdown(): void {
@@ -212,14 +284,16 @@ export function createModelPicker(ports: ModelPickerPorts) {
     // Skip writing pixel coordinates in zero-layout environments (e.g. jsdom without mocked rects).
     if (anchor.width === 0 && anchor.height === 0 && anchor.top === 0 && anchor.left === 0) return;
 
-    const tokens = ports.window.getComputedStyle(document.documentElement);
-    const gap = parseFloat(tokens.getPropertyValue('--space-1-5')) || 6;
-    const edge = parseFloat(tokens.getPropertyValue('--space-2')) || 8;
+    const tokens = ports.window.getComputedStyle?.(document.documentElement);
+    const gap = parseFloat(tokens?.getPropertyValue?.('--space-1-5') ?? '') || 6;
+    const edge = parseFloat(tokens?.getPropertyValue?.('--space-2') ?? '') || 8;
     const topbar = document.querySelector<HTMLElement>('.topbar');
     const topbarRect = topbar ? topbar.getBoundingClientRect() : null;
     const safeTop = topbarRect && topbarRect.height > 0 && topbarRect.bottom > 0 && topbarRect.bottom < vh * 0.5
       ? topbarRect.bottom + edge
       : edge;
+    const containingBlockKey = fixedContainingBlockKey(dropdown, ports.window);
+    const hasContainingBlock = containingBlockKey.length > 0;
 
     const placed = computePopoverPlacement({
       anchor,
@@ -232,31 +306,53 @@ export function createModelPicker(ports: ModelPickerPorts) {
       safeTop,
     });
 
-    dropdown.dataset.placement = placed.placement;
-    dropdown.style.width = `${placed.width}px`;
-    dropdown.style.maxHeight = `${placed.maxHeight}px`;
-    dropdown.style.left = `${placed.left}px`;
+    const samePlacement = Boolean(
+      lastPlaced
+      && lastPlaced.placement === placed.placement
+      && lastPlaced.left === placed.left
+      && lastPlaced.top === placed.top
+      && lastPlaced.bottom === placed.bottom
+      && lastPlaced.width === placed.width
+      && lastPlaced.maxHeight === placed.maxHeight
+      && lastPlaced.vh === vh
+      && lastPlaced.containingBlockKey === containingBlockKey,
+    );
+    // Preserve already-compensated inline coordinates without triggering a rewrite-read cycle.
+    if (samePlacement && hasContainingBlock) return;
+
+    if (dropdown.dataset.placement !== placed.placement) dropdown.dataset.placement = placed.placement;
+    let changed = setDropdownStyle(dropdown.style, 'width', `${placed.width}px`);
+    changed = setDropdownStyle(dropdown.style, 'maxHeight', `${placed.maxHeight}px`) || changed;
+    changed = setDropdownStyle(dropdown.style, 'left', `${placed.left}px`) || changed;
     if (placed.placement === 'below') {
-      dropdown.style.top = `${placed.top ?? edge}px`;
-      dropdown.style.bottom = 'auto';
+      changed = setDropdownStyle(dropdown.style, 'top', `${placed.top ?? edge}px`) || changed;
+      changed = setDropdownStyle(dropdown.style, 'bottom', 'auto') || changed;
     } else {
-      dropdown.style.top = 'auto';
-      dropdown.style.bottom = `${placed.bottom ?? edge}px`;
+      changed = setDropdownStyle(dropdown.style, 'top', 'auto') || changed;
+      changed = setDropdownStyle(dropdown.style, 'bottom', `${placed.bottom ?? edge}px`) || changed;
     }
 
-    // Compensate if an ancestor transform/filter creates a non-viewport fixed containing block.
-    const actual = dropdown.getBoundingClientRect();
-    if (actual.width > 0) {
-      const dx = actual.left - placed.left;
-      if (Math.abs(dx) > 1) dropdown.style.left = `${Math.round(placed.left - dx)}px`;
-      if (placed.placement === 'below' && placed.top !== undefined) {
-        const dy = actual.top - placed.top;
-        if (Math.abs(dy) > 1) dropdown.style.top = `${Math.round(placed.top - dy)}px`;
-      } else if (placed.placement === 'above' && placed.bottom !== undefined) {
-        const expectedBottom = vh - placed.bottom;
-        const dy = actual.bottom - expectedBottom;
-        if (Math.abs(dy) > 1) dropdown.style.bottom = `${Math.round(placed.bottom + dy)}px`;
+    // Compensate only when an ancestor creates a non-viewport fixed containing block
+    // and placement/coordinates changed, avoiding an unconditional layout flush otherwise.
+    if (hasContainingBlock && (!samePlacement || changed)) {
+      const actual = dropdown.getBoundingClientRect();
+      if (actual.width > 0) {
+        const dx = actual.left - placed.left;
+        if (Math.abs(dx) > 1) setDropdownStyle(dropdown.style, 'left', `${Math.round(placed.left - dx)}px`);
+        if (placed.placement === 'below' && placed.top !== undefined) {
+          const dy = actual.top - placed.top;
+          if (Math.abs(dy) > 1) setDropdownStyle(dropdown.style, 'top', `${Math.round(placed.top - dy)}px`);
+        } else if (placed.placement === 'above' && placed.bottom !== undefined) {
+          const expectedBottom = vh - placed.bottom;
+          const dy = actual.bottom - expectedBottom;
+          if (Math.abs(dy) > 1) setDropdownStyle(dropdown.style, 'bottom', `${Math.round(placed.bottom + dy)}px`);
+        }
+        lastPlaced = { ...placed, vh, containingBlockKey };
+      } else {
+        lastPlaced = null;
       }
+    } else {
+      lastPlaced = { ...placed, vh, containingBlockKey };
     }
   }
 

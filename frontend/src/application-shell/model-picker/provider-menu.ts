@@ -278,19 +278,22 @@ export function createProviderMenu(
         chip.setAttribute('aria-expanded', 'true');
         menu.scrollIntoView?.({ block: 'nearest' });
       } else {
-        document.body.append(menu);
-        chip.setAttribute('aria-expanded', 'true');
         const tokens = ports.window.getComputedStyle(document.documentElement);
         const gap = parseFloat(tokens.getPropertyValue('--space-1')) || 4;
         const edge = parseFloat(tokens.getPropertyValue('--space-2')) || 8;
-        menu.style.maxHeight = `${Math.max(0, ports.window.innerHeight - edge * 2)}px`;
-        menu.style.maxWidth = `${Math.max(0, ports.window.innerWidth - edge * 2)}px`;
+        const viewport = { width: ports.window.innerWidth, height: ports.window.innerHeight };
+        const anchor = toBoxRect(chip.getBoundingClientRect());
         const panel = hooks.getPanel?.();
+        const panelRect = panel ? toBoxRect(panel.getBoundingClientRect()) : null;
+        menu.style.maxHeight = `${Math.max(0, Math.floor(viewport.height - edge * 2))}px`;
+        menu.style.maxWidth = `${Math.max(0, Math.floor(viewport.width - edge * 2))}px`;
+        document.body.append(menu);
+        const menuSize = { width: menu.offsetWidth || 220, height: menu.offsetHeight || 120 };
         const placement = computeSubmenuPlacement({
-          anchor: toBoxRect(chip.getBoundingClientRect()),
-          panelRect: panel ? toBoxRect(panel.getBoundingClientRect()) : null,
-          menuSize: { width: menu.offsetWidth || 220, height: menu.offsetHeight || 120 },
-          viewport: { width: ports.window.innerWidth, height: ports.window.innerHeight },
+          anchor,
+          panelRect,
+          menuSize,
+          viewport,
           gap,
           edge,
         });
@@ -298,8 +301,11 @@ export function createProviderMenu(
         menu.dataset.side = placement.side;
         menu.style.top = `${placement.top}px`;
         menu.style.left = `${placement.left}px`;
-        menu.style.maxHeight = `${placement.maxHeight}px`;
-        menu.style.maxWidth = `${placement.maxWidth}px`;
+        const nextMaxHeight = `${placement.maxHeight}px`;
+        const nextMaxWidth = `${placement.maxWidth}px`;
+        if (menu.style.maxHeight !== nextMaxHeight) menu.style.maxHeight = nextMaxHeight;
+        if (menu.style.maxWidth !== nextMaxWidth) menu.style.maxWidth = nextMaxWidth;
+        chip.setAttribute('aria-expanded', 'true');
       }
 
       if (mode !== 'hover') {

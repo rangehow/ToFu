@@ -300,12 +300,12 @@ fn parse_align(algn: Option<&str>) -> &'static str {
     }
 }
 
-fn parse_v_anchor(anchor: Option<&str>) -> &'static str {
+fn parse_v_anchor(anchor: &str) -> Option<&'static str> {
     match anchor {
-        Some("t") => "top",
-        Some("ctr") => "middle",
-        Some("b") => "bottom",
-        _ => "middle",
+        "t" => Some("top"),
+        "ctr" => Some("middle"),
+        "b" => Some("bottom"),
+        _ => None,
     }
 }
 
@@ -416,7 +416,7 @@ fn parse_paragraphs(
     out
 }
 
-fn paragraphs_html(paragraphs: &[ParsedParagraph]) -> Vec<String> {
+fn paragraphs_html(paragraphs: &[ParsedParagraph], inherited_align: Option<&str>) -> Vec<String> {
     let mut paras = Vec::new();
     for p in paragraphs {
         let mut runs_html = Vec::new();
@@ -448,7 +448,7 @@ fn paragraphs_html(paragraphs: &[ParsedParagraph]) -> Vec<String> {
             }
             runs_html.push(text);
         }
-        let style = if !p.align.is_empty() {
+        let style = if !p.align.is_empty() && Some(p.align) != inherited_align {
             format!(r#" style="text-align:{}""#, p.align)
         } else {
             String::new()
@@ -496,7 +496,13 @@ fn text_element_from_sp(
     if paragraphs.iter().all(|p| p.runs.is_empty()) {
         return None;
     }
-    let paras = paragraphs_html(&paragraphs);
+    // A uniform inline alignment would override later edits to the text box.
+    // Keep mixed alignments on their paragraphs, with left as the default.
+    let halign = paragraphs
+        .first()
+        .map(|p| p.align)
+        .filter(|&align| !align.is_empty() && paragraphs.iter().all(|p| p.align == align));
+    let paras = paragraphs_html(&paragraphs, halign);
     let fs = max_run_size(&paragraphs);
     let mut fam = String::new();
     'outer: for p in &paragraphs {
@@ -509,6 +515,27 @@ fn text_element_from_sp(
     }
     let mut content = Map::new();
     content.insert("text".to_string(), json!(paras.join("\n")));
+    let body_pr = tx_body.find_direct(&clark(NS_A, "bodyPr"));
+    let valign = body_pr
+        .and_then(|pr| pr.get_attr("anchor"))
+        .and_then(parse_v_anchor)
+        .unwrap_or("top");
+    content.insert(
+        "align".to_string(),
+        json!([halign.unwrap_or("left"), valign]),
+    );
+    if let Some(pr) = body_pr {
+        if let Some(wrap @ ("none" | "square")) = pr.get_attr("wrap") {
+            content.insert("wrap".to_string(), json!(wrap == "square"));
+        }
+        if pr.find_direct(&clark(NS_A, "normAutofit")).is_some() {
+            content.insert("fit".to_string(), json!("shrink"));
+        } else if pr.find_direct(&clark(NS_A, "spAutoFit")).is_some() {
+            content.insert("fit".to_string(), json!("resize"));
+        } else if pr.find_direct(&clark(NS_A, "noAutofit")).is_some() {
+            content.insert("fit".to_string(), json!("none"));
+        }
+    }
     if fs > 0.0 {
         content.insert("fontSize".to_string(), json!(fs));
     }
@@ -718,7 +745,7 @@ fn table_element_from_tbl(
             if needs_markup || plain.contains('<') {
                 cell.insert(
                     "text".to_string(),
-                    json!(paragraphs_html(&paragraphs).join("\n")),
+                    json!(paragraphs_html(&paragraphs, None).join("\n")),
                 );
             } else {
                 cell.insert("text".to_string(), json!(plain));
@@ -741,7 +768,10 @@ fn table_element_from_tbl(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("left");
             let tc_pr = tc.find_direct(&tc_pr_tag);
-            let valign = parse_v_anchor(tc_pr.and_then(|pr| pr.get_attr("anchor")));
+            let valign = tc_pr
+                .and_then(|pr| pr.get_attr("anchor"))
+                .and_then(parse_v_anchor)
+                .unwrap_or("middle");
             cell.insert("align".to_string(), json!([halign, valign]));
             if let Some(pr) = tc_pr {
                 let fill_color = solid_srgb_hex(pr);
@@ -1133,28 +1163,11 @@ fn import_pptx_into(
                             .find_direct(&p_sp_pr)
                             .and_then(|pr| pr.find_direct(&a_xfrm)),
                     );
-                    if is_txbox || is_placeholder {
-                        if let Some(el) = text_element_from_sp(child, name, bounds, &slide_rels) {
-                            elements.push(el);
-                        }
-                    } else {
-                        let text_el = text_element_from_sp(child, name, bounds, &slide_rels);
-                        let has_visible = text_el
-                            .as_ref()
-                            .and_then(|el| el.get("content"))
-                            .and_then(|c| c.get("text"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| {
-                                !t.trim_matches(|ch| matches!(ch, '<' | 'p' | '>' | '/'))
-                                    .is_empty()
-                            });
-                        if has_visible {
-                            if let Some(el) = text_el {
-                                elements.push(el);
-                            }
-                        } else {
-                            elements.push(shape_element_from_sp(child, name, bounds));
-                        }
+                    // Use parsed runs for visibility. Stripping <p> markup can erase a label like "p".
+                    if let Some(el) = text_element_from_sp(child, name, bounds, &slide_rels) {
+                        elements.push(el);
+                    } else if !is_txbox && !is_placeholder {
+                        elements.push(shape_element_from_sp(child, name, bounds));
                     }
                 }
             }
@@ -1279,6 +1292,24 @@ fn pptd_theme(theme: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_box_layout_ignores_unsupported_or_missing_body_properties() {
+        for body in [
+            "",
+            r#"<a:bodyPr anchor="dist" wrap="invalid"><a:extLst><a:spAutoFit/></a:extLst></a:bodyPr>"#,
+        ] {
+            let xml = format!(
+                r#"<p:sp xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:txBody>{body}
+                <a:p><a:r><a:t>Label</a:t></a:r></a:p></p:txBody></p:sp>"#
+            );
+            let shape = parse_xml_strict(xml.as_bytes()).unwrap();
+            let el = text_element_from_sp(&shape, "label", [0.0; 4], &HashMap::new()).unwrap();
+            assert_eq!(el["content"]["align"], json!(["left", "top"]));
+            assert!(el["content"].get("wrap").is_none());
+            assert!(el["content"].get("fit").is_none());
+        }
+    }
 
     #[test]
     fn straight_connector_rejects_unsupported_geometry_or_strokes() {

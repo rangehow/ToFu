@@ -153,6 +153,149 @@ impl LoopbackListenerObserver {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn current_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata("/proc/self")?.uid())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn current_uid() -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "current UID lookup without /proc/self is unsupported",
+    ))
+}
+
+#[cfg(unix)]
+fn verify_private_unix_dir(dir: &Path, require_rwx: bool) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent is not a directory",
+        ));
+    }
+    if meta.uid() != current_uid()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory is not owned by the current user",
+        ));
+    }
+    let mode_ok = if require_rwx {
+        meta.mode() & 0o777 == 0o700
+    } else {
+        meta.mode() & 0o077 == 0
+    };
+    if !mode_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory must be mode 0700",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_dir_inner(dir: &Path, allow_tighten_existing: bool) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let created = match builder.create(dir) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket parent is not a directory",
+        ));
+    }
+    if meta.uid() != current_uid()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unix socket directory is not owned by the current user",
+        ));
+    }
+    if created || (allow_tighten_existing && meta.mode() & 0o777 != 0o700) {
+        if created && meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unix socket directory must be mode 0700",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    verify_private_unix_dir(dir, true)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_private_unix_dir(dir: &Path) -> io::Result<()> {
+    ensure_private_unix_dir_inner(dir, false)
+}
+
+#[cfg(unix)]
+fn temp_dir_ancestry(parent: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    if parent != temp && parent.starts_with(&temp) {
+        return Some(temp);
+    }
+    let canonical_temp = std::fs::canonicalize(&temp).ok()?;
+    if parent != canonical_temp && parent.starts_with(&canonical_temp) {
+        return Some(canonical_temp);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn verify_temp_intermediate_ancestors(temp_root: &Path, parent: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let rel = parent
+        .strip_prefix(temp_root)
+        .map_err(|_| invalid_input("Unix socket parent escaped temp_dir"))?;
+    let components: Vec<_> = rel.components().collect();
+    if components
+        .iter()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(invalid_input(
+            "Unix socket parent must not contain traversal",
+        ));
+    }
+    if components.len() <= 1 {
+        return Ok(());
+    }
+    let uid = current_uid()?;
+    let mut cursor = temp_root.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        cursor.push(component);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&cursor)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Unix socket ancestor under temp_dir must be owned and non-writable by others",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 struct UnixSocketGuard(PathBuf);
@@ -160,7 +303,10 @@ struct UnixSocketGuard(PathBuf);
 #[cfg(unix)]
 impl Drop for UnixSocketGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|meta| meta.file_type().is_socket()) {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -217,18 +363,57 @@ impl LoopbackServer {
     /// the TCP loopback stack and ephemeral port pool.
     #[cfg(unix)]
     pub fn with_unix_socket(mut self, path: PathBuf) -> io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            if let Some(temp_root) = temp_dir_ancestry(parent) {
+                verify_temp_intermediate_ancestors(&temp_root, parent)?;
+                // Verify non-symlink, same-UID ownership, and tighten a
+                // pre-existing user-owned temp dir (e.g. `tempfile::tempdir()`)
+                // to `0700` via the `O_NOFOLLOW` descriptor before `bind()`;
+                // `daemon.rs` additionally enforces strict refusal on existing
+                // non-`0700` `tofu-db-{uid}-{short_id}` directories first.
+                ensure_private_unix_dir_inner(parent, true)?;
+            } else {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent)?;
+                let opened = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(parent)?;
+                if !opened.metadata()?.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Unix socket parent is not a directory",
+                    ));
+                }
+            }
         }
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(invalid_input("refusing to bind Unix socket over a symlink"));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "refusing to replace non-socket entry at Unix socket path",
+                    ));
+                }
+                std::fs::remove_file(&path)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         let unix = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let guard = UnixSocketGuard(path);
+        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o600))?;
         unix.set_nonblocking(true)?;
         self.unix_listener = Some(unix);
-        self.unix_socket_path = Some(UnixSocketGuard(path));
+        self.unix_socket_path = Some(guard);
         Ok(self)
     }
 
@@ -2177,5 +2362,141 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_unix_socket_refuses_symlink_and_unsafe_temp_subdir() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"preserve").unwrap();
+        let link = dir.path().join("s.sock");
+        symlink(&victim, &link).unwrap();
+
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let err = server.with_unix_socket(link.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "must not unlink pre-existing symlink"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+
+        let wide = std::env::temp_dir().join(format!(
+            "tofu-db-unsafe-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_unix_dir(&wide).is_err(),
+            "strict ensure_private_unix_dir must refuse 0o755 subdir"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&wide)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let parent_link = std::env::temp_dir().join(format!(
+            "tofu-db-link-dir-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        symlink(&wide, &parent_link).unwrap();
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let link_res = server.with_unix_socket(parent_link.join("s.sock"));
+        let _ = std::fs::remove_file(&parent_link);
+        assert!(
+            link_res.is_err(),
+            "must refuse symlinked parent subdir under temp_dir"
+        );
+        // Existing user-owned temp subdir is tightened to 0o700 before bind,
+        // preserving compatibility with `tempfile::tempdir()` callers while
+        // closing the pre-chmod window.
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        let bound_wide = server.with_unix_socket(wide.join("s.sock")).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&wide)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(bound_wide);
+        let _ = std::fs::remove_dir_all(&wide);
+
+        // Missing parent subdir under temp_dir is created 0o700.
+        let created_sub =
+            std::env::temp_dir().join(format!("tofu-db-new-dir-{}", uuid::Uuid::new_v4().simple()));
+        let bound_new = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap()
+        .with_unix_socket(created_sub.join("s.sock"))
+        .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&created_sub)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(bound_new);
+        let _ = std::fs::remove_dir_all(&created_sub);
+
+        // Regular file is refused without unlinking; stale socket is replaced with mode 0o600.
+        let server = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            server.with_unix_socket(victim.clone()).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"preserve");
+
+        let stale = dir.path().join("stale.sock");
+        let stale_listener = UnixListener::bind(&stale).unwrap();
+        drop(stale_listener);
+        let bound = LoopbackServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LoopbackListenerConfig::default(),
+        )
+        .unwrap()
+        .with_unix_socket(stale.clone())
+        .unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&stale)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(bound);
     }
 }

@@ -23,7 +23,12 @@ use crate::licensing::crypto::{normalize_tenant, SigningKeypair};
 use crate::licensing::model::{
     CommercialTier, LicensePayload, LicenseSubject, LICENSE_PAYLOAD_SCHEMA,
 };
-use crate::licensing::store::{write_json_atomic, LicenseStore, StoreError};
+use crate::licensing::store::{
+    map_bounded_read_error, write_json_atomic, LicenseStore, StoreError,
+};
+use crate::routes::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 
 const ISSUER_KEY_SCHEMA: &str = "tofu.license-issuer-key/v1";
 const ISSUED_REGISTRY_SCHEMA: &str = "tofu.license-issued-registry/v1";
@@ -234,19 +239,25 @@ impl LicenseStore {
 
     fn read_issuer_key(&self) -> Result<Option<StoredIssuerKey>, StoreError> {
         let path = self.issuer_key_file();
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read_to_string(&path)?;
+        let raw =
+            match read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            {
+                Ok(raw) => raw,
+                Err(BoundedReadError::NotFound) => return Ok(None),
+                Err(err) => return Err(map_bounded_read_error(err, "issuer signing key")),
+            };
         let parsed: StoredIssuerKey = serde_json::from_str(&raw)?;
         Ok(Some(parsed))
     }
 
     pub(super) fn read_issued_records(&self) -> Result<Vec<IssuedLicenseRecord>, StoreError> {
-        let raw = match fs::read(self.issued_registry_file()) {
+        let raw = match read_regular_nofollow_bounded(
+            &self.issued_registry_file(),
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+            Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+            Err(err) => return Err(map_bounded_read_error(err, "issued license registry")),
         };
         let registry: StoredIssuedRegistry = serde_json::from_slice(&raw)?;
         if registry.schema != ISSUED_REGISTRY_SCHEMA {
@@ -260,10 +271,13 @@ impl LicenseStore {
     }
 
     fn read_registry_list(&self, file: &str) -> Result<Vec<String>, StoreError> {
-        let raw = match fs::read(self.root_dir().join(file)) {
+        let raw = match read_regular_nofollow_bounded(
+            &self.root_dir().join(file),
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
+            Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+            Err(err) => return Err(map_bounded_read_error(err, "license registry list")),
         };
         Ok(serde_json::from_slice::<Vec<String>>(&raw)?
             .into_iter()
@@ -290,7 +304,7 @@ impl LicenseStore {
             public_key_b64: k.public_key_b64,
             created_at: k.created_at,
         });
-        let trusted_public_keys = self.trusted_public_keys_snapshot();
+        let trusted_public_keys = self.checked_trusted_public_keys()?;
         let revoked_ids = self.read_registry_list("revoked.json")?;
         let revoked_set: HashSet<&str> = revoked_ids.iter().map(String::as_str).collect();
 
@@ -1270,5 +1284,162 @@ mod tests {
         assert!(store
             .confirm_fulfillment(&old3.license_id, Refunded, 117)
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_reads_reject_symlinks_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seed_dir = tempfile::tempdir().expect("seed_dir");
+        let seed_store = LicenseStore::new(seed_dir.path(), vec![]);
+        let key_summary = seed_store.init_issuer_key(false, 100).expect("seed key");
+        let mint_req: AdminMintRequest = serde_json::from_value(serde_json::json!({
+            "tier": "pro",
+            "days": 30
+        }))
+        .expect("mint req");
+        seed_store.admin_mint(mint_req, 101).expect("seed mint");
+        let seed_root = seed_store.root_dir();
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let ext_key = outside.join("issuer_key.json");
+        let ext_issued = outside.join("issued.json");
+        let ext_revoked = outside.join("revoked.json");
+        let ext_pks = outside.join("public_keys.json");
+        fs::copy(seed_root.join("issuer_key.json"), &ext_key).expect("copy key");
+        fs::copy(seed_root.join("issued.json"), &ext_issued).expect("copy issued");
+        fs::write(&ext_revoked, "[\"lic_ext\"]").expect("write revoked");
+        fs::write(
+            &ext_pks,
+            serde_json::to_vec(&vec![&key_summary.public_key_b64]).expect("json"),
+        )
+        .expect("write pks");
+
+        let assert_symlink_err = |err: StoreError, label: &str| {
+            assert!(
+                matches!(
+                    err,
+                    StoreError::Io(ref io)
+                        if io.kind() != std::io::ErrorKind::NotFound
+                            && io.to_string().contains("symlink")
+                ),
+                "expected symlink Io error for {label}, got {err:?}"
+            );
+        };
+
+        // 1. Live symlinked issuer_key.json
+        let s1_dir = tempfile::tempdir().expect("s1");
+        let s1 = LicenseStore::new(s1_dir.path(), vec![]);
+        fs::create_dir_all(s1.root_dir()).expect("mkdir");
+        symlink(&ext_key, s1.issuer_key_file()).expect("symlink key");
+        assert_symlink_err(
+            s1.read_issuer_key().expect_err("symlink issuer_key"),
+            "issuer_key",
+        );
+        assert!(matches!(
+            s1.init_issuer_key(false, 102),
+            Err(AdminError::Store(StoreError::Io(_)))
+        ));
+
+        // 2. Dangling symlinked issuer_key.json (must NOT be treated as None)
+        let s2_dir = tempfile::tempdir().expect("s2");
+        let s2 = LicenseStore::new(s2_dir.path(), vec![]);
+        fs::create_dir_all(s2.root_dir()).expect("mkdir");
+        symlink(outside.join("missing.json"), s2.issuer_key_file()).expect("dangling key");
+        assert_symlink_err(
+            s2.read_issuer_key().expect_err("dangling issuer_key"),
+            "dangling issuer_key",
+        );
+
+        // 3. Symlinked issued.json (live and dangling)
+        let s3_dir = tempfile::tempdir().expect("s3");
+        let s3 = LicenseStore::new(s3_dir.path(), vec![]);
+        fs::create_dir_all(s3.root_dir()).expect("mkdir");
+        symlink(&ext_issued, s3.issued_registry_file()).expect("symlink issued");
+        assert_symlink_err(
+            s3.read_issued_records().expect_err("symlink issued"),
+            "issued",
+        );
+        fs::remove_file(s3.issued_registry_file()).expect("rm");
+        symlink(outside.join("missing.json"), s3.issued_registry_file()).expect("dangling issued");
+        assert_symlink_err(
+            s3.read_issued_records().expect_err("dangling issued"),
+            "dangling issued",
+        );
+
+        // 4. Symlinked revoked.json and public_keys.json via read_registry_list / admin_overview
+        let s4_dir = tempfile::tempdir().expect("s4");
+        let s4 = LicenseStore::new(s4_dir.path(), vec![]);
+        fs::create_dir_all(s4.root_dir()).expect("mkdir");
+        symlink(&ext_revoked, s4.root_dir().join("revoked.json")).expect("symlink revoked");
+        assert_symlink_err(
+            s4.read_registry_list("revoked.json")
+                .expect_err("symlink revoked"),
+            "revoked",
+        );
+        assert_symlink_err(
+            s4.admin_overview(102)
+                .expect_err("overview symlink revoked"),
+            "overview revoked",
+        );
+
+        let s5_dir = tempfile::tempdir().expect("s5");
+        let s5 = LicenseStore::new(s5_dir.path(), vec![]);
+        fs::create_dir_all(s5.root_dir()).expect("mkdir");
+        symlink(&ext_pks, s5.root_dir().join("public_keys.json")).expect("symlink pks");
+        assert_symlink_err(
+            s5.read_registry_list("public_keys.json")
+                .expect_err("symlink pks"),
+            "public_keys",
+        );
+        assert!(matches!(
+            s5.admin_overview(102),
+            Err(StoreError::Io(ref io)) if io.kind() != std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn admin_reads_reject_oversized_sparse_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        fs::create_dir_all(store.root_dir()).expect("mkdir");
+        let oversize = (crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64;
+
+        let make_sparse = |path: PathBuf| {
+            let f = fs::File::create(path).expect("create");
+            f.set_len(oversize).expect("set_len");
+        };
+        let assert_too_large = |err: StoreError, label: &str| {
+            assert!(
+                matches!(
+                    err,
+                    StoreError::Io(ref io) if io.to_string().contains("exceeds maximum size")
+                ),
+                "expected TooLarge Io error for {label}, got {err:?}"
+            );
+        };
+
+        make_sparse(store.issuer_key_file());
+        assert_too_large(
+            store.read_issuer_key().expect_err("oversized issuer_key"),
+            "issuer_key",
+        );
+
+        make_sparse(store.issued_registry_file());
+        assert_too_large(
+            store.read_issued_records().expect_err("oversized issued"),
+            "issued",
+        );
+
+        make_sparse(store.root_dir().join("revoked.json"));
+        assert_too_large(
+            store
+                .read_registry_list("revoked.json")
+                .expect_err("oversized revoked"),
+            "revoked",
+        );
     }
 }

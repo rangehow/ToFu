@@ -330,7 +330,7 @@ describe('living office payroll, command desk & docked session parity', () => {
     document.body.replaceChildren();
   });
 
-  it('surfaces real daily payroll in HUD, brief slip, and pops +¥ when spend rises', () => {
+  it('surfaces real daily payroll in HUD, brief slip, and pops +¥ when spend rises', async () => {
     const payrollPill = root.querySelector<HTMLButtonElement>('[data-world-payroll]')!;
     expect(payrollPill.dataset.wage).toBe('¥16.70');
 
@@ -339,7 +339,12 @@ describe('living office payroll, command desk & docked session parity', () => {
     paint();
     expect(dockSpy).toHaveBeenCalledWith('brief');
     expect(suspendSpy).not.toHaveBeenCalledWith(false);
-    const slip = root.querySelector('[data-section="payroll"]')!;
+    const slip = await vi.waitFor(() => {
+      const node = root.querySelector('[data-section="payroll"]');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    paint();
     expect(slip.textContent).toContain('¥12.50');
     expect(slip.textContent).toContain('claude-sonnet-4');
 
@@ -350,13 +355,17 @@ describe('living office payroll, command desk & docked session parity', () => {
     expect(officeMocks.popWage).toHaveBeenCalledWith(LEAD, 2.75);
   });
 
-  it('switches seamlessly between Brief and docked live Session without leaving the office', () => {
+  it('switches seamlessly between Brief and docked live Session without leaving the office', async () => {
     openTarget({ kind: 'person', id: LEAD });
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('brief');
 
     // Toggle to live Session via segmented mode switcher
-    const chatTab = root.querySelector<HTMLButtonElement>('.w-mode-btn[data-mode="chat"]')!;
+    const chatTab = await vi.waitFor(() => {
+      const btn = root.querySelector<HTMLButtonElement>('.w-mode-btn[data-mode="chat"]');
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
     chatTab.click();
     paint();
     expect(dockSpy).toHaveBeenLastCalledWith('chat');

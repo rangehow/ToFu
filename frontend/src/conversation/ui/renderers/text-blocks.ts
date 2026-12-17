@@ -151,9 +151,9 @@ export function disposeLiveStatusAnimation(node: HTMLElement): void {
     liveStatusAnimCleanups.delete(node);
     cleanup();
   }
-  waitTickStates.delete(node);
-  elapsedTickStates.delete(node);
-  if (waitTickDoc && !hasTrackedWaitTickNodes(waitTickDoc)) {
+  const waiting = waitTickStates.delete(node);
+  const timing = elapsedTickStates.delete(node);
+  if ((waiting || timing) && waitTickDoc && !hasTrackedWaitTickNodes(waitTickDoc)) {
     teardownWaitTick();
   }
 }

@@ -111,6 +111,12 @@ within the same paragraph. HTML previews reserve one computed line height
 per blank paragraph. Layout QA includes leading and trailing blanks when
 fitting text boxes and keeps blank space out of the text collision check.
 
+PPTX import and single-page previews read text box anchors and wrapping
+from `a:bodyPr`. A shared paragraph alignment becomes editable through
+`content.align`. Mixed alignments stay on individual paragraphs. Re-export
+keeps the fit mode (`none`, `shrink` or `resize`). For `shrink`, the writer
+uses 100% font scale even if the source specified a different percentage.
+
 PPTX import and single-page previews preserve each slide’s explicit solid
 sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
 an optional `a:alpha`. This keeps light text readable on dark slides.

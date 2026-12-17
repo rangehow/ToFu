@@ -12,7 +12,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -259,6 +259,271 @@ fn format_timeout(timeout_secs: f64) -> String {
     }
 }
 
+/// Raw stdout/stderr bytes captured by [`run_command_output`].
+#[derive(Debug)]
+pub struct RawCommandOutput {
+    pub status: Option<ExitStatus>,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+impl RawCommandOutput {
+    /// True when the child exited cleanly within its deadline (status code 0).
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.is_some_and(|st| st.success())
+    }
+}
+
+#[cfg(unix)]
+fn configure_new_session(cmd: &mut Command) {
+    // SAFETY: libc::setsid is async-signal-safe and takes no pointers.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+fn clamp_timeout_secs(timeout_secs: f64) -> Duration {
+    let safe = if timeout_secs.is_nan() {
+        0.01
+    } else {
+        timeout_secs
+    };
+    Duration::from_secs_f64(safe.clamp(0.01, 3600.0))
+}
+
+fn clamp_timeout(timeout: Duration) -> Duration {
+    timeout.clamp(Duration::from_millis(10), Duration::from_secs(3600))
+}
+
+struct ProcessWatchdog {
+    expired: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: std::thread::JoinHandle<()>,
+    #[cfg(windows)]
+    _job: Option<Arc<tofu_manager::win32::ProcessJob>>,
+}
+
+impl ProcessWatchdog {
+    fn start(child: &Child, timeout: Duration) -> Self {
+        #[cfg(windows)]
+        let job = tofu_manager::win32::ProcessJob::new()
+            .ok()
+            .inspect(|job| {
+                let _ = job.assign_child(child);
+            })
+            .map(Arc::new);
+
+        let pid = child.id();
+        let expired = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let watchdog_expired = expired.clone();
+        let watchdog_done = done.clone();
+        #[cfg(windows)]
+        let watchdog_job = job.clone();
+        let deadline_dur = clamp_timeout(timeout);
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*watchdog_done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(guard, deadline_dur, |&mut finished| !finished)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*finished {
+                watchdog_expired.store(true, Ordering::SeqCst);
+                #[cfg(unix)]
+                {
+                    kill_process_group(pid, libc::SIGTERM);
+                    let (still, _) = cvar
+                        .wait_timeout_while(finished, Duration::from_millis(200), |&mut done| !done)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !*still {
+                        kill_process_group(pid, libc::SIGKILL);
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    drop(finished);
+                    if let Some(ref j) = watchdog_job {
+                        j.terminate(124);
+                    } else {
+                        let _ = tofu_manager::win32::terminate_pid(pid, 124);
+                    }
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = (pid, finished);
+                }
+            }
+        });
+        Self {
+            expired,
+            done,
+            handle,
+            #[cfg(windows)]
+            _job: job,
+        }
+    }
+
+    fn finish(self) -> bool {
+        {
+            let (lock, cvar) = &*self.done;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
+        let _ = self.handle.join();
+        self.expired.load(Ordering::SeqCst)
+    }
+}
+
+fn spawn_stdin_feeder(
+    stdin: Option<ChildStdin>,
+    bytes: Option<&[u8]>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let payload = bytes?;
+    let mut pipe = stdin?;
+    if payload.is_empty() {
+        drop(pipe);
+        return None;
+    }
+    let owned = payload.to_vec();
+    Some(std::thread::spawn(move || {
+        let _ = pipe.write_all(&owned);
+        drop(pipe);
+    }))
+}
+
+fn read_bounded_drain<R: Read>(mut reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; LINE_LIMIT];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((out, truncated))
+}
+
+fn join_bounded_reader(
+    handle: Option<std::thread::JoinHandle<io::Result<(Vec<u8>, bool)>>>,
+) -> io::Result<(Vec<u8>, bool)> {
+    match handle {
+        Some(h) => match h.join() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("subprocess output reader thread panicked")),
+        },
+        None => Ok((Vec::new(), false)),
+    }
+}
+
+/// Run a configured command with bounded raw stdout/stderr capture, concurrent
+/// stdin feeding, and process-group (or Windows Job Object) deadline reaping.
+///
+/// Unlike [`run_command`], stdout and stderr remain separate raw byte streams
+/// with no line dropping, no `\0` stripping, and no URL/secret redaction. Bytes
+/// beyond `stdout_limit` or `stderr_limit` are drained to EOF so the child
+/// never blocks on a full pipe.
+pub fn run_command_output(
+    mut cmd: Command,
+    timeout: Duration,
+    stdin_bytes: Option<&[u8]>,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> io::Result<RawCommandOutput> {
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    configure_new_session(&mut cmd);
+    #[cfg(not(unix))]
+    tofu_manager::win32::configure_background_command(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+
+    let watchdog = ProcessWatchdog::start(&child, timeout);
+    let feeder = spawn_stdin_feeder(child.stdin.take(), stdin_bytes);
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded_drain(pipe, stdout_limit)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded_drain(pipe, stderr_limit)));
+
+    let stdout_res = join_bounded_reader(stdout_handle);
+    let stderr_res = join_bounded_reader(stderr_handle);
+    let wait_res = child.wait();
+    let timed_out = watchdog.finish();
+    if let Some(handle) = feeder {
+        let _ = handle.join();
+    }
+
+    if timed_out {
+        let (stdout, stdout_truncated) = stdout_res.unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_res.unwrap_or_default();
+        return Ok(RawCommandOutput {
+            status: None,
+            timed_out: true,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+        });
+    }
+
+    let status = wait_res?;
+    let (stdout, stdout_truncated) = stdout_res?;
+    let (stderr, stderr_truncated) = stderr_res?;
+    Ok(RawCommandOutput {
+        status: Some(status),
+        timed_out: false,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+fn read_bounded_stdin<R: Read>(reader: R, limit: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stdin program exceeds {limit} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Run one command with bounded output, secret redaction, non-interactive
 /// defaults, and process-group deadline reaping.
 ///
@@ -325,12 +590,7 @@ pub fn run_command(
         });
         cmd.stdout(unsafe { Stdio::from_raw_fd(write_fd) });
         cmd.stderr(unsafe { Stdio::from_raw_fd(dup_write_fd) });
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        configure_new_session(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -349,38 +609,8 @@ pub fn run_command(
         // arrives as soon as the child process group exits.
         drop(cmd);
 
-        let pid = child.id();
-        let expired = Arc::new(AtomicBool::new(false));
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let watchdog_expired = expired.clone();
-        let watchdog_done = done.clone();
-        let deadline_dur = Duration::from_secs_f64(timeout_secs.clamp(0.01, 3600.0));
-        let watchdog = std::thread::spawn(move || {
-            let (lock, cvar) = &*watchdog_done;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (finished, _) = cvar
-                .wait_timeout_while(guard, deadline_dur, |&mut finished| !finished)
-                .unwrap_or_else(|e| e.into_inner());
-            if !*finished {
-                watchdog_expired.store(true, Ordering::SeqCst);
-                kill_process_group(pid, libc::SIGTERM);
-                std::thread::sleep(Duration::from_millis(200));
-                kill_process_group(pid, libc::SIGKILL);
-            }
-        });
-
-        let feeder = if let Some(bytes) = stdin_program {
-            let payload = bytes.to_vec();
-            child.stdin.take().map(|mut stdin| {
-                std::thread::spawn(move || {
-                    let _ = stdin.write_all(&payload);
-                    drop(stdin);
-                })
-            })
-        } else {
-            None
-        };
+        let watchdog = ProcessWatchdog::start(&child, clamp_timeout_secs(timeout_secs));
+        let feeder = spawn_stdin_feeder(child.stdin.take(), stdin_program);
 
         let mut output: VecDeque<String> = VecDeque::new();
         let mut size: usize = 0;
@@ -427,19 +657,13 @@ pub fn run_command(
         }
 
         let status = child.wait();
-        {
-            let (lock, cvar) = &*done;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = true;
-            cvar.notify_all();
-        }
-        let _ = watchdog.join();
+        let timed_out = watchdog.finish();
         if let Some(handle) = feeder {
             let _ = handle.join();
         }
 
         let tail: String = output.into_iter().collect();
-        if expired.load(Ordering::SeqCst) {
+        if timed_out {
             let message = format!(
                 "Installer command exceeded its {}s deadline (exit 124).",
                 format_timeout(timeout_secs)
@@ -507,54 +731,8 @@ fn run_command_non_unix(
         }
     };
 
-    #[cfg(windows)]
-    let job = tofu_manager::win32::ProcessJob::new()
-        .ok()
-        .inspect(|job| {
-            let _ = job.assign_child(&child);
-        })
-        .map(Arc::new);
-
-    let pid = child.id();
-    let expired = Arc::new(AtomicBool::new(false));
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
-    let watchdog_expired = expired.clone();
-    let watchdog_done = done.clone();
-    #[cfg(windows)]
-    let watchdog_job = job.clone();
-    let deadline_dur = Duration::from_secs_f64(timeout_secs.clamp(0.01, 3600.0));
-    let watchdog = std::thread::spawn(move || {
-        let (lock, cvar) = &*watchdog_done;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (finished, _) = cvar
-            .wait_timeout_while(guard, deadline_dur, |&mut finished| !finished)
-            .unwrap_or_else(|e| e.into_inner());
-        if !*finished {
-            watchdog_expired.store(true, Ordering::SeqCst);
-            #[cfg(windows)]
-            {
-                if let Some(ref j) = watchdog_job {
-                    j.terminate(124);
-                } else {
-                    let _ = tofu_manager::win32::terminate_pid(pid, 124);
-                }
-            }
-            #[cfg(not(windows))]
-            let _ = pid;
-        }
-    });
-
-    let feeder = if let Some(bytes) = stdin_program {
-        let payload = bytes.to_vec();
-        child.stdin.take().map(|mut stdin| {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&payload);
-                drop(stdin);
-            })
-        })
-    } else {
-        None
-    };
+    let watchdog = ProcessWatchdog::start(&child, clamp_timeout_secs(timeout_secs));
+    let feeder = spawn_stdin_feeder(child.stdin.take(), stdin_program);
 
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let mut readers = Vec::new();
@@ -625,19 +803,13 @@ fn run_command_non_unix(
         let _ = reader.join();
     }
     let status = child.wait();
-    {
-        let (lock, cvar) = &*done;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = true;
-        cvar.notify_all();
-    }
-    let _ = watchdog.join();
+    let timed_out = watchdog.finish();
     if let Some(handle) = feeder {
         let _ = handle.join();
     }
 
     let tail: String = output.into_iter().collect();
-    if expired.load(Ordering::SeqCst) {
+    if timed_out {
         let message = format!(
             "Installer command exceeded its {}s deadline (exit 124).",
             format_timeout(timeout_secs)
@@ -751,12 +923,13 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let program_bytes = if stdin_program {
-        let mut buf = Vec::new();
-        if let Err(err) = io::stdin().read_to_end(&mut buf) {
-            eprintln!("error reading stdin program: {err}");
-            return 1;
+        match read_bounded_stdin(io::stdin(), STREAM_LIMIT) {
+            Ok(buf) => Some(buf),
+            Err(err) => {
+                eprintln!("error reading stdin program: {err}");
+                return 1;
+            }
         }
-        Some(buf)
     } else {
         None
     };
@@ -833,5 +1006,117 @@ mod tests {
         assert_eq!(rc, 124);
         assert!(tail.contains("exit 124"), "{tail}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_preserves_raw_streams_nul_long_lines_and_urls() {
+        let mut payload =
+            b"https://alice:pass123@example.test/path?token=tok99&api_key=ak77\0".to_vec();
+        payload.extend(std::iter::repeat_n(b'x', LINE_LIMIT + 1024));
+        payload.extend_from_slice(b"\0tail");
+
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "cat; printf 'err-stream\\000https://u:p@e.test/?token=raw\\n' >&2",
+        ]);
+        let out = run_command_output(
+            cmd,
+            Duration::from_secs(5),
+            Some(&payload),
+            STREAM_LIMIT,
+            OUTPUT_LIMIT,
+        )
+        .expect("run_command_output should succeed");
+        assert!(out.success(), "{out:?}");
+        assert!(!out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+        assert_eq!(out.stdout, payload);
+        assert_eq!(out.stderr, b"err-stream\0https://u:p@e.test/?token=raw\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_kills_hung_process_group_on_timeout() {
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 30 &) ; sleep 30"]);
+        let out = run_command_output(
+            cmd,
+            Duration::from_millis(250),
+            None,
+            OUTPUT_LIMIT,
+            OUTPUT_LIMIT,
+        )
+        .expect("timeout should return RawCommandOutput");
+        assert!(out.timed_out, "{out:?}");
+        assert!(out.status.is_none(), "{out:?}");
+        assert!(!out.success());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_large_stdin_and_stderr_do_not_deadlock() {
+        let payload_len = 192 * 1024;
+        let payload = vec![b'z'; payload_len];
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("head -c {payload_len} /dev/zero >&2; wc -c")]);
+        let started = std::time::Instant::now();
+        let out = run_command_output(
+            cmd,
+            Duration::from_secs(5),
+            Some(&payload),
+            OUTPUT_LIMIT,
+            OUTPUT_LIMIT,
+        )
+        .expect("concurrent stdin/stderr should succeed without deadlock");
+        assert!(out.success(), "{out:?}");
+        assert!(out.stderr_truncated, "{out:?}");
+        assert_eq!(out.stderr.len(), OUTPUT_LIMIT);
+        assert!(!out.stdout_truncated);
+        let received: usize = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("wc -c integer");
+        assert_eq!(received, payload_len);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_handles_boundaries_empty_stdin_and_nonzero_exit() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'abcd'; printf 'efgh' >&2; exit 7"]);
+        let out = run_command_output(cmd, Duration::from_secs(5), Some(b""), 4, 3)
+            .expect("boundary run should succeed");
+        assert!(!out.timed_out);
+        assert!(!out.success());
+        assert_eq!(out.status.and_then(|s| s.code()), Some(7));
+        assert_eq!(out.stdout, b"abcd");
+        assert!(!out.stdout_truncated);
+        assert_eq!(out.stderr, b"efg");
+        assert!(out.stderr_truncated);
+
+        let mut zero_cmd = Command::new("sh");
+        zero_cmd.args(["-c", "printf 'x'"]);
+        let zero_out = run_command_output(zero_cmd, Duration::from_secs(5), None, 0, 0)
+            .expect("zero-limit run should drain and succeed");
+        assert!(zero_out.success());
+        assert!(zero_out.stdout.is_empty());
+        assert!(zero_out.stdout_truncated);
+        assert!(!zero_out.stderr_truncated);
+    }
+
+    #[test]
+    fn read_bounded_stdin_enforces_limit() {
+        let exact = vec![b'a'; 64];
+        let ok = read_bounded_stdin(io::Cursor::new(&exact), 64).expect("exact limit fits");
+        assert_eq!(ok, exact);
+
+        let over = vec![b'a'; 65];
+        let err = read_bounded_stdin(io::Cursor::new(&over), 64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

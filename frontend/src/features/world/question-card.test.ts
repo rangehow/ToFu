@@ -78,7 +78,11 @@ afterEach(() => { world.dispose(); vi.unstubAllGlobals(); document.body.replaceC
 async function open(id: string) {
   openPerson({ kind: 'person', id });
   paint();
+  await vi.waitFor(() => {
+    expect(root.querySelector('.w-panel-head')?.getAttribute('data-person')).toBe(id);
+  });
   await flush();
+  paint();
   return root.querySelector<HTMLElement>('.w-brief')!;
 }
 const card = () => root.querySelector<HTMLElement>('.w-question-card')!;

@@ -14,7 +14,7 @@ import type {
   CoordinatorProgressReviveResponse,
 } from '../../api/project-coordination.generated';
 import type { CoordinatorProgressPruneResponse } from '../../api/endpoint-registry/project';
-import { projectBrief, type TurnRef } from './brief';
+import type { TurnRef } from './brief';
 import type { DeskTab, OfficeDrawer, SessionsFilter } from './drawers';
 import { reportEvents } from './events';
 import { createHud, type HudChipKind, type PushState } from './hud';
@@ -27,13 +27,35 @@ import {
 import { indexPayroll, localIsoDate, payrollIncreases, type PayrollIndex } from './payroll';
 import { assignmentStatus } from '../project-coordination-graph';
 import { createOffice } from './office';
-import { createPanel, type PanelIdentity } from './panel';
+import type { CustomHeaderSpec, Panel, PanelIdentity } from './panel';
 import type { OfficeFacility, OpenTarget } from './scene';
 import { createDeliverableOpener, runtimeOpenPorts, type DeliverableOpener } from '../lead-deliverables/open';
 import { mergeDeliverable, reportDeliverable, type LeadDeliverable } from '../lead-deliverables/model';
 import { mountWorldEmptySurface } from '../../surfaces/world-empty';
 
 let createDrawer: typeof import('./drawers').createOfficeDrawer | undefined;
+interface PanelBundle {
+  createPanel: typeof import('./panel').createPanel;
+  projectBrief: typeof import('./brief').projectBrief;
+}
+let panelBundle: PanelBundle | undefined;
+let panelBundlePromise: Promise<PanelBundle> | null = null;
+function loadPanelBundle(): Promise<PanelBundle> {
+  if (panelBundle) return Promise.resolve(panelBundle);
+  if (!panelBundlePromise) {
+    panelBundlePromise = Promise.all([import('./panel'), import('./brief')])
+      .then(([{ createPanel }, { projectBrief }]) => {
+        panelBundle = { createPanel, projectBrief };
+        panelBundlePromise = null;
+        return panelBundle;
+      })
+      .catch(error => {
+        panelBundlePromise = null;
+        throw error;
+      });
+  }
+  return panelBundlePromise;
+}
 
 export type ConversationDock = 'closed' | 'brief' | 'chat' | 'payroll' | 'desk';
 /** What the world asks of the application shell; it never reaches into chat chrome itself. */
@@ -315,57 +337,253 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     return null;
   }
 
-  const panel = createPanel({
-    close: () => closePanel(),
-    conversation: turn => {
-      const id = panel.person() || activeConvId;
-      if (id) shell.openConversation(id, turn);
+  // Keep minimal hidden placeholders until the first brief/chat/payroll/desk open so cold start neither loads ./panel nor builds header DOM.
+  const panelHeadPlaceholder = document.createElement('header');
+  panelHeadPlaceholder.className = 'w-panel-head';
+  panelHeadPlaceholder.hidden = true;
+  panelHeadPlaceholder.setAttribute('role', 'region');
+  panelHeadPlaceholder.setAttribute('aria-labelledby', 'w-panel-name');
+  const panelBodyPlaceholder = document.createElement('section');
+  panelBodyPlaceholder.className = 'w-brief';
+  panelBodyPlaceholder.hidden = true;
+  panelBodyPlaceholder.tabIndex = -1;
+  panelBodyPlaceholder.setAttribute('aria-labelledby', 'w-panel-name');
+  type PendingPanel =
+    | { kind: 'brief'; personId: string; viewMode: 'brief' | 'chat'; expandTasks: boolean; documentId?: string; focus: boolean }
+    | { kind: 'custom'; spec: CustomHeaderSpec };
+  let panelInstance: Panel | null = null;
+  let panelLoadGen = 0;
+  let panelLoading = false;
+  let panelLoadError = false;
+  let pendingPanel: PendingPanel | null = null;
+  const panelHead = () => (panelInstance ? panelInstance.head : panelHeadPlaceholder);
+  const panelBody = () => (panelInstance ? panelInstance.body : panelBodyPlaceholder);
+  const panel = {
+    isOpen: () => (panelInstance ? panelInstance.isOpen() : false),
+    person: (): string | null => (panelInstance ? panelInstance.person() || null : null),
+    setWide(wide: boolean) {
+      panelInstance?.setWide(wide);
     },
-    answerPorts: decision => shell.answerPorts(decision.conversationId, decision.turn.turnId),
-    answerInChat: decision => {
-      if (shell.openDockedQuestion && canDockChat) {
-        openDockedQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
+    hide() {
+      panelLoadGen++;
+      panelLoading = false;
+      panelLoadError = false;
+      pendingPanel = null;
+      briefVersion = null;
+      if (panelInstance) {
+        panelInstance.hide();
       } else {
-        shell.openQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
+        panelHeadPlaceholder.hidden = true;
+        panelHeadPlaceholder.removeAttribute('aria-busy');
+        panelHeadPlaceholder.replaceChildren();
+        panelBodyPlaceholder.hidden = true;
+        panelBodyPlaceholder.removeAttribute('aria-busy');
+        delete panelBodyPlaceholder.dataset.document;
+        panelBodyPlaceholder.replaceChildren();
       }
     },
-    answered: decision => { answered.add(answerKey(decision.conversationId, decision.guidanceId)); schedule(); },
-    open: item => { deliverables.open(item); },
-    downloadUrl: artifactId => shell.downloadUrl(artifactId),
-    more: () => { if (activeJournal) journals.more(activeJournal.id, activeJournal.path); },
-    retry: () => { if (activeJournal) journals.retry(activeJournal.id, activeJournal.path); },
-    cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
-    confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
-    reviveBoard: shell.reviveBoard
-      ? async req => {
-          const result = await shell.reviveBoard!(req);
-          live.refreshTeamProgress?.(req.path);
-          return result;
+  };
+  function showPanelPlaceholder(state: 'loading' | 'error') {
+    if (panelInstance || disposed || !pendingPanel) return;
+    const titleText = pendingPanel.kind === 'custom'
+      ? pendingPanel.spec.title
+      : personOf(pendingPanel.personId)?.name || t('common.loading');
+    const showBody = pendingPanel.kind === 'brief' && pendingPanel.viewMode === 'brief';
+    panelHeadPlaceholder.hidden = false;
+    const titles = document.createElement('div');
+    titles.className = 'w-panel-titles';
+    const heading = document.createElement('h2');
+    heading.id = 'w-panel-name';
+    heading.textContent = titleText;
+    titles.append(heading);
+    const actions = document.createElement('div');
+    actions.className = 'w-panel-actions';
+    const closeBtn = createButton({
+      label: t('world.panel.close'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => closePanel(),
+    });
+    closeBtn.classList.add('w-panel-close');
+    if (state === 'loading') {
+      panelHeadPlaceholder.setAttribute('aria-busy', 'true');
+      actions.append(closeBtn);
+      panelHeadPlaceholder.replaceChildren(titles, actions);
+      if (showBody) {
+        panelBodyPlaceholder.hidden = false;
+        panelBodyPlaceholder.setAttribute('aria-busy', 'true');
+        const note = document.createElement('p');
+        note.className = 'w-empty-note';
+        note.textContent = t('common.loading');
+        panelBodyPlaceholder.replaceChildren(note);
+      } else {
+        panelBodyPlaceholder.hidden = true;
+        panelBodyPlaceholder.removeAttribute('aria-busy');
+        panelBodyPlaceholder.replaceChildren();
+      }
+      return;
+    }
+    panelHeadPlaceholder.removeAttribute('aria-busy');
+    const makeRetry = () => createButton({
+      label: t('world.brief.retry'),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => {
+        if (disposed || !pendingPanel || dockMode === 'closed') return;
+        panelLoadError = false;
+        ensurePanel();
+      },
+    });
+    if (showBody) {
+      actions.append(closeBtn);
+      panelHeadPlaceholder.replaceChildren(titles, actions);
+      panelBodyPlaceholder.hidden = false;
+      panelBodyPlaceholder.removeAttribute('aria-busy');
+      const note = document.createElement('p');
+      note.className = 'w-empty-note';
+      note.setAttribute('role', 'status');
+      note.textContent = t('world.brief.failed');
+      panelBodyPlaceholder.replaceChildren(note, ' ', makeRetry());
+    } else {
+      const note = document.createElement('p');
+      note.className = 'w-panel-line';
+      note.setAttribute('role', 'status');
+      note.textContent = t('world.brief.failed');
+      titles.append(note);
+      actions.append(makeRetry(), closeBtn);
+      panelHeadPlaceholder.replaceChildren(titles, actions);
+      panelBodyPlaceholder.hidden = true;
+      panelBodyPlaceholder.removeAttribute('aria-busy');
+      panelBodyPlaceholder.replaceChildren();
+    }
+  }
+  function mountPanel(factory: PanelBundle['createPanel']): Panel {
+    const instance = factory({
+      close: () => closePanel(),
+      conversation: turn => {
+        const id = panel.person() || activeConvId;
+        if (id) shell.openConversation(id, turn);
+      },
+      answerPorts: decision => shell.answerPorts(decision.conversationId, decision.turn.turnId),
+      answerInChat: decision => {
+        if (shell.openDockedQuestion && canDockChat) {
+          openDockedQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
+        } else {
+          shell.openQuestion(decision.conversationId, { ...decision.turn, guidanceId: decision.guidanceId });
         }
-      : undefined,
-    archiveLimits: shell.archiveLimits
-      ? async projectPath => {
-          const result = await shell.archiveLimits!(projectPath);
-          live.refreshTeamProgress?.(projectPath);
-          return result;
-        }
-      : undefined,
-    setViewMode: canDockChat
-      ? mode => {
-          const id = panel.person();
-          if (!id) return;
-          if (mode === 'chat') openDockedChat(id, null);
-          else switchPersonToBrief(id);
-        }
-      : undefined,
-    openPayroll: () => openPayrollDrawer(),
-    openDesk: tab => openDeskDrawer(tab || 'sessions', 'all'),
-    openProjectBrain: shell.openProjectBrain
-      ? () => shell.openProjectBrain?.(activeConvProjectPath || undefined)
-      : undefined,
-    toggleDebug: shell.toggleDebug,
-    toggleWide: shell.setDockWide ? () => toggleWide() : undefined,
-  });
+      },
+      answered: decision => { answered.add(answerKey(decision.conversationId, decision.guidanceId)); schedule(); },
+      open: item => { deliverables.open(item); },
+      downloadUrl: artifactId => shell.downloadUrl(artifactId),
+      more: () => { if (activeJournal) journals.more(activeJournal.id, activeJournal.path); },
+      retry: () => { if (activeJournal) journals.retry(activeJournal.id, activeJournal.path); },
+      cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
+      confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
+      reviveBoard: shell.reviveBoard
+        ? async req => {
+            const result = await shell.reviveBoard!(req);
+            live.refreshTeamProgress?.(req.path);
+            return result;
+          }
+        : undefined,
+      archiveLimits: shell.archiveLimits
+        ? async projectPath => {
+            const result = await shell.archiveLimits!(projectPath);
+            live.refreshTeamProgress?.(projectPath);
+            return result;
+          }
+        : undefined,
+      setViewMode: canDockChat
+        ? mode => {
+            const id = panel.person();
+            if (!id) return;
+            if (mode === 'chat') openDockedChat(id, null);
+            else switchPersonToBrief(id);
+          }
+        : undefined,
+      openPayroll: () => openPayrollDrawer(),
+      openDesk: tab => openDeskDrawer(tab || 'sessions', 'all'),
+      openProjectBrain: shell.openProjectBrain
+        ? () => shell.openProjectBrain?.(activeConvProjectPath || undefined)
+        : undefined,
+      toggleDebug: shell.toggleDebug,
+      toggleWide: shell.setDockWide ? () => toggleWide() : undefined,
+    });
+    panelInstance = instance;
+    if (panelHeadPlaceholder.parentNode) panelHeadPlaceholder.replaceWith(instance.head);
+    if (panelBodyPlaceholder.parentNode) panelBodyPlaceholder.replaceWith(instance.body);
+    panelHeadPlaceholder.replaceChildren();
+    panelBodyPlaceholder.replaceChildren();
+    return instance;
+  }
+  function flushPendingPanel(instance: Panel) {
+    const pending = pendingPanel;
+    pendingPanel = null;
+    if (!pending || disposed || dockMode === 'closed') return;
+    if (pending.kind === 'custom') {
+      instance.renderCustomHeader(pending.spec);
+      instance.setWide(dockWide);
+    } else {
+      const result = showBrief(pending.personId, true, pending.viewMode, pending.expandTasks);
+      if (!result.found) {
+        closePanel();
+        return;
+      }
+      if (pending.viewMode === 'brief') {
+        if (pending.documentId) instance.body.dataset.document = pending.documentId;
+        else delete instance.body.dataset.document;
+      }
+      instance.setWide(dockWide);
+      if (pending.focus) instance.focus();
+    }
+    syncInsets();
+    schedule();
+  }
+  function ensurePanel(): Panel | null {
+    if (disposed) return null;
+    if (panelInstance) return panelInstance;
+    if (panelBundle) {
+      panelLoadGen++;
+      panelLoading = false;
+      panelLoadError = false;
+      return mountPanel(panelBundle.createPanel);
+    }
+    if (panelLoading) {
+      showPanelPlaceholder('loading');
+      return null;
+    }
+    if (panelLoadError) return null;
+    const ticket = ++panelLoadGen;
+    panelLoading = true;
+    showPanelPlaceholder('loading');
+    void loadPanelBundle().then(bundle => {
+      if (ticket === panelLoadGen) panelLoading = false;
+      if (ticket !== panelLoadGen || disposed || dockMode === 'closed' || !pendingPanel) {
+        return;
+      }
+      panelLoadError = false;
+      const instance = panelInstance || mountPanel(bundle.createPanel);
+      flushPendingPanel(instance);
+    }).catch(error => {
+      if (ticket !== panelLoadGen || disposed) return;
+      panelLoading = false;
+      panelLoadError = true;
+      console.warn('[World] person panel unavailable', error);
+      if (dockMode !== 'closed') {
+        showPanelPlaceholder('error');
+      }
+    });
+    return null;
+  }
+  function renderPanelCustomHeader(spec: CustomHeaderSpec) {
+    if (disposed) return;
+    panelLoadError = false;
+    pendingPanel = { kind: 'custom', spec };
+    const target = ensurePanel();
+    if (!target) return;
+    pendingPanel = null;
+    target.renderCustomHeader(spec);
+  }
 
   // Subtle bottom-left floating camera & motion controls over the floor
   const controls = document.createElement('div');
@@ -550,19 +768,20 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
   stage.append(scene.element, marqueeBar, controls, empty, loader);
-  root.append(hud.element, stage, panel.head, panel.body, drawerPlaceholder);
+  root.append(hud.element, stage, panelHeadPlaceholder, panelBodyPlaceholder, drawerPlaceholder);
 
   function schedule() { if (!frame) frame = requestAnimationFrame(render); }
 
   /** The docked column lies over the right of the floor: the camera keeps its scale and frames what stays
    * visible. A column that covers the whole floor (narrow windows) hides it, so the view is left as it was. */
   function syncInsets() {
-    if (panel.head.hidden) {
+    const head = panelHead();
+    if (head.hidden) {
       scene.setInsets({ top: 0, right: 0, bottom: 0, left: 0 });
       return;
     }
     const box = stage.getBoundingClientRect();
-    const edge = panel.head.getBoundingClientRect().left;
+    const edge = head.getBoundingClientRect().left;
     scene.setInsets({ top: 0, right: edge > box.left ? Math.max(0, box.right - edge) : 0, bottom: 0, left: 0 });
   }
   function dock(mode: ConversationDock) {
@@ -632,7 +851,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     minuteBucket: number;
   } | null = null;
   /** Repaints the brief only when what it shows changed, so reading, focus and selection survive live updates. */
-  function showBrief(personId: string, force = false, viewMode: 'brief' | 'chat' = 'brief'): { found: boolean; painted: boolean } {
+  function showBrief(personId: string, force = false, viewMode: 'brief' | 'chat' = 'brief', expandTasks = false): { found: boolean; painted: boolean } {
     const person = personOf(personId);
     if (!person) return { found: false, painted: false };
     live.ensureTeamDetails?.(person.team);
@@ -645,6 +864,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       activeJournal = { id: personId, path };
     }
     const journal = journals.get(personId, path);
+    const target = ensurePanel();
+    if (!target || !panelBundle) return { found: true, painted: false };
+    pendingPanel = null;
     const minuteBucket = Math.floor(now() / 60_000);
     const reportsDenied = Boolean(teamInput?.reportsDenied);
     const nextVersion = {
@@ -695,19 +917,24 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     const visibleJournal = reportsDenied && journal.items.some(item => item.kind === 'report')
       ? { ...journal, items: journal.items.filter(item => item.kind !== 'report') }
       : journal;
-    const brief = projectBrief(person, teamInput, now(), panelFocus, visibleJournal);
+    const brief = panelBundle.projectBrief(person, teamInput, now(), panelFocus, visibleJournal);
     const who = identity(person);
-    panel.render(brief, who, now(), viewMode);
+    if (expandTasks) target.expandTasks();
+    target.render(brief, who, now(), viewMode);
     return { found: true, painted: true };
   }
 
   function switchPersonToBrief(personId: string) {
+    if (disposed || !personOf(personId)) return;
     hideDrawer();
     activeConvId = personId;
+    panelLoadError = false;
+    pendingPanel = { kind: 'brief', personId, viewMode: 'brief', expandTasks: false, focus: true };
     if (!showBrief(personId, true, 'brief').found) return;
+    panel.setWide(dockWide);
     dock('brief');
     scene.select(personId);
-    panel.focus();
+    panelInstance?.focus();
     schedule();
   }
 
@@ -716,6 +943,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     turn: TurnRef | null,
     meta?: { title?: string; projectPath?: string },
   ) {
+    if (disposed) return;
     if (!canDockChat) {
       shell.openConversation(conversationId, turn);
       return;
@@ -728,11 +956,13 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     activeConvTitle = meta?.title || person?.name || conversationId;
     if (person) {
       panelTeam = person.team;
+      panelLoadError = false;
+      pendingPanel = { kind: 'brief', personId: conversationId, viewMode: 'chat', expandTasks: false, focus: false };
       showBrief(conversationId, true, 'chat');
       scene.select(conversationId);
     } else {
       const staffPay = lastPayrollIndex?.byPerson.get(conversationId);
-      panel.renderCustomHeader({
+      renderPanelCustomHeader({
         id: conversationId,
         title: activeConvTitle,
         subtitle: activeConvProjectPath ? activeConvProjectPath.split(/[\\/]/).pop() || activeConvProjectPath : t('world.payroll.personalDept'),
@@ -753,6 +983,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     conversationId: string,
     question: { turnId: string; ordinal?: number; guidanceId: string },
   ) {
+    if (disposed) return;
     if (!canDockChat || !shell.openDockedQuestion) {
       shell.openQuestion(conversationId, question);
       return;
@@ -764,10 +995,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     activeConvProjectPath = team?.kind === 'project' ? team.key : '';
     if (person) {
       panelTeam = person.team;
+      panelLoadError = false;
+      pendingPanel = { kind: 'brief', personId: conversationId, viewMode: 'chat', expandTasks: false, focus: false };
       showBrief(conversationId, true, 'chat');
       scene.select(conversationId);
     } else {
-      panel.renderCustomHeader({
+      renderPanelCustomHeader({
         id: conversationId,
         title: conversationId,
         subtitle: t('world.brief.decisions'),
@@ -783,6 +1016,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function startNewChatInOffice() {
+    if (disposed) return;
     if (!shell.startNewChat) {
       shell.classic();
       return;
@@ -791,7 +1025,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     activeConvId = '';
     activeConvTitle = t('world.chat.newTitle');
     activeConvProjectPath = '';
-    panel.renderCustomHeader({
+    renderPanelCustomHeader({
       id: 'new-chat',
       title: t('world.chat.newTitle'),
       subtitle: t('world.chat.newSubtitle'),
@@ -809,7 +1043,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     if (disposed) return;
     if (activeJournal) { journals.close(activeJournal.id, activeJournal.path); activeJournal = undefined; }
     scene.select(null);
-    panel.renderCustomHeader({
+    renderPanelCustomHeader({
       id: 'facility:payroll',
       title: t('world.payroll.title'),
       subtitle: t('world.payroll.subtitle'),
@@ -832,7 +1066,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     scene.select(null);
     deskTab = tab;
     deskFilter = filter;
-    panel.renderCustomHeader({
+    renderPanelCustomHeader({
       id: 'facility:owner-desk',
       title: t('world.desk.title'),
       subtitle: t('world.desk.subtitle'),
@@ -947,6 +1181,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function open(target: OpenTarget) {
+    if (disposed) return;
     if (target.kind === 'facility') {
       openFacility(target.facility);
       return;
@@ -979,15 +1214,22 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       openDockedChat(personId, null);
       return;
     }
+    if (disposed || !personOf(personId)) return;
     hideDrawer();
     activeConvId = personId;
-    if (target.kind === 'person' && target.mode === 'board') panel.expandTasks();
-    if (!showBrief(personId, true, 'brief').found) return;
-    if (target.kind === 'document') panel.body.dataset.document = target.id;
-    else delete panel.body.dataset.document;
+    const expandTasks = target.kind === 'person' && target.mode === 'board';
+    const documentId = target.kind === 'document' ? target.id : undefined;
+    panelLoadError = false;
+    pendingPanel = { kind: 'brief', personId, viewMode: 'brief', expandTasks, documentId, focus: true };
+    if (!showBrief(personId, true, 'brief', expandTasks).found) return;
+    if (panelInstance) {
+      if (documentId) panelInstance.body.dataset.document = documentId;
+      else delete panelInstance.body.dataset.document;
+    }
+    panel.setWide(dockWide);
     dock('brief');
     scene.select(personId);
-    panel.focus();
+    panelInstance?.focus();
     schedule();
   }
 
@@ -1100,13 +1342,14 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       swarms: office.totalSwarms,
       commands: office.totalCommands,
     });
-    if (dockMode === 'brief' && panel.person()) {
-      const body = panel.body;
+    const activePerson = panel.person();
+    if (dockMode === 'brief' && activePerson) {
+      const body = panelBody();
       const priorScroll = body.scrollTop;
-      const result = showBrief(panel.person(), false, 'brief');
+      const result = showBrief(activePerson, false, 'brief');
       if (result.painted && body.scrollTop !== priorScroll) body.scrollTop = priorScroll;
-    } else if (dockMode === 'chat' && panel.person()) {
-      showBrief(panel.person(), false, 'chat');
+    } else if (dockMode === 'chat' && activePerson) {
+      showBrief(activePerson, false, 'chat');
     } else if (dockMode === 'payroll' || dockMode === 'desk') {
       renderActiveDrawer(time);
     }
@@ -1185,7 +1428,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       event.preventDefault();
       return;
     }
-    if (!panel.isOpen()) return;
+    if (!panel.isOpen() && dockMode === 'closed') return;
     closePanel();
     event.preventDefault();
   }
@@ -1211,7 +1454,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
                 shell.dock('closed');
                 panel.hide();
                 hideDrawer();
-                hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove();
+                hud.element.remove(); stage.remove(); panelHead().remove(); panelBody().remove();
                 (drawer ? drawer.element : drawerPlaceholder).remove();
               }
             }

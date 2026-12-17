@@ -17,6 +17,67 @@ use crate::proactive::{
     derive_scheduled_condition_kind, parse_naive_iso, validate_condition_regex,
 };
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+pub(crate) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn sha256_lower_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Build a content-addressed, receipt-bounded (`<= MAX_RECEIPT_COMMAND_ID_BYTES`),
+/// ASCII-control-free `command_id` over canonical sorted JSON
+/// `{operation, owner_user_id, payload}` (plus optional `claimant` for claims).
+pub(crate) fn content_addressed_command_id(
+    operation: &str,
+    owner_user_id: i64,
+    candidate_prefix: &str,
+    fallback_kind: &str,
+    scope_parts: &[&str],
+    payload: Value,
+    claimant: Option<&str>,
+) -> (Value, String) {
+    let mut envelope = Map::with_capacity(if claimant.is_some() { 4 } else { 3 });
+    envelope.insert("operation".to_owned(), Value::String(operation.to_owned()));
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    if let Some(claimant) = claimant {
+        envelope.insert("claimant".to_owned(), Value::String(claimant.to_owned()));
+    }
+    envelope.insert("payload".to_owned(), payload);
+    let envelope = Value::Object(envelope);
+    let canonical = format_python_sorted_json(&envelope, true);
+    let digest = sha256_lower_hex(canonical.as_bytes());
+    let payload_out = match envelope {
+        Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let candidate = format!("{candidate_prefix}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let scope_json = format_python_sorted_json(&json!(scope_parts), true);
+        let scope_digest = sha256_lower_hex(scope_json.as_bytes());
+        let fallback = format!("{fallback_kind}:{owner_user_id}:{scope_digest}:{digest}");
+        if fallback.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+            && !fallback.bytes().any(|b| b.is_ascii_control())
+        {
+            fallback
+        } else {
+            let full_scope = format_python_sorted_json(
+                &json!([fallback_kind, candidate_prefix, scope_parts]),
+                true,
+            );
+            let full_scope_digest = sha256_lower_hex(full_scope.as_bytes());
+            format!("scheduler:{owner_user_id}:{full_scope_digest}:{digest}")
+        }
+    };
+    (payload_out, cmd_id)
+}
+
 pub const TASK_UPDATE_ALLOWED_FIELDS: [&str; 22] = [
     "name",
     "schedule",
@@ -215,7 +276,16 @@ pub fn claim_request(
         "now": now_text,
         "minimum_interval_seconds": minimum_interval,
     });
-    let command_id = format!("scheduler.claim:{task_id}:{now_text}:{claimant}");
+    let candidate_prefix = format!("scheduler.claim:{task_id}:{now_text}:{claimant}");
+    let (payload, command_id) = content_addressed_command_id(
+        "scheduler.task.claim_due",
+        user_id,
+        &candidate_prefix,
+        "scheduler.claim",
+        &[&task_id, now_text, claimant],
+        payload,
+        Some(claimant),
+    );
     Ok(("scheduler.task.claim_due".to_owned(), payload, command_id))
 }
 
@@ -256,10 +326,20 @@ pub fn run_result_request(
         "result": result,
         "success": success,
     });
+    let candidate_prefix = format!("scheduler.result:{task_id}:{now_text}");
+    let (payload, command_id) = content_addressed_command_id(
+        "scheduler.task.record_result",
+        user_id,
+        &candidate_prefix,
+        "scheduler.result",
+        &[&task_id, now_text],
+        payload,
+        None,
+    );
     Ok((
         "scheduler.task.record_result".to_owned(),
         payload,
-        format!("scheduler.result:{task_id}:{now_text}"),
+        command_id,
     ))
 }
 
@@ -962,28 +1042,39 @@ pub fn prepare_ensure_keyed_task(
     now_iso: &str,
     cmd_suffix: &str,
 ) -> Value {
+    let payload = json!({
+        "system_key": system_key,
+        "task_id": format!("system-{owner_user_id}-{system_key}"),
+        "user_id": owner_user_id,
+        "name": name,
+        "schedule": schedule,
+        "task_type": task_type,
+        "command": command,
+        "description": description,
+        "enabled": enabled,
+        "reconcile_enabled": reconcile_enabled,
+        "notify_on_failure": true,
+        "notify_on_success": false,
+        "max_runtime": max_runtime,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "tools_config": {},
+        "condition_kind": "llm",
+    });
+    let candidate_prefix = format!("scheduler.ensure:{system_key}:{cmd_suffix}");
+    let (payload, command_id) = content_addressed_command_id(
+        "scheduler.task.ensure",
+        owner_user_id,
+        &candidate_prefix,
+        "scheduler.ensure",
+        &[system_key, cmd_suffix],
+        payload,
+        None,
+    );
     json!({
         "operation": "scheduler.task.ensure",
-        "payload": {
-            "system_key": system_key,
-            "task_id": format!("system-{owner_user_id}-{system_key}"),
-            "user_id": owner_user_id,
-            "name": name,
-            "schedule": schedule,
-            "task_type": task_type,
-            "command": command,
-            "description": description,
-            "enabled": enabled,
-            "reconcile_enabled": reconcile_enabled,
-            "notify_on_failure": true,
-            "notify_on_success": false,
-            "max_runtime": max_runtime,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "tools_config": {},
-            "condition_kind": "llm",
-        },
-        "command_id": format!("scheduler.ensure:{system_key}:{cmd_suffix}"),
+        "payload": payload,
+        "command_id": command_id,
     })
 }
 
@@ -1001,18 +1092,36 @@ pub fn finalize_settle_execution(
     }
     let exec_str = match execution_task_id {
         Value::String(s) => s.clone(),
+        Value::Object(_) | Value::Array(_) => {
+            // Keep the compact ID spelling stable even with serde_json's
+            // preserve_order feature. The submitted payload keeps its order.
+            let mut id = execution_task_id.clone();
+            id.sort_all_objects();
+            id.to_string()
+        }
         other => other.to_string(),
     };
+    let payload = json!({
+        "user_id": user_id,
+        "execution_task_id": execution_task_id,
+        "status": status,
+        "now": now,
+    });
+    let candidate_prefix = format!("scheduler.settle:{user_id}:{exec_str}:{cmd_suffix}");
+    let (payload, command_id) = content_addressed_command_id(
+        "scheduler.task.settle_execution",
+        user_id,
+        &candidate_prefix,
+        "scheduler.settle",
+        &[&exec_str, cmd_suffix],
+        payload,
+        None,
+    );
     Ok(json!({
         "short_circuit": false,
         "operation": "scheduler.task.settle_execution",
-        "payload": {
-            "user_id": user_id,
-            "execution_task_id": execution_task_id,
-            "status": status,
-            "now": now,
-        },
-        "command_id": format!("scheduler.settle:{user_id}:{exec_str}:{cmd_suffix}"),
+        "payload": payload,
+        "command_id": command_id,
     }))
 }
 
@@ -1732,7 +1841,20 @@ mod tests {
         assert_eq!(op, "scheduler.task.claim_due");
         assert_eq!(payload["lane"], "poll");
         assert_eq!(payload["user_id"], 4);
-        assert_eq!(cmd_id, "scheduler.claim:t-agent:2026-11-30T09:00:00:node-1");
+        let expected_claim_digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.claim_due",
+            "owner_user_id": 4,
+            "claimant": "node-1",
+            "payload": payload,
+        }));
+        assert_eq!(
+            cmd_id,
+            format!(
+                "scheduler.claim:t-agent:2026-11-30T09:00:00:node-1:{}",
+                &expected_claim_digest[..16]
+            )
+        );
+        assert_command_id_hygiene(&cmd_id);
         assert_eq!(run_claimed_kind("agent"), "proactive");
         assert_eq!(run_claimed_kind("prompt"), "record");
         assert_eq!(thread_name("t-agent"), "tofu-scheduled-t-agent");
@@ -1796,7 +1918,20 @@ mod tests {
         .unwrap();
         assert_eq!(settle["short_circuit"], false);
         assert_eq!(settle["operation"], "scheduler.task.settle_execution");
-        assert_eq!(settle["command_id"], "scheduler.settle:4:exec-1:s1");
+        let expected_settle_digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.settle_execution",
+            "owner_user_id": 4,
+            "payload": settle["payload"],
+        }));
+        let settle_cmd = settle["command_id"].as_str().unwrap();
+        assert_eq!(
+            settle_cmd,
+            format!(
+                "scheduler.settle:4:exec-1:s1:{}",
+                &expected_settle_digest[..16]
+            )
+        );
+        assert_command_id_hygiene(settle_cmd);
 
         // Execution log truncation & owner isolation filtering.
         let long_result = "中".repeat(2500);
@@ -2063,5 +2198,518 @@ mod tests {
             watchdog_review_command_id(7, "review-task", "2026-12-01T23:07"),
             watchdog_review_command_id(8, "review-task", "2026-12-01T23:07")
         );
+    }
+
+    fn is_lower_hex_len(value: &str, len: usize) -> bool {
+        value.len() == len
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn expected_envelope_digest(envelope: &Value) -> String {
+        use sha2::{Digest, Sha256};
+
+        let canonical = format_python_sorted_json(envelope, true);
+        format!("{:x}", Sha256::digest(canonical.as_bytes()))
+    }
+
+    fn assert_command_id_hygiene(cmd_id: &str) {
+        assert!(
+            cmd_id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES,
+            "command_id exceeded 200 bytes ({}): {cmd_id:?}",
+            cmd_id.len()
+        );
+        assert!(
+            !cmd_id.bytes().any(|b| b.is_ascii_control()),
+            "command_id contained ASCII control byte: {cmd_id:?}"
+        );
+    }
+
+    fn assert_fallback_digest(cmd_id: &str, expected_kind_prefix: &str, expected_digest: &str) {
+        assert_command_id_hygiene(cmd_id);
+        assert!(
+            cmd_id.starts_with(expected_kind_prefix),
+            "expected fallback prefix {expected_kind_prefix:?}, got {cmd_id:?}"
+        );
+        assert_eq!(
+            cmd_id.rsplit(':').next(),
+            Some(expected_digest),
+            "expected trailing 64-hex digest in fallback {cmd_id:?}"
+        );
+    }
+
+    #[test]
+    fn command_id_hygiene_claim_request() {
+        let mut t1 = Map::new();
+        t1.insert("id".into(), json!("t-agent"));
+        t1.insert("user_id".into(), json!(4));
+        t1.insert("task_type".into(), json!("agent"));
+        let mut t2 = Map::new();
+        t2.insert("task_type".into(), json!("agent"));
+        t2.insert("user_id".into(), json!(4));
+        t2.insert("id".into(), json!("t-agent"));
+
+        let mut iv1 = Map::new();
+        iv1.insert("b".into(), json!(2));
+        iv1.insert("a".into(), json!(1));
+        let mut iv2 = Map::new();
+        iv2.insert("a".into(), json!(1));
+        iv2.insert("b".into(), json!(2));
+
+        let now = "2026-11-30T09:00:00";
+        let (op1, p1, id1) = claim_request(
+            &Value::Object(t1.clone()),
+            now,
+            "node-1",
+            &Value::Object(iv1),
+        )
+        .unwrap();
+        let (_, _, id2) =
+            claim_request(&Value::Object(t2), now, "node-1", &Value::Object(iv2)).unwrap();
+        assert_eq!(op1, "scheduler.task.claim_due");
+        assert!(p1.get("claimant").is_none(), "wire payload stays clean");
+        assert_eq!(id1, id2, "key order must not change claim command_id");
+
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.claim_due",
+            "owner_user_id": 4,
+            "claimant": "node-1",
+            "payload": p1,
+        }));
+        let suffix = id1
+            .strip_prefix("scheduler.claim:t-agent:2026-11-30T09:00:00:node-1:")
+            .expect("short claim command_id keeps readable prefix and appends digest");
+        assert!(is_lower_hex_len(suffix, 16));
+        assert_eq!(suffix, &digest[..16]);
+        assert_command_id_hygiene(&id1);
+
+        // Distinct claimant changes both prefix and digest; same claimant retries match.
+        let (_, p_other_c, id_other_c) = claim_request(
+            &Value::Object(t1.clone()),
+            now,
+            "node-2",
+            &json!({"a": 1, "b": 2}),
+        )
+        .unwrap();
+        assert_ne!(id1, id_other_c);
+        assert_ne!(id1.rsplit(':').next(), id_other_c.rsplit(':').next());
+        let (_, _, id_retry) = claim_request(
+            &Value::Object(t1.clone()),
+            now,
+            "node-2",
+            &json!({"b": 2, "a": 1}),
+        )
+        .unwrap();
+        assert_eq!(id_other_c, id_retry);
+        assert_eq!(p1, p_other_c);
+
+        // Payload diff (different lane or minimum_interval) changes digest.
+        let (_, _, id_diff_iv) =
+            claim_request(&Value::Object(t1.clone()), now, "node-1", &json!(99)).unwrap();
+        assert_ne!(id1, id_diff_iv);
+        let (_, _, id_diff_lane) = claim_request(
+            &json!({"id": "t-agent", "user_id": 4, "task_type": "prompt"}),
+            now,
+            "node-1",
+            &json!({"a": 1, "b": 2}),
+        )
+        .unwrap();
+        assert_ne!(id1, id_diff_lane);
+
+        // Exact 200 vs 201 byte boundary and extreme overflow with distinct claimants.
+        let fixed_len = "scheduler.claim::2026-11-30T09:00:00:n:".len() + 16;
+        let task_200 = json!({"id": "x".repeat(200 - fixed_len), "user_id": 4});
+        let (_, _, id_200) = claim_request(&task_200, now, "n", &json!(55)).unwrap();
+        assert_eq!(id_200.len(), 200);
+        assert!(is_lower_hex_len(id_200.rsplit(':').next().unwrap(), 16));
+
+        let task_201 = json!({"id": "x".repeat(201 - fixed_len), "user_id": 4});
+        let (_, p_201, id_201) = claim_request(&task_201, now, "n", &json!(55)).unwrap();
+        let d_201 = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.claim_due",
+            "owner_user_id": 4,
+            "claimant": "n",
+            "payload": p_201,
+        }));
+        assert_fallback_digest(&id_201, "scheduler.claim:4:", &d_201);
+
+        let huge_task = json!({"id": "t".repeat(400), "user_id": i64::MAX});
+        let (_, p_huge_1, id_huge_1) =
+            claim_request(&huge_task, &"z".repeat(300), &"c1".repeat(200), &json!(55)).unwrap();
+        let (_, p_huge_2, id_huge_2) =
+            claim_request(&huge_task, &"z".repeat(300), &"c2".repeat(200), &json!(55)).unwrap();
+        assert_eq!(p_huge_1, p_huge_2);
+        assert_command_id_hygiene(&id_huge_1);
+        assert_command_id_hygiene(&id_huge_2);
+        assert_ne!(
+            id_huge_1, id_huge_2,
+            "distinct claimants must not collide even on fallback"
+        );
+        assert_ne!(id_huge_1.rsplit(':').next(), id_huge_2.rsplit(':').next());
+
+        // Multi-byte UTF-8 > 200 bytes triggers fallback.
+        let utf8_task = json!({"id": "中".repeat(70), "user_id": 4});
+        let (_, p_utf8, id_utf8) = claim_request(&utf8_task, now, "n", &json!(55)).unwrap();
+        assert_fallback_digest(
+            &id_utf8,
+            "scheduler.claim:4:",
+            &expected_envelope_digest(&json!({
+                "operation": "scheduler.task.claim_due",
+                "owner_user_id": 4,
+                "claimant": "n",
+                "payload": p_utf8,
+            })),
+        );
+
+        // ASCII control bytes (incl. NUL and DEL) trigger fallback.
+        for bad in ["a\0b", "a\nb", "a\rb", "a\tb", "a\x1fb", "a\x7fb"] {
+            let (_, _, id_bad_t) =
+                claim_request(&json!({"id": bad, "user_id": 4}), now, "node-1", &json!(55))
+                    .unwrap();
+            let (_, _, id_bad_c) =
+                claim_request(&json!({"id": "t-1", "user_id": 4}), now, bad, &json!(55)).unwrap();
+            let (_, _, id_bad_n) = claim_request(
+                &json!({"id": "t-1", "user_id": 4}),
+                bad,
+                "node-1",
+                &json!(55),
+            )
+            .unwrap();
+            assert_command_id_hygiene(&id_bad_t);
+            assert_command_id_hygiene(&id_bad_c);
+            assert_command_id_hygiene(&id_bad_n);
+            assert!(id_bad_t.starts_with("scheduler.claim:4:"));
+            assert!(id_bad_c.starts_with("scheduler.claim:4:"));
+            assert!(id_bad_n.starts_with("scheduler.claim:4:"));
+        }
+    }
+
+    #[test]
+    fn command_id_hygiene_run_result_request() {
+        let mut t1 = Map::new();
+        t1.insert("id".into(), json!("t-res"));
+        t1.insert("user_id".into(), json!(5));
+        let mut t2 = Map::new();
+        t2.insert("user_id".into(), json!(5));
+        t2.insert("id".into(), json!("t-res"));
+
+        let now = "2026-12-01T08:00:00";
+        let (op, p1, id1) =
+            run_result_request(&Value::Object(t1.clone()), true, "ok", now).unwrap();
+        let (_, _, id2) = run_result_request(&Value::Object(t2), true, "ok", now).unwrap();
+        assert_eq!(op, "scheduler.task.record_result");
+        assert_eq!(id1, id2);
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.record_result",
+            "owner_user_id": 5,
+            "payload": p1,
+        }));
+        assert_eq!(
+            id1,
+            format!("scheduler.result:t-res:{now}:{}", &digest[..16])
+        );
+        assert_command_id_hygiene(&id1);
+
+        let (_, _, id_diff_body) =
+            run_result_request(&Value::Object(t1.clone()), true, "changed", now).unwrap();
+        let (_, _, id_diff_ok) = run_result_request(&Value::Object(t1), false, "ok", now).unwrap();
+        assert_ne!(id1, id_diff_body);
+        assert_ne!(id1, id_diff_ok);
+
+        let rec =
+            prepare_run_record(&json!({"id": "t-res", "user_id": 5}), true, "ok", now).unwrap();
+        assert_eq!(rec["command_id"], id1);
+
+        let fixed_len = "scheduler.result::2026-12-01T08:00:00:".len() + 16;
+        let (_, _, id_200) = run_result_request(
+            &json!({"id": "r".repeat(200 - fixed_len), "user_id": 5}),
+            true,
+            "ok",
+            now,
+        )
+        .unwrap();
+        assert_eq!(id_200.len(), 200);
+        let (_, p_201, id_201) = run_result_request(
+            &json!({"id": "r".repeat(201 - fixed_len), "user_id": 5}),
+            true,
+            "ok",
+            now,
+        )
+        .unwrap();
+        assert_fallback_digest(
+            &id_201,
+            "scheduler.result:5:",
+            &expected_envelope_digest(&json!({
+                "operation": "scheduler.task.record_result",
+                "owner_user_id": 5,
+                "payload": p_201,
+            })),
+        );
+
+        let (_, _, id_ctrl) = run_result_request(
+            &json!({"id": "bad\0\n\x7f", "user_id": i64::MAX}),
+            true,
+            "ok",
+            now,
+        )
+        .unwrap();
+        assert_command_id_hygiene(&id_ctrl);
+        assert!(id_ctrl.starts_with(&format!("scheduler.result:{}:", i64::MAX)));
+    }
+
+    #[test]
+    fn command_id_hygiene_prepare_ensure_keyed_task() {
+        let now = "2026-12-01T00:00:00";
+        let e1 = prepare_ensure_keyed_task(
+            7,
+            "proactive-digest",
+            "Proactive Digest",
+            "0 21 * * *",
+            "cmd",
+            "proactive_digest",
+            "desc",
+            300,
+            true,
+            false,
+            now,
+            "boot-1",
+        );
+        let e2 = prepare_ensure_keyed_task(
+            7,
+            "proactive-digest",
+            "Proactive Digest",
+            "0 21 * * *",
+            "cmd",
+            "proactive_digest",
+            "desc",
+            300,
+            true,
+            false,
+            now,
+            "boot-1",
+        );
+        assert_eq!(e1["command_id"], e2["command_id"]);
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.ensure",
+            "owner_user_id": 7,
+            "payload": e1["payload"],
+        }));
+        assert_eq!(
+            e1["command_id"],
+            format!("scheduler.ensure:proactive-digest:boot-1:{}", &digest[..16])
+        );
+        assert_command_id_hygiene(e1["command_id"].as_str().unwrap());
+
+        let e_diff = prepare_ensure_keyed_task(
+            7,
+            "proactive-digest",
+            "Proactive Digest",
+            "0 22 * * *",
+            "cmd",
+            "proactive_digest",
+            "desc",
+            300,
+            true,
+            false,
+            now,
+            "boot-1",
+        );
+        assert_ne!(e1["command_id"], e_diff["command_id"]);
+
+        let e_owner = prepare_ensure_keyed_task(
+            8,
+            "proactive-digest",
+            "Proactive Digest",
+            "0 21 * * *",
+            "cmd",
+            "proactive_digest",
+            "desc",
+            300,
+            true,
+            false,
+            now,
+            "boot-1",
+        );
+        assert_ne!(e1["command_id"], e_owner["command_id"]);
+
+        let long_key = "k".repeat(300);
+        let e_long_1 = prepare_ensure_keyed_task(
+            7,
+            &long_key,
+            "N",
+            "0 1 * * *",
+            "c",
+            "t",
+            "d",
+            60,
+            true,
+            false,
+            now,
+            "boot-1",
+        );
+        let e_long_2 = prepare_ensure_keyed_task(
+            7,
+            &long_key,
+            "N",
+            "0 1 * * *",
+            "c",
+            "t",
+            "d",
+            60,
+            true,
+            false,
+            now,
+            "boot-2",
+        );
+        assert_fallback_digest(
+            e_long_1["command_id"].as_str().unwrap(),
+            "scheduler.ensure:7:",
+            &expected_envelope_digest(&json!({
+                "operation": "scheduler.task.ensure",
+                "owner_user_id": 7,
+                "payload": e_long_1["payload"],
+            })),
+        );
+        assert_ne!(e_long_1["command_id"], e_long_2["command_id"]);
+
+        let e_ctrl = prepare_ensure_keyed_task(
+            7,
+            "sys\0key",
+            "N",
+            "0 1 * * *",
+            "c",
+            "t",
+            "d",
+            60,
+            true,
+            false,
+            now,
+            "s\r\n1",
+        );
+        assert_command_id_hygiene(e_ctrl["command_id"].as_str().unwrap());
+        assert!(e_ctrl["command_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("scheduler.ensure:7:"));
+    }
+
+    #[test]
+    fn settlement_replays_nested_execution_ids_without_reordering_the_payload() {
+        let left = json!([{"z":1, "a":{"y":2, "b":3}}]);
+        let right = json!([{"a":{"b":3, "y":2}, "z":1}]);
+        for suffix in ["run".to_owned(), "x".repeat(MAX_RECEIPT_COMMAND_ID_BYTES)] {
+            let settle = |id: &Value| {
+                finalize_settle_execution(
+                    4,
+                    id,
+                    "ok",
+                    "2026-11-30T09:00:00",
+                    &json!({"indexed":true,"matched":true}),
+                    &suffix,
+                )
+                .unwrap()
+            };
+            let request = settle(&left);
+            assert_eq!(request["command_id"], settle(&right)["command_id"]);
+            assert_eq!(
+                request["payload"]["execution_task_id"].to_string(),
+                left.to_string()
+            );
+            assert_command_id_hygiene(request["command_id"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn command_id_hygiene_finalize_settle_execution() {
+        let lookup = json!({"indexed": true, "matched": true});
+        let now = "2026-11-30T09:00:00";
+
+        let mut exec1 = Map::new();
+        exec1.insert("z".into(), json!(1));
+        exec1.insert("a".into(), json!(2));
+        let mut exec2 = Map::new();
+        exec2.insert("a".into(), json!(2));
+        exec2.insert("z".into(), json!(1));
+
+        let s1 =
+            finalize_settle_execution(4, &Value::Object(exec1), "ok", now, &lookup, "s1").unwrap();
+        let s2 =
+            finalize_settle_execution(4, &Value::Object(exec2), "ok", now, &lookup, "s1").unwrap();
+        assert_eq!(s1["command_id"], s2["command_id"]);
+
+        let s_str =
+            finalize_settle_execution(4, &json!("exec-1"), "ok", now, &lookup, "s1").unwrap();
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.task.settle_execution",
+            "owner_user_id": 4,
+            "payload": s_str["payload"],
+        }));
+        assert_eq!(
+            s_str["command_id"],
+            format!("scheduler.settle:4:exec-1:s1:{}", &digest[..16])
+        );
+        assert_command_id_hygiene(s_str["command_id"].as_str().unwrap());
+
+        let s_err =
+            finalize_settle_execution(4, &json!("exec-1"), "error", now, &lookup, "s1").unwrap();
+        assert_ne!(s_str["command_id"], s_err["command_id"]);
+
+        let s_long = finalize_settle_execution(
+            4,
+            &json!("e".repeat(350)),
+            "ok",
+            now,
+            &lookup,
+            &"s".repeat(250),
+        )
+        .unwrap();
+        assert_fallback_digest(
+            s_long["command_id"].as_str().unwrap(),
+            "scheduler.settle:4:",
+            &expected_envelope_digest(&json!({
+                "operation": "scheduler.task.settle_execution",
+                "owner_user_id": 4,
+                "payload": s_long["payload"],
+            })),
+        );
+
+        let s_ctrl =
+            finalize_settle_execution(4, &json!("exec\0\x1b1"), "ok", now, &lookup, "suf\n1")
+                .unwrap();
+        assert_command_id_hygiene(s_ctrl["command_id"].as_str().unwrap());
+        assert!(s_ctrl["command_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("scheduler.settle:4:"));
+    }
+
+    #[test]
+    fn command_id_helper_bounds_untrusted_fallback_kind_and_min_owner() {
+        assert_eq!(MAX_RECEIPT_COMMAND_ID_BYTES, 200);
+        let (_, id_over) = content_addressed_command_id(
+            "scheduler.op",
+            i64::MIN,
+            &"c".repeat(250),
+            &"k".repeat(200),
+            &["scope"],
+            json!({"a": 1}),
+            None,
+        );
+        let (_, id_ctrl) = content_addressed_command_id(
+            "scheduler.op",
+            i64::MIN,
+            "bad\0cand",
+            "bad\0kind",
+            &["scope"],
+            json!({"a": 1}),
+            None,
+        );
+        let expected_prefix = format!("scheduler:{}:", i64::MIN);
+        assert_command_id_hygiene(&id_over);
+        assert_command_id_hygiene(&id_ctrl);
+        assert!(id_over.starts_with(&expected_prefix));
+        assert!(id_ctrl.starts_with(&expected_prefix));
+        assert_ne!(id_over, id_ctrl);
     }
 }

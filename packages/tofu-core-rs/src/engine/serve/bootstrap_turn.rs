@@ -1982,7 +1982,7 @@ pub(super) fn recover_crashed_running_attempt(
         return;
     }
 
-    match try_dispatch_restart_successor(
+    match dispatch_or_reconcile_restart_successor(
         ctx,
         &retired.conversation_id,
         &retired.turn_id,
@@ -1990,7 +1990,7 @@ pub(super) fn recover_crashed_running_attempt(
         Some(retired.projection_revision),
         &config_map,
     ) {
-        Some(successor_attempt_id) => {
+        RestartSuccessorOutcome::Live(successor_attempt_id) => {
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
@@ -2003,7 +2003,47 @@ pub(super) fn recover_crashed_running_attempt(
                 );
             }
         }
-        None => {
+        RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: successor_attempt_id,
+            status,
+            error_detail,
+        } => {
+            // A concurrent successor already reached a non-live status. Never
+            // revert it back to `running` via `record_delegated_worker_restart_handoff`
+            // and never clobber a `completed` or `interrupted` successor with a
+            // synthetic `"failed"`/`"restarted"` settlement. For `failed`,
+            // `cancelled`, or `truncated`, invoke idempotent settlement keyed on
+            // `successor_attempt_id` so an already-notified assignment is a no-op
+            // while an orphaned failure is never stranded in `running`.
+            if matches!(status.as_str(), "failed" | "cancelled" | "truncated") {
+                if let Some(worker_scope) = config_map
+                    .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+                {
+                    let worker_terminal = if status == "cancelled" {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        Some(&successor_attempt_id),
+                        worker_scope,
+                        worker_terminal,
+                        "",
+                        error_detail.as_deref().or(Some("restarted")),
+                        &ctx.data_root,
+                        None,
+                    );
+                }
+            }
+            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        }
+        RestartSuccessorOutcome::AlreadySettled => {
+            super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+        }
+        RestartSuccessorOutcome::NotDispatched => {
             if let Some(worker_scope) = config_map
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
@@ -2025,16 +2065,481 @@ pub(super) fn recover_crashed_running_attempt(
     }
 }
 
+const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestartSuccessorOutcome {
+    /// A live (`pending` or `running`) successor attempt exists and is
+    /// dispatched (either freshly created/dispatched or adopted after a
+    /// concurrent create).
+    Live(String),
+    /// A different successor attempt (`currentAttemptId != attempt_id`) already
+    /// reached a non-live status (`completed`, `failed`, `cancelled`,
+    /// `interrupted`, `truncated`).
+    AlreadyTerminal {
+        attempt_id: String,
+        status: String,
+        error_detail: Option<String>,
+    },
+    /// The same `attempt_id` is already settled as `completed` or `cancelled`,
+    /// so callers must not overwrite the delegated worker assignment as failed.
+    AlreadySettled,
+    /// No successor was dispatched (ineligible shape, pause guard,
+    /// unacknowledged later turns without a checkpointed `continue`, unresolved
+    /// conflict, or storage/dispatch failure).
+    NotDispatched,
+}
+
+enum ConflictResolution {
+    Done(RestartSuccessorOutcome),
+    Reissue {
+        operation: &'static str,
+        expected_revision: u64,
+        command_id: String,
+    },
+}
+
+struct RestartSuccessorTarget<'a> {
+    conversation_id: &'a str,
+    turn_id: &'a str,
+    attempt_id: &'a str,
+    config_map: &'a Map<String, Value>,
+    successor_cfg: Value,
+}
+
+struct AttemptCreateRequest<'a> {
+    operation: &'a str,
+    expected_revision: u64,
+    command_id: &'a str,
+    allow_reissue: bool,
+}
+
+fn is_successor_create_conflict(code: &str) -> bool {
+    matches!(
+        code,
+        "database_conflict"
+            | "turn_projection_stale"
+            | "turn_in_progress"
+            | "turn_lane_advanced"
+            | "turn_later_turns_unacknowledged"
+    )
+}
+
+fn restart_initial_command_id(attempt_id: &str) -> String {
+    let candidate = format!("restart-resume:{attempt_id}");
+    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
+        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
+        format!("restart-resume:h:{digest}")
+    }
+}
+
+fn restart_reissue_command_id(
+    target: &RestartSuccessorTarget<'_>,
+    operation: &str,
+    expected_revision: u64,
+) -> String {
+    let mut envelope = json!({
+        "conversation_id": target.conversation_id,
+        "turn_id": target.turn_id,
+        "attempt_id": target.attempt_id,
+        "operation": operation,
+        "expected_projection_revision": expected_revision,
+        "config": &target.successor_cfg,
+    });
+    envelope.sort_all_objects();
+    let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let short_digest = digest.get(..16).unwrap_or(&digest);
+    let candidate = format!(
+        "restart-resume:{}:r{expected_revision}:{operation}:{short_digest}",
+        target.attempt_id
+    );
+    if candidate.len() + RESTART_DISPATCH_SUFFIX.len()
+        <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("restart-resume:r:{digest}")
+    }
+}
+
+fn turn_resume_offerings(turn: &Value) -> (bool, bool) {
+    let options = turn["settlement"]["resumeOptions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let offers_continue = options
+        .iter()
+        .any(|option| option["operation"] == "continue");
+    let offers_regenerate = options
+        .iter()
+        .any(|option| option["operation"] == "regenerate");
+    (offers_continue, offers_regenerate)
+}
+
+fn select_restart_resume_operation(
+    turn: &Value,
+    has_completed_checkpoint: bool,
+) -> Option<&'static str> {
+    let (offers_continue, offers_regenerate) = turn_resume_offerings(turn);
+    if !offers_continue && !offers_regenerate {
+        return None;
+    }
+    let projection = turn.get("projection").and_then(Value::as_object);
+    let source_unproduced = projection.is_some_and(|p| {
+        p.get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && p.get("thinking")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+            && p.get("toolRounds")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+    }) && turn["settlement"]["usage"]["rounds"].as_u64().unwrap_or(0) == 0
+        && turn["settlement"]["usage"]["totalTokens"]
+            .as_u64()
+            .unwrap_or(0)
+            == 0;
+    if !has_completed_checkpoint && source_unproduced && offers_regenerate {
+        // The interrupted attempt died before Round 1 completed (no paid rounds
+        // and no checkpoint archive). Regenerating replays cleanly from the
+        // original input instead of failing with `checkpoint_not_found`.
+        Some("regenerate")
+    } else if offers_continue {
+        Some("continue")
+    } else {
+        None
+    }
+}
+
+fn attempt_error_detail(attempt: &Value) -> Option<String> {
+    attempt
+        .pointer("/error/code")
+        .or_else(|| attempt.pointer("/error/kind"))
+        .or_else(|| attempt.pointer("/error/detail"))
+        .or_else(|| attempt.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn classify_non_dispatchable_attempt(
+    existing_attempt_id: &str,
+    attempt_doc: &Value,
+    source_attempt_id: &str,
+) -> Option<RestartSuccessorOutcome> {
+    let status = str_field(attempt_doc, "status")?;
+    let task_id = str_field(attempt_doc, "taskId")
+        .map(str::trim)
+        .unwrap_or("");
+    match status {
+        "pending" if task_id.is_empty() => None,
+        "pending" | "running" => {
+            eprintln!(
+                "tofu-engine serve: info: restart successor {existing_attempt_id} for {source_attempt_id} is already {status} (taskId={task_id}); skipping duplicate dispatch"
+            );
+            Some(RestartSuccessorOutcome::Live(
+                existing_attempt_id.to_owned(),
+            ))
+        }
+        other if !other.is_empty() => {
+            eprintln!(
+                "tofu-engine serve: info: restart successor {existing_attempt_id} for {source_attempt_id} already reached status {other}; skipping duplicate dispatch"
+            );
+            Some(RestartSuccessorOutcome::AlreadyTerminal {
+                attempt_id: existing_attempt_id.to_owned(),
+                status: other.to_owned(),
+                error_detail: attempt_error_detail(attempt_doc),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_or_verify_successor(
+    ctx: &ServeContext,
+    source_attempt_id: &str,
+    successor_attempt_id: &str,
+    dispatch_cmd: &str,
+) -> RestartSuccessorOutcome {
+    match dispatch_attempt_worker(
+        &ctx.client,
+        ctx.owner_user_id,
+        successor_attempt_id,
+        now_unix_ms(),
+        dispatch_cmd,
+    ) {
+        Ok(resp) if !resp.is_null() => {
+            RestartSuccessorOutcome::Live(successor_attempt_id.to_owned())
+        }
+        Ok(_) => {
+            eprintln!(
+                "tofu-engine serve: dispatch_attempt_worker({successor_attempt_id}) returned null for {source_attempt_id}"
+            );
+            RestartSuccessorOutcome::NotDispatched
+        }
+        Err(err) => {
+            if err.code == "database_conflict" {
+                if let Ok(rechecked) =
+                    read_attempt(&ctx.client, ctx.owner_user_id, successor_attempt_id, false)
+                {
+                    if rechecked.is_object() {
+                        if let Some(outcome) = classify_non_dispatchable_attempt(
+                            successor_attempt_id,
+                            &rechecked,
+                            source_attempt_id,
+                        ) {
+                            return outcome;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "tofu-engine serve: dispatch_attempt_worker({successor_attempt_id}) failed: {}: {}",
+                err.code, err.message
+            );
+            RestartSuccessorOutcome::NotDispatched
+        }
+    }
+}
+
+fn reconcile_existing_successor(
+    ctx: &ServeContext,
+    source_attempt_id: &str,
+    existing_attempt_id: &str,
+    successor_cmd: &str,
+    phase: &str,
+) -> RestartSuccessorOutcome {
+    let attempt_doc = match read_attempt(&ctx.client, ctx.owner_user_id, existing_attempt_id, false)
+    {
+        Ok(doc) if doc.is_object() => doc,
+        Ok(other) => {
+            eprintln!(
+                "tofu-engine serve: restart successor {existing_attempt_id} for {source_attempt_id} missing during {phase} reconcile: {other}"
+            );
+            return RestartSuccessorOutcome::NotDispatched;
+        }
+        Err(err) => {
+            eprintln!(
+                "tofu-engine serve: read_attempt({existing_attempt_id}) during {phase} reconcile for {source_attempt_id} failed: {}: {}",
+                err.code, err.message
+            );
+            return RestartSuccessorOutcome::NotDispatched;
+        }
+    };
+    if let Some(outcome) =
+        classify_non_dispatchable_attempt(existing_attempt_id, &attempt_doc, source_attempt_id)
+    {
+        return outcome;
+    }
+    if str_field(&attempt_doc, "status") != Some("pending") {
+        eprintln!(
+            "tofu-engine serve: restart successor {existing_attempt_id} for {source_attempt_id} has missing status during {phase} reconcile; standing down"
+        );
+        return RestartSuccessorOutcome::NotDispatched;
+    }
+    let dispatch_cmd = format!("{successor_cmd}{RESTART_DISPATCH_SUFFIX}");
+    eprintln!(
+        "tofu-engine serve: info: restart successor {existing_attempt_id} for {source_attempt_id} already exists as unbound pending; dispatching"
+    );
+    dispatch_or_verify_successor(ctx, source_attempt_id, existing_attempt_id, &dispatch_cmd)
+}
+
+fn reconcile_successor_create_conflict(
+    ctx: &ServeContext,
+    target: &RestartSuccessorTarget<'_>,
+    req: &AttemptCreateRequest<'_>,
+    has_completed_checkpoint: &mut bool,
+    err: &StoreError,
+) -> ConflictResolution {
+    let refreshed_turn = match read_turn_record(
+        &ctx.client,
+        ctx.owner_user_id,
+        target.conversation_id,
+        target.turn_id,
+    ) {
+        Ok(turn) if turn.is_object() => turn,
+        Ok(other) => {
+            eprintln!(
+                "tofu-engine serve: create_successor_attempt for {} failed: {}: {} (re-read returned {other})",
+                target.attempt_id, err.code, err.message
+            );
+            return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+        }
+        Err(read_err) => {
+            eprintln!(
+                "tofu-engine serve: create_successor_attempt for {} failed: {}: {} (re-read failed: {}: {})",
+                target.attempt_id, err.code, err.message, read_err.code, read_err.message
+            );
+            return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+        }
+    };
+
+    let current_attempt_id =
+        str_field(&refreshed_turn, "currentAttemptId").filter(|s| !s.is_empty());
+
+    // Case A: a concurrent caller already created a successor attempt.
+    if let Some(existing) = current_attempt_id.filter(|id| *id != target.attempt_id) {
+        return ConflictResolution::Done(reconcile_existing_successor(
+            ctx,
+            target.attempt_id,
+            existing,
+            req.command_id,
+            "conflict",
+        ));
+    }
+
+    let turn_status = str_field(&refreshed_turn, "status");
+    let turn_already_settled = matches!(turn_status, Some("completed" | "cancelled"));
+    if current_attempt_id != Some(target.attempt_id) {
+        if turn_already_settled {
+            eprintln!(
+                "tofu-engine serve: info: restart successor for {} standing down after {}: turn already {} (no currentAttemptId)",
+                target.attempt_id,
+                err.code,
+                turn_status.unwrap_or("settled")
+            );
+            return ConflictResolution::Done(RestartSuccessorOutcome::AlreadySettled);
+        }
+        eprintln!(
+            "tofu-engine serve: create_successor_attempt for {} failed: {}: {}",
+            target.attempt_id, err.code, err.message
+        );
+        return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+    }
+
+    let (offers_continue, offers_regenerate) = turn_resume_offerings(&refreshed_turn);
+
+    // Case C: same attempt is already settled/cancelled or offers no resume op.
+    if turn_already_settled || (!offers_continue && !offers_regenerate) {
+        eprintln!(
+            "tofu-engine serve: info: restart successor for {} standing down after {}: turn no longer eligible (status={})",
+            target.attempt_id,
+            err.code,
+            turn_status.unwrap_or("unknown")
+        );
+        let outcome = if turn_already_settled {
+            RestartSuccessorOutcome::AlreadySettled
+        } else {
+            RestartSuccessorOutcome::NotDispatched
+        };
+        return ConflictResolution::Done(outcome);
+    }
+
+    // Case B (later turns): never silently discard later turns; only fall back
+    // from `regenerate` to `continue` when `continue` is offered and backed by
+    // a completed checkpoint (appending a later turn does not bump this turn's
+    // `projectionRevision`, so check before requiring strict revision advance).
+    if err.code == "turn_later_turns_unacknowledged" {
+        if req.allow_reissue && req.operation != "continue" && offers_continue {
+            if !*has_completed_checkpoint {
+                *has_completed_checkpoint = locate_source_checkpoint_archive(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    target.conversation_id,
+                    target.turn_id,
+                    target.attempt_id,
+                    target.config_map,
+                )
+                .is_some();
+            }
+            if *has_completed_checkpoint {
+                if let Some(next_revision) = refreshed_turn["projectionRevision"]
+                    .as_u64()
+                    .filter(|r| *r >= req.expected_revision)
+                {
+                    let command_id = restart_reissue_command_id(target, "continue", next_revision);
+                    eprintln!(
+                        "tofu-engine serve: info: restart successor for {} switching from {} to continue after turn_later_turns_unacknowledged (rev={next_revision})",
+                        target.attempt_id, req.operation
+                    );
+                    return ConflictResolution::Reissue {
+                        operation: "continue",
+                        expected_revision: next_revision,
+                        command_id,
+                    };
+                }
+            }
+        }
+        eprintln!(
+            "tofu-engine serve: info: restart successor for {} standing down after turn_later_turns_unacknowledged (refusing to discard later turns; offers_continue={offers_continue})",
+            target.attempt_id
+        );
+        return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+    }
+
+    // Case B (stale revision): same attempt and strictly advancing revision.
+    // Re-issue once with a payload-bound deterministic `command_id` (no magic
+    // retry-count knob).
+    if req.allow_reissue && !matches!(turn_status, Some("pending" | "running")) {
+        if let Some(next_revision) = refreshed_turn["projectionRevision"]
+            .as_u64()
+            .filter(|r| *r > req.expected_revision)
+        {
+            if !*has_completed_checkpoint {
+                *has_completed_checkpoint = locate_source_checkpoint_archive(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    target.conversation_id,
+                    target.turn_id,
+                    target.attempt_id,
+                    target.config_map,
+                )
+                .is_some();
+            }
+            let Some(next_operation) =
+                select_restart_resume_operation(&refreshed_turn, *has_completed_checkpoint)
+            else {
+                eprintln!(
+                    "tofu-engine serve: info: restart successor for {} standing down after {}: refreshed turn offers no eligible resume operation",
+                    target.attempt_id, err.code
+                );
+                return ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched);
+            };
+            let command_id = restart_reissue_command_id(target, next_operation, next_revision);
+            eprintln!(
+                "tofu-engine serve: info: restart successor for {} retrying once after {} on revision {} -> {} (op={next_operation})",
+                target.attempt_id, err.code, req.expected_revision, next_revision
+            );
+            return ConflictResolution::Reissue {
+                operation: next_operation,
+                expected_revision: next_revision,
+                command_id,
+            };
+        }
+    }
+
+    // Case D: unresolved conflict (revision did not advance, attempt still
+    // live, or single re-issue already exhausted). Fail closed.
+    eprintln!(
+        "tofu-engine serve: create_successor_attempt for {} failed: {}: {}",
+        target.attempt_id, err.code, err.message
+    );
+    ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched)
+}
+
 /// Shared eligibility + creation + dispatch helper for resuming a
 /// restart-interrupted Attempt (`recover_crashed_running_attempt` and
 /// `PLANNED_RESTART` seamless worker handoff in `execute_job.rs`).
 ///
 /// Returns `Some(successor_attempt_id)` when a storage-issued successor attempt
-/// was created and dispatched for the next resident engine to claim; returns
-/// `None` (without failing noisily on known ineligible shapes) when the source
-/// Attempt requires human/project re-admission, uses an external CLI runtime,
-/// carries an attended `_coordinatorReportScope`, or is paused by the restart
-/// storm guard.
+/// is live (`pending` dispatched or `running`) or already `completed` (including
+/// successors adopted after a concurrent creation conflict); returns `None`
+/// (without failing noisily on known ineligible shapes or already-settled/
+/// unacknowledged-later-turn stand-downs) when no live/completed successor is
+/// present (including `failed`/`cancelled` concurrent successors so callers do
+/// not strand them in `running`), or when the source Attempt requires
+/// human/project re-admission, uses an external CLI runtime, carries an
+/// attended `_coordinatorReportScope`, or is paused by the restart storm guard.
 pub(super) fn try_dispatch_restart_successor(
     ctx: &ServeContext,
     conversation_id: &str,
@@ -2043,6 +2548,34 @@ pub(super) fn try_dispatch_restart_successor(
     fallback_projection_revision: Option<u64>,
     config_map: &Map<String, Value>,
 ) -> Option<String> {
+    match dispatch_or_reconcile_restart_successor(
+        ctx,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        fallback_projection_revision,
+        config_map,
+    ) {
+        RestartSuccessorOutcome::Live(id) => Some(id),
+        RestartSuccessorOutcome::AlreadyTerminal {
+            attempt_id: id,
+            status,
+            ..
+        } if status == "completed" => Some(id),
+        RestartSuccessorOutcome::AlreadyTerminal { .. }
+        | RestartSuccessorOutcome::AlreadySettled
+        | RestartSuccessorOutcome::NotDispatched => None,
+    }
+}
+
+fn dispatch_or_reconcile_restart_successor(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+) -> RestartSuccessorOutcome {
     let config_value = Value::Object(config_map.clone());
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
     let external_runtime = antigravity::selected(&config_value)
@@ -2061,34 +2594,48 @@ pub(super) fn try_dispatch_restart_successor(
         || attended_coordinator_scope
         || attended_limits::from_saved_config(&config_value, ctx.owner_user_id).is_some()
     {
-        return None;
+        return RestartSuccessorOutcome::NotDispatched;
     }
 
     if let Some(ref guard) = ctx.auto_resume_pause_guard {
         eprintln!(
             "tofu-engine serve: auto-resume standing down for {attempt_id} ({guard}); waiting for manual Continue"
         );
-        return None;
+        return RestartSuccessorOutcome::NotDispatched;
     }
 
     // The settled owner may have selected a required human answer. A resident
     // takeover cannot synthesize the owner action or reissue its model call.
-    let retired_turn =
-        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id).ok()?;
-    let options = retired_turn["settlement"]["resumeOptions"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let offers_continue = options
-        .iter()
-        .any(|option| option["operation"] == "continue");
-    let offers_regenerate = options
-        .iter()
-        .any(|option| option["operation"] == "regenerate");
-    if !offers_continue && !offers_regenerate {
-        return None;
+    let Ok(retired_turn) =
+        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+    else {
+        return RestartSuccessorOutcome::NotDispatched;
+    };
+    if !retired_turn.is_object() {
+        return RestartSuccessorOutcome::NotDispatched;
     }
-    let has_completed_checkpoint = locate_source_checkpoint_archive(
+
+    let initial_cmd = restart_initial_command_id(attempt_id);
+    if let Some(existing) =
+        str_field(&retired_turn, "currentAttemptId").filter(|s| !s.is_empty() && *s != attempt_id)
+    {
+        return reconcile_existing_successor(ctx, attempt_id, existing, &initial_cmd, "pre-create");
+    }
+
+    let initial_status = str_field(&retired_turn, "status");
+    if matches!(initial_status, Some("completed" | "cancelled")) {
+        eprintln!(
+            "tofu-engine serve: info: restart successor for {attempt_id} skipped; turn already {}",
+            initial_status.unwrap_or("settled")
+        );
+        return RestartSuccessorOutcome::AlreadySettled;
+    }
+
+    let (offers_continue, offers_regenerate) = turn_resume_offerings(&retired_turn);
+    if !offers_continue && !offers_regenerate {
+        return RestartSuccessorOutcome::NotDispatched;
+    }
+    let mut has_completed_checkpoint = locate_source_checkpoint_archive(
         &ctx.client,
         ctx.owner_user_id,
         conversation_id,
@@ -2097,85 +2644,98 @@ pub(super) fn try_dispatch_restart_successor(
         config_map,
     )
     .is_some();
-    let projection = retired_turn.get("projection").and_then(Value::as_object);
-    let source_unproduced = projection.is_some_and(|p| {
-        p.get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-            && p.get("thinking")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .is_empty()
-            && p.get("toolRounds")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-    }) && retired_turn["settlement"]["usage"]["rounds"]
-        .as_u64()
-        .unwrap_or(0)
-        == 0
-        && retired_turn["settlement"]["usage"]["totalTokens"]
-            .as_u64()
-            .unwrap_or(0)
-            == 0;
-    let resume_operation = if !has_completed_checkpoint && source_unproduced && offers_regenerate {
-        // The interrupted attempt died before Round 1 completed (no paid rounds
-        // and no checkpoint archive). Regenerating replays cleanly from the
-        // original input instead of failing with `checkpoint_not_found`.
-        "regenerate"
-    } else if offers_continue {
-        "continue"
-    } else {
-        return None;
+    let Some(mut resume_operation) =
+        select_restart_resume_operation(&retired_turn, has_completed_checkpoint)
+    else {
+        return RestartSuccessorOutcome::NotDispatched;
     };
-    let expected_revision = retired_turn["projectionRevision"]
+    let Some(mut expected_revision) = retired_turn["projectionRevision"]
         .as_u64()
-        .or(fallback_projection_revision)?;
-    let successor_cmd = format!("restart-resume:{attempt_id}");
-    let successor_cfg = sanitize_successor_config(config_map);
-    let created = match create_successor_attempt(
-        &ctx.client,
-        ctx.owner_user_id,
+        .or(fallback_projection_revision)
+    else {
+        return RestartSuccessorOutcome::NotDispatched;
+    };
+
+    let target = RestartSuccessorTarget {
         conversation_id,
         turn_id,
-        resume_operation,
-        expected_revision,
-        successor_cfg,
-        &successor_cmd,
-    ) {
-        Ok(val) => val,
-        Err(err) => {
+        attempt_id,
+        config_map,
+        successor_cfg: sanitize_successor_config(config_map),
+    };
+    let mut successor_cmd = initial_cmd;
+    let mut allow_reissue = true;
+
+    loop {
+        let created = match create_successor_attempt(
+            &ctx.client,
+            ctx.owner_user_id,
+            conversation_id,
+            turn_id,
+            resume_operation,
+            expected_revision,
+            target.successor_cfg.clone(),
+            &successor_cmd,
+        ) {
+            Ok(val) => val,
+            Err(err) if is_successor_create_conflict(&err.code) => {
+                let req = AttemptCreateRequest {
+                    operation: resume_operation,
+                    expected_revision,
+                    command_id: &successor_cmd,
+                    allow_reissue,
+                };
+                match reconcile_successor_create_conflict(
+                    ctx,
+                    &target,
+                    &req,
+                    &mut has_completed_checkpoint,
+                    &err,
+                ) {
+                    ConflictResolution::Done(outcome) => return outcome,
+                    ConflictResolution::Reissue {
+                        operation,
+                        expected_revision: next_revision,
+                        command_id,
+                    } => {
+                        resume_operation = operation;
+                        expected_revision = next_revision;
+                        successor_cmd = command_id;
+                        allow_reissue = false;
+                        continue;
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "tofu-engine serve: create_successor_attempt for {attempt_id} failed: {}: {}",
+                    err.code, err.message
+                );
+                return RestartSuccessorOutcome::NotDispatched;
+            }
+        };
+        let Some(successor_attempt_id) = created
+            .get("attempt")
+            .and_then(|a| a.get("attemptId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
             eprintln!(
-                "tofu-engine serve: create_successor_attempt for {attempt_id} failed: {}: {}",
-                err.code, err.message
+                "tofu-engine serve: create_successor_attempt returned no attemptId: {created}"
             );
-            return None;
+            return RestartSuccessorOutcome::NotDispatched;
+        };
+        if let Some(attempt_doc) = created.get("attempt").filter(|a| a.get("status").is_some()) {
+            if let Some(outcome) =
+                classify_non_dispatchable_attempt(&successor_attempt_id, attempt_doc, attempt_id)
+            {
+                return outcome;
+            }
         }
-    };
-    let Some(successor_attempt_id) = created
-        .get("attempt")
-        .and_then(|a| a.get("attemptId"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
-        eprintln!("tofu-engine serve: create_successor_attempt returned no attemptId: {created}");
-        return None;
-    };
-    if let Err(err) = dispatch_attempt_worker(
-        &ctx.client,
-        ctx.owner_user_id,
-        &successor_attempt_id,
-        now_unix_ms(),
-        &format!("{successor_cmd}:dispatch"),
-    ) {
-        eprintln!(
-            "tofu-engine serve: dispatch_attempt_worker({successor_attempt_id}) failed: {}: {}",
-            err.code, err.message
-        );
-        return None;
+        let dispatch_cmd = format!("{successor_cmd}{RESTART_DISPATCH_SUFFIX}");
+        return dispatch_or_verify_successor(ctx, attempt_id, &successor_attempt_id, &dispatch_cmd);
     }
-    Some(successor_attempt_id)
 }
 
 #[cfg(test)]
@@ -2890,5 +3450,780 @@ mod attended_usage_tests {
         drop(lease);
         let _ = worker.join();
         let _ = std::fs::remove_dir_all(&root_path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod restart_successor_reconcile_tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+    use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const OWNER: u64 = 7;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        operation: String,
+        command_id: Option<String>,
+        payload: Value,
+    }
+
+    enum MockReply {
+        Ok(Value),
+        Err(&'static str, &'static str),
+    }
+
+    struct MockStorage {
+        ctx: Option<ServeContext>,
+        recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+        stop: Arc<AtomicBool>,
+        port: u16,
+        root: PathBuf,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockStorage {
+        fn start<F>(tag: &str, handler: F) -> Self
+        where
+            F: Fn(&RecordedRequest, usize) -> MockReply + Send + Sync + 'static,
+        {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-restart-reconcile-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::create_dir_all(root.join("config"));
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock storage");
+            let port = listener.local_addr().expect("mock addr").port();
+            let recorded = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let recorded_srv = Arc::clone(&recorded);
+            let stop_srv = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+            let handle = std::thread::spawn(move || {
+                let mut conn_handles = Vec::new();
+                while !stop_srv.load(Ordering::SeqCst) {
+                    let Ok((mut writer, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_srv.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let recorded_conn = Arc::clone(&recorded_srv);
+                    let handler_conn = Arc::clone(&handler);
+                    conn_handles.push(std::thread::spawn(move || {
+                        let Ok(cloned) = writer.try_clone() else {
+                            return;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+                            return;
+                        };
+                        let hello_resp = Message::Response(Response {
+                            correlation_id: hello.correlation_id,
+                            schema_id: hello.schema_ids[0],
+                            payload: Vec::new(),
+                            status: 0,
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                        });
+                        if write_frame(&mut writer, &hello_resp).is_err() {
+                            return;
+                        }
+                        while let Ok(Message::Request(req)) = read_frame(&mut reader) {
+                            let payload: Value =
+                                serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
+                            let entry = RecordedRequest {
+                                operation: req.operation,
+                                command_id: req.command_id,
+                                payload,
+                            };
+                            let op_index = {
+                                let mut guard = recorded_conn
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let count = guard
+                                    .iter()
+                                    .filter(|r| r.operation == entry.operation)
+                                    .count();
+                                guard.push(entry.clone());
+                                count
+                            };
+                            let resp = match handler_conn(&entry, op_index) {
+                                MockReply::Ok(value) => Response {
+                                    correlation_id: req.correlation_id,
+                                    schema_id: req.schema_id,
+                                    payload: serde_json::to_vec(&value).unwrap_or_default(),
+                                    status: 0,
+                                    error_code: None,
+                                    error_message: None,
+                                    retryable: false,
+                                },
+                                MockReply::Err(code, message) => Response {
+                                    correlation_id: req.correlation_id,
+                                    schema_id: req.schema_id,
+                                    payload: Vec::new(),
+                                    status: 1,
+                                    error_code: Some(code.to_owned()),
+                                    error_message: Some(message.to_owned()),
+                                    retryable: false,
+                                },
+                            };
+                            if write_frame(&mut writer, &Message::Response(resp)).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for conn in conn_handles {
+                    let _ = conn.join();
+                }
+            });
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, OWNER, Some(1)))
+                    .expect("build storage client"),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            let ctx = super::execute_job::settlement_and_queue_tests::test_serve_context(
+                client,
+                root.clone(),
+                OWNER,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            Self {
+                ctx: Some(ctx),
+                recorded,
+                stop,
+                port,
+                root,
+                handle: Some(handle),
+            }
+        }
+
+        fn ctx(&self) -> &ServeContext {
+            self.ctx.as_ref().expect("mock ctx alive")
+        }
+
+        fn calls(&self, operation: &str) -> Vec<RecordedRequest> {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter(|r| r.operation == operation)
+                .cloned()
+                .collect()
+        }
+    }
+
+    impl Drop for MockStorage {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            drop(self.ctx.take());
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn interrupted_turn(
+        current_attempt_id: &str,
+        revision: u64,
+        content: &str,
+        resume_ops: &[&str],
+    ) -> Value {
+        let options: Vec<Value> = resume_ops
+            .iter()
+            .map(|op| json!({"operation": op, "anchor": {}}))
+            .collect();
+        json!({
+            "turnId": "turn-1",
+            "conversationId": "conv-1",
+            "status": "interrupted",
+            "currentAttemptId": current_attempt_id,
+            "projectionRevision": revision,
+            "projection": {
+                "content": content,
+                "thinking": "",
+                "toolRounds": [],
+            },
+            "settlement": {
+                "outcome": "interrupted",
+                "cause": "server_restart",
+                "usage": {"rounds": if content.is_empty() { 0 } else { 1 }, "totalTokens": if content.is_empty() { 0 } else { 42 }},
+                "resumeOptions": options,
+            },
+        })
+    }
+
+    fn default_checkpoint_miss(op: &str) -> MockReply {
+        match op {
+            "compaction_archive.get" => MockReply::Ok(json!({"archive": null})),
+            "compaction_archive.list" => MockReply::Ok(json!([])),
+            other => panic!("unexpected storage operation: {other}"),
+        }
+    }
+
+    #[test]
+    fn case_a1_conflict_dispatches_existing_unbound_pending_successor() {
+        let mock = MockStorage::start("a1", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(json!({
+                "turnId": "turn-1",
+                "status": "pending",
+                "currentAttemptId": "att-2",
+                "projectionRevision": 4,
+                "settlement": {},
+            })),
+            "turn.attempt.create" => {
+                MockReply::Err("database_conflict", "this turn already has a live attempt")
+            }
+            "turn.attempt.get" => MockReply::Ok(json!({
+                "attemptId": "att-2",
+                "status": "pending",
+                "taskId": "",
+            })),
+            "turn.attempt.dispatch_worker" => MockReply::Ok(json!({
+                "created": true,
+                "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
+                "job": {"taskId": "conversation-attempt:att-2"},
+            })),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        assert_eq!(mock.calls("turn.attempt.create").len(), 1);
+        let dispatches = mock.calls("turn.attempt.dispatch_worker");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].payload["attempt_id"], "att-2");
+        assert_eq!(
+            dispatches[0].command_id.as_deref(),
+            Some("restart-resume:att-1:dispatch")
+        );
+    }
+
+    #[test]
+    fn case_a2_conflict_adopts_running_or_bound_successor_without_double_dispatch() {
+        for (tag, status, task_id) in [
+            ("a2-run", "running", "conversation-attempt:att-2"),
+            ("a2-bound", "pending", "conversation-attempt:att-2"),
+        ] {
+            let mock = MockStorage::start(tag, move |req, idx| match req.operation.as_str() {
+                "turn.get" if idx == 0 => {
+                    MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+                }
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-1",
+                    "status": status,
+                    "currentAttemptId": "att-2",
+                    "projectionRevision": 4,
+                    "settlement": {},
+                })),
+                "turn.attempt.create" => {
+                    MockReply::Err("database_conflict", "this turn already has a live attempt")
+                }
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-2",
+                    "status": status,
+                    "taskId": task_id,
+                })),
+                other => default_checkpoint_miss(other),
+            });
+
+            let got = try_dispatch_restart_successor(
+                mock.ctx(),
+                "conv-1",
+                "turn-1",
+                "att-1",
+                Some(3),
+                &Map::new(),
+            );
+            assert_eq!(got.as_deref(), Some("att-2"), "case {tag}");
+            assert_eq!(mock.calls("turn.attempt.create").len(), 1, "case {tag}");
+            assert!(
+                mock.calls("turn.attempt.dispatch_worker").is_empty(),
+                "case {tag} must not double-dispatch"
+            );
+        }
+    }
+
+    #[test]
+    fn case_a3_conflict_with_terminal_existing_successor_does_not_dispatch() {
+        for (tag, status, expected) in [
+            ("a3-done", "completed", Some("att-2")),
+            ("a3-fail", "failed", None),
+            ("a3-cancel", "cancelled", None),
+        ] {
+            let mock = MockStorage::start(tag, move |req, idx| match req.operation.as_str() {
+                "turn.get" if idx == 0 => {
+                    MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+                }
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-1",
+                    "status": status,
+                    "currentAttemptId": "att-2",
+                    "projectionRevision": 5,
+                    "settlement": {"outcome": status, "resumeOptions": []},
+                })),
+                "turn.attempt.create" => {
+                    MockReply::Err("turn_projection_stale", "The turn changed")
+                }
+                "turn.attempt.get" => MockReply::Ok(json!({
+                    "attemptId": "att-2",
+                    "status": status,
+                    "taskId": "conversation-attempt:att-2",
+                })),
+                other => default_checkpoint_miss(other),
+            });
+
+            let got = try_dispatch_restart_successor(
+                mock.ctx(),
+                "conv-1",
+                "turn-1",
+                "att-1",
+                Some(3),
+                &Map::new(),
+            );
+            assert_eq!(got.as_deref(), expected, "case {tag}");
+            assert!(
+                mock.calls("turn.attempt.dispatch_worker").is_empty(),
+                "case {tag} must not dispatch terminal attempt"
+            );
+        }
+    }
+
+    #[test]
+    fn case_b1_projection_stale_advancing_revision_reissues_with_distinct_command_id() {
+        let mock = MockStorage::start("b1", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(interrupted_turn("att-1", 4, "partial", &["continue"])),
+            "turn.attempt.create" if idx == 0 => {
+                MockReply::Err("turn_projection_stale", "The turn changed")
+            }
+            "turn.attempt.create" => MockReply::Ok(json!({
+                "attempt": {"attemptId": "att-2", "status": "pending", "taskId": ""},
+            })),
+            "turn.attempt.dispatch_worker" => MockReply::Ok(json!({
+                "created": true,
+                "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
+                "job": {"taskId": "conversation-attempt:att-2"},
+            })),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        let creates = mock.calls("turn.attempt.create");
+        assert_eq!(creates.len(), 2);
+        assert_eq!(creates[0].payload["expected_projection_revision"], 3);
+        assert_eq!(creates[1].payload["expected_projection_revision"], 4);
+        assert_eq!(creates[1].payload["operation"], "continue");
+        assert_eq!(
+            creates[0].command_id.as_deref(),
+            Some("restart-resume:att-1")
+        );
+        let second_cmd = creates[1]
+            .command_id
+            .as_deref()
+            .expect("reissue command_id");
+        assert_ne!(second_cmd, "restart-resume:att-1");
+        assert!(second_cmd.starts_with("restart-resume:"));
+        assert_eq!(creates[1].payload["command_id"], second_cmd);
+        assert!(
+            second_cmd.len() + ":dispatch".len() <= tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+        let dispatches = mock.calls("turn.attempt.dispatch_worker");
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(dispatches[0].payload["attempt_id"], "att-2");
+    }
+
+    #[test]
+    fn case_b2_later_turns_unacknowledged_regenerate_only_stands_down() {
+        let mock = MockStorage::start("b2", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "", &["regenerate"]))
+            }
+            "turn.get" => MockReply::Ok(interrupted_turn("att-1", 4, "", &["regenerate"])),
+            "turn.attempt.create" => MockReply::Err(
+                "turn_later_turns_unacknowledged",
+                "Later Turns would be discarded; acknowledge exactly which ones.",
+            ),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got, None);
+        let creates = mock.calls("turn.attempt.create");
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].payload["operation"], "regenerate");
+        assert!(creates[0].payload.get("discard_later_turn_ids").is_none());
+        assert!(mock.calls("turn.attempt.dispatch_worker").is_empty());
+        assert_eq!(mock.calls("turn.get").len(), 2);
+    }
+
+    #[test]
+    fn case_b2_later_turns_unacknowledged_continue_without_checkpoint_stands_down() {
+        let mock = MockStorage::start("b2-no-ckpt", |req, _idx| match req.operation.as_str() {
+            "turn.get" => MockReply::Ok(interrupted_turn(
+                "att-1",
+                3,
+                "",
+                &["continue", "regenerate"],
+            )),
+            "turn.attempt.create" => MockReply::Err(
+                "turn_later_turns_unacknowledged",
+                "Later Turns would be discarded; acknowledge exactly which ones.",
+            ),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got, None);
+        assert_eq!(mock.calls("turn.attempt.create").len(), 1);
+        assert!(mock.calls("turn.attempt.dispatch_worker").is_empty());
+    }
+
+    #[test]
+    fn case_b2_later_turns_unacknowledged_switches_to_continue_only_with_checkpoint() {
+        let mock = MockStorage::start("b2-ckpt", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => MockReply::Ok(interrupted_turn(
+                "att-1",
+                3,
+                "",
+                &["continue", "regenerate"],
+            )),
+            "turn.get" => MockReply::Ok(interrupted_turn(
+                "att-1",
+                3,
+                "",
+                &["continue", "regenerate"],
+            )),
+            "compaction_archive.get" if idx == 0 => MockReply::Ok(json!({"archive": null})),
+            "compaction_archive.list" => MockReply::Ok(json!([])),
+            "compaction_archive.get" => {
+                MockReply::Ok(json!({"archive": {"resultStatus": "completed"}}))
+            }
+            "turn.attempt.create" if idx == 0 => MockReply::Err(
+                "turn_later_turns_unacknowledged",
+                "Later Turns would be discarded; acknowledge exactly which ones.",
+            ),
+            "turn.attempt.create" => MockReply::Ok(json!({
+                "attempt": {"attemptId": "att-2", "status": "pending", "taskId": ""},
+            })),
+            "turn.attempt.dispatch_worker" => MockReply::Ok(json!({
+                "created": true,
+                "attempt": {"attemptId": "att-2", "status": "pending", "taskId": "conversation-attempt:att-2"},
+            })),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        let creates = mock.calls("turn.attempt.create");
+        assert_eq!(creates.len(), 2);
+        assert_eq!(creates[0].payload["operation"], "regenerate");
+        assert_eq!(creates[1].payload["operation"], "continue");
+        assert!(creates[1].payload.get("discard_later_turn_ids").is_none());
+        assert_ne!(creates[0].command_id, creates[1].command_id);
+    }
+
+    #[test]
+    fn case_c_conflict_when_turn_already_settled_returns_none_without_reissue() {
+        let mock = MockStorage::start("c", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(json!({
+                "turnId": "turn-1",
+                "status": "completed",
+                "currentAttemptId": "att-1",
+                "projectionRevision": 4,
+                "settlement": {"outcome": "completed", "resumeOptions": []},
+            })),
+            "turn.attempt.create" => MockReply::Err(
+                "database_conflict",
+                "attempt operation is not available for the current settlement",
+            ),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got, None);
+        assert_eq!(mock.calls("turn.attempt.create").len(), 1);
+        assert!(mock.calls("turn.attempt.dispatch_worker").is_empty());
+        assert_eq!(mock.calls("turn.get").len(), 2);
+    }
+
+    #[test]
+    fn case_d_unresolved_conflict_without_revision_advance_fails_closed() {
+        let mock = MockStorage::start("d", |req, _idx| match req.operation.as_str() {
+            "turn.get" => MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"])),
+            "turn.attempt.create" => MockReply::Err(
+                "database_conflict",
+                "attempt operation is not available for the current settlement",
+            ),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got, None);
+        assert_eq!(mock.calls("turn.attempt.create").len(), 1);
+        assert!(mock.calls("turn.attempt.dispatch_worker").is_empty());
+        assert_eq!(mock.calls("turn.get").len(), 2);
+    }
+
+    #[test]
+    fn case_a1_dispatch_conflict_adopts_attempt_if_now_running() {
+        let mock = MockStorage::start("a1-race", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(json!({
+                "turnId": "turn-1",
+                "status": "pending",
+                "currentAttemptId": "att-2",
+                "projectionRevision": 4,
+                "settlement": {},
+            })),
+            "turn.attempt.create" => {
+                MockReply::Err("database_conflict", "this turn already has a live attempt")
+            }
+            "turn.attempt.get" if idx == 0 => MockReply::Ok(json!({
+                "attemptId": "att-2",
+                "status": "pending",
+                "taskId": "",
+            })),
+            "turn.attempt.get" => MockReply::Ok(json!({
+                "attemptId": "att-2",
+                "status": "running",
+                "taskId": "conversation-attempt:att-2",
+            })),
+            "turn.attempt.dispatch_worker" => MockReply::Err(
+                "database_conflict",
+                "command_id was reused for a different request",
+            ),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-2"));
+        assert_eq!(mock.calls("turn.attempt.dispatch_worker").len(), 1);
+        assert_eq!(mock.calls("turn.attempt.get").len(), 2);
+    }
+
+    #[test]
+    fn reissue_conflict_with_new_successor_adopts_without_third_create() {
+        let mock = MockStorage::start("b1-then-a2", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" if idx == 1 => {
+                MockReply::Ok(interrupted_turn("att-1", 4, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(json!({
+                "turnId": "turn-1",
+                "status": "running",
+                "currentAttemptId": "att-9",
+                "projectionRevision": 5,
+                "settlement": {},
+            })),
+            "turn.attempt.create" => MockReply::Err("turn_projection_stale", "The turn changed"),
+            "turn.attempt.get" => MockReply::Ok(json!({
+                "attemptId": "att-9",
+                "status": "running",
+                "taskId": "conversation-attempt:att-9",
+            })),
+            other => default_checkpoint_miss(other),
+        });
+
+        let got = try_dispatch_restart_successor(
+            mock.ctx(),
+            "conv-1",
+            "turn-1",
+            "att-1",
+            Some(3),
+            &Map::new(),
+        );
+        assert_eq!(got.as_deref(), Some("att-9"));
+        assert_eq!(mock.calls("turn.attempt.create").len(), 2);
+        assert!(mock.calls("turn.attempt.dispatch_worker").is_empty());
+    }
+
+    #[test]
+    fn outcome_distinguishes_terminal_successor_and_already_settled_turn() {
+        let mock_done = MockStorage::start("out-done", |req, idx| match req.operation.as_str() {
+            "turn.get" if idx == 0 => {
+                MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+            }
+            "turn.get" => MockReply::Ok(json!({
+                "turnId": "turn-1",
+                "status": "completed",
+                "currentAttemptId": "att-2",
+                "projectionRevision": 5,
+                "settlement": {"outcome": "completed", "resumeOptions": []},
+            })),
+            "turn.attempt.create" => MockReply::Err("turn_in_progress", "in progress"),
+            "turn.attempt.get" => MockReply::Ok(json!({
+                "attemptId": "att-2",
+                "status": "completed",
+                "taskId": "conversation-attempt:att-2",
+            })),
+            other => default_checkpoint_miss(other),
+        });
+        assert_eq!(
+            dispatch_or_reconcile_restart_successor(
+                mock_done.ctx(),
+                "conv-1",
+                "turn-1",
+                "att-1",
+                Some(3),
+                &Map::new(),
+            ),
+            RestartSuccessorOutcome::AlreadyTerminal {
+                attempt_id: "att-2".into(),
+                status: "completed".into(),
+                error_detail: None,
+            }
+        );
+
+        let mock_settled =
+            MockStorage::start("out-settled", |req, idx| match req.operation.as_str() {
+                "turn.get" if idx == 0 => {
+                    MockReply::Ok(interrupted_turn("att-1", 3, "partial", &["continue"]))
+                }
+                "turn.get" => MockReply::Ok(json!({
+                    "turnId": "turn-1",
+                    "status": "cancelled",
+                    "currentAttemptId": "att-1",
+                    "projectionRevision": 4,
+                    "settlement": {"outcome": "cancelled", "resumeOptions": []},
+                })),
+                "turn.attempt.create" => MockReply::Err("turn_lane_advanced", "lane advanced"),
+                other => default_checkpoint_miss(other),
+            });
+        assert_eq!(
+            dispatch_or_reconcile_restart_successor(
+                mock_settled.ctx(),
+                "conv-1",
+                "turn-1",
+                "att-1",
+                Some(3),
+                &Map::new(),
+            ),
+            RestartSuccessorOutcome::AlreadySettled
+        );
+    }
+
+    #[test]
+    fn command_ids_stay_bounded_and_distinct_on_reissue() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES, limit);
+        let cfg = Map::new();
+        let long_id = "x".repeat(220);
+        let ctrl_id = "att-1\x00\nbad";
+        let utf8_id = "测".repeat(80);
+        for attempt_id in ["att-1", long_id.as_str(), ctrl_id, utf8_id.as_str()] {
+            let init = restart_initial_command_id(attempt_id);
+            assert!(init.starts_with("restart-resume:"));
+            assert!(init.len() + RESTART_DISPATCH_SUFFIX.len() <= limit);
+            assert!(!init.bytes().any(|b| b.is_ascii_control()));
+
+            let target = RestartSuccessorTarget {
+                conversation_id: "conv-1",
+                turn_id: "turn-1",
+                attempt_id,
+                config_map: &cfg,
+                successor_cfg: json!({"a": 1, "b": 2}),
+            };
+            let r4_cont = restart_reissue_command_id(&target, "continue", 4);
+            let r5_cont = restart_reissue_command_id(&target, "continue", 5);
+            let r4_regen = restart_reissue_command_id(&target, "regenerate", 4);
+            for cmd in [&r4_cont, &r5_cont, &r4_regen] {
+                assert!(cmd.starts_with("restart-resume:"));
+                assert!(cmd.len() + RESTART_DISPATCH_SUFFIX.len() <= limit);
+                assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
+                assert_ne!(cmd, &init);
+            }
+            assert_ne!(r4_cont, r5_cont);
+            assert_ne!(r4_cont, r4_regen);
+
+            let reordered = RestartSuccessorTarget {
+                successor_cfg: json!({"b": 2, "a": 1}),
+                ..target
+            };
+            assert_eq!(
+                r4_cont,
+                restart_reissue_command_id(&reordered, "continue", 4)
+            );
+        }
     }
 }

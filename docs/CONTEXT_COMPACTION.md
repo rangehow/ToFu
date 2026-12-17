@@ -166,7 +166,10 @@ and session correctness:
   L1 arguments as separate borrowed fields. It filters stopwords and shares
   unused slots between ASCII identifiers and non-ASCII bigrams. Once both
   shares are full, later text cannot change the selected terms and is skipped.
-  `collect_passive_candidates` scans newest-first via `entity_scan_reverse`.
+  Passive recall accepts only groups strictly before the L0 boundary.
+  While L0 still starts at the first group, recall skips term lookups and
+  raw span reads, even for forced stubs. New spans remain indexed for
+  newest-first recall via `entity_scan_reverse` once the boundary advances.
   `SOFT_SEAL_MIN_GROUPS` is gated on
   `unsealed_tokens >= FALLBACK_EPISODE_ESTIMATE_TOKENS`; and
   `TransactionIrStep::TurnLedger` executes on the optimistic parallel lane.

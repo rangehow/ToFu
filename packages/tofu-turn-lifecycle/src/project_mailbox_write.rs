@@ -51,7 +51,8 @@ pub fn append<M: MailboxStore>(
     let key = format!("{mailbox}:message:{id}");
     let void = json!({"void":true});
     let mut past_void = 0;
-    for _ in 0..limit("casAttempts") {
+    let attempts = limit("casAttempts");
+    for attempt in 1..=attempts {
         let locator = store.get(namespace, &key)?;
         let version = locator["version"].as_u64().unwrap_or_default();
         if !locator.is_null() {
@@ -75,13 +76,18 @@ pub fn append<M: MailboxStore>(
 
         let ticket_key = format!("{mailbox}:tickets");
         let digest = Sha256::digest(format!("{mailbox}:{id}:{past_void}"));
-        let receipt = store.put(
+        // A lost ticket acknowledgment is recoverable only by replaying the
+        // same command. The counter itself may already name a later sender.
+        let receipt = match store.put(
             namespace,
             &ticket_key,
             &json!({"messageId":id}),
             None,
             Some(&format!("project-message-ticket:{digest:x}")),
-        )?;
+        ) {
+            Err(error) if attempt < attempts && M::retryable(&error) => continue,
+            result => result?,
+        };
         let ticket = receipt
             .as_ref()
             .and_then(|receipt| receipt["version"].as_u64())
@@ -90,11 +96,13 @@ pub fn append<M: MailboxStore>(
                 store.error("database_integrity", "Invalid observation mailbox ticket")
             })?;
         let claim = json!({"ticket":ticket});
-        if store
-            .put(namespace, &key, &claim, Some(version), None)?
-            .is_none()
-            && store.get(namespace, &key)?["value"] != claim
-        {
+        // An uncertain CAS may have committed. Re-read the locator before
+        // deciding which ticket to fill, and only void a confirmed conflict.
+        let claimed = match store.put(namespace, &key, &claim, Some(version), None) {
+            Err(error) if attempt < attempts && M::retryable(&error) => continue,
+            result => result?,
+        };
+        if claimed.is_none() && store.get(namespace, &key)?["value"] != claim {
             fill(store, mailbox, ticket, &void)?;
             continue;
         }

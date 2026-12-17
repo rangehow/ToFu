@@ -78,50 +78,68 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub(super) struct BoundedCommandOutput {
     pub(super) status: ExitStatus,
     pub(super) stdout: Vec<u8>,
+    /// Bytes within the capture limit, including any discarded by the collector.
+    pub(super) stdout_bytes: usize,
     pub(super) stderr: Vec<u8>,
     pub(super) stdout_truncated: bool,
     pub(super) stderr_truncated: bool,
 }
 
-fn read_pipe_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+#[derive(Default)]
+struct PipeOutput {
+    data: Vec<u8>,
+    bytes: usize,
+    truncated: bool,
+}
+
+fn append_bytes(out: &mut Vec<u8>, _offset: usize, chunk: &[u8]) {
+    out.extend_from_slice(chunk);
+}
+
+fn read_pipe_bounded_and_drain(
+    mut reader: impl Read,
+    max_bytes: usize,
+    mut collect: impl FnMut(&mut Vec<u8>, usize, &[u8]),
+) -> io::Result<PipeOutput> {
+    let mut out = PipeOutput::default();
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                let take = n.min(remaining);
+                let take = n.min(max_bytes - out.bytes);
                 if take > 0 {
-                    out.extend_from_slice(&buf[..take]);
+                    collect(&mut out.data, out.bytes, &buf[..take]);
+                    out.bytes += take;
                 }
-                if take < n {
-                    truncated = true;
-                }
+                out.truncated |= take < n;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) => return Err(err),
         }
     }
-    (out, truncated)
+    Ok(out)
 }
 
 struct PipeReader {
     handle: JoinHandle<()>,
-    rx: Receiver<(Vec<u8>, bool)>,
+    rx: Receiver<io::Result<PipeOutput>>,
 }
 
 impl PipeReader {
-    fn spawn<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> io::Result<Self> {
+    fn spawn(
+        reader: impl Read + Send + 'static,
+        max_bytes: usize,
+        collect: impl FnMut(&mut Vec<u8>, usize, &[u8]) + Send + 'static,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(1);
         let handle = thread::Builder::new().spawn(move || {
-            let _ = tx.send(read_pipe_bounded_and_drain(reader, max_bytes));
+            let _ = tx.send(read_pipe_bounded_and_drain(reader, max_bytes, collect));
         })?;
         Ok(Self { handle, rx })
     }
 
-    fn join_until(self, deadline: Instant, context: &str, label: &str) -> (Vec<u8>, bool) {
+    fn join_until(self, deadline: Instant, context: &str, label: &str) -> io::Result<PipeOutput> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let received = if remaining.is_zero() {
             self.rx.try_recv().map_err(|err| match err {
@@ -138,14 +156,19 @@ impl PipeReader {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 let _ = self.handle.join();
-                (Vec::new(), false)
+                Err(io::Error::other(format!(
+                    "{context}: {label} reader disconnected"
+                )))
             }
             Err(RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "tofu-media-studio {context}: detached blocked {label} reader after reap grace elapsed"
                 );
                 drop(self.handle);
-                (Vec::new(), false)
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{context}: {label} reader timed out"),
+                ))
             }
         }
     }
@@ -283,7 +306,7 @@ impl StderrBoundedChild {
             drop(stdin);
             return Err(io::Error::other("missing piped stderr"));
         };
-        let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes) {
+        let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes, append_bytes) {
             Ok(reader) => reader,
             Err(err) => {
                 drop(stdin);
@@ -384,20 +407,21 @@ impl StderrBoundedChild {
         let stderr_reader = self.stderr_reader.take();
         match status_res {
             Ok(status) => {
-                let (stderr, stderr_truncated) = match stderr_reader {
+                let stderr = match stderr_reader {
                     Some(reader) => reader.join_until(
                         self.deadline.max(Instant::now() + REAP_GRACE),
                         &self.context,
                         "stderr",
-                    ),
-                    None => (Vec::new(), false),
+                    )?,
+                    None => PipeOutput::default(),
                 };
                 Ok(BoundedCommandOutput {
                     status,
                     stdout: Vec::new(),
-                    stderr,
+                    stdout_bytes: 0,
+                    stderr: stderr.data,
                     stdout_truncated: false,
-                    stderr_truncated,
+                    stderr_truncated: stderr.truncated,
                 })
             }
             Err(err) => {
@@ -504,6 +528,24 @@ pub(super) fn run_command_bounded(
     max_stderr_bytes: usize,
     context: &str,
 ) -> io::Result<BoundedCommandOutput> {
+    run_command_bounded_with_stdout(
+        cmd,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        context,
+        append_bytes,
+    )
+}
+
+fn run_command_bounded_with_stdout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    context: &str,
+    collect: impl FnMut(&mut Vec<u8>, usize, &[u8]) + Send + 'static,
+) -> io::Result<BoundedCommandOutput> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -517,7 +559,7 @@ pub(super) fn run_command_bounded(
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing piped stderr"))?;
-    let stdout_reader = match PipeReader::spawn(stdout_pipe, max_stdout_bytes) {
+    let stdout_reader = match PipeReader::spawn(stdout_pipe, max_stdout_bytes, collect) {
         Ok(reader) => reader,
         Err(err) => {
             let _ = child.kill();
@@ -525,7 +567,7 @@ pub(super) fn run_command_bounded(
             return Err(err);
         }
     };
-    let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes) {
+    let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes, append_bytes) {
         Ok(reader) => reader,
         Err(err) => {
             let _ = child.kill();
@@ -541,16 +583,16 @@ pub(super) fn run_command_bounded(
     match status_res {
         Ok(status) => {
             let join_deadline = deadline.max(Instant::now() + REAP_GRACE);
-            let (stdout, stdout_truncated) =
-                stdout_reader.join_until(join_deadline, context, "stdout");
-            let (stderr, stderr_truncated) =
-                stderr_reader.join_until(join_deadline, context, "stderr");
+            let stdout = stdout_reader.join_until(join_deadline, context, "stdout");
+            let stderr = stderr_reader.join_until(join_deadline, context, "stderr");
+            let (stdout, stderr) = (stdout?, stderr?);
             Ok(BoundedCommandOutput {
                 status,
-                stdout,
-                stderr,
-                stdout_truncated,
-                stderr_truncated,
+                stdout: stdout.data,
+                stdout_bytes: stdout.bytes,
+                stderr: stderr.data,
+                stdout_truncated: stdout.truncated,
+                stderr_truncated: stderr.truncated,
             })
         }
         Err(err) => {

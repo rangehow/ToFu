@@ -3927,6 +3927,18 @@ fn ops_storage_io_error_propagation_across_all_ledger_store_seams() {
     );
     assert_eq!(seed["seq_end"], 2);
 
+    // Move the seed before L0 so passive recall must query the term index
+    // and propagate the reverse-scan fault below.
+    let settled = exec_op(
+        &mut base,
+        "turn.frame.fold",
+        json!({
+            "user_id": AUTH_OWNER, "conversation_id": conv,
+            "op": "settle_cold_resume", "b_hist_tokens": 50_000
+        }),
+    );
+    assert_eq!(settled["saved_l0_start_group"], 2);
+
     // 1. ReadDoc fault on META_NAMESPACE propagates from compile_view.
     base.inject_fault(
         FaultTarget::ReadDoc(META_NAMESPACE.to_owned()),

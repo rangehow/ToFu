@@ -96,6 +96,8 @@ it('reads a typed blocker as the wait, keeping a bare assignment wait to its sta
   ] } }, actions());
   const rows = [...card.querySelectorAll('.coordinator-progress-tasks > li')];
   expect(rows.map(row => row.getAttribute('data-status'))).toEqual(['waiting', 'waiting']);
+  expect(card.querySelector('.coordinator-progress-tally')?.textContent)
+    .toBe('coordinatorProgress.sidebar.waiting:{"count":2}');
   const note = (index: number) => rows[index].querySelector('.coordinator-progress-task-note')?.textContent;
   // The model's own resource and its proving check read as one wait; an id-only wait stays in the badge.
   expect(note(0)).toBe('coordinatorProgress.waitReason:{"reason":"the read-only snapshot — a restore rehearsal passes · confirm receipt on the phone"}');
@@ -119,6 +121,8 @@ it('renders an unavailable resource as a limit, never a waiting badge, in both l
   ] } }, actions());
   const row = card.querySelector('.coordinator-progress-tasks > li')!;
   expect(row.getAttribute('data-status')).toBe('limited');
+  expect(card.querySelector('.coordinator-progress-tally')?.textContent)
+    .toBe('coordinatorProgress.limitsHeading:{"count":1}');
   expect(row.querySelector('.coordinator-progress-task-status')?.textContent).toBe('coordinatorProgress.status.limited');
   expect(row.querySelector('.coordinator-progress-task-note')?.textContent)
     .toBe('coordinatorProgress.limitReason:{"reason":"the deleted archive — replay before March stays unverified"}');
@@ -129,6 +133,30 @@ it('renders an unavailable resource as a limit, never a waiting badge, in both l
     expect(catalog['coordinatorProgress.limitReason']).toContain('{reason}');
     expect(catalog['coordinatorProgress.limitReason']).not.toMatch(/wait|等待/i);
   }
+});
+
+it('counts waits, unstarted tasks and limits separately while folded and keeps the sidebar concise', () => {
+  const tasks: CoordinatorProgressBoard['tasks'] = [
+    { title: 'Review', status: 'pending',
+      blocker: { kind: 'needs_owner_decision', questionId: 'q1', question: 'Publish?' } },
+    { title: 'Review', status: 'pending' },
+    { title: 'Replay', status: 'pending', reason: 'Archive lost',
+      blocker: { kind: 'needs_external_resource', resource: 'Snapshot', check: 'Restore',
+        unavailable: true, limit: 'Cannot replay' } },
+    { title: 'Draft', status: 'completed' },
+  ];
+  const current = { ...board, tasks };
+  const { el, render } = createCoordinatorProgress(ports({ open: false }));
+  render({ kind: 'board', board: current }, actions());
+  expect(el.querySelector('.coordinator-progress-task')).toBeNull();
+  expect(el.querySelector('.coordinator-progress-tally')?.textContent).toBe([
+    'coordinatorProgress.sidebar.waiting:{"count":1}',
+    'coordinatorProgress.sidebar.pending:{"count":1}',
+    'coordinatorProgress.limitsHeading:{"count":1}',
+  ].join(' · '));
+  expect(coordinatorProgressHeadline(current)).toBe('coordinatorProgress.sidebar.waiting:{"count":1}');
+  expect(coordinatorProgressHeadline({ ...current, tasks: tasks.slice(2) }))
+    .toBe('coordinatorProgress.limitsHeading:{"count":1}');
 });
 
 it('shows the board\'s display translation and toggles to the original as written', () => {

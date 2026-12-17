@@ -126,6 +126,10 @@ without an explicit `TOFU_SUPERVISOR_PORT`.
 
 Before preparing binaries or draining the worker, the manager builds the
 replacement command with the same `server_binary::worker_argv` used at spawn.
+The server reads its environment before applying `--listen`, so the manager
+also rejects a named `TOFU_FRONT_UPSTREAM` and checks the environment listener.
+A nonblank `TOFU_FRONT_LISTEN` must be a socket address and takes precedence
+over `PORT`. Otherwise a nonblank `PORT` must be in the range 1–65535.
 Unsupported flags, an invalid final `--listen` address and TLS requests
 through `TOFU_TLS`, `TLS_CERTFILE` or `TLS_KEYFILE` trigger a validation
 refusal. The current launch options and failure budget stay intact

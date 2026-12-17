@@ -132,6 +132,12 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+The board header and sidebar use the same status as each task row. An
+unavailable external resource counts as a limit. Other pending tasks count
+as waiting if they have a typed blocker or a reason, and as unstarted
+otherwise. The folded header lists all open groups and limits. The sidebar
+shows the leading group.
+
 Every deliverables page includes counts for the whole board. The most recently
 started successful read supplies those counts, even when they are unchanged.
 A late page can still fill its own task's list without hiding another task's reports.
@@ -230,6 +236,13 @@ An input receipt records the exact accepted human/worker input, its source
 Turn, owner scope and optional budget. Recovery may reuse the receipt and the
 paid-round evidence; it does not re-run an unknown paid effect. A missing or
 corrupt receipt is a typed refusal, not an empty input.
+
+A lost acknowledgment for a project message can leave a gap that blocks later
+arrivals. Within the [mailbox contract](../contracts/project_messages_v1.json)
+CAS budget, a retryable ticket or locator write error sends the writer back
+to the message locator. It follows a committed claim or replays the same
+ticket command. The shared counter may already belong to another sender.
+Only the validated original message confirms the append.
 
 ## Deliverables indexing and coordination route resilience (2026-12-08)
 

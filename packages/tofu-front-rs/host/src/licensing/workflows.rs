@@ -1,10 +1,12 @@
 //! Entitlements on the merchant's authenticated service. Only the operator can
 //! publish the catalog and bind a verified purchase to a service account.
 use super::crypto::{normalize_tenant, verify_and_evaluate_for_tenant};
+use super::store::map_bounded_read_error;
 use super::{CommercialTier, LicenseStatus, LicenseStore, LicenseSubject, StoreError};
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, io};
+use std::{collections::HashSet, io};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,11 +49,13 @@ impl LicenseStore {
         if !self.is_commercial_enforced() {
             return Ok(WorkflowAccess::Disabled);
         }
-        let raw = match fs::read(self.root_dir().join("member-workflows.json")) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(WorkflowAccess::Disabled)
-            }
-            other => other?,
+        let raw = match read_regular_nofollow_bounded(
+            &self.root_dir().join("member-workflows.json"),
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(BoundedReadError::NotFound) => return Ok(WorkflowAccess::Disabled),
+            Err(err) => return Err(map_bounded_read_error(err, "member workflows catalog")),
         };
         let catalog: Catalog = serde_json::from_slice(&raw)?;
         let mut seen = HashSet::new();
@@ -149,6 +153,8 @@ impl LicenseStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::licensing::{LicensePayload, SigningKeypair, LICENSE_PAYLOAD_SCHEMA};
 
@@ -274,5 +280,63 @@ mod tests {
                 WorkflowAccess::Granted(_)
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subscriber_workflows_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let now = 1_710_000_000;
+        let (dir, store) = setup_workflow_fixture("lic_sym", None, None, now);
+        let catalog = store.root_dir().join("member-workflows.json");
+        let outside = dir.path().join("outside-workflows.json");
+        fs::rename(&catalog, &outside).expect("move catalog outside");
+        symlink(&outside, &catalog).expect("symlink catalog");
+
+        let Err(err) = store.subscriber_workflows(31, "acct_31", None, now) else {
+            panic!("symlinked member-workflows.json must be rejected");
+        };
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error, got {err:?}"
+        );
+
+        fs::remove_file(&catalog).expect("rm");
+        symlink(dir.path().join("missing.json"), &catalog).expect("dangling symlink");
+        let Err(err) = store.subscriber_workflows(31, "acct_31", None, now) else {
+            panic!("dangling symlinked member-workflows.json must not be Disabled");
+        };
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error for dangling link, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn subscriber_workflows_rejects_oversized_sparse_catalog() {
+        let now = 1_710_000_000;
+        let (_dir, store) = setup_workflow_fixture("lic_big", None, None, now);
+        let catalog = store.root_dir().join("member-workflows.json");
+        let f = fs::File::create(&catalog).expect("create");
+        f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .expect("set_len");
+
+        let Err(err) = store.subscriber_workflows(31, "acct_31", None, now) else {
+            panic!("oversized member-workflows.json must be rejected");
+        };
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("exceeds maximum size")
+            ),
+            "expected TooLarge error, got {err:?}"
+        );
     }
 }

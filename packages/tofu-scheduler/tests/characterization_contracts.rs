@@ -556,10 +556,46 @@ fn manager_builtins_sorted_json_truncation_and_validation_contracts() {
     );
     assert_eq!(ensured["operation"], "scheduler.task.ensure");
     assert_eq!(ensured["payload"]["task_id"], "system-7-proactive-digest");
-    assert_eq!(
-        ensured["command_id"],
-        "scheduler.ensure:proactive-digest:boot-1"
-    );
+    {
+        use sha2::{Digest, Sha256};
+
+        let canonical = format_python_sorted_json(
+            &json!({
+                "operation": "scheduler.task.ensure",
+                "owner_user_id": 7,
+                "payload": ensured["payload"],
+            }),
+            true,
+        );
+        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        let cmd_id = ensured["command_id"].as_str().unwrap();
+        let suffix = cmd_id
+            .strip_prefix("scheduler.ensure:proactive-digest:boot-1:")
+            .unwrap();
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(suffix, &digest[..16]);
+        assert!(cmd_id.len() <= 200 && !cmd_id.bytes().any(|b| b.is_ascii_control()));
+        let ensured_retry = prepare_ensure_keyed_task(
+            7,
+            "proactive-digest",
+            "Proactive Digest",
+            "0 21 * * *",
+            "cmd",
+            "proactive_digest",
+            "desc",
+            300,
+            true,
+            false,
+            "2026-12-01T00:00:00",
+            "boot-1",
+        );
+        assert_eq!(ensured_retry["command_id"], cmd_id);
+    }
 
     // prepare_run_record truncates preview to 200 Unicode chars and log result to 2000 chars
     let long_utf8 = "好".repeat(2500);
@@ -579,10 +615,39 @@ fn manager_builtins_sorted_json_truncation_and_validation_contracts() {
             .count(),
         2000
     );
-    assert_eq!(
-        record["command_id"],
-        "scheduler.result:t-9:2026-12-01T08:00:00"
-    );
+    {
+        use sha2::{Digest, Sha256};
+
+        let canonical = format_python_sorted_json(
+            &json!({
+                "operation": "scheduler.task.record_result",
+                "owner_user_id": 5,
+                "payload": record["payload"],
+            }),
+            true,
+        );
+        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        let cmd_id = record["command_id"].as_str().unwrap();
+        let suffix = cmd_id
+            .strip_prefix("scheduler.result:t-9:2026-12-01T08:00:00:")
+            .unwrap();
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_eq!(suffix, &digest[..16]);
+        assert!(cmd_id.len() <= 200 && !cmd_id.bytes().any(|b| b.is_ascii_control()));
+        let record_retry = prepare_run_record(
+            &json!({"id": "t-9", "user_id": 5, "name": "Demo"}),
+            true,
+            &long_utf8,
+            "2026-12-01T08:00:00",
+        )
+        .unwrap();
+        assert_eq!(record_retry["command_id"], cmd_id);
+    }
 
     // format_code_output error precedence, stderr concatenation, and whitespace exit-code fallback
     assert_eq!(

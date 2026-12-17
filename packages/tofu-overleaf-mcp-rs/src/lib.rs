@@ -15,7 +15,7 @@ pub mod error;
 pub mod overleaf_mcp;
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -132,8 +132,7 @@ impl OverleafServer {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        let dir = std::env::temp_dir().join(format!("tofu-overleaf-build-{lease}"));
-        std::fs::create_dir_all(&dir).map_err(|error| {
+        let dir = create_build_dir().map_err(|error| {
             ErrorData::internal_error(format!("lease directory: {error}"), None)
         })?;
         let cleanup = || {
@@ -211,10 +210,17 @@ impl OverleafServer {
                             .unwrap_or("unknown")
                     )
                 });
-            std::fs::write(&log_path, text.as_bytes()).map_err(|error| {
-                cleanup();
-                ErrorData::internal_error(format!("build log: {error}"), None)
-            })?;
+            let mut log_opts = std::fs::OpenOptions::new();
+            log_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut log_opts, 0o600);
+            log_opts
+                .open(&log_path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|error| {
+                    cleanup();
+                    ErrorData::internal_error(format!("build log: {error}"), None)
+                })?;
             match artifact(&log_path, "build.log") {
                 Ok(row) => artifacts.push(row),
                 Err(error) => {
@@ -300,7 +306,7 @@ impl OverleafServer {
         }
         let length = TRANSFER_CHUNK_BYTES.min(size - offset);
         let path = lease.dir.join(&name);
-        let mut file = std::fs::File::open(&path)
+        let mut file = open_regular_file(&path)
             .map_err(|error| ErrorData::internal_error(format!("artifact open: {error}"), None))?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| ErrorData::internal_error(format!("artifact seek: {error}"), None))?;
@@ -490,27 +496,98 @@ fn result_json(result: &CallToolResult) -> Value {
     serde_json::from_str(&result_text(result)).unwrap_or(Value::Null)
 }
 
+fn create_build_dir() -> std::io::Result<PathBuf> {
+    let dir_id = uuid::Uuid::new_v4().simple();
+    let dir = std::env::temp_dir().join(format!("tofu-overleaf-build-{dir_id}"));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error);
+        }
+    }
+    Ok(dir)
+}
+
+fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "artifact path must be a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "artifact path must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "artifact file changed while opening",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 fn valid_pdf(path: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(mut file) = open_regular_file(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
         return false;
     };
     if metadata.len() < 5 {
         return false;
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
     let mut magic = [0_u8; 5];
     file.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
 }
 
 fn artifact(path: &std::path::Path, name: &str) -> Result<Value, ErrorData> {
-    let bytes = std::fs::read(path)
+    let file = open_regular_file(path)
         .map_err(|error| ErrorData::internal_error(format!("artifact read: {error}"), None))?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut size_bytes: u64 = 0;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(ErrorData::internal_error(
+                    format!("artifact read: {error}"),
+                    None,
+                ));
+            }
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        let len = chunk.len();
+        size_bytes = size_bytes
+            .checked_add(len as u64)
+            .ok_or_else(|| ErrorData::internal_error("artifact size overflow", None))?;
+        reader.consume(len);
+    }
     Ok(json!({
         "name": name,
-        "sha256": hex::encode(Sha256::digest(&bytes)),
-        "size_bytes": bytes.len() as u64,
+        "sha256": hex::encode(hasher.finalize()),
+        "size_bytes": size_bytes,
     }))
 }
 
@@ -699,5 +776,104 @@ mod tests {
 
         client.cancel().await.ok();
         server_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_dir_is_private_hides_lease_token_and_rejects_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let server = OverleafServer::new(Arc::new(MockUpstream));
+        let args = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+            "main_file": "main.tex",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let manifest = server.build_bundle(&args).await.unwrap();
+        let lease = manifest["lease_token"].as_str().unwrap().to_owned();
+        let dir = server
+            .leases
+            .lock()
+            .unwrap()
+            .get(&lease)
+            .unwrap()
+            .dir
+            .clone();
+
+        let dir_name = dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+
+        // Also test symlink rejection and exact SHA-256 + size_bytes on a multi-buffer file.
+        let scratch = std::env::temp_dir().join(format!(
+            "tofu-overleaf-sec-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&scratch).unwrap();
+        let payload: Vec<u8> = b"%PDF-1.4\n"
+            .iter()
+            .copied()
+            .chain((0..100_000_usize).map(|i| (i % 251) as u8))
+            .collect();
+        let real_pdf = scratch.join("real.pdf");
+        std::fs::write(&real_pdf, &payload).unwrap();
+        let row = artifact(&real_pdf, "document.pdf").unwrap();
+        assert_eq!(row["size_bytes"].as_u64().unwrap(), payload.len() as u64);
+        assert_eq!(
+            row["sha256"].as_str().unwrap(),
+            hex::encode(Sha256::digest(&payload))
+        );
+
+        let pdf_path = dir.join("document.pdf");
+        std::fs::remove_file(&pdf_path).unwrap();
+        symlink(&real_pdf, &pdf_path).unwrap();
+        let valid_symlink = valid_pdf(&pdf_path);
+        let artifact_symlink = artifact(&pdf_path, "document.pdf");
+        let read_args = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+            "lease_token": lease,
+            "artifact": "document.pdf",
+            "offset": 0,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let read_symlink = server.read_artifact(&read_args);
+
+        let release_args = json!({
+            "schema_version": 1,
+            "owner_user_id": 7,
+            "project_id": "a".repeat(24),
+            "request_id": "b".repeat(32),
+            "lease_token": manifest["lease_token"],
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let _ = server.release_build(&release_args);
+        let _ = std::fs::remove_dir_all(&scratch);
+
+        let token = manifest["lease_token"].as_str().unwrap();
+        assert!(
+            !dir_name.contains(token)
+                && !dir_name.contains(&token[..32])
+                && !dir_name.contains(&token[32..]),
+            "build dir name {dir_name} must not expose lease_token {token}"
+        );
+        assert_eq!(mode, 0o700, "build dir must be mode 0o700");
+        assert!(!valid_symlink, "valid_pdf must reject symlink");
+        assert!(artifact_symlink.is_err(), "artifact() must reject symlink");
+        assert!(read_symlink.is_err(), "read_artifact() must reject symlink");
     }
 }

@@ -1538,8 +1538,14 @@ fn collect_passive_candidates(
     store: &mut impl LedgerStore,
     owner: &LedgerOwner,
     text: &str,
-    l1_start_group: TurnGroupId,
+    l0_start_group: TurnGroupId,
 ) -> io::Result<Vec<SpanRecord>> {
+    // Only groups strictly before L0 qualify, even when a large span in
+    // the live group already renders as a stub. FrameHead allocates from 1.
+    if l0_start_group.0 <= FrameHead::default().next_group {
+        return Ok(Vec::new());
+    }
+
     // Score by distinct matching terms, scanning newest-first so high-frequency
     // terms surface recent archived evidence instead of stalling on the first
     // 200 oldest rows of an ultra-long conversation.
@@ -1566,7 +1572,7 @@ fn collect_passive_candidates(
     let mut recalled = Vec::new();
     for (seq, _) in ranked.into_iter().take(MAX_PASSIVE_RECALLED * 4) {
         if let Some(span) = read_span(store, owner, seq)? {
-            if span.turn_group_id < l1_start_group {
+            if span.turn_group_id < l0_start_group {
                 recalled.push(span);
             }
             if recalled.len() >= MAX_PASSIVE_RECALLED {
@@ -3401,6 +3407,7 @@ mod tests {
         span_range_scans: usize,
         span_value_scans: usize,
         span_bytes_read: usize,
+        term_scans: usize,
         meta_range_scans: usize,
         meta_bytes_read: usize,
     }
@@ -3549,6 +3556,9 @@ mod tests {
             logical_prefix: &str,
             limit: usize,
         ) -> io::Result<Vec<String>> {
+            if namespace == SPAN_TERM_NAMESPACE {
+                self.term_scans += 1;
+            }
             self.inner
                 .scan_raw_keys_reverse(namespace, logical_prefix, limit)
         }
@@ -3584,6 +3594,61 @@ mod tests {
             self.inner
                 .delete_ledger_archive_mirrors(conversation_id, archive_ids)
         }
+    }
+
+    #[test]
+    fn passive_recall_skips_index_and_blobs_until_a_group_precedes_l0() {
+        let mut store = CountingByteStore::default();
+        let execute = |op, mut payload: Value, store: &mut CountingByteStore| {
+            payload["conversation_id"] = json!("passive-recall");
+            payload["owner_user_id"] = json!(7);
+            payload["b_hist_tokens"] = json!(120_000);
+            parse(op, payload.as_object().unwrap(), 7)
+                .unwrap()
+                .unwrap()
+                .execute_on(store)
+                .unwrap()
+        };
+        let append = "turn.ledger.append_group";
+        let seed = execute(
+            append,
+            json!({"spans": [
+                {"role": "assistant", "tool_calls": [{"id": "a", "name": "run_command"}]},
+                {"role": "tool_result", "tool_call_id": "a", "tool_name": "run_command",
+                 "is_error": true, "content_text": format!("error: missing crate\n{}\nexit 101", ".".repeat(1 << 20))}
+            ]}),
+            &mut store,
+        );
+        assert_eq!(seed["saved_l0_start_group"], 1);
+        let query = json!({"spans": [
+            {"role": "user", "content_text": "Explain the missing crate error",
+             "l0_recalled_attachment": "stale"}
+        ]});
+        let live = execute(append, query.clone(), &mut store);
+        assert_eq!(live["has_recalled_attachment"], false);
+        assert_eq!(
+            (
+                store.term_scans,
+                store.span_point_reads,
+                store.span_bytes_read
+            ),
+            (0, 0, 0)
+        );
+
+        // The skipped lookup must not suppress indexing for later recall.
+        execute(
+            "turn.frame.fold",
+            json!({"op": "settle_cold_resume"}),
+            &mut store,
+        );
+        let resumed = execute(append, query, &mut store);
+        assert_eq!(resumed["has_recalled_attachment"], true);
+        let view = execute("turn.ledger.compile_view", json!({}), &mut store);
+        let last = view["messages"].as_array().unwrap().last().unwrap();
+        let content = last["content"].as_str().unwrap();
+        assert!(content.contains("[seq=2] error: missing crate"));
+        assert!(content.contains("[seq=3] Explain the missing crate error"));
+        assert!(!content.contains("stale"));
     }
 
     #[test]

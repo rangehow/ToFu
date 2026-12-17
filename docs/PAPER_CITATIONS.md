@@ -40,6 +40,10 @@ OpenAlex work ID. Normalization accepts a bare work ID or its complete
 OpenAlex URL. An unrelated URL ending in a work ID supplies no evidence.
 The arXiv fallback derives its DOI only from a complete supported Atom identifier.
 
+For title-only audits the tool passes the OpenAlex search response intact
+to the selector. Skipped entries keep their citation key. Local source
+checks report `local_audit_only` separately from a failed lookup.
+
 Source checks, frozen builds and paged audits share the LaTeX key scanner in
 `packages/tofu-paper/src/bib_citations.rs`. It reads comma-separated keys
 from starred and capitalized natbib commands such as `\citep*` and `\Citet*`,

@@ -1004,6 +1004,51 @@ fn slides_and_video_conversational_edit_tools_execute_real_revisions_and_reverts
 }
 
 #[test]
+fn title_only_paper_audit_uses_the_returned_openalex_works() {
+    let ws = tempfile::tempdir().unwrap();
+    let port = ProductionToolPort::new(ws.path().into(), OWNER_ID, "audit", None, None)
+        .with_domain_cli(DomainCliPool::new());
+    fs::write(
+        ws.path().join("main.tex"),
+        r"\documentclass{article}\begin{document}\cite{example}\bibliography{refs}\end{document}",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("refs.bib"),
+        "@article{example,\n title={Shared Evidence},\n year={2024}\n}\n",
+    )
+    .unwrap();
+    let response = json!({"results": [
+        {"id": "https://openalex.org/W1", "display_name": "Other Work"},
+        {"id": "https://openalex.org/W2", "display_name": "Shared Evidence", "publication_year": 2024}
+    ]});
+    let (base, server) = spawn_one_shot_http_server(vec![(
+        200,
+        "application/json",
+        serde_json::to_vec(&response).unwrap(),
+    )]);
+    let audit = expect_json_ok(
+        call_port(
+            &port,
+            "paper_citation_audit",
+            json!({"path": "main.tex", "openalex_base": base}),
+        ),
+        "paper_citation_audit",
+    );
+    assert_eq!(audit["rows"][0]["status"], "verified", "{audit}");
+    assert_eq!(audit["rows"][0]["evidence"]["openalex_id"], "W2");
+    assert!(server.join().unwrap()[0].contains("/works?search="));
+
+    let local = expect_json_ok(
+        call_port(&port, "paper_citation_audit", json!({"path": "main.tex"})),
+        "local paper_citation_audit",
+    );
+    assert_eq!(local["rows"][0]["key"], "example");
+    assert_eq!(local["rows"][0]["status"], "skipped");
+    assert_eq!(local["rows"][0]["reason"], "local_audit_only");
+}
+
+#[test]
 fn paper_tools_full_suite_executes_real_tofu_paper_logic_and_confinement() {
     let ws = unique_dir("paper-suite");
     let pool = DomainCliPool::new();

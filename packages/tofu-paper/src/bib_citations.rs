@@ -2354,6 +2354,13 @@ pub fn format_skipped_verify_row(payload: &Value) -> PaperResult<Value> {
     let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
     let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
     match reason {
+        "local_audit_only" => Ok(json!({
+            "key": key,
+            "status": "skipped",
+            "evidence": {},
+            "reason": reason,
+            "note": "pass verify_remote=true for a live OpenAlex check",
+        })),
         "no_doi_or_title" => Ok(json!({
             "key": key,
             "status": "skipped",

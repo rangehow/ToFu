@@ -62,6 +62,7 @@ use tofu_model_routing::health::{target_for_failure, HealthTable};
 use tofu_model_routing::media_capabilities::{
     compile_media_routes, select_media_routes, CompiledMediaRoute, MediaDiscoveryContext,
 };
+use tofu_model_routing::rate_limit::parse_retry_after_header;
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;
@@ -893,27 +894,21 @@ fn remaining_poll_wall(job: &MediaGenerationJob, now_ms: i64) -> Duration {
     Duration::from_secs(MAX_POLL_WALL_SECS).saturating_sub(Duration::from_millis(elapsed_ms))
 }
 
-/// Parse RFC 9110 §10.2.3 `Retry-After` (`delay-seconds` or `HTTP-date`).
+/// Parse RFC 9110 §10.2.3 `Retry-After` via the canonical
+/// `tofu_model_routing::rate_limit::parse_retry_after_header` parser.
 fn parse_retry_after_delay(headers: &HashMap<String, String>, now_secs: i64) -> Option<Duration> {
-    let raw = headers
-        .get("retry-after")
-        .or_else(|| {
-            headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                .map(|(_, v)| v)
-        })?
-        .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    let target_secs = crate::static_http::parse_http_date(raw)?;
-    Some(Duration::from_secs(
-        target_secs.saturating_sub(now_secs).max(0) as u64,
-    ))
+    let raw = headers.get("retry-after").or_else(|| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v)
+    })?;
+    let now_ms = u64::try_from(now_secs).unwrap_or(0).saturating_mul(1000);
+    let (secs, at_ms) = parse_retry_after_header(raw, now_ms);
+    at_ms
+        .filter(|&ms| ms < u64::MAX)
+        .map(|ms| Duration::from_millis(ms.saturating_sub(now_ms)))
+        .or_else(|| secs.map(Duration::from_secs))
 }
 
 fn same_origin_host(a: &str, b: &str) -> bool {
@@ -5997,5 +5992,77 @@ mod tests {
             speech_err.contains("symlink"),
             "unexpected error: {speech_err}"
         );
+    }
+
+    #[test]
+    fn parse_retry_after_delay_matches_canonical_rate_limit_parser() {
+        let mut hdrs = HashMap::new();
+        assert_eq!(parse_retry_after_delay(&hdrs, 100), None);
+
+        hdrs.insert("retry-after".to_owned(), "0".to_owned());
+        assert_eq!(parse_retry_after_delay(&hdrs, 100), Some(Duration::ZERO));
+
+        hdrs.insert("retry-after".to_owned(), "  12  ".to_owned());
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, 100),
+            Some(Duration::from_secs(12))
+        );
+
+        hdrs.insert("retry-after".to_owned(), "1.5".to_owned());
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, 100),
+            Some(Duration::from_millis(1_500))
+        );
+
+        hdrs.clear();
+        hdrs.insert("Retry-After".to_owned(), " 2.25 ".to_owned());
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, 100),
+            Some(Duration::from_millis(2_250))
+        );
+
+        let base = crate::static_http::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        hdrs.clear();
+        hdrs.insert(
+            "retry-after".to_owned(),
+            "Sun, 06 Nov 1994 08:49:47 GMT".to_owned(),
+        );
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, base),
+            Some(Duration::from_secs(10))
+        );
+        hdrs.insert(
+            "retry-after".to_owned(),
+            "Sun, 06 Nov 1994 08:49:47 UTC".to_owned(),
+        );
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, base),
+            Some(Duration::from_secs(10))
+        );
+        hdrs.insert(
+            "retry-after".to_owned(),
+            "Sun, 06 Nov 1994 08:49:27 GMT".to_owned(),
+        );
+        assert_eq!(parse_retry_after_delay(&hdrs, base), Some(Duration::ZERO));
+
+        hdrs.insert("retry-after".to_owned(), u64::MAX.to_string());
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, 100),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        hdrs.insert("retry-after".to_owned(), "7".to_owned());
+        assert_eq!(
+            parse_retry_after_delay(&hdrs, i64::MAX),
+            Some(Duration::from_secs(7))
+        );
+
+        for invalid in ["", "   ", "-5", "NaN", "inf", "not-a-date"] {
+            hdrs.insert("retry-after".to_owned(), invalid.to_owned());
+            assert_eq!(
+                parse_retry_after_delay(&hdrs, 100),
+                None,
+                "expected None for Retry-After={invalid:?}"
+            );
+        }
     }
 }

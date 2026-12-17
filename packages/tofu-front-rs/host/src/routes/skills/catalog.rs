@@ -6,9 +6,9 @@ use crate::auth::AuthContext;
 use crate::routes::http_client;
 use crate::routes::memory::value_as_py_str;
 use crate::routes::{
-    parse_json_body, percent_encode_component, query_param, require_owner_id, sort_json_value,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
-    v4_problem_with_code, v4_unauthorized, NativeRoutes,
+    now_millis, parse_json_body, percent_encode_component, query_param, require_owner_id,
+    sort_json_value, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_problem_with_code, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tofu_knowledge_studio::skills::installer;
+use tofu_model_routing::rate_limit::parse_retry_after_header;
 use url::Url;
 
 const CLAWHUB_BASE_URL: &str = "https://clawhub.ai";
@@ -313,10 +314,13 @@ fn canonical_clawhub_page_url(val: Option<&Value>) -> String {
     }
 }
 
+fn parse_retry_after_at(raw: Option<&str>, now_ms: u64) -> Option<i64> {
+    let (secs, _) = parse_retry_after_header(raw?, now_ms);
+    Some(secs?.clamp(1, 3_600) as i64)
+}
+
 fn parse_retry_after(raw: Option<&str>) -> Option<i64> {
-    let slice: String = raw?.chars().take(16).collect();
-    let val = slice.trim().parse::<i64>().ok()?;
-    Some(val.clamp(1, 3_600))
+    parse_retry_after_at(raw, u64::try_from(now_millis()).unwrap_or(0))
 }
 
 fn map_clawhub_http_status(
@@ -2068,5 +2072,51 @@ mod tests {
         assert_eq!(cache.get(&"c", t0 + Duration::from_secs(10)), Some(3));
         // Expired after TTL
         assert_eq!(cache.get(&"a", t0 + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn clawhub_retry_after_parses_rfc9110_and_clamps() {
+        assert_eq!(parse_retry_after(None), None);
+        assert_eq!(parse_retry_after(Some("0")), Some(1));
+        assert_eq!(parse_retry_after(Some("45")), Some(45));
+        assert_eq!(parse_retry_after(Some("                  15")), Some(15));
+        assert_eq!(parse_retry_after(Some("1.5")), Some(2));
+        assert_eq!(parse_retry_after(Some("99999")), Some(3_600));
+        assert_eq!(parse_retry_after(Some(&u64::MAX.to_string())), Some(3_600));
+        assert_eq!(parse_retry_after(Some("99999999999999999999")), Some(3_600));
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2099 07:28:00 GMT")),
+            Some(3_600)
+        );
+        let base_secs =
+            crate::static_http::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap() as u64;
+        let base_ms = base_secs * 1_000;
+        assert_eq!(
+            parse_retry_after_at(Some("Sun, 06 Nov 1994 08:50:22 GMT"), base_ms),
+            Some(45)
+        );
+        assert_eq!(
+            parse_retry_after_at(Some("Sun, 06 Nov 1994 08:50:22 UTC"), base_ms),
+            Some(45)
+        );
+        assert_eq!(
+            parse_retry_after_at(Some("Sun, 06 Nov 1994 08:49:00 GMT"), base_ms),
+            Some(1)
+        );
+        assert_eq!(
+            parse_retry_after_at(Some("Sun, 06 Nov 1994 08:49:37 GMT"), base_ms - 1_500),
+            Some(2)
+        );
+        assert_eq!(
+            parse_retry_after_at(Some("Sun, 06 Nov 1994 11:00:00 GMT"), base_ms),
+            Some(3_600)
+        );
+        for invalid in ["", "   ", "-5", "NaN", "inf", "garbage"] {
+            assert_eq!(
+                parse_retry_after(Some(invalid)),
+                None,
+                "expected None for Retry-After={invalid:?}"
+            );
+        }
     }
 }

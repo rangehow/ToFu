@@ -215,7 +215,12 @@ pub(super) async fn handle_record_perception_v3(
         .to_owned();
     let material = format!("{owner_id}\0{attempt_id}\0{observation_id}");
     let receipt_id = sha256_hex_bytes(material.as_bytes());
-    let cmd_id = format!("turn-perception:{owner_id}:{receipt_id}");
+    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "turn-perception",
+        owner_id,
+        format!("turn-perception:{owner_id}:{receipt_id}"),
+        &[attempt_id.as_str(), observation_id],
+    );
 
     let mut payload = Map::new();
     payload.insert(
@@ -389,7 +394,13 @@ pub(super) async fn handle_update_turn_v3(
         Value::from(expected),
     );
     payload.insert("preserve_activity".to_owned(), Value::Bool(false));
-    let cmd_id = format!("turn-projection:{turn_id}:{expected}");
+    let expected_str = expected.to_string();
+    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "turn-projection",
+        owner_id,
+        format!("turn-projection:{turn_id}:{expected}"),
+        &[conv_id, turn_id, expected_str.as_str()],
+    );
 
     let mut result = match routes
         .command("turn.projection.update", payload, Some(cmd_id))
@@ -628,4 +639,111 @@ pub(super) async fn handle_append_settled_turn_v3(
     }
     routes.notify_conv_changed(owner_id, conv_id, None, false);
     Some(raw_v3_ok(method, &result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::{Arc, Mutex};
+
+    struct TurnMutationStore {
+        commands: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ApiStoragePort for TurnMutationStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "turn.get");
+            Ok(json!({"actor": "assistant", "status": "completed"}))
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.commands.lock().unwrap().push((
+                operation.to_owned(),
+                command_id.expect("command_id present").to_owned(),
+            ));
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_projection_and_perception_command_ids_are_bounded() {
+        let store = Arc::new(TurnMutationStore {
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["chat", "conversations"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "7".into(),
+            tenant_id: Some("default".into()),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+
+        let perc_resp = handle_record_perception_v3(
+            &routes,
+            "conv-1",
+            "t-1",
+            &Method::POST,
+            &headers,
+            br#"{"observationId":"obs1","attemptId":"att1","kind":"phase_painted","clientId":"cli1"}"#,
+            Some(&principal),
+            "req",
+        )
+        .await;
+        assert_eq!(perc_resp.status(), StatusCode::OK);
+
+        let long_turn = "t".repeat(220);
+        let ctrl_turn = "t\r\n1";
+        let patch_body = br#"{"expectedProjectionRevision":2,"projection":{"content":"hi"}}"#;
+        for turn_id in ["t-1", long_turn.as_str(), ctrl_turn] {
+            let resp = handle_update_turn_v3(
+                &routes,
+                "conv-1",
+                turn_id,
+                &Method::PATCH,
+                &headers,
+                patch_body,
+                Some(&principal),
+                "req",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[0].0, "turn.perception.record");
+        assert!(cmds[0].1.starts_with("turn-perception:7:"));
+        assert!(cmds[0].1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(cmds[1].1, "turn-projection:t-1:2");
+        for (_, cmd) in &cmds[2..] {
+            assert!(cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{cmd:?}");
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()), "{cmd:?}");
+            assert!(cmd.starts_with("turn-projection:7:"), "{cmd:?}");
+        }
+    }
 }

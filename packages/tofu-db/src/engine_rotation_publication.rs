@@ -10,16 +10,11 @@ pub(crate) enum RotationPublication {
 }
 
 pub(crate) struct PreparedRotationPublication {
-    manifest: HistoryManifest,
-    manifest_pages: Vec<Vec<u8>>,
-    pub(super) present_manifest_pages: BTreeSet<BlockId>,
-    manifest_id: BlockId,
-    catchup: Option<ControlState>,
+    captured_tip: ControlState,
     next: ControlState,
     outcome: RotationSegmentOutcome,
     /// The pair a publication abandoned before any CONTROL write re-parks.
-    snapshot: Option<Box<PreparedRotationCheckpoint>>,
-    blocks: Arc<BlockStore>,
+    pub(super) snapshot: Option<Box<PreparedRotationCheckpoint>>,
     control: Arc<Mutex<ControlFile>>,
     wal_cover: Option<crate::wal::PublicationWalCover>,
     restart_required: Arc<std::sync::atomic::AtomicBool>,
@@ -70,59 +65,17 @@ impl Engine {
                 ));
             }
             let outcome = outcome?;
-            // Reuse off-mutex pre-encoded manifest pages when available so
-            // `rotation.install` skips segment-vec cloning and BLAKE3 page
-            // encoding while holding the global authority lock.
-            let (manifest, manifest_pages, manifest_id) =
-                if let Some(preencoded) = outcome.preencoded_manifest.as_deref() {
-                    let (manifest, manifest_pages, manifest_id) = preencoded;
-                    (manifest.clone(), manifest_pages.clone(), *manifest_id)
-                } else {
-                    let mut segments = snapshot.history_manifest_segments.clone();
-                    segments.extend(outcome.new_references.iter().cloned());
-                    let mut manifest = HistoryManifest {
-                        manifest_page_ids: Vec::new(),
-                        checkpoint_sequence: sealed.terminal_sequence,
-                        checkpoint_hash: sealed.terminal_hash,
-                        payload_index_root_id: outcome.payload_index_root_id,
-                        segments,
-                    };
-                    let manifest_pages = manifest.encode_pages()?;
-                    let last_page = manifest_pages.last().ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "encoded history manifest produced no pages",
-                        )
-                    })?;
-                    let manifest_id = BlockId::for_payload(last_page);
-                    (manifest, manifest_pages, manifest_id)
-                };
-            let present_manifest_pages: BTreeSet<BlockId> = self
-                .history_manifest
-                .as_ref()
-                .into_iter()
-                .flat_map(|existing| existing.manifest_page_ids.iter().copied())
-                .chain(self.state.history_manifest_block_id)
-                .collect();
-            let mut generation = self.state.generation;
-            let catchup = if self.control_dirty {
-                generation = generation.checked_add(1).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow")
-                })?;
-                Some(ControlState {
-                    generation,
-                    ..self.state.clone()
-                })
-            } else {
-                None
-            };
+            let (_, manifest_id) = outcome
+                .sealed_manifest
+                .as_deref()
+                .ok_or_else(missing_sealed_manifest)?;
             let next = ControlState {
-                generation: generation.checked_add(1).ok_or_else(|| {
+                generation: self.state.generation.checked_add(1).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "CONTROL overflow")
                 })?,
                 checkpoint_sequence: sealed.terminal_sequence,
                 checkpoint_hash: sealed.terminal_hash,
-                history_manifest_block_id: Some(manifest_id),
+                history_manifest_block_id: Some(*manifest_id),
                 sealed_log: None,
                 ..self.state.clone()
             };
@@ -132,15 +85,10 @@ impl Engine {
                 .wal
                 .publication_cover(Arc::clone(&self.vfs), "rotation")?;
             let prepared = PreparedRotationPublication {
-                manifest,
-                manifest_pages,
-                present_manifest_pages,
-                manifest_id,
-                catchup,
+                captured_tip: self.state.clone(),
                 next,
                 outcome,
                 snapshot: Some(snapshot),
-                blocks: Arc::clone(&self.blocks),
                 control: Arc::clone(&self.control),
                 wal_cover,
                 restart_required: Arc::clone(&self.restart_required),
@@ -186,17 +134,22 @@ impl Engine {
             self.state.generation = prepared.next.generation;
             self.state.checkpoint_sequence = prepared.next.checkpoint_sequence;
             self.state.checkpoint_hash = prepared.next.checkpoint_hash;
-            self.state.history_manifest_block_id = Some(prepared.manifest_id);
+            let (manifest, manifest_id) = *prepared
+                .outcome
+                .sealed_manifest
+                .take()
+                .ok_or_else(missing_sealed_manifest)?;
+            self.state.history_manifest_block_id = Some(manifest_id);
             self.state.sealed_log = None;
             self.control_dirty = advanced;
             self.blocks.install_history_payload_catalog(
-                &prepared.manifest,
+                &manifest,
                 prepared.outcome.payload_routing.take(),
             )?;
             self.blocks
                 .release_history_carried_payloads(&prepared.outcome.indexed_payload_ids)?;
             self.blocks.restore_rotation_pending()?;
-            self.history_manifest = Some(prepared.manifest.clone());
+            self.history_manifest = Some(manifest);
             self.close_rotation_gc_window();
             self.wal_retirement
                 .retire(prepared.next.active_log_generation - 1)?;
@@ -219,8 +172,8 @@ impl Engine {
     }
 }
 
-/// WAL cover, immutable manifest and checksummed CONTROL publication retain
-/// their ordering and lost-sync barriers; only their lock placement changes.
+/// The predecessor artifacts are already durable. Cover the successor WAL
+/// before the only remaining write, the checksummed CONTROL slot.
 pub(crate) fn publish_rotation_publication(
     prepared: &PreparedRotationPublication,
 ) -> io::Result<()> {
@@ -231,21 +184,8 @@ pub(crate) fn publish_rotation_publication(
         .control
         .lock()
         .map_err(|_| io::Error::other("tofu-db CONTROL lock is poisoned"))?;
-    if let Some(catchup) = &prepared.catchup {
-        control.publish(catchup)?;
-    }
-    {
-        let _timer = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
-        );
-        HistoryManifest::publish_pages_skipping_present(
-            &prepared.manifest_pages,
-            &prepared.blocks,
-            &prepared.present_manifest_pages,
-        )?;
-    }
     let _timer = crate::fsync_stats::StageTimer::diagnostic(
         crate::fsync_stats::STAGE_ROTATION_INSTALL_CONTROL,
     );
-    control.publish(&prepared.next)
+    control.publish_checkpoint(&prepared.next, &prepared.captured_tip)
 }

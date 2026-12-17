@@ -22,6 +22,36 @@ enum Workload {
     Checkpoint,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Values {
+    Repeated,
+    Pseudorandom,
+}
+
+impl Values {
+    fn row(self, n: usize) -> Vec<u8> {
+        // Both fixtures use 16 big-endian words per value. SplitMix64 on
+        // distinct counters gives reproducible, hard-to-compress bytes
+        // without measuring a generator in either engine's timed regions.
+        const WORDS: u64 = 16;
+        let mut value = Vec::with_capacity(WORDS as usize * size_of::<u64>());
+        for i in 0..WORDS {
+            let word = match self {
+                Self::Repeated => n as u64,
+                Self::Pseudorandom => {
+                    let counter = n as u64 * WORDS + i + 1;
+                    let mut x = counter.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    x ^ (x >> 31)
+                }
+            };
+            value.extend_from_slice(&word.to_be_bytes());
+        }
+        value
+    }
+}
+
 const BATCH: usize = 128;
 const NS: &str = "objects";
 const SELECT: &str = "SELECT v FROM objects WHERE k=?1";
@@ -38,12 +68,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(rows: usize) -> Self {
+        Self::with_values(rows, Values::Repeated)
+    }
+
+    fn with_values(rows: usize, values: Values) -> Self {
         assert!(rows.is_power_of_two());
         Self {
             keys: (0..rows * 2).map(key).collect(),
-            values: (0..rows)
-                .map(|n| (n as u64).to_be_bytes().repeat(16))
-                .collect(),
+            values: (0..rows).map(|n| values.row(n)).collect(),
             // Odd stride permutes this power-of-two key space. Include misses.
             lookups: (0..rows * 2).map(|i| i * 4051 % (rows * 2)).collect(),
         }
@@ -320,6 +352,33 @@ impl Fixture {
 }
 
 #[test]
+fn pseudorandom_values_preserve_keys_and_survive_each_workload() {
+    let repeated = Fixture::new(2 * BATCH);
+    let binary = Fixture::with_values(2 * BATCH, Values::Pseudorandom);
+    assert_eq!(binary.lookups, repeated.lookups);
+    for (a, b) in binary.keys.iter().zip(&repeated.keys) {
+        assert_eq!(a.encoded(), b.encoded());
+    }
+    let mut words = std::collections::BTreeSet::new();
+    for (a, b) in binary.values.iter().zip(&repeated.values) {
+        assert_eq!(a.len(), b.len());
+        let (chunks, tail) = a.as_chunks::<8>();
+        assert!(tail.is_empty());
+        assert!(chunks.iter().all(|word| words.insert(word)));
+    }
+    assert_eq!(
+        &binary.values[0][..8],
+        &0xe220_a839_7b1d_cdafu64.to_be_bytes()
+    );
+    for workload in [Workload::Read, Workload::Mixed, Workload::Checkpoint] {
+        let stats = binary.compare(false, workload).summary();
+        for engine in ["native", "sqlite"] {
+            assert_eq!(stats[format!("{engine}.insert_batch").as_str()].count, 2);
+        }
+    }
+}
+
+#[test]
 fn embedded_binary_key_parity() {
     let samples = Fixture::new(BATCH).compare(true, Workload::Read);
     let stats = samples.summary();
@@ -379,14 +438,14 @@ fn mixed_changes_survive_reopen() {
     }
 }
 
-fn measure(rows: usize, workload: Workload) {
+fn measure(rows: usize, workload: Workload, values: Values) {
     println!(
-        "native strict {} sqlite WAL FULL {} volume {:?} rows={rows} workload={workload:?}",
+        "native strict {} sqlite WAL FULL {} volume {:?} values={values:?} rows={rows} workload={workload:?}",
         tofu_db::build_info()["source_sha256"],
         rusqlite::version(),
         std::env::temp_dir()
     );
-    let fixture = Fixture::new(rows);
+    let fixture = Fixture::with_values(rows, values);
     let mut samples = Samples::default();
     const LEGS: usize = 6;
     for leg in 0..LEGS {
@@ -395,39 +454,69 @@ fn measure(rows: usize, workload: Workload) {
     }
     for (label, stats) in samples.summary() {
         println!(
-            "summary rows={rows} workload={workload:?} metric={label} count={} median_{unit}={} p95_{unit}={}",
+            "summary rows={rows} workload={workload:?} metric={label} count={} median_{unit}={} p95_{unit}={} values={values:?}",
             stats.count, stats.median, stats.p95, unit = stats.unit
         );
     }
-    println!("verified rows={rows} workload={workload:?} legs={LEGS}");
+    println!("verified rows={rows} workload={workload:?} legs={LEGS} values={values:?}");
 }
 
 #[test]
 #[ignore = "manual same-volume timing, first window is warmup"]
 fn measure_embedded_binary_keys() {
-    measure(8_192, Workload::Read);
+    measure(8_192, Workload::Read, Values::Repeated);
 }
 
 #[test]
 #[ignore = "manual sustained writes and reopens, first window is warmup"]
 fn measure_large_embedded_binary_keys() {
-    measure(65_536, Workload::Read);
+    measure(65_536, Workload::Read, Values::Repeated);
 }
 
 #[test]
 #[ignore = "manual read-modify-write and reopen timing"]
 fn measure_mixed_embedded_binary_keys() {
-    measure(8_192, Workload::Mixed);
+    measure(8_192, Workload::Mixed, Values::Repeated);
 }
 
 #[test]
 #[ignore = "manual full checkpoint, first scan and repeated reopens"]
 fn measure_checkpointed_embedded_binary_keys() {
-    measure(8_192, Workload::Checkpoint);
+    measure(8_192, Workload::Checkpoint, Values::Repeated);
 }
 
 #[test]
 #[ignore = "manual full checkpoint after 512 strict insert batches"]
 fn measure_large_checkpointed_embedded_binary_keys() {
-    measure(65_536, Workload::Checkpoint);
+    measure(65_536, Workload::Checkpoint, Values::Repeated);
+}
+
+#[test]
+#[ignore = "manual point and scan timing with pseudorandom values"]
+fn measure_pseudorandom_embedded_binary_keys() {
+    measure(8_192, Workload::Read, Values::Pseudorandom);
+}
+
+#[test]
+#[ignore = "manual sustained writes and reads with pseudorandom values"]
+fn measure_large_pseudorandom_embedded_binary_keys() {
+    measure(65_536, Workload::Read, Values::Pseudorandom);
+}
+
+#[test]
+#[ignore = "manual update, delete and reopen with pseudorandom values"]
+fn measure_mixed_pseudorandom_embedded_binary_keys() {
+    measure(8_192, Workload::Mixed, Values::Pseudorandom);
+}
+
+#[test]
+#[ignore = "manual full checkpoint with pseudorandom values"]
+fn measure_checkpointed_pseudorandom_embedded_binary_keys() {
+    measure(8_192, Workload::Checkpoint, Values::Pseudorandom);
+}
+
+#[test]
+#[ignore = "manual large full checkpoint with pseudorandom values"]
+fn measure_large_checkpointed_pseudorandom_embedded_binary_keys() {
+    measure(65_536, Workload::Checkpoint, Values::Pseudorandom);
 }

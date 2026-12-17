@@ -1,8 +1,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, query_param, require_owner_id,
-    serve_conditional_file, tenant_id_str, v4_bad_request, v4_conditional_read_response,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    now_seconds, parse_json_body, query_param, require_owner_id, serve_conditional_file,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_not_found,
+    v4_problem_with_code, v4_problem_with_extensions, v4_storage_problem, v4_unauthorized,
     NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
@@ -41,8 +41,41 @@ fn build_execution_note(os: &str) -> &'static str {
     if os == "windows" {
         "tofu-server does not compile Windows binaries in-process; build the native Rust portable ZIP via GitHub Actions (.github/workflows/desktop.yml) or scripts/build_desktop_bundle.sh on Windows."
     } else {
-        "tofu-server records the build request only; run scripts/build_desktop_bundle.sh on this host or GitHub Actions (.github/workflows/desktop.yml) to produce an attested native Rust bundle."
+        "tofu-server does not build desktop bundles in-process; run scripts/build_desktop_bundle.sh on this host or GitHub Actions (.github/workflows/desktop.yml) to produce an attested native Rust bundle."
     }
+}
+
+fn desktop_builder_unavailable_problem(
+    method: &Method,
+    os: &str,
+    kind: &str,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut extensions = Map::new();
+    extensions.insert("os".to_owned(), json!(os));
+    extensions.insert("kind".to_owned(), json!(kind));
+    extensions.insert("state".to_owned(), json!("unavailable"));
+    extensions.insert("execution_mode".to_owned(), json!("external_workflow"));
+    extensions.insert("in_process_builder".to_owned(), json!(false));
+    extensions.insert(
+        "runtime_kind".to_owned(),
+        json!(distribution::RUNTIME_KIND_RUST_NATIVE),
+    );
+    extensions.insert(
+        "expected_format".to_owned(),
+        json!(if os == "windows" { "zip" } else { "tar.gz" }),
+    );
+    v4_problem_with_extensions(
+        method,
+        StatusCode::NOT_IMPLEMENTED,
+        "desktop_builder_unavailable",
+        "Not Implemented",
+        build_execution_note(os),
+        path,
+        request_id,
+        &extensions,
+    )
 }
 
 fn enrich_build_descriptor(mut value: Value, os: &str) -> Value {
@@ -114,7 +147,7 @@ pub(super) async fn handle_desktop_build(
 }
 
 pub(super) async fn handle_desktop_build_start(
-    routes: &NativeRoutes,
+    _routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -178,39 +211,9 @@ pub(super) async fn handle_desktop_build_start(
         return v4_bad_request(method, "kind must be one of: full", path, request_id);
     }
 
-    let dist_dir = desktop_dist_dir(routes);
-    let version = routes.server_build().to_owned();
-    let manifest_key = if raw_os == "windows" {
-        "winbuild"
-    } else {
-        "build"
-    };
-    let build_state = json!({
-        "state": "queued",
-        "os": raw_os,
-        "kind": kind,
-        "version": version,
-        "reason": "api",
-        "started_at": now_millis() as f64 / 1000.0,
-        "execution_mode": "external_workflow",
-        "in_process_builder": false,
-        "runtime_kind": distribution::RUNTIME_KIND_RUST_NATIVE,
-        "expected_format": if raw_os == "windows" { "zip" } else { "tar.gz" },
-        "note": build_execution_note(&raw_os),
-    });
-    let state_clone = build_state.clone();
-    let manifest_path = dist_dir.join("manifest.json");
-    let _ = crate::spawn_blocking(move || {
-        let _ =
-            crate::routes::update_json_file_atomic(&manifest_path, json!({}), false, |current| {
-                let mut obj = current.as_object().cloned().unwrap_or_default();
-                obj.insert(manifest_key.to_owned(), state_clone);
-                Ok::<(Option<Value>, ()), String>((Some(Value::Object(obj)), ()))
-            });
-    })
-    .await;
-
-    v4_json_response(method, StatusCode::ACCEPTED, &build_state, request_id)
+    // No in-process or queue-draining builder exists; refuse truthfully without
+    // writing a phantom `queued` record into `desktop_dist/manifest.json`.
+    desktop_builder_unavailable_problem(method, &raw_os, &kind, path, request_id)
 }
 
 pub(super) fn is_safe_dist_artifact_name(filename: &str) -> bool {
@@ -668,4 +671,60 @@ pub(super) async fn handle_desktop_status(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn builder_unavailable_problem_is_501_with_truthful_extensions() {
+        for (os, expected_fmt) in [("windows", "zip"), ("linux", "tar.gz")] {
+            let resp = desktop_builder_unavailable_problem(
+                &Method::POST,
+                os,
+                "full",
+                "/api/v4/desktop/build",
+                "req-desktop-build",
+            );
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(
+                resp.headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/problem+json")
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "desktop_builder_unavailable");
+            assert_eq!(body["status"], 501);
+            assert_eq!(body["requestId"], "req-desktop-build");
+            assert_eq!(body["os"], os);
+            assert_eq!(body["kind"], "full");
+            assert_eq!(body["state"], "unavailable");
+            assert_eq!(body["execution_mode"], "external_workflow");
+            assert_eq!(body["in_process_builder"], false);
+            assert_eq!(body["runtime_kind"], "rust-native");
+            assert_eq!(body["expected_format"], expected_fmt);
+            assert!(body["detail"]
+                .as_str()
+                .unwrap()
+                .contains(".github/workflows/desktop.yml"));
+            assert!(!body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("records the build request"));
+        }
+    }
+
+    #[test]
+    fn enrich_build_descriptor_preserves_idle_and_adds_external_metadata() {
+        let enriched = enrich_build_descriptor(json!({"state": "idle"}), "windows");
+        assert_eq!(enriched["state"], "idle");
+        assert_eq!(enriched["execution_mode"], "external_workflow");
+        assert_eq!(enriched["in_process_builder"], false);
+        assert_eq!(enriched["expected_format"], "zip");
+        assert!(enriched.get("note").is_none());
+    }
 }

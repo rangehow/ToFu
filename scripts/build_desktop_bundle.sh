@@ -12,7 +12,8 @@
 #                    dist/Tofu-<version>-linux-<arch>.deb   (with --deb)
 # Outputs (macOS):   dist/Tofu-<version>-macos-<arch>.dmg   (when hdiutil exists)
 # Outputs (Windows): dist/Tofu-<version>-windows-<arch>.zip (Git Bash/MSYS,
-#                    packaged with PowerShell Compress-Archive)
+#                    packaged via .NET ZipFile with single-copy binaries and
+#                    bin/hardlinks.tsv)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -106,10 +107,23 @@ JSON
 }
 
 # Desktop entry payload. `Tofu` is the same binary; argv[0] selects the
-# launcher. Native Windows keeps the `.exe` suffix and does not take the Linux
-# menu/install metadata.
+# launcher. Native Windows keeps the `.exe` suffix and moves `bin/tofu.exe` to
+# `Tofu.exe` when deduplicated (recording `bin/tofu.exe -> Tofu.exe` in
+# `bin/hardlinks.tsv`) so the ZIP never stores two copies of `tofu.exe`.
 if [[ -f "$STAGE/bin/tofu.exe" ]]; then
-  cp "$STAGE/bin/tofu.exe" "$STAGE/Tofu.exe"
+  if [[ -f "$STAGE/bin/hardlinks.tsv" ]]; then
+    mv "$STAGE/bin/tofu.exe" "$STAGE/Tofu.exe"
+    awk -F'\t' -v OFS='\t' '
+      /^#/ || NF == 0 { print; next }
+      !inserted { print "bin/tofu.exe", "Tofu.exe"; inserted = 1 }
+      $2 == "bin/tofu.exe" { $2 = "Tofu.exe" }
+      { print }
+      END { if (!inserted) print "bin/tofu.exe", "Tofu.exe" }
+    ' "$STAGE/bin/hardlinks.tsv" > "$STAGE/bin/hardlinks.tsv.tmp"
+    mv "$STAGE/bin/hardlinks.tsv.tmp" "$STAGE/bin/hardlinks.tsv"
+  else
+    cp "$STAGE/bin/tofu.exe" "$STAGE/Tofu.exe"
+  fi
 elif [[ -f "$STAGE/target/release/tofu.exe" ]]; then
   cp "$STAGE/target/release/tofu.exe" "$STAGE/Tofu.exe"
 else
@@ -128,6 +142,13 @@ case "$(uname -s)" in
     esac
     TARBALL="$OUT/Tofu-${VERSION}-linux-${ARCH}.tar.gz"
     tar -C "$STAGE" -czf "$TARBALL" .
+    TAR_ENTRIES="$(tar -tzf "$TARBALL")"
+    for req in ./Tofu ./VERSION ./.tofu-prebuilt ./index.html ./bin/tofu-server ./static/vite/manifest.json ./static/icons/tofu.ico; do
+      printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "$req" || {
+        echo "tarball missing required entry: $req" >&2
+        exit 1
+      }
+    done
     if command -v sha256sum >/dev/null 2>&1; then
       (cd "$OUT" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256")
     fi
@@ -223,43 +244,115 @@ PLIST
       aarch64|arm64) ARCH=aarch64 ;;
       *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
     esac
-    # A portable ZIP must not silently omit a production binary, contract, or
-    # built frontend manifest. Check the staged tree so launcher and payload agree.
+    # A portable ZIP must not silently omit a production binary, contract, icon,
+    # or built frontend manifest, and must store each unique `.exe` once
+    # (aliases live in `bin/hardlinks.tsv` and `target/release/` is omitted).
     for required in \
       VERSION \
       .tofu-prebuilt \
       index.html \
       static/vite/manifest.json \
+      static/icons/tofu.ico \
       contracts/storage_v2.json \
       contracts/native_storage_connection_v2.json \
       README-Windows.txt \
       Create-Tofu-Shortcut.ps1 \
       Tofu.exe \
-      bin/tofu.exe \
-      bin/tofu-manager.exe \
+      bin/hardlinks.tsv \
       bin/tofu-db.exe \
       bin/tofu-sql-authority.exe \
-      bin/tofu-engine.exe \
       bin/tofu-server.exe \
-      bin/tofu-mcp-host.exe \
-      bin/tofu-project-cli.exe \
       bin/tofu-overleaf-mcp.exe \
-      bin/tofu-node.exe \
-      target/release/tofu.exe \
-      target/release/tofu-manager.exe \
-      target/release/tofu-db.exe \
-      target/release/tofu-sql-authority.exe \
-      target/release/tofu-engine.exe \
-      target/release/tofu-server.exe \
-      target/release/tofu-mcp-host.exe \
-      target/release/tofu-project-cli.exe \
-      target/release/tofu-overleaf-mcp.exe \
-      target/release/tofu-node.exe; do
+      bin/tofu-node.exe; do
       [[ -e "$STAGE/$required" ]] || { echo "incomplete staged payload: $required" >&2; exit 1; }
       if [[ "$required" != ".tofu-prebuilt" ]]; then
         [[ -s "$STAGE/$required" ]] || { echo "empty staged payload file: $required" >&2; exit 1; }
       fi
     done
+    if [[ -e "$STAGE/target/release" ]]; then
+      echo "unexpected target/release directory in deduplicated Windows stage" >&2
+      exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+      node - "$STAGE" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.argv[2];
+
+function isSafeRel(rel) {
+  if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes(":")) return false;
+  return rel.split("/").every((seg) => seg && seg !== "." && seg !== "..");
+}
+
+const links = new Map();
+for (const raw of fs.readFileSync(path.join(root, "bin", "hardlinks.tsv"), "utf8").split(/\r?\n/)) {
+  const line = raw.trim();
+  if (!line || line.startsWith("#")) continue;
+  const parts = line.split("\t");
+  if (parts.length !== 2) throw new Error(`invalid hardlinks.tsv line: ${raw}`);
+  const [aliasRel, targetRel] = parts;
+  if (!isSafeRel(aliasRel) || !isSafeRel(targetRel) || aliasRel === targetRel) {
+    throw new Error(`unsafe hardlinks.tsv entry: ${aliasRel} -> ${targetRel}`);
+  }
+  if (links.has(aliasRel)) throw new Error(`duplicate alias in hardlinks.tsv: ${aliasRel}`);
+  links.set(aliasRel, targetRel);
+}
+for (const [aliasRel, targetRel] of links) {
+  if (links.has(targetRel)) {
+    throw new Error(`chained hardlinks.tsv target is forbidden: ${aliasRel} -> ${targetRel}`);
+  }
+  const targetPath = path.join(root, targetRel);
+  if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile() || fs.statSync(targetPath).size === 0) {
+    throw new Error(`hardlinks.tsv target missing or empty: ${targetRel}`);
+  }
+  if (fs.existsSync(path.join(root, aliasRel))) {
+    throw new Error(`hardlinks.tsv alias must not duplicate a file in stage: ${aliasRel}`);
+  }
+}
+
+const logicalBins = [
+  "Tofu.exe",
+  "bin/tofu.exe",
+  "bin/tofu-manager.exe",
+  "bin/tofu-db.exe",
+  "bin/tofu-sql-authority.exe",
+  "bin/tofu-engine.exe",
+  "bin/tofu-server.exe",
+  "bin/tofu-mcp-host.exe",
+  "bin/tofu-project-cli.exe",
+  "bin/tofu-overleaf-mcp.exe",
+  "bin/tofu-node.exe",
+];
+for (const rel of logicalBins) {
+  const hasFile = fs.existsSync(path.join(root, rel));
+  const hasLink = links.has(rel);
+  if (hasFile === hasLink) {
+    throw new Error(`logical binary must be either canonical file or hardlink alias (not both/neither): ${rel}`);
+  }
+}
+
+const digests = new Map();
+function walk(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walk(full);
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".exe")) continue;
+    const rel = path.relative(root, full).split(path.sep).join("/");
+    const digest = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+    const prev = digests.get(digest);
+    if (prev) {
+      throw new Error(`duplicate .exe payload in Windows stage: ${prev} and ${rel} (${digest})`);
+    }
+    digests.set(digest, rel);
+  }
+}
+walk(root);
+NODE
+    fi
     if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
       node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet >/dev/null
     fi
@@ -303,6 +396,7 @@ PLIST
     "$POWERSHELL" -NoProfile -NonInteractive -Command "
 \$ErrorActionPreference = 'Stop'
 \$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 \$stage = $(ps_quote "$STAGE_WIN")
 \$zip = $(ps_quote "$ZIP_WIN")
@@ -313,18 +407,94 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (\$parseErrors -and \$parseErrors.Count -gt 0) {
   throw ('Create-Tofu-Shortcut.ps1 parse error: ' + \$parseErrors[0].Message)
 }
-Compress-Archive -Path (\$stage + '\*') -DestinationPath \$zip -CompressionLevel Optimal -Force
+\$stagePrefix = \$stage.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+\$files = Get-ChildItem -LiteralPath \$stage -Recurse -File -Force | Sort-Object FullName
+\$outZip = [System.IO.Compression.ZipFile]::Open(\$zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+  foreach (\$f in \$files) {
+    \$rel = \$f.FullName.Substring(\$stagePrefix.Length).Replace('\', '/')
+    [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(\$outZip, \$f.FullName, \$rel, [System.IO.Compression.CompressionLevel]::Optimal)
+  }
+} finally {
+  \$outZip.Dispose()
+}
 \$archive = [System.IO.Compression.ZipFile]::OpenRead(\$zip)
 try {
-  \$entries = \$archive.Entries | ForEach-Object { \$_.FullName.Replace('\', '/') }
-  foreach (\$req in @('Tofu.exe', 'bin/tofu-server.exe', 'static/vite/manifest.json', 'README-Windows.txt', 'Create-Tofu-Shortcut.ps1')) {
+  \$entries = @(\$archive.Entries | ForEach-Object { \$_.FullName.Replace('\', '/') })
+  \$required = @(
+    'Tofu.exe',
+    'VERSION',
+    '.tofu-prebuilt',
+    'index.html',
+    'bin/tofu-server.exe',
+    'bin/tofu-db.exe',
+    'bin/tofu-sql-authority.exe',
+    'bin/tofu-overleaf-mcp.exe',
+    'bin/tofu-node.exe',
+    'bin/hardlinks.tsv',
+    'static/vite/manifest.json',
+    'static/icons/tofu.ico',
+    'contracts/storage_v2.json',
+    'contracts/native_storage_connection_v2.json',
+    'README-Windows.txt',
+    'Create-Tofu-Shortcut.ps1'
+  )
+  foreach (\$req in \$required) {
     if (-not (\$entries -contains \$req)) {
       throw ('ZIP missing required entry: ' + \$req)
     }
   }
-  \$bad = \$entries | Where-Object { \$_ -match '(^|/)_internal/|\\.bmp\$|\\.nsi\$' }
+  \$bad = \$entries | Where-Object { \$_ -match '(^|/)_internal/|(^|/)__pycache__/|\\.bmp\$|\\.nsi\$|\\.pyc\$' }
   if (\$bad) {
     throw ('ZIP contains forbidden legacy artifact: ' + (\$bad -join ', '))
+  }
+  \$dupTarget = \$entries | Where-Object { \$_ -match '^target/release/.*\\.exe\$' }
+  if (\$dupTarget) {
+    throw ('ZIP contains duplicated target/release executable: ' + (\$dupTarget -join ', '))
+  }
+  \$sha256 = [System.Security.Cryptography.SHA256]::Create()
+  \$seenExe = @{}
+  try {
+    foreach (\$entry in \$archive.Entries) {
+      \$entryName = \$entry.FullName.Replace('\', '/')
+      if (-not \$entryName.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+      \$stream = \$entry.Open()
+      try {
+        \$digest = [System.BitConverter]::ToString(\$sha256.ComputeHash(\$stream)).Replace('-', '').ToLowerInvariant()
+      } finally {
+        \$stream.Dispose()
+      }
+      if (\$seenExe.ContainsKey(\$digest)) {
+        throw ('ZIP contains duplicate .exe payload: ' + \$seenExe[\$digest] + ' and ' + \$entryName + ' (' + \$digest + ')')
+      }
+      \$seenExe[\$digest] = \$entryName
+    }
+  } finally {
+    \$sha256.Dispose()
+  }
+  \$manifestEntry = \$archive.Entries | Where-Object { \$_.FullName.Replace('\', '/') -eq 'bin/hardlinks.tsv' } | Select-Object -First 1
+  \$reader = New-Object System.IO.StreamReader(\$manifestEntry.Open(), [System.Text.Encoding]::UTF8)
+  try {
+    \$links = @{}
+    while (\$null -ne (\$rawLine = \$reader.ReadLine())) {
+      \$line = \$rawLine.Trim()
+      if (-not \$line -or \$line.StartsWith('#')) { continue }
+      \$parts = \$line.Split([char]9)
+      if (\$parts.Length -ne 2) { throw ('ZIP hardlinks.tsv invalid line: ' + \$rawLine) }
+      \$aliasRel = \$parts[0]
+      \$targetRel = \$parts[1]
+      if (-not (\$entries -contains \$targetRel)) { throw ('ZIP hardlinks.tsv target missing: ' + \$targetRel) }
+      if (\$entries -contains \$aliasRel) { throw ('ZIP hardlinks.tsv alias duplicated as file: ' + \$aliasRel) }
+      \$links[\$aliasRel] = \$targetRel
+    }
+    foreach (\$alias in @('bin/tofu.exe', 'bin/tofu-engine.exe', 'bin/tofu-mcp-host.exe', 'bin/tofu-project-cli.exe')) {
+      if (-not \$links.ContainsKey(\$alias)) { throw ('ZIP hardlinks.tsv missing alias: ' + \$alias) }
+    }
+    if (-not (\$entries -contains 'bin/tofu-manager.exe') -and -not \$links.ContainsKey('bin/tofu-manager.exe')) {
+      throw 'ZIP missing bin/tofu-manager.exe (neither file nor hardlinks.tsv alias)'
+    }
+  } finally {
+    \$reader.Dispose()
   }
 } finally {
   \$archive.Dispose()

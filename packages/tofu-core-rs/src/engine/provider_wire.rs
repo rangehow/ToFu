@@ -40,6 +40,9 @@ use tofu_core_utils::network_auth::route_service::{
     OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe, RouteServiceError,
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
+use tofu_core_utils::network_auth::sync_http::{
+    merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
+};
 use tofu_model_routing::health::extract_provider_error_envelope;
 pub(crate) use tofu_model_routing::rate_limit::parse_rfc3339_system_time;
 pub use tofu_model_routing::rate_limit::{
@@ -1642,18 +1645,28 @@ pub fn read_http1_head<R: BufRead>(reader: &mut R) -> io::Result<Http1ResponseHe
     read_http1_head_with_connection(reader).map(|(head, _)| head)
 }
 
+/// Exact byte length of an RFC 9112 CRLF line terminator (`\r\n`).
+const HTTP1_CRLF_BYTES: usize = 2;
+
 fn read_http1_head_with_connection<R: BufRead>(
     reader: &mut R,
 ) -> io::Result<(Http1ResponseHead, bool)> {
+    let mut remaining = MAX_HEADER_BYTES;
     loop {
         let mut status_line = String::new();
-        let read = reader.read_line(&mut status_line)?;
+        let read = read_http_line_bounded(reader, &mut status_line, remaining)?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "connection closed before HTTP response status line",
             ));
         }
+        remaining = remaining.checked_sub(read).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response headers exceeded maximum length",
+            )
+        })?;
         let trimmed = status_line.trim_end_matches(['\r', '\n']);
         let mut parts = trimmed.split_whitespace();
         let version = parts.next().unwrap_or("");
@@ -1680,13 +1693,19 @@ fn read_http1_head_with_connection<R: BufRead>(
         let mut captured_headers: Vec<(String, String)> = Vec::new();
         loop {
             let mut line = String::new();
-            let n = reader.read_line(&mut line)?;
+            let n = read_http_line_bounded(reader, &mut line, remaining)?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before end of HTTP response headers",
                 ));
             }
+            remaining = remaining.checked_sub(n).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response headers exceeded maximum length",
+                )
+            })?;
             let header = line.trim_end_matches(['\r', '\n']);
             if header.is_empty() {
                 break;
@@ -1702,21 +1721,7 @@ fn read_http1_head_with_connection<R: BufRead>(
                         chunked = true;
                     }
                 } else if name.eq_ignore_ascii_case("content-length") {
-                    let parsed = value.parse::<u64>().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid Content-Length header: {value}"),
-                        )
-                    })?;
-                    if let Some(prev) = content_length {
-                        if prev != parsed {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "conflicting Content-Length headers",
-                            ));
-                        }
-                    }
-                    content_length = Some(parsed);
+                    merge_content_length_header(&mut content_length, value)?;
                 } else if name.eq_ignore_ascii_case("connection")
                     || name.eq_ignore_ascii_case("proxy-connection")
                 {
@@ -1782,7 +1787,7 @@ pub struct Http1BodyReader<R: BufRead> {
 
 fn consume_crlf_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
     line_buf.clear();
-    let n = reader.read_line(line_buf)?;
+    let n = read_http_line_bounded(reader, line_buf, HTTP1_CRLF_BYTES)?;
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -1799,15 +1804,22 @@ fn consume_crlf_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::R
 }
 
 fn consume_trailers_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
+    let mut remaining = MAX_HEADER_BYTES;
     loop {
         line_buf.clear();
-        let n = reader.read_line(line_buf)?;
+        let n = read_http_line_bounded(reader, line_buf, remaining)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "chunked HTTP body truncated before trailer terminator",
             ));
         }
+        remaining = remaining.checked_sub(n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP chunk trailers exceeded maximum length",
+            )
+        })?;
         if line_buf == "\r\n" || line_buf == "\n" {
             return Ok(());
         }
@@ -1886,7 +1898,7 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
                         consume_crlf_into(reader, line_buf)?;
                     }
                     line_buf.clear();
-                    let n = reader.read_line(line_buf)?;
+                    let n = read_http_line_bounded(reader, line_buf, MAX_HEADER_BYTES)?;
                     if n == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -10966,5 +10978,227 @@ mod connect_tcp_tests {
             assert_eq!(stream.read_timeout().unwrap(), None);
             assert_eq!(stream.write_timeout().unwrap(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod http1_bounded_framing_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InfiniteRepeatingReader {
+        prefix: Vec<u8>,
+        prefix_pos: usize,
+        pattern: Vec<u8>,
+        pattern_pos: usize,
+        bytes_read: Arc<AtomicUsize>,
+    }
+
+    impl InfiniteRepeatingReader {
+        fn new(prefix: &[u8], pattern: &[u8], bytes_read: Arc<AtomicUsize>) -> Self {
+            Self {
+                prefix: prefix.to_vec(),
+                prefix_pos: 0,
+                pattern: pattern.to_vec(),
+                pattern_pos: 0,
+                bytes_read,
+            }
+        }
+    }
+
+    impl Read for InfiniteRepeatingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.prefix_pos < self.prefix.len() {
+                let n = buf.len().min(self.prefix.len() - self.prefix_pos);
+                buf[..n].copy_from_slice(&self.prefix[self.prefix_pos..self.prefix_pos + n]);
+                self.prefix_pos += n;
+                self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                return Ok(n);
+            }
+            for slot in buf.iter_mut() {
+                *slot = self.pattern[self.pattern_pos];
+                self.pattern_pos = (self.pattern_pos + 1) % self.pattern.len();
+            }
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            Ok(buf.len())
+        }
+    }
+
+    fn chunked_head() -> Http1ResponseHead {
+        Http1ResponseHead {
+            status: 200,
+            chunked: true,
+            content_length: None,
+            retry_after_secs: None,
+            response_meta: UpstreamResponseMeta::default(),
+        }
+    }
+
+    #[test]
+    fn provider_wire_rejects_unbounded_http1_framing() {
+        for (prefix, pattern) in [
+            (&b""[..], &b"a"[..]),
+            (&b"HTTP/1.1 200 OK\r\nX-Big: "[..], &b"a"[..]),
+            (&b""[..], &b"HTTP/1.1 100 Continue\r\n\r\n"[..]),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut reader = BufReader::new(InfiniteRepeatingReader::new(
+                prefix,
+                pattern,
+                Arc::clone(&count),
+            ));
+            let err = read_http1_head(&mut reader).expect_err("unbounded head must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                count.load(Ordering::Relaxed) <= MAX_HEADER_BYTES + 8192,
+                "read too many bytes: {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+
+        // Oversized chunk-size line, infinite trailers, oversized trailer, and blank line.
+        let mut sink = [0u8; 16];
+        for (prefix, pattern) in [
+            (&b"5;"[..], &b"a"[..]),
+            (&b"0\r\n"[..], &b"X-Trailer: a\r\n"[..]),
+            (&b"0\r\nX-Big: "[..], &b"a"[..]),
+            (&b""[..], &b"\r\n"[..]),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let mut reader = Http1BodyReader::new(
+                BufReader::new(InfiniteRepeatingReader::new(
+                    prefix,
+                    pattern,
+                    Arc::clone(&count),
+                )),
+                &chunked_head(),
+            );
+            let err = reader
+                .read(&mut sink)
+                .expect_err("unbounded chunked framing must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                count.load(Ordering::Relaxed) <= prefix.len() + MAX_HEADER_BYTES + 8192,
+                "read too many bytes: {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+
+        // Unbounded garbage after chunk payload fails in consume_crlf_into without reading far.
+        let post_chunk_count = Arc::new(AtomicUsize::new(0));
+        let mut post_chunk = Http1BodyReader::new(
+            BufReader::with_capacity(
+                16,
+                InfiniteRepeatingReader::new(b"5\r\nhello", b"a", Arc::clone(&post_chunk_count)),
+            ),
+            &chunked_head(),
+        );
+        let mut payload = [0u8; 5];
+        post_chunk
+            .read_exact(&mut payload)
+            .expect("first chunk payload");
+        assert_eq!(&payload, b"hello");
+        let err = post_chunk
+            .read(&mut sink)
+            .expect_err("oversized post-chunk crlf must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(post_chunk_count.load(Ordering::Relaxed) <= 32);
+
+        // consume_crlf_into rejects >2 bytes and invalid endings without reading unboundedly.
+        let mut line_buf = String::new();
+        for bad in [&b"   \r\n"[..], &b"\rX"[..], &b"\r"[..], &b"\r\r\n"[..]] {
+            let res = consume_crlf_into(&mut io::Cursor::new(bad), &mut line_buf);
+            assert!(
+                res.as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData),
+                "expected InvalidData for {bad:?}, got {res:?}"
+            );
+        }
+        assert_eq!(
+            consume_crlf_into(&mut io::Cursor::new(&b""[..]), &mut line_buf)
+                .expect_err("empty crlf")
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        for good in [&b"\r\nnext"[..], &b"\nnext"[..]] {
+            let mut c = io::Cursor::new(good);
+            consume_crlf_into(&mut c, &mut line_buf).expect("valid terminator");
+            assert_eq!(&good[c.position() as usize..], b"next");
+        }
+        let crlf_count = Arc::new(AtomicUsize::new(0));
+        let mut crlf_reader = BufReader::with_capacity(
+            1,
+            InfiniteRepeatingReader::new(b"", b"a", Arc::clone(&crlf_count)),
+        );
+        let err = consume_crlf_into(&mut crlf_reader, &mut line_buf)
+            .expect_err("infinite crlf must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            crlf_count.load(Ordering::Relaxed) <= 3,
+            "crlf read too many bytes: {}",
+            crlf_count.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn provider_wire_content_length_and_legitimate_framing() {
+        for raw in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 10, 20\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n",
+        ] {
+            let res = read_http1_head(&mut io::Cursor::new(raw.as_bytes()));
+            assert!(
+                res.as_ref()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData),
+                "expected InvalidData for {raw:?}, got {res:?}"
+            );
+        }
+
+        let head = read_http1_head(&mut io::Cursor::new(
+            &b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\nContent-Length: 5\r\n\r\n"[..],
+        ))
+        .expect("100 Continue + identical Content-Length succeeds");
+        assert_eq!(head.status, 200);
+        assert_eq!(head.content_length, Some(5));
+
+        // Transfer-Encoding: chunked takes precedence over valid Content-Length.
+        let te_head = read_http1_head(&mut io::Cursor::new(
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"[..],
+        ))
+        .expect("chunked + valid Content-Length");
+        assert!(te_head.chunked);
+        assert_eq!(te_head.content_length, None);
+
+        // Exact MAX_HEADER_BYTES succeeds; MAX_HEADER_BYTES + 1 fails.
+        let head_prefix = b"HTTP/1.1 200 OK\r\nX-Pad: ";
+        let head_suffix = b"\r\n\r\n";
+        let mut exact = Vec::with_capacity(MAX_HEADER_BYTES + 1);
+        exact.extend_from_slice(head_prefix);
+        exact.resize(MAX_HEADER_BYTES - head_suffix.len(), b'x');
+        exact.extend_from_slice(head_suffix);
+        assert_eq!(
+            read_http1_head(&mut io::Cursor::new(&exact))
+                .expect("exact head")
+                .status,
+            200
+        );
+        exact.insert(head_prefix.len(), b'x');
+        assert_eq!(
+            read_http1_head(&mut io::Cursor::new(&exact))
+                .expect_err("head + 1")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut chunked = Http1BodyReader::new(
+            io::Cursor::new(&b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n"[..]),
+            &chunked_head(),
+        );
+        let mut body = String::new();
+        chunked.read_to_string(&mut body).expect("chunked body");
+        assert_eq!(body, "hello");
     }
 }

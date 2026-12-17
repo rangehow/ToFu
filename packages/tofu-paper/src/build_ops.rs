@@ -303,60 +303,15 @@ fn contained_path_fs(root: &Path, candidate_raw: &Path) -> PaperResult<PathBuf> 
 
 fn read_regular_bounded(root: &Path, path: &Path, byte_limit: usize) -> PaperResult<Vec<u8>> {
     let resolved = contained_path_fs(root, path)?;
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{open, Mode, OFlags};
-        let fd = open(
-            &resolved,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
-        File::from(fd)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        let meta = fs::symlink_metadata(&resolved).map_err(|_| {
+    crate::build_runner::read_regular_nofollow_bounded(&resolved, byte_limit as u64).map_err(|e| {
+        if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidData {
+            PaperError::build_error("source_limit", "Paper input exceeds the file byte limit")
+        } else if e.raw_os_error().is_none() && e.kind() == std::io::ErrorKind::InvalidInput {
+            PaperError::build_error("source_path", "Paper inputs must be regular files")
+        } else {
             PaperError::build_error("source_path", "Cannot read paper source safely")
-        })?;
-        if !meta.file_type().is_file() {
-            return Err(PaperError::build_error(
-                "source_path",
-                "Paper inputs must be regular files",
-            ));
         }
-        File::open(&resolved).map_err(|_| {
-            PaperError::build_error("source_path", "Cannot read paper source safely")
-        })?
-    };
-    let meta = file
-        .metadata()
-        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
-    if !meta.file_type().is_file() {
-        return Err(PaperError::build_error(
-            "source_path",
-            "Paper inputs must be regular files",
-        ));
-    }
-    let limit_u64 = byte_limit as u64;
-    if meta.len() > limit_u64 {
-        return Err(PaperError::build_error(
-            "source_limit",
-            "Paper input exceeds the file byte limit",
-        ));
-    }
-    let mut buf = Vec::new();
-    let mut handle = file.take(limit_u64.saturating_add(1));
-    handle
-        .read_to_end(&mut buf)
-        .map_err(|_| PaperError::build_error("source_path", "Cannot read paper source safely"))?;
-    if buf.len() > byte_limit {
-        return Err(PaperError::build_error(
-            "source_limit",
-            "Paper input exceeds the file byte limit",
-        ));
-    }
-    Ok(buf)
+    })
 }
 
 fn extract_references(settings: &Map<String, Value>) -> Vec<String> {
@@ -3855,5 +3810,19 @@ mod tests {
 
         let dir_err = read_regular_bounded(&root, &root, MAX_TEX_SOURCE_BYTES).unwrap_err();
         assert_eq!(dir_err.code.as_deref(), Some("source_path"));
+        assert_eq!(dir_err.message, "Paper inputs must be regular files");
+
+        #[cfg(unix)]
+        {
+            let fifo = root.join("pipe.tex");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_err = read_regular_bounded(&root, &fifo, MAX_TEX_SOURCE_BYTES).unwrap_err();
+            assert_eq!(fifo_err.code.as_deref(), Some("source_path"));
+            assert_eq!(fifo_err.message, "Paper inputs must be regular files");
+        }
     }
 }

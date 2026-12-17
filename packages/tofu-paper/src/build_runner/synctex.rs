@@ -36,7 +36,7 @@ fn for_each_gzip_line<F>(path: &Path, limit: usize, mut visit: F) -> Outcome<()>
 where
     F: FnMut(&[u8]) -> Outcome<()>,
 {
-    let file = fs::File::open(path).map_err(|_| invalid())?;
+    let file = super::open_regular_nofollow(path).map_err(|_| invalid())?;
     let limited = MultiGzDecoder::new(file).take((limit as u64).saturating_add(1));
     let mut reader = BufReader::new(limited);
     let mut line = Vec::new();
@@ -71,8 +71,26 @@ pub(crate) fn normalize(
         ".synctex-normalize-{}",
         uuid::Uuid::new_v4().simple()
     ));
+    normalize_with_staged(
+        source,
+        destination,
+        &staged,
+        &root,
+        &known,
+        working_directory,
+    )
+}
+
+fn normalize_with_staged(
+    source: &Path,
+    destination: &Path,
+    staged: &Path,
+    root: &Path,
+    known: &HashSet<&str>,
+    working_directory: &Path,
+) -> Outcome<()> {
+    let file = super::create_private_temp_file(staged).map_err(|_| invalid())?;
     let written = (|| -> Outcome<()> {
-        let file = fs::File::create(&staged).map_err(|_| invalid())?;
         let mut encoder: GzEncoder<fs::File> =
             GzBuilder::new().mtime(0).write(file, Compression::best());
         for_each_gzip_line(source, MAX_SYNCTEX_DECOMPRESSED_BYTES, |raw| {
@@ -88,7 +106,7 @@ pub(crate) fn normalize(
                 if !path.is_absolute() {
                     path = working_directory.join(path);
                 }
-                let relative = super::relative_posix(&root, &realpath(&path)).unwrap_or_default();
+                let relative = super::relative_posix(root, &realpath(&path)).unwrap_or_default();
                 let normalized = if known.contains(relative.as_str()) {
                     relative
                 } else {
@@ -101,10 +119,10 @@ pub(crate) fn normalize(
         })?;
         let file = encoder.finish().map_err(|_| invalid())?;
         file.sync_all().map_err(|_| invalid())?;
-        fs::rename(&staged, destination).map_err(|_| invalid())
+        fs::rename(staged, destination).map_err(|_| invalid())
     })();
     if written.is_err() {
-        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(staged);
     }
     written
 }
@@ -583,5 +601,83 @@ mod tests {
         assert_eq!(err.code(), Some("synctex_invalid"));
         assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
         assert!(!has_staged_normalize_file(dir.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synctex_rejects_symlink_fifo_and_uses_private_staged_file() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn finish_within<T: Send + 'static>(
+            label: &str,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            let value = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{label} blocked past 2s timeout"));
+            let _ = handle.join();
+            value
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("real.synctex.gz");
+        let mut encoder =
+            GzBuilder::new().write(fs::File::create(&source).unwrap(), Compression::fast());
+        encoder.write_all(b"SyncTeX Version:1\n").unwrap();
+        encoder.finish().unwrap();
+
+        let link = dir.path().join("link.synctex.gz");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        let link_err = for_each_gzip_line(&link, 1024, |_| Ok(())).unwrap_err();
+        assert_eq!(link_err.code(), Some("synctex_invalid"));
+
+        let dest = dir.path().join("out.synctex.gz");
+        let norm_link_err = normalize(&link, &dest, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(norm_link_err.code(), Some("synctex_invalid"));
+        assert!(!dest.exists());
+        assert!(!has_staged_normalize_file(dir.path()));
+
+        let fifo = dir.path().join("pipe.synctex.gz");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_clone = fifo.clone();
+        let fifo_err = finish_within("for_each_gzip_line(fifo)", move || {
+            for_each_gzip_line(&fifo_clone, 1024, |_| Ok(()))
+        })
+        .unwrap_err();
+        assert_eq!(fifo_err.code(), Some("synctex_invalid"));
+
+        // Staged file created with mode 0o600 (preserved across rename to destination).
+        normalize(&source, &dest, dir.path(), &[], dir.path()).unwrap();
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600 mode, got {mode:#o}");
+
+        // Pre-existing symlink at staged path must be rejected without touching victim or symlink.
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let staged_link = dir.path().join(".synctex-normalize-planted");
+        std::os::unix::fs::symlink(&victim, &staged_link).unwrap();
+        let dest2 = dir.path().join("out2.synctex.gz");
+        let root = realpath(dir.path());
+        let known = HashSet::new();
+        let staged_err =
+            normalize_with_staged(&source, &dest2, &staged_link, &root, &known, dir.path())
+                .unwrap_err();
+        assert_eq!(staged_err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert!(fs::symlink_metadata(&staged_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!dest2.exists());
     }
 }

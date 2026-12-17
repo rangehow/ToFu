@@ -292,17 +292,17 @@ fn validate_pdf(path: &Path, cancel: Cancel) -> Outcome<()> {
             "Build produced a malformed or unreadable PDF",
         )
     };
-    let info = fs::symlink_metadata(path).map_err(|_| invalid())?;
-    if !info.is_file() || info.len() == 0 {
+    let mut file = super::open_regular_nofollow(path).map_err(|_| invalid())?;
+    let len = file.metadata().map_err(|_| invalid())?.len();
+    if len == 0 {
         return Err(invalid());
     }
-    let mut file = fs::File::open(path).map_err(|_| invalid())?;
     let mut header = Vec::new();
     (&mut file)
         .take(8)
         .read_to_end(&mut header)
         .map_err(|_| invalid())?;
-    file.seek(SeekFrom::Start(info.len().saturating_sub(2048)))
+    file.seek(SeekFrom::Start(len.saturating_sub(2048)))
         .map_err(|_| invalid())?;
     let mut tail = Vec::new();
     file.take(2048)
@@ -620,5 +620,42 @@ mod tests {
                 Some("output_path")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_pdf_rejects_symlink_and_fifo_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let never = || false;
+        let valid = dir.path().join("real.pdf");
+        fs::write(&valid, b"%PDF-1.4\nbody\n%%EOF\n").unwrap();
+
+        let link = dir.path().join("link.pdf");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert_eq!(
+            validate_pdf(&link, &never).unwrap_err().code(),
+            Some("pdf_invalid")
+        );
+
+        let fifo = dir.path().join("pipe.pdf");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(validate_pdf(&fifo_clone, &|| false));
+        });
+        let fifo_err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("validate_pdf blocked on FIFO")
+            .unwrap_err();
+        let _ = handle.join();
+        assert_eq!(fifo_err.code(), Some("pdf_invalid"));
     }
 }

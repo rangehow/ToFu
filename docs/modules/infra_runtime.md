@@ -627,7 +627,12 @@ gate; a binary without a verified receipt is not publishable.
   compiler linked. It walks that package's history using `git show --first-parent`
   (preventing merge-commit combined diffs `++` from bypassing comment filters)
   and takes one prose literal per file per commit (newest first, up to three).
-  Every chosen literal must appear in the bytes.
+  Every chosen literal must appear in the bytes. A multicall plan used to
+  repeat the same Git walk for every alias. Each invocation of `derive` or
+  `verify` now shares that walk only for identical ordered directory lists
+  at its fixed project and revision. Every artifact still has its own byte
+  check. Keeping the results local to one invocation avoids invalidation
+  across checkouts, revisions and verification scopes.
 - `packages/tofu-xtask/src/ship/publish.rs` (`make ship`) enforces the same
   invariant: release compiles export `CARGO_INCREMENTAL=0`, run
   `scripts/release_build_verify.cjs verify` on the exact binary tuple before

@@ -57,9 +57,8 @@ const frames: FrameRequestCallback[] = [];
 const paint = () => { for (const frame of frames.splice(0)) frame(0); };
 const flush = async () => { for (let index = 0; index < 20; index += 1) await Promise.resolve(); paint(); };
 const waitForPanel = async () => {
-  await vi.waitFor(() => {
-    expect(root.querySelector('.w-panel-head')?.hasAttribute('data-person')).toBe(true);
-  });
+  await vi.dynamicImportSettled();
+  expect(root.querySelector('.w-panel-head')?.hasAttribute('data-person')).toBe(true);
   paint();
 };
 let source: ReturnType<typeof fixtureLive>;

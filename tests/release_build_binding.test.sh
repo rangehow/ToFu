@@ -450,7 +450,19 @@ echo "fixture deploy_local.sh implements --print-build-plan only" >&2
 exit 2
 PLAN
 chmod +x "$CASE_E/project/scripts/deploy_local.sh"
-run_builder "$CASE_E"
+# Server and engine select the same history. Both roles still need their
+# own byte checks, including the stale-alias case below.
+GIT_TRACE2_EVENT="$CASE_E/derive.jsonl" derive_json "$CASE_E" > "$CASE_E/derived.json"
+GIT_TRACE2_EVENT="$CASE_E/verify.jsonl" run_builder "$CASE_E"
+for phase in derive verify; do
+    scans="$(node -e '
+const lines = require("node:fs").readFileSync(process.argv[1], "utf8").trim().split("\n");
+const scans = lines.map(line => JSON.parse(line)).filter(e =>
+    e.event === "start" && e.argv.includes("log") && e.argv.includes("packages/alpha"));
+console.log(scans.length);
+' "$CASE_E/$phase.jsonl")"
+    assert_equals "$scans" "1" "case E: $phase walks the shared package history once"
+done
 assert_equals "$BUILD_RC" "0" "case E: multicall build succeeds"
 assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
     "case E: multicall receipt records verified=true"

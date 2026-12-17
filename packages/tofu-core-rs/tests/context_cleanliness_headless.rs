@@ -1343,6 +1343,10 @@ fn minimal_prompt_is_under_900_bytes_with_stop_rule_and_clear_edit_file_schema()
     );
     let lower = MINIMAL_HEADLESS_CODING_PROMPT.to_ascii_lowercase();
     assert!(
+        lower.contains("unique") && lower.contains("edits") && lower.contains("unchanged"),
+        "guide small, unambiguous batched changes without rewriting unchanged code"
+    );
+    assert!(
         lower.contains("read_file") && lower.contains("paths") && lower.contains("directly"),
         "when paths are known, start with a direct batch read"
     );

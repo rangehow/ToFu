@@ -7,7 +7,7 @@ use super::ptc_runtime::{
 use super::{CancelToken, ProductionToolPort, ToolCall, ToolRun};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 type Key = [u8; 32];
 const MISSING: &str = "retained_result_unavailable";
@@ -27,6 +27,9 @@ fn binding(name: &str, args: &Value) -> Key {
 struct Snapshot {
     reference: String,
     body: String,
+    // Only the runtime can associate a program child with a retained result.
+    // Batch call ids may be caller-supplied. They never participate in this join.
+    program_child: Option<Key>,
 }
 
 impl Snapshot {
@@ -35,6 +38,7 @@ impl Snapshot {
         Self {
             reference: format!("input_{}", crate::round::random_hex(16)),
             body,
+            program_child: None,
         }
     }
 
@@ -49,6 +53,13 @@ impl Snapshot {
         }
         meta
     }
+}
+
+pub(super) struct ChildObservation<'a> {
+    pub call: &'a ToolCall,
+    pub args: &'a Value,
+    pub from_program: bool,
+    pub generation: Option<u64>,
 }
 
 fn eligible(output: &str) -> bool {
@@ -236,6 +247,44 @@ impl Workflow {
         out
     }
 
+    fn operations(&self) -> Value {
+        #[derive(Default)]
+        struct Counts {
+            latest: &'static str,
+            attempts: usize,
+            confirmed: usize,
+            failed: usize,
+            unknown: usize,
+            snapshots: usize,
+        }
+        let mut by_name = BTreeMap::<&str, Counts>::new();
+        // Replacements move to the back. Count distinct bindings and attempts
+        // separately so a retry cannot inflate the number of completed actions.
+        for entry in &self.entries {
+            let Some(r) = &entry.receipt else { continue };
+            let op = by_name.entry(&r.name).or_default();
+            op.latest = r.state;
+            op.attempts += r.attempts;
+            op.snapshots += usize::from(entry.input.is_some());
+            match r.state {
+                "confirmed" => op.confirmed += 1,
+                "failed" => op.failed += 1,
+                _ => op.unknown += 1,
+            }
+        }
+        let operations: Vec<_> = by_name
+            .into_iter()
+            .map(|(name, op)| {
+                json!({
+                    "name":name, "latest":op.latest, "attempts":op.attempts,
+                    "confirmed":op.confirmed, "failed":op.failed, "unknown":op.unknown,
+                    "snapshots":op.snapshots
+                })
+            })
+            .collect();
+        json!({"operations":operations, "historyIncomplete":self.incomplete})
+    }
+
     fn inputs(&self, args: &[Value]) -> Result<Value, String> {
         let query = match args {
             [] => json!({}),
@@ -381,26 +430,36 @@ impl ProductionToolPort {
 
     pub(super) fn record_child(
         &self,
-        name: &str,
-        args: &Value,
+        observation: ChildObservation<'_>,
         run: &ToolRun,
         state: EffectState,
-        generation: Option<u64>,
         cancel: &CancelToken,
     ) {
+        let ChildObservation {
+            call,
+            args,
+            from_program,
+            generation,
+        } = observation;
+        let name = call.name.as_str();
         if !self.ptc_enabled || !self.admitted_binding(name, args, cancel) {
             return;
         }
         let key = binding(name, args);
-        let args = args.to_string();
+        let args = &call.arguments;
         let (state, input) = match run {
             ToolRun::Finished {
                 is_error: false,
                 output,
             } => (
                 "confirmed",
-                (args.len() <= PTC_MAX_SOURCE_BYTES && eligible(output))
-                    .then(|| Snapshot::new(output.clone())),
+                (args.len() <= PTC_MAX_SOURCE_BYTES && eligible(output)).then(|| {
+                    let mut input = Snapshot::new(output.clone());
+                    if from_program {
+                        input.program_child = Some(Sha256::digest(call.id.as_bytes()).into());
+                    }
+                    input
+                }),
             ),
             _ if state == EffectState::Unknown => ("unknown", None),
             _ => ("failed", None),
@@ -416,7 +475,11 @@ impl ProductionToolPort {
         let receipt = Receipt {
             key,
             name: name.into(),
-            args: if input.is_some() { args } else { String::new() },
+            args: if input.is_some() {
+                args.clone()
+            } else {
+                String::new()
+            },
             state,
             attempts: 1,
             successes: usize::from(state == "confirmed"),
@@ -511,6 +574,7 @@ impl ProductionToolPort {
                 summary
             }
             ("reconcile", []) => bank.summary(&bank.plan, true),
+            ("status", []) => bank.operations(),
             ("status", [Value::String(n), a]) if a.is_object() => {
                 let key = binding(&self.workflow_name(n), a);
                 bank.summary(&[key], true)
@@ -537,6 +601,28 @@ impl ProductionToolPort {
         if !bank.plan.is_empty() {
             payload["workflow"] = bank.summary(&bank.plan, false);
         }
+        if let Some(completed) = payload
+            .get_mut("completedCalls")
+            .and_then(Value::as_array_mut)
+        {
+            let handles: HashMap<_, _> = bank
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    let input = entry.input.as_ref()?;
+                    Some((input.program_child?, &input.reference))
+                })
+                .collect();
+            for item in completed {
+                let Some(id) = item["call_id"].as_str() else {
+                    continue;
+                };
+                let key: Key = Sha256::digest(id.as_bytes()).into();
+                if let Some(handle) = handles.get(&key) {
+                    item["ref"] = json!(handle);
+                }
+            }
+        }
         let failed: BTreeSet<_> = calls
             .iter()
             .filter(|c| c["is_error"] == true)
@@ -544,6 +630,14 @@ impl ProductionToolPort {
             .collect();
         if !failed.is_empty() {
             payload["failedTools"] = json!(failed);
+            if calls.len() > 1 && payload.get("results").is_none() {
+                let positions: Vec<_> = calls
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| (c["is_error"] == true).then_some(i))
+                    .collect();
+                payload["failedIndexes"] = json!(positions);
+            }
             let repeated: serde_json::Map<String, Value> = failed
                 .iter()
                 .filter_map(|name| bank.latest(name))
@@ -553,7 +647,7 @@ impl ProductionToolPort {
             if !repeated.is_empty() {
                 payload["repeatedFailures"] = Value::Object(repeated);
             }
-            payload["guidance"] = json!("Missing evidence is unknown. Check tools.status(name,args). For disconnected services use an authorized alternative or report the gap. Verify effects before retrying.");
+            payload["guidance"] = json!("Check tools.status() for observed operations or tools.status(name,args) for one action. Missing evidence is unknown. Verify effects before retrying.");
         }
     }
 }

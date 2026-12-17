@@ -20,7 +20,7 @@ use tofu_conversation_sync::command_policy::{
     merge_file_changes_settlement, plan_file_changes_transition,
 };
 use tofu_project::file_undo_journal::{UndoJournal, UndoQuote};
-use tofu_project::file_write_journal::MAX_IMAGE_BYTES;
+use tofu_project::file_write_journal::{HistoryLock, MAX_IMAGE_BYTES};
 use tofu_project::modifications_cmd_core::md5_hex;
 use tofu_project::undo_intents_core::{
     blake2b_256_hex, wi_validate_record, wi_validate_relative_path,
@@ -1162,7 +1162,7 @@ struct MultiUndoJournal {
     files: Vec<MultiUndoFile>,
     source_undo_command: Option<String>,
     superseded: bool,
-    _locks: Vec<File>,
+    _locks: Vec<HistoryLock>,
     commands: File,
     intents: File,
 }
@@ -1185,7 +1185,7 @@ impl MultiUndoJournal {
         sorted_paths.sort_unstable();
         let mut locks = Vec::with_capacity(sorted_paths.len());
         for path in sorted_paths {
-            locks.push(lock_history_path_nonblocking(&locks_dir, path)?);
+            locks.push(HistoryLock::try_existing(&locks_dir, path)?);
         }
         let records = open_history_dir(&session, "records", false)?;
         let intents = open_history_dir(&session, "write-intents-v1", false)?;
@@ -2216,21 +2216,6 @@ fn open_history_dir(parent: &File, name: &str, create: bool) -> io::Result<File>
         DIRECTORY_FLAGS,
         Mode::empty(),
     )?))
-}
-
-fn lock_history_path_nonblocking(locks: &File, path: &str) -> io::Result<File> {
-    let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
-    let lock = File::from(openat(
-        locks,
-        name.as_str(),
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    if !lock.metadata()?.is_file() {
-        return Err(invalid_journal());
-    }
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
-    Ok(lock)
 }
 
 fn read_dir_json(directory: &File, name: &str) -> io::Result<Option<Value>> {

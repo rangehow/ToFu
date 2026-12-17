@@ -1859,7 +1859,8 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             }
         }
     }
-    if sections_map.is_empty() {
+    let main_only = sections_map.is_empty();
+    if main_only {
         let main_tex = project_dir.join("main.tex");
         if let Ok(txt) = std::fs::read_to_string(&main_tex) {
             sections_map.insert("main".to_string(), txt);
@@ -2074,6 +2075,17 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     if let Some(note) = writing_craft::title_scope_advice(&main_tex_str) {
         warnings.push(note.to_owned());
     }
+    // Inline abstracts and disclosures can coexist with separate section files.
+    let inline = (!main_only).then_some(("main", main_tex_str.as_str()));
+    for (id, tex) in sections_map
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(inline)
+    {
+        for note in writing_craft::evidence_review_advice(tex) {
+            warnings.push(format!("{id}: {note}"));
+        }
+    }
     let section_pairs: Vec<(String, String)> = sections_map
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -2237,6 +2249,45 @@ mod tests {
         let tex = std::fs::read_to_string(ws.join("figures/overview.tex")).unwrap();
         assert_eq!(tex.matches("Same input").count(), 1);
         assert!(tex.contains(r"\linewidth"));
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn paper_studio_reviews_inherited_claims_without_certifying_them() {
+        let ws = std::env::temp_dir().join(format!("tofu-paper-evidence-{}", std::process::id()));
+        let paper = ws.join("paper");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::write(paper.join("main.tex"), "We use post-cutoff documents.").unwrap();
+        for split in [false, true] {
+            if split {
+                std::fs::create_dir_all(paper.join("sections")).unwrap();
+                std::fs::write(
+                    paper.join("sections/ethics.tex"),
+                    "Human authors verified every reported statistic.",
+                )
+                .unwrap();
+            }
+            let (raw, _) =
+                run_paper_studio_tool(&ws, 1, "paper_audit", &json!({"project_dir":"paper"}))
+                    .unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            let notes = v["warnings"].as_array().unwrap();
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|s| s.as_str().unwrap().contains("redirect"))
+                    .count(),
+                1,
+                "{v}"
+            );
+            assert_eq!(
+                notes
+                    .iter()
+                    .any(|s| s.as_str().unwrap().contains("author confirmation")),
+                split
+            );
+            assert!(!v["errors"].to_string().contains("redirect"));
+        }
         std::fs::remove_dir_all(ws).unwrap();
     }
 

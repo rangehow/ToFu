@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::inspect::{
-    build_frontend_bundle, git_head, hash_files_dedup, measure_frontend_bundle, project_status,
+    build_frontend_stage, git_head, hash_files_dedup, measure_frontend_at, project_status,
     running_storage_sha, sha256_bytes, short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
@@ -778,14 +778,24 @@ fn format_sibling_name(name: &OsStr, suffix: &str, pid: u32) -> OsString {
     out
 }
 
-/// Atomically replace `dst` with a hardlink-or-copy staging copy of `src` via
-/// sibling rename swap (`.<name>-restore-<pid>` / `.<name>-old-<pid>`). Rolls
-/// back the swap if installing staging into `dst` fails and cleans up temp
-/// directories so no stray entries remain under `dst`'s parent.
+/// Exercise the portable rollback path, even where Linux supports exchange.
+#[cfg(test)]
 pub(super) fn replace_dir_atomically_with_rename<F>(
     src: &Path,
     dst: &Path,
+    rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    replace_directory(src, dst, rename_fn, false)
+}
+
+fn replace_directory<F>(
+    src: &Path,
+    dst: &Path,
     mut rename_fn: F,
+    exchange: bool,
 ) -> Result<(), String>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
@@ -829,6 +839,24 @@ where
                     "refusing to replace non-directory {}",
                     dst.display()
                 ));
+            }
+            if exchange {
+                #[cfg(target_os = "linux")]
+                {
+                    use rustix::fs::{renameat_with, RenameFlags, CWD};
+                    // Both entries exist. Swap them with a single syscall so
+                    // a reader never sees an absent manifest between renames.
+                    let result = renameat_with(CWD, &staging, CWD, dst, RenameFlags::EXCHANGE);
+                    if let Err(e) = fs::remove_dir_all(&staging) {
+                        eprintln!(
+                            "[ship] warning: remove {} after exchange: {e}",
+                            staging.display()
+                        );
+                    }
+                    return result.map_err(|e| {
+                        format!("exchange {} and {}: {e}", staging.display(), dst.display())
+                    });
+                }
             }
             if let Err(err) = rename_fn(dst, &backup) {
                 let _ = remove_path_if_exists(&staging);
@@ -880,7 +908,12 @@ where
 }
 
 pub(super) fn replace_dir_atomically(src: &Path, dst: &Path) -> Result<(), String> {
-    replace_dir_atomically_with_rename(src, dst, |from, to| fs::rename(from, to))
+    replace_directory(
+        src,
+        dst,
+        |from, to| fs::rename(from, to),
+        cfg!(target_os = "linux"),
+    )
 }
 
 /// Snapshot `root/static/vite` into `scratch/prev-frontend` before a frontend
@@ -931,32 +964,139 @@ pub(super) fn archive_release_frontend(root: &Path, release_dir: &Path) -> Resul
     )
 }
 
-/// Restores `root/static/vite` from `scratch/prev-frontend` on drop unless
-/// explicitly disarmed after the caller succeeds. Removes the snapshot after a
-/// successful restore.
-pub(super) struct FrontendSnapshotGuard {
-    root: PathBuf,
-    snapshot_dir: Option<PathBuf>,
+/// Private output for a single ship. A builder may refresh mtimes, prune old
+/// graphs or replace an existing file, so its seed must not alias live inodes.
+pub(super) struct FrontendCandidate {
+    stage: tempfile::TempDir,
+    original: Option<Vec<u8>>,
+    revision: Option<String>,
 }
 
-impl FrontendSnapshotGuard {
-    pub(super) fn capture(root: &Path, scratch: &Path) -> Result<Self, String> {
-        let snapshot_dir = snapshot_frontend_bundle(root, scratch)?;
+fn current_manifest(project: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = project.join(FRONTEND_REL_PATH).join("manifest.json");
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn frontend_build_lock(root: &Path) -> Result<fs::File, String> {
+    let dir = root.join("data");
+    fs::create_dir_all(&dir).map_err(|e| format!("prepare frontend lock: {e}"))?;
+    let path = dir.join(".frontend-build.lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(&path)
+        .map_err(|e| format!("open frontend build lock: {e}"))?;
+    super::inspect::lock_exclusive(&lock, &path)?;
+    Ok(lock)
+}
+
+impl FrontendCandidate {
+    pub(super) fn prepare(root: &Path, scratch: &Path) -> Result<Self, String> {
+        let revision = root
+            .join(".git")
+            .try_exists()
+            .map_err(|e| format!("check checkout: {e}"))?
+            .then(|| git_head(root))
+            .transpose()?;
+        let stage = tempfile::Builder::new()
+            .prefix("frontend-")
+            .tempdir_in(scratch)
+            .map_err(|e| format!("create frontend staging directory: {e}"))?;
+        let _lock = frontend_build_lock(root)?;
+        let live = root.join(FRONTEND_REL_PATH);
+        match fs::symlink_metadata(&live) {
+            Ok(_) => copy_tree_hardlink_or_copy_with(
+                &live,
+                &stage.path().join(FRONTEND_REL_PATH),
+                |src, dst| {
+                    fs::copy(src, dst)?;
+                    fs::File::open(dst)?.set_modified(fs::metadata(src)?.modified()?)
+                },
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("stat {}: {e}", live.display())),
+        }
+        let original = current_manifest(stage.path())?;
         Ok(Self {
-            root: root.to_path_buf(),
-            snapshot_dir,
+            stage,
+            original,
+            revision,
         })
     }
 
+    pub(super) fn path(&self) -> &Path {
+        self.stage.path()
+    }
+
+    pub(super) fn activate(
+        &self,
+        root: &Path,
+        scratch: &Path,
+        expected: &Value,
+        measure: &MeasureFrontendFn,
+    ) -> Result<FrontendSnapshotGuard, String> {
+        // Coordinate with prepare-frontend. Release this lock before calling
+        // the manager, which can itself run a preflight against the checkout.
+        let lock = frontend_build_lock(root)?;
+        if current_manifest(root)? != self.original {
+            return Err("live frontend changed during build; refusing to overwrite it".into());
+        }
+        if let Some(revision) = &self.revision {
+            if git_head(root)? != *revision {
+                return Err("HEAD moved before frontend activation".into());
+            }
+        }
+        // Byte binding and supervisor activation can take time. Never install
+        // a changed graph and rely on post-switch smoke to notice it.
+        if measure(root, self.path())? != *expected {
+            return Err("frontend-bundle-mismatch: staged files changed before activation".into());
+        }
+        let snapshot_dir = snapshot_frontend_bundle(root, scratch)?;
+        let staged = self.path().join(FRONTEND_REL_PATH);
+        let installed = current_manifest(self.path())?;
+        replace_dir_atomically(&staged, &root.join(FRONTEND_REL_PATH))?;
+        drop(lock);
+        let guard = FrontendSnapshotGuard {
+            root: root.to_owned(),
+            installed,
+            remove_on_drop: snapshot_dir.is_none(),
+            snapshot_dir,
+        };
+        if measure(root, root)? != *expected {
+            return Err(
+                "frontend-bundle-mismatch: installed tree differs from staged bundle".into(),
+            );
+        }
+        Ok(guard)
+    }
+}
+
+/// The guard is armed only after a successful switch. Rollback also restores
+/// the absence of a bundle on a first installation.
+pub(super) struct FrontendSnapshotGuard {
+    root: PathBuf,
+    installed: Option<Vec<u8>>,
+    snapshot_dir: Option<PathBuf>,
+    remove_on_drop: bool,
+}
+
+impl FrontendSnapshotGuard {
     /// Disarm without deleting `scratch/prev-frontend` so a downstream
     /// post-restart rollback can still fall back to it for pre-fix slots.
     pub(super) fn disarm(&mut self) {
         self.snapshot_dir = None;
+        self.remove_on_drop = false;
     }
 
     /// Disarm and delete `scratch/prev-frontend` once the frontend refresh has
     /// been committed and no fallback is needed.
     pub(super) fn commit_and_cleanup(&mut self) {
+        self.remove_on_drop = false;
         if let Some(dir) = self.snapshot_dir.take() {
             let _ = remove_path_if_exists(&dir);
         }
@@ -965,6 +1105,36 @@ impl FrontendSnapshotGuard {
 
 impl Drop for FrontendSnapshotGuard {
     fn drop(&mut self) {
+        if !self.remove_on_drop && self.snapshot_dir.is_none() {
+            return;
+        }
+        // Between cutover and smoke another prepare-frontend may have
+        // installed a different graph. This guard owns only its own install.
+        let _lock = match frontend_build_lock(&self.root) {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("[ship] error: frontend rollback lock failed: {err}");
+                return;
+            }
+        };
+        match current_manifest(&self.root) {
+            Ok(manifest) if manifest == self.installed => (),
+            Ok(_) => {
+                eprintln!(
+                    "[ship] frontend manifest changed after installation, leaving it in place"
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("[ship] error: frontend rollback check failed: {err}");
+                return;
+            }
+        }
+        if self.remove_on_drop {
+            if let Err(err) = remove_path_if_exists(&self.root.join(FRONTEND_REL_PATH)) {
+                eprintln!("[ship] error: remove failed first frontend: {err}");
+            }
+        }
         if let Some(dir) = self.snapshot_dir.take() {
             match restore_frontend_snapshot(&self.root, &dir) {
                 Ok(()) => {
@@ -995,10 +1165,10 @@ pub(super) struct ActivatedRelease {
     pub(super) fe_build_ms: u64,
 }
 
-type FrontendBuildFn = Box<dyn FnOnce(&Path, &Path, bool) -> Result<u64, String> + Send>;
+pub(super) type FrontendBuildFn = Box<dyn FnOnce(&Path, &Path, bool) -> Result<u64, String> + Send>;
 type RustBuildFn = Box<dyn FnOnce(&Path, &[String], &Path) -> Result<u64, String>>;
 type ReadHeadFn = Box<dyn FnOnce(&Path) -> Result<String, String>>;
-type MeasureFrontendFn = Box<dyn FnOnce(&Path) -> Result<Value, String>>;
+pub(super) type MeasureFrontendFn = Box<dyn Fn(&Path, &Path) -> Result<Value, String>>;
 type VerifyBytesFn =
     Box<dyn FnOnce(&Path, &Path, &str, &Value, &Path) -> Result<ByteBindingProof, String>>;
 type PollDigestFn = Box<dyn FnOnce(&str, &str, Option<&str>) -> Result<(u32, String), String>>;
@@ -1015,10 +1185,10 @@ pub(super) struct PublishHooks {
 impl Default for PublishHooks {
     fn default() -> Self {
         Self {
-            build_frontend: Box::new(build_frontend_bundle),
+            build_frontend: Box::new(build_frontend_stage),
             build_rust: Box::new(run_cargo_build),
             read_head: Box::new(git_head),
-            measure_frontend: Box::new(measure_frontend_bundle),
+            measure_frontend: Box::new(measure_frontend_at),
             verify_bytes: Box::new(verify_release_bytes),
             poll_digest: Box::new(poll_live_digest),
         }
@@ -1100,14 +1270,12 @@ pub(super) fn build_and_activate_release_with(
     let mut rust_build_ms = 0u64;
     let mut fe_build_ms = 0u64;
 
-    // Snapshot `static/vite` before invoking the frontend build so any failure
-    // (cargo build, HEAD drift, byte-binding verification, release publish, or
-    // restart) restores the previous bundle atomically and cleans up the copy.
-    let mut fe_snapshot = if plan.build.frontend {
-        Some(FrontendSnapshotGuard::capture(root, scratch)?)
-    } else {
-        None
-    };
+    let candidate = plan
+        .build
+        .frontend
+        .then(|| FrontendCandidate::prepare(root, scratch))
+        .transpose()?;
+    let output = candidate.as_ref().map_or(root, FrontendCandidate::path);
 
     // ── Incremental or Full Rust (+ optional Frontend) Ship ─────────────────
     let cargo_args = plan.build.cargo_build_args();
@@ -1118,20 +1286,21 @@ pub(super) fn build_and_activate_release_with(
                 plan.build.built_roles().join(", ")
             );
         }
-        let root_fe = root.to_path_buf();
-        let scratch_fe = scratch.to_path_buf();
-        let fe_handle = thread::spawn(move || build_frontend(&root_fe, &scratch_fe, json_output));
-        let rs_res = build_rust(root, &cargo_args, scratch);
-        // Always join the frontend thread before propagating a Rust build error
-        // so `fe_snapshot`'s restore cannot race a still-running Vite build.
-        let fe_res = fe_handle
-            .join()
-            .map_err(|_| "frontend build thread panicked".to_owned())?;
+        // A scoped writer cannot outlive its staging tree, even if Cargo panics.
+        let (rs_res, fe_res) = thread::scope(|scope| {
+            let fe = scope.spawn(move || build_frontend(root, output, json_output));
+            let rs = build_rust(root, &cargo_args, scratch);
+            (
+                rs,
+                fe.join()
+                    .unwrap_or_else(|_| Err("frontend build thread panicked".to_owned())),
+            )
+        });
         rust_build_ms = rs_res?;
         fe_build_ms = fe_res?;
     } else {
         if plan.build.frontend {
-            fe_build_ms = build_frontend(root, scratch, json_output)?;
+            fe_build_ms = build_frontend(root, output, json_output)?;
         }
         if plan.build.any_rust() {
             if !json_output {
@@ -1150,7 +1319,7 @@ pub(super) fn build_and_activate_release_with(
         ));
     }
 
-    let frontend_info = measure_frontend(root)?;
+    let frontend_info = measure_frontend(root, output)?;
     let expected_manifest_sha = frontend_info
         .get("manifestSha256")
         .and_then(Value::as_str)
@@ -1321,7 +1490,6 @@ pub(super) fn build_and_activate_release_with(
 
     let release_dir = fs::canonicalize(root.join("data/releases/current"))
         .map_err(|e| format!("resolve published release slot: {e}"))?;
-    archive_release_frontend(root, &release_dir)?;
     let release_dir_s = release_dir.to_string_lossy().into_owned();
     let prov_str = provenance_json.to_string();
     run_script_checked(
@@ -1424,6 +1592,13 @@ pub(super) fn build_and_activate_release_with(
         }
     }
 
+    // Only now may a browser see the new Vite graph. The restart preflight
+    // needs the measured bundle in the checkout and may reuse it directly.
+    let mut fe_snapshot = candidate
+        .as_ref()
+        .map(|c| c.activate(root, scratch, &frontend_info, &measure_frontend))
+        .transpose()?;
+
     // Record restarting + trigger supervisor restart (unless already serving exact digest).
     let _ = run_script_checked(
         root,
@@ -1501,6 +1676,7 @@ pub(super) fn build_and_activate_release_with(
             pre_restart_boot_id.as_deref()
         },
     )?;
+    archive_release_frontend(output, &release_dir)?;
     let mut restarted_args = vec![
         "restarted".to_owned(),
         "--release-dir".to_owned(),

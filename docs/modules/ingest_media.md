@@ -156,6 +156,13 @@ transport to close and for the worker to record `aborted`. A repeat returns the
 same confirmation. A stop during or after publication reports a conflict and
 preserves the saved result.
 
+Report and podcast workers unregister their live signal after recording the
+outcome. A concurrent stop can read a running task just before that removal.
+After waiting for exit or finding no signal, the route reads the same owner,
+tenant, task ID and kind again. A recorded abort confirms the stop, a completed
+result wins with a conflict, and an unresolved task remains unavailable. A
+missing process-local signal alone cannot establish the outcome.
+
 **Podcast tab reads.** Status compiles the authenticated owner's available
 speech routes from the model-routing catalog. Saved podcasts use the exact
 paper hash, mode, language and configured default voice. The lookup and

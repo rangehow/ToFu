@@ -61,11 +61,9 @@ it('opens each deliverable itself: artifact panel, report card, Worker result Tu
   const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
   expect(dialog.hasAttribute('open')).toBe(true);
   // The conversation's own report_to_user card, opened, with the report message.
-  const card = await vi.waitFor(() => {
-    const found = dialog.querySelector<HTMLDetailsElement>('details.ptool-coord-card[data-tool-card="report_to_user"]');
-    expect(found).not.toBeNull();
-    return found!;
-  });
+  await vi.dynamicImportSettled();
+  const card = dialog.querySelector<HTMLDetailsElement>('details.ptool-coord-card[data-tool-card="report_to_user"]')!;
+  expect(card).not.toBeNull();
   expect(card.open).toBe(true);
   expect(card.textContent).toContain('Body 3');
 });
@@ -149,9 +147,8 @@ it("shows a report in its display translation, as the conversation does, keeping
   const { open } = ports();
   expect(createDeliverableOpener(open).open(translated)).toBe(true);
   const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-  await vi.waitFor(() => {
-    expect(dialog.textContent).toContain('全部已合并。');
-  });
+  await vi.dynamicImportSettled();
+  expect(dialog.textContent).toContain('全部已合并。');
   expect(dialog.textContent).toContain('已交付');
   expect(dialog.textContent).not.toContain('All merged.');
 });
@@ -220,6 +217,8 @@ describe('lazy tool-card loading for report dialogs', () => {
 
   function setupDeferredToolCards() {
     let factoryCalls = 0;
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
     let mode: 'passthrough' | 'defer' = 'passthrough';
     let resolveLoad!: (mod: unknown) => void;
     let rejectLoad!: (err: unknown) => void;
@@ -230,6 +229,7 @@ describe('lazy tool-card loading for report dialogs', () => {
     vi.resetModules();
     vi.doMock('../../conversation/ui/tool-cards', async (importOriginal) => {
       factoryCalls += 1;
+      markStarted();
       if (mode === 'passthrough') return importOriginal();
       return deferred;
     });
@@ -240,6 +240,7 @@ describe('lazy tool-card loading for report dialogs', () => {
       }),
     });
     return {
+      started,
       get factoryCalls() { return factoryCalls; },
       defer() { mode = 'defer'; },
       resolveWithFake() { resolveLoad(fakeModule()); },
@@ -271,7 +272,7 @@ describe('lazy tool-card loading for report dialogs', () => {
     expect(dialog.isConnected).toBe(false);
 
     loader.resolveWithFake();
-    await flush();
+    await vi.dynamicImportSettled();
     expect(dialog.querySelector('[data-tool-card]')).toBeNull();
     expect(rendered).toEqual([]);
   });
@@ -296,11 +297,10 @@ describe('lazy tool-card loading for report dialogs', () => {
     expect(secondDialog.textContent).toContain('Delivery 11');
 
     loader.resolveWithFake();
-    await vi.waitFor(() => {
-      const card = secondDialog.querySelector<HTMLDetailsElement>('details[data-tool-card="report_to_user"]');
-      expect(card).not.toBeNull();
-      expect(card!.open).toBe(true);
-    });
+    await vi.dynamicImportSettled();
+    const card = secondDialog.querySelector<HTMLDetailsElement>('details[data-tool-card="report_to_user"]');
+    expect(card).not.toBeNull();
+    expect(card!.open).toBe(true);
     expect(firstDialog.querySelector('[data-tool-card]')).toBeNull();
     expect(secondDialog.textContent).toContain('Second pending');
     expect(secondDialog.textContent).not.toContain('First pending');
@@ -316,12 +316,12 @@ describe('lazy tool-card loading for report dialogs', () => {
     loader.defer();
     expect(opener.open(item(20, { summary: 'Fallback **body**' }))).toBe(true);
     const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-    await vi.waitFor(() => { expect(loader.factoryCalls).toBe(1); });
+    await loader.started;
+    expect(loader.factoryCalls).toBe(1);
     loader.rejectWith(new Error('network error'));
 
-    await vi.waitFor(() => {
-      expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
-    });
+    await vi.dynamicImportSettled();
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
     expect(dialog.textContent).toContain('Fallback **body**');
     dialog.close();
 
@@ -330,11 +330,11 @@ describe('lazy tool-card loading for report dialogs', () => {
     emptyLoader.defer();
     createEmptyOpener(open).open(item(22, { summary: '' }));
     const emptyDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-    await vi.waitFor(() => { expect(emptyLoader.factoryCalls).toBe(1); });
+    await emptyLoader.started;
+    expect(emptyLoader.factoryCalls).toBe(1);
     emptyLoader.rejectWith(new Error('offline'));
-    await vi.waitFor(() => {
-      expect(emptyDialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
-    });
+    await vi.dynamicImportSettled();
+    expect(emptyDialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
     emptyDialog.close();
 
     const staleLoader = setupDeferredToolCards();
@@ -342,10 +342,11 @@ describe('lazy tool-card loading for report dialogs', () => {
     staleLoader.defer();
     createStaleOpener(open).open(item(21, { summary: 'Never shown' }));
     const staleDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-    await vi.waitFor(() => { expect(staleLoader.factoryCalls).toBe(1); });
+    await staleLoader.started;
+    expect(staleLoader.factoryCalls).toBe(1);
     staleDialog.close();
     staleLoader.rejectWith(new Error('late network error'));
-    await flush();
+    await vi.dynamicImportSettled();
     expect(staleDialog.querySelector('[role="alert"]')).toBeNull();
   });
 
@@ -384,9 +385,8 @@ describe('lazy tool-card loading for report dialogs', () => {
 
       loader.resolveWithFake();
       const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-      await vi.waitFor(() => {
-        expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
-      });
+      await vi.dynamicImportSettled();
+      expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
       expect(dialog.textContent).toContain('Parallel **report**');
       expect(reportEnsure).toHaveBeenCalledTimes(1);
 
@@ -467,9 +467,8 @@ describe('lazy tool-card loading for report dialogs', () => {
         await flush();
         loader.resolveWithFake();
         const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-        await vi.waitFor(() => {
-          expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
-        });
+        await vi.dynamicImportSettled();
+        expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
         expect(reportRejectEnsure).toHaveBeenCalledTimes(1);
         expect(unhandled).toEqual([]);
       } finally {

@@ -232,10 +232,7 @@ esac
     assert!(!written.exists());
 }
 
-#[test]
-fn source_install_preserves_an_initialized_empty_native_authority() {
-    let temp = TempDir::new("source-install");
-    let project = temp.path();
+fn write_source_install_checkout(project: &Path) {
     for marker in [
         "Cargo.lock",
         "packages/tofu-cli/Cargo.toml",
@@ -248,6 +245,13 @@ fn source_install_preserves_an_initialized_empty_native_authority() {
         fs::write(file, "").unwrap();
     }
     write_fresh_frontend(project);
+}
+
+#[test]
+fn source_install_preserves_an_initialized_empty_native_authority() {
+    let temp = TempDir::new("source-install");
+    let project = temp.path();
+    write_source_install_checkout(project);
     let binary = project.join("tofu-db");
     write_executable_fixture(
         &binary,
@@ -284,6 +288,89 @@ printf 'native' > "$3/store-format.v1"
     let authority = project.join("data/tofudb-authority");
     assert_eq!(fs::read(authority.join("CONTROL")).unwrap(), b"owned store");
     assert!(!project.join("data/native-storage-connection.json").exists());
+}
+
+#[test]
+fn source_install_initializes_with_the_engine_published_by_preflight() {
+    use tofu_manager::{certification, native_engine};
+
+    let temp = TempDir::new("source-install-certified");
+    let project = temp.path();
+    write_source_install_checkout(project);
+    let engine_source = project.join("packages/tofu-db");
+    fs::create_dir_all(engine_source.join("src")).unwrap();
+    fs::write(
+        engine_source.join("Cargo.toml"),
+        "[package]\nname = \"tofu-db\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(engine_source.join("src/lib.rs"), "").unwrap();
+    for name in ["native_storage_connection_v2.json", "tofudb_ir_v1.json"] {
+        fs::write(project.join("contracts").join(name), "{}").unwrap();
+    }
+
+    let installed = project.join("target/release/tofu-db");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    write_executable_fixture(&installed, "#!/bin/sh\nexit 7\n", 0o700);
+    let previous = certification::sha256_file(&installed).unwrap();
+    fs::write(
+        project.join(".env"),
+        format!("TOFUDB_EXPECTED_SHA256={previous}\n"),
+    )
+    .unwrap();
+
+    let source = native_engine::source_fingerprint(project).unwrap().unwrap();
+    let contract = native_engine::storage_contract_sha256(project).unwrap();
+    let record = certification::record_directory(project, &source, &contract).unwrap();
+    fs::create_dir_all(&record).unwrap();
+    let candidate = record.join(certification::BINARY_NAME);
+    write_executable_fixture(
+        &candidate,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+    --build-info) echo '{{"format":"tofu-db-build.v1","source_sha256":"{source}"}}' ;;
+    init) mkdir -p "$3"; printf 'certified store' > "$3/CONTROL" ;;
+    "") echo tofu-db ;;
+esac
+"#
+        ),
+        0o700,
+    );
+    let digest = certification::sha256_file(&candidate).unwrap();
+    fs::write(
+        record.join(certification::RECORD_FILE),
+        json!({
+            "format": certification::RECORD_FORMAT,
+            "source_sha256": source,
+            "storage_contract_sha256": contract,
+            "binary_sha256": digest,
+            "verdict": "pass",
+            "checks": certification::REQUIRED_CHECKS.map(|id| json!({"id":id,"verdict":"pass"})),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let result = Command::new(tofu_bin())
+        .args(["install", "source", "--no-launch", "--project"])
+        .arg(project)
+        .env_clear()
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(certification::sha256_file(&installed).unwrap(), digest);
+    assert_eq!(
+        tofu_manager::envpolicy::read_dotenv(&project.join(".env")).unwrap()
+            ["TOFUDB_EXPECTED_SHA256"],
+        digest
+    );
+    assert_eq!(
+        fs::read(project.join("data/tofudb-authority/CONTROL")).unwrap(),
+        b"certified store"
+    );
 }
 
 struct TempDir {

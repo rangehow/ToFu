@@ -9,8 +9,9 @@ use crate::json_util::{
     is_hex64, sha256_hex, truncate_chars,
 };
 use crate::research::decisions::{
-    authoritative, effective_outcome, has_unresolved_evidence, manuscript_audit,
-    normalize_portfolio, receipt_outcome_consistent, research_decision, value_to_str_or_empty,
+    authoritative, effective_outcome, evidence_ids, has_unresolved_evidence, manuscript_audit,
+    normalize_portfolio, research_decision, unresolved_measurement, value_to_str_or_empty,
+    EvidenceReview,
 };
 use crate::research::execution_observation::{is_canonical_state, normalize_execution_observation};
 use crate::research::observation_audit::{
@@ -20,7 +21,7 @@ use crate::research::observation_audit::{
 use crate::research::science_reduction::normalize_receipt_evidence;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -1081,20 +1082,7 @@ pub fn claim_evidence_digest(claim: &Value, runs: &[Value]) -> String {
         .unwrap_or_default();
     let mut linked = Vec::new();
     for row in runs {
-        let mut row_ids: Vec<&str> = Vec::new();
-        for k in ["id", "task_id", "artifact_ref"] {
-            if let Some(s) = row.get(k).and_then(Value::as_str) {
-                row_ids.push(s);
-            }
-        }
-        if let Some(arr) = row.get("artifact_refs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    row_ids.push(s);
-                }
-            }
-        }
-        if row_ids.iter().any(|id| refs.contains(*id)) {
+        if evidence_ids(row).any(|id| refs.contains(id)) {
             linked.push(row.clone());
         }
     }
@@ -1439,55 +1427,18 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
     }
     let history = summary_for_program(raw)?;
     let proto = raw.get("protocol");
-    let unresolved = has_unresolved_evidence(&runs, Some(&history), proto);
     let mut claims = normalize_claims(raw.get("claims").unwrap_or(&Value::Null));
-
-    let mut supported_refs_by_outcome: HashMap<String, HashSet<String>> = HashMap::new();
-    if !claims.is_empty() {
-        for run in &runs {
-            if authoritative(run) && receipt_outcome_consistent(run, proto) {
-                let oc = run
-                    .get("scientific_outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or("inconclusive")
-                    .to_string();
-                let set = supported_refs_by_outcome.entry(oc).or_default();
-                for k in ["id", "task_id", "artifact_ref"] {
-                    if let Some(s) = run.get(k).and_then(Value::as_str) {
-                        set.insert(s.to_string());
-                    }
-                }
-                if let Some(arr) = run.get("artifact_refs").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            set.insert(s.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    if claims.is_empty() {
+        return Ok((runs, claims));
     }
-
+    let review = EvidenceReview::collect(&runs, Some(&history), proto);
+    let unresolved = review.unresolved();
     for claim in &mut claims {
         let c_ev_dig = claim_evidence_digest(claim, &runs);
+        let grounded = review.supports_claim(claim);
         let Some(cobj) = claim.as_object_mut() else {
             continue;
         };
-        let refs: HashSet<String> = cobj
-            .get("evidence_refs")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let scope = cobj
-            .get("outcome_scope")
-            .and_then(Value::as_str)
-            .unwrap_or("supported");
-        let empty_set = HashSet::new();
-        let supported_refs = supported_refs_by_outcome.get(scope).unwrap_or(&empty_set);
         let c_pd = cobj
             .get("protocol_digest")
             .and_then(Value::as_str)
@@ -1506,8 +1457,7 @@ pub fn validated_evidence(raw: &Value) -> ResearchResult<(Vec<Value>, Vec<Value>
             && c_pd == deps.protocol_digest
             && c_hd == deps.hypothesis_digest
             && c_ed == c_ev_dig
-            && !refs.is_empty()
-            && refs.is_subset(supported_refs);
+            && grounded;
         let validity = if current {
             "current"
         } else if missing {
@@ -1562,7 +1512,10 @@ pub fn scientific_dependency_digest(program: &Value) -> ResearchResult<String> {
 
     let history = summary_for_program(program)?;
     if has_unresolved_evidence(&runs, Some(&history), program.get("protocol")) {
-        let eligible: Vec<&Value> = runs.iter().filter(|r| authoritative(r)).collect();
+        let eligible: Vec<&Value> = runs
+            .iter()
+            .filter(|r| authoritative(r) || unresolved_measurement(r))
+            .collect();
         let hist_count: i64 = history
             .get("outcomes")
             .and_then(Value::as_object)
@@ -1895,21 +1848,8 @@ pub fn compact_observations(program: &Value) -> ResearchResult<(Vec<Value>, Vec<
         if retained.len() <= WORKING_RUNS && !pressured(&retained)? {
             break;
         }
-        let mut identities: HashSet<String> = HashSet::new();
-        for k in ["id", "task_id", "artifact_ref"] {
-            if let Some(s) = run.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                identities.insert(s.to_string());
-            }
-        }
-        if let Some(arr) = run.get("artifact_refs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                    identities.insert(s.to_string());
-                }
-            }
-        }
         if run.get("execution_status").and_then(Value::as_str) == Some("completed")
-            && refs.is_disjoint(&identities)
+            && !evidence_ids(run).any(|id| refs.contains(id))
         {
             archived.push(run.clone());
             if let Some(pos) = retained.iter().position(|r| r == run) {
@@ -1934,6 +1874,40 @@ mod tests {
             .unwrap_or_else(|| panic!("missing readiness gate {id}"))["ok"]
             .as_bool()
             .unwrap()
+    }
+
+    #[test]
+    fn audit_v10_reviews_v9_history_without_rewriting_mixed_trial_evidence() {
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let mut program = json!({"protocol": protocol});
+        let deps = dependency_digests(&program).unwrap();
+        let mut provisional = receipt.clone();
+        provisional["execution_observation"] = json!({"state":"running"});
+        let run = json!({
+            "id":"run-1","task_id":"exp-task-1","execution_status":"completed",
+            "protocol_digest":deps.protocol_digest,"hypothesis_digest":deps.hypothesis_digest,
+            "scientific_outcome":"supported","artifact_ref":"r1","tool_receipts":[receipt, provisional],
+        });
+        let mut replay = empty_history(&program).unwrap();
+        replay["head"] = json!("a".repeat(64));
+        replay["count"] = json!(1);
+        aggregate_observation(&mut replay, &run, &program).unwrap();
+        assert_eq!(replay["outcomes"]["inconclusive"], 1);
+        // v9 ignored provisional measurements alongside a completed comparison.
+        let mut saved = replay.clone();
+        saved["audit_version"] = json!(9);
+        saved["outcomes"]["inconclusive"] = json!(0);
+        saved["outcomes"]["supported"] = json!(1);
+        saved["audit_failures"] = empty_history(&program).unwrap()["audit_failures"].clone();
+        program["history"] = saved.clone();
+        let review = normalize_program_fields(&program).unwrap();
+        assert_eq!(review["history"], saved);
+        assert_eq!(review["decision"]["status"], "inconclusive");
+        assert_eq!(
+            summary_for_program(&program).unwrap()["outcomes"],
+            replay["outcomes"]
+        );
     }
 
     #[test]

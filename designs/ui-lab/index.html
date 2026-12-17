@@ -1184,6 +1184,16 @@
 
     const elements = [];
     const warnings = [];
+    if (scene === 'paper-progress') {
+      for (const toggle of document.querySelectorAll('[data-tool-card="research_document"] summary.ptool-coord-toggle')) {
+        if (!isVisible(toggle)) continue;
+        const target = parseFloat(getComputedStyle(toggle).getPropertyValue('--control-h-sm'));
+        const { width, height } = toggle.getBoundingClientRect();
+        if (Math.min(width, height) < target) {
+          warnings.push(`SMALL_PAPER_TOGGLE: ${toggle.textContent} measures ${width} × ${height}, minimum ${target}`);
+        }
+      }
+    }
     const search = document.getElementById('memorySearchInput');
     if (scene === 'modals-parity' && isVisible(search)) {
       const style = getComputedStyle(search);

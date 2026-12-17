@@ -32,7 +32,13 @@ import {
 const root = resolve(import.meta.dirname, '..');
 
 await import('../frontend/scripts/generate-rich-response.mjs');
-const liveDir = join(root, 'static', 'vite');
+// The ship coordinator supplies an isolated project root. Keep the regular
+// npm build and prepare-frontend entry points on the checkout by default.
+const [mode, stage, ...extra] = process.argv.slice(2);
+if (mode !== undefined && (mode !== '--stage' || !stage || extra.length)) {
+  throw new Error('usage: build_frontend.mjs [--stage PROJECT_DIR]');
+}
+const liveDir = join(stage ? resolve(stage) : root, 'static', 'vite');
 const assetsDir = join(liveDir, 'assets');
 const authoringDigestField = 'tofuAuthoringSha256';
 const authoringInputs = JSON.parse(await readFile(
@@ -278,11 +284,11 @@ async function main() {
   // feed `composeRuntime`, which feeds lazy-binding and TDZ audits.
   const [, , i18nCatalog] = await Promise.all([
     syncFrontendVendorAssets(),
-    composeStyles(),
+    composeStyles({ check: Boolean(stage) }),
     generateI18nContract(),
     (async () => {
       await Promise.all([
-        composeSettingsPanels(),
+        composeSettingsPanels({ check: Boolean(stage) }),
         generateSystemNotePresentation().then(() => syncSystemNotePresentationEmbed({ check: false })),
       ]);
       await composeRuntime();

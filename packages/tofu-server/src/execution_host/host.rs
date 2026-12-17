@@ -1026,26 +1026,6 @@ impl ExecutionHostPort for NativeExecutionHost {
             break admission;
         };
 
-        {
-            let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = settled.get(&key) {
-                if entry.owner_user_id != owner_user_id {
-                    return Err(HostError::TaskNotFound {
-                        task_id: key.clone(),
-                    });
-                }
-                if entry.attempt_id == attempt_id {
-                    return Ok(StartReceipt {
-                        task_id: key,
-                        attempt_id,
-                        accepted: true,
-                        duplicate: true,
-                    });
-                }
-                settled.remove(&key);
-            }
-        }
-
         let control = TaskControl::new(request.identity.clone());
         let cancel = control.cancel_token();
         let sink = Arc::new(TeeSink::new(vec![
@@ -1065,29 +1045,42 @@ impl ExecutionHostPort for NativeExecutionHost {
             done: Arc::clone(&worker_done),
             tracker: Arc::clone(&self.inner.exit_tracker),
         };
-        {
-            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.insert(
-                key.clone(),
-                ActiveTask {
-                    owner_user_id,
-                    conversation_id: request.identity.conversation_id.clone(),
-                    attempt_id: attempt_id.clone(),
-                    kind: task_kind.clone(),
-                    meta_extra: meta_extra.clone(),
-                    created_at_ms,
-                    registered_at: SystemTime::now(),
-                    control: Arc::clone(&control),
-                    join: None,
-                    done: worker_done,
-                },
-            );
+        // Use settlement's lock order. A failed spawn leaves the previous
+        // receipt visible and never publishes the provisional active row.
+        let mut settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = settled.get(&key) {
+            if entry.owner_user_id != owner_user_id {
+                return Err(HostError::TaskNotFound {
+                    task_id: key.clone(),
+                });
+            }
+            if entry.attempt_id == attempt_id {
+                return Ok(StartReceipt {
+                    task_id: key,
+                    attempt_id,
+                    accepted: true,
+                    duplicate: true,
+                });
+            }
         }
+
+        let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entry = ActiveTask {
+            owner_user_id,
+            conversation_id: request.identity.conversation_id.clone(),
+            attempt_id: attempt_id.clone(),
+            kind: task_kind.clone(),
+            meta_extra: meta_extra.clone(),
+            created_at_ms,
+            registered_at: SystemTime::now(),
+            control: Arc::clone(&control),
+            join: None,
+            done: worker_done,
+        };
 
         let weak = Arc::downgrade(&self.inner);
         let launcher = Arc::clone(&self.inner.launcher);
         let thread_control = Arc::clone(&control);
-        let spawn_err_content = request.content.clone();
         let thread_key = key.clone();
         let thread_attempt = attempt_id.clone();
         let thread_owner = owner_user_id;
@@ -1096,7 +1089,10 @@ impl ExecutionHostPort for NativeExecutionHost {
         let thread_kind = task_kind;
         let thread_meta = meta_extra;
         let thread_created_at_ms = created_at_ms;
-        let spawned = std::thread::Builder::new()
+        let builder = std::thread::Builder::new();
+        #[cfg(test)]
+        let builder = TestSpawnBuilder(builder);
+        let spawned = builder
             .name(format!("tofu-exec-{}", short_name(&key)))
             .spawn(move || {
                 // Dropped last so `done` + condvar notification fires only after
@@ -1183,10 +1179,9 @@ impl ExecutionHostPort for NativeExecutionHost {
             });
         match spawned {
             Ok(handle) => {
-                let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = active.get_mut(&key) {
-                    entry.join = Some(handle);
-                }
+                settled.remove(&key);
+                entry.join = Some(handle);
+                active.insert(key.clone(), entry);
                 Ok(StartReceipt {
                     task_id: key,
                     attempt_id,
@@ -1194,20 +1189,9 @@ impl ExecutionHostPort for NativeExecutionHost {
                     duplicate: false,
                 })
             }
-            Err(error) => {
-                let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-                active.remove(&key);
-                control.finish(failed_report_fields(
-                    &key,
-                    &attempt_id,
-                    spawn_err_content,
-                    "execution_thread_spawn_failed",
-                    &error.to_string(),
-                ));
-                Err(HostError::ThreadSpawn {
-                    detail: error.to_string(),
-                })
-            }
+            Err(error) => Err(HostError::ThreadSpawn {
+                detail: error.to_string(),
+            }),
         }
     }
 
@@ -1683,6 +1667,31 @@ fn short_name(task_id: &str) -> String {
     task_id.chars().take(40).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_WORKER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct TestSpawnBuilder(std::thread::Builder);
+
+#[cfg(test)]
+impl TestSpawnBuilder {
+    fn name(self, name: String) -> Self {
+        Self(self.0.name(name))
+    }
+
+    fn spawn(
+        self,
+        worker: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        if FAIL_NEXT_WORKER_SPAWN.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other("injected worker spawn failure"));
+        }
+        self.0.spawn(worker)
+    }
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1824,6 +1833,51 @@ mod conversation_abort_tests {
             base_revision: 0,
             context: serde_json::json!({}),
         }
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_terminal_receipt_and_duplicate_start() {
+        let host = NativeExecutionHost::new(Arc::new(BlockingLauncher::new()));
+        let original = request("conv-replacement");
+        let task_id = &original.identity.task_id;
+        host.start(original.clone()).unwrap();
+        assert!(
+            host.abort_conversation(7, "conv-replacement", "user_abort")
+                .unwrap()
+                .accepted
+        );
+        let terminal = wait_for_terminal(&host, 7, task_id, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+
+        let mut replacement = original.clone();
+        replacement.identity.attempt_id = "attempt-2".into();
+        let mut invalid = replacement.clone();
+        invalid.model.clear();
+        assert!(matches!(
+            host.start(invalid),
+            Err(HostError::InvalidRequest { field: "model", .. })
+        ));
+        assert_eq!(
+            host.status(7, task_id).unwrap().terminal,
+            Some(terminal.clone())
+        );
+
+        FAIL_NEXT_WORKER_SPAWN.with(|fail| fail.set(true));
+        assert!(matches!(
+            host.start(replacement.clone()),
+            Err(HostError::ThreadSpawn { .. })
+        ));
+        let status = host.status(7, task_id).unwrap();
+        assert_eq!(status.attempt_id, "attempt-1");
+        assert_eq!(status.terminal, Some(terminal));
+        assert!(host.start(original).unwrap().duplicate);
+
+        assert!(!host.start(replacement.clone()).unwrap().duplicate);
+        let status = host.status(7, task_id).unwrap();
+        assert_eq!(status.attempt_id, "attempt-2");
+        assert!(status.terminal.is_none());
+        assert!(host.start(replacement).unwrap().duplicate);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -316,16 +317,31 @@ pub fn valid_port(raw: &str) -> Option<u16> {
         .map(|p| p as u16)
 }
 
+/// The final native listener overrides legacy flags in `server_binary::serve_argv`.
+/// Keep its position so adoption can update the same argument for the next restart.
+pub(crate) fn native_listener(args: &[String]) -> Option<(usize, SocketAddr)> {
+    let index = args.iter().rposition(|arg| arg == "--listen")? + 1;
+    let address = args.get(index)?.trim().parse::<SocketAddr>().ok()?;
+    // Port zero requests an ephemeral bind and doesn't identify a live port.
+    (address.port() != 0).then_some((index, address))
+}
+
+/// As in server_binary::listen, a later legacy port supersedes an earlier one.
+pub(crate) fn legacy_port(args: &[String]) -> Option<(usize, u16)> {
+    args.iter().enumerate().rev().find_map(|(index, arg)| {
+        let value = if arg == "--port" {
+            args.get(index + 1)?.as_str()
+        } else {
+            arg.strip_prefix("--port=")?
+        };
+        Some((index, valid_port(value)?))
+    })
+}
+
 pub fn explicit_server_port(args: &[String]) -> Option<u16> {
-    for (index, arg) in args.iter().enumerate() {
-        if arg == "--port" {
-            return args.get(index + 1).and_then(|value| valid_port(value));
-        }
-        if let Some(value) = arg.strip_prefix("--port=") {
-            return valid_port(value);
-        }
-    }
-    None
+    native_listener(args)
+        .map(|(_, address)| address.port())
+        .or_else(|| legacy_port(args).map(|(_, port)| port))
 }
 
 /// `_server_port`.
@@ -503,6 +519,12 @@ mod tests {
         env.insert("PORT".into(), "16000".into());
         assert_eq!(server_port(&["--port".into(), "17000".into()], &env), 17000);
         assert_eq!(server_port(&["--port=18000".into()], &env), 18000);
+        for address in ["127.0.0.1:0", "bad-address"] {
+            assert_eq!(
+                explicit_server_port(&["--listen".into(), address.into()]),
+                None
+            );
+        }
         assert_eq!(server_port(&[], &env), 16000);
         assert_eq!(server_port(&[], &Env::new()), DEFAULT_SERVER_PORT);
     }

@@ -229,14 +229,14 @@ impl LifecycleManager {
             .and_then(Value::as_array)
             .map(|items| items.iter().map(value_text).collect())
             .unwrap_or_default();
-        for index in 0..args.len() {
-            if args[index] == "--port" && index + 1 < args.len() {
+        if let Some((index, mut address)) = envpolicy::native_listener(&args) {
+            address.set_port(observed);
+            args[index] = address.to_string();
+        } else if let Some((index, _)) = envpolicy::legacy_port(&args) {
+            if args[index] == "--port" {
                 args[index + 1] = observed.to_string();
-                break;
-            }
-            if args[index].starts_with("--port=") {
+            } else {
                 args[index] = format!("--port={observed}");
-                break;
             }
         }
         s.state.insert("serverArgs".into(), json!(args));
@@ -451,6 +451,70 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn managed_port_matches_the_worker_listener_before_and_after_adoption() {
+        let env = Env::from([("PORT".into(), "15000".into())]);
+        for args in [
+            vec!["--port=18442".into()],
+            vec!["--port".into(), "17000".into(), "--port=18442".into()],
+            vec!["--port=17000".into(), "--port".into(), "18442".into()],
+            vec!["--listen".into(), "127.0.0.1:18442".into()],
+            vec![
+                "--listen".into(),
+                "127.0.0.1:17000".into(),
+                "--listen".into(),
+                "[::1]:18442".into(),
+                "--port=15000".into(),
+            ],
+        ] {
+            let port = envpolicy::server_port(&args, &env);
+            let argv = crate::server_binary::worker_argv(&env, port, &args).unwrap();
+            let status = obj(json!({"cmdline": format!("tofu-server {}", argv.join(" "))}));
+            let listener_port = argv[2].parse::<std::net::SocketAddr>().unwrap().port();
+            assert_eq!(listener_port, 18442);
+            assert_eq!(port, listener_port, "{args:?}");
+            assert_eq!(
+                LifecycleManager::live_worker_port(&status),
+                (Some(listener_port), "argv".into()),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn adopted_port_updates_the_effective_legacy_argument() {
+        let fx = ScratchManager::new("legacy-port");
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(15000));
+        s.state.insert(
+            "serverArgs".into(),
+            json!(["--port=17000", "--port", "15000"]),
+        );
+        let status = obj(json!({"cmdline": "tofu-server serve --listen 127.0.0.1:18442"}));
+        assert!(fx.mgr.reconcile_live_worker_port(&mut s, &status));
+        fx.mgr.refresh_port(&mut s);
+        assert_eq!(fx.mgr.port(&s), 18442);
+        assert_eq!(
+            s.state["serverArgs"],
+            json!(["--port=17000", "--port", "18442"])
+        );
+    }
+
+    #[test]
+    fn adopted_native_port_survives_restart_without_changing_the_configured_host() {
+        let fx = ScratchManager::new("native-port");
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(15000));
+        s.state
+            .insert("serverArgs".into(), json!(["--listen", "[::]:15000"]));
+        let status = obj(json!({"cmdline": "tofu-server serve --listen [::1]:18442"}));
+        assert!(fx.mgr.reconcile_live_worker_port(&mut s, &status));
+        fx.mgr.refresh_port(&mut s);
+        assert_eq!(fx.mgr.port(&s), 18442);
+        assert_eq!(s.state["serverArgs"], json!(["--listen", "[::]:18442"]));
+        assert_eq!(s.state["serverEnvOverrides"]["PORT"], "18442");
     }
 
     #[test]

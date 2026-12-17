@@ -75,6 +75,34 @@ An expanded finding displays the original result text as a single quotation.
 The count comes from distinct fact IDs, even for multiline quotes. Strength
 is the author's assessment. Debug details retain the IDs for tracing.
 
+### Experimental charts
+
+The number of points per method once decided what the columns meant. One
+point per method made the budget appear as the score and the score as an
+error bar. Paper Studio and the resident document job now use the same
+`render_results_csv` reader. Use plain-text labels and a header. A
+`method,score[,err]` table gives category bars. A `series,x,y[,err]`
+table gives ordered curves, or category bars titled with the shared x
+when every method was evaluated at that single setting. A lone point
+alongside other x values gets an explicit error bar. Numeric `x,y` pairs
+form one series. CSV quotes can protect commas in names.
+
+Unlabelled triples have two possible interpretations and require a header.
+Each chart needs at least two data records, finite coordinates, equal
+widths and nonnegative uncertainties. Duplicate categories or series/x
+pairs need distinct labels or an explicit aggregation by the researcher.
+A bad row stops the chart. Dropping it or falling back to another parser
+would silently change the sample.
+
+The selected render records the input SHA-256, resolved columns, plot type,
+fixed x when applicable and row count under `results_chart`. Delivery
+reconstructs the chart from the brief, compares the receipt and TeX digest,
+and requires the compiled `fig:results` label in `compile_qa.results_page`.
+An older CSV render without that evidence needs re-rendering. The manifest
+does not copy the raw CSV. Source identity establishes which data were
+plotted. An independent review must still establish that the measurements
+were collected under the declared protocol.
+
 ### Revision identity
 
 A review rollback used to replace only the section list, leaving the later PDF

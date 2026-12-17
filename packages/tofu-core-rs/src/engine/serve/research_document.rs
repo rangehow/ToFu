@@ -1259,6 +1259,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                     "official_venue_kit_used": written["official_venue_kit_used"],
                                     "generated_figures": written["generated_figures"],
                                     "figure_sha256": written["figure_sha256"],
+                                    "results_chart": written["results_chart"],
                                     "figure_audit": written["figure_audit"],
                                     "table_audit": written["table_audit"],
                                     "compile_qa": compile_qa,
@@ -2875,6 +2876,50 @@ fn figure_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
+const RESULTS_FILE: &str = "fig_results.tex";
+
+fn results_chart(brief: &Value) -> Result<Option<(String, Value)>, String> {
+    let Some(csv) = brief["results_csv"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let chart = figures::render_results_csv(csv, "x", "y")
+        .map_err(|reason| format!("research_document_invalid_results_csv: {reason}"))?;
+    let mut receipt = json!(&chart);
+    receipt["input_sha256"] = json!(sha256_bytes(csv.as_bytes()));
+    Ok(Some((chart.tex, receipt)))
+}
+
+// Only the selected render can attest to the plotted input. Rebuild from the
+// frozen brief to detect stale columns, altered observations and old renderers.
+fn check_results_chart(brief: &Value, render: &Value) -> Result<(), String> {
+    let Some((tex, expected)) = results_chart(brief)? else {
+        return if render["results_chart"].is_null() {
+            Ok(())
+        } else {
+            Err("results_csv missing from the selected brief".into())
+        };
+    };
+    let listed = render["generated_figures"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name == RESULTS_FILE));
+    if !listed
+        || render["results_chart"] != expected
+        || render["figure_sha256"][RESULTS_FILE] != sha256_bytes(tex.as_bytes())
+        || !render["compile_qa"]["results_page"]
+            .as_u64()
+            .is_some_and(|page| page > 0)
+    {
+        return Err(
+            "results_csv does not match the selected chart or compiled figure page. Render again."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn write_sources(
     src_dir: &Path,
     brief: &Value,
@@ -2973,37 +3018,30 @@ fn write_sources(
         }
     }
 
-    // 3) Auto-rendered results CSV chart (publication-grade multi-series / bar).
-    if let Some(csv_text) = brief["results_csv"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let chart = figures::render_csv_auto_figure(csv_text, "x", "y").or_else(|| {
-            let rows = gates::parse_xy_csv(csv_text);
-            if rows.len() >= 2 {
-                Some(gates::tikz_chart(&rows, "x", "y"))
-            } else {
-                None
-            }
-        });
-        if let Some(tex) = chart {
-            let fname = "fig_results.tex".to_string();
-            generated_figures.push((fname.clone(), tex));
-            let cap = figures::tex_escape_math_aware(
-                brief["figure_caption"]
-                    .as_str()
-                    .unwrap_or("Main quantitative results."),
-            );
-            section_floats
-                .entry("experiments".to_string())
-                .or_default()
-                .push(figures::wrap_figure_float(
-                    &format!("figures/{fname}"),
-                    &cap,
-                    "fig:results",
-                    false,
-                ));
+    let mut results_receipt = Value::Null;
+    if let Some((tex, receipt)) = results_chart(brief)? {
+        if !emitted_labels.insert("fig:results".to_owned()) {
+            return Err("research_document_duplicate_results_label".into());
         }
+        if !sections.iter().any(|s| s["id"] == "experiments") {
+            return Err("research_document_results_csv_requires_experiments".into());
+        }
+        results_receipt = receipt;
+        generated_figures.push((RESULTS_FILE.to_owned(), tex));
+        let cap = figures::tex_escape_math_aware(
+            brief["figure_caption"]
+                .as_str()
+                .unwrap_or("Main quantitative results."),
+        );
+        section_floats
+            .entry("experiments".into())
+            .or_default()
+            .push(figures::wrap_figure_float(
+                &format!("figures/{RESULTS_FILE}"),
+                &cap,
+                "fig:results",
+                false,
+            ));
     }
 
     // 4) Structured booktabs tables (brief.tables_spec + auto-planned visuals.tables).
@@ -3188,6 +3226,7 @@ fn write_sources(
         "official_venue_kit_used": official_venue_kit_used,
         "generated_figures": generated_figures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
         "figure_sha256": figure_sha256,
+        "results_chart": results_receipt,
         "figure_audit": figure_audit,
         "table_audit": table_audit
     }))
@@ -3585,6 +3624,9 @@ fn check_deliverable(
     sources_text: &str,
 ) -> (Vec<String>, Value, Value) {
     let mut errors = source_errors(brief, record);
+    if let Err(reason) = check_results_chart(brief, &record["artifacts"]["render"]) {
+        errors.push(reason);
+    }
     if record["artifacts"]["outline"]["figure1_spec"].is_object() {
         if !sections.iter().any(|s| {
             s["id"] == "introduction" && explains_overview(s["latex"].as_str().unwrap_or_default())
@@ -3766,7 +3808,7 @@ mod tests {
                 &json!({"figure1_spec":null,"opening_rationale":"Only results are plotted."}),
                 &Value::Null,
                 &Value::Null,
-                &[],
+                &[json!({"id":"experiments","latex":"Results."})],
                 "bib",
             )
         };
@@ -3774,6 +3816,32 @@ mod tests {
         let meta = write(&brief).unwrap();
         let chart = task.path().join("figures/fig_results.tex");
         assert_eq!(meta["generated_figures"], json!(["fig_results.tex"]));
+        assert_eq!(meta["results_chart"]["rows"], 2);
+        assert_eq!(
+            meta["results_chart"]["input_sha256"],
+            sha256_bytes(brief["results_csv"].as_str().unwrap().as_bytes())
+        );
+        let mut record = json!({"artifacts":{"render":meta}});
+        let gate = |brief: &Value, record: &Value| {
+            check_deliverable(brief, record, &[], "", "")
+                .0
+                .into_iter()
+                .any(|msg| msg.contains("results_csv"))
+        };
+        assert!(gate(&brief, &record), "missing figure page");
+        record["artifacts"]["render"]["compile_qa"] = json!({"results_page":2});
+        assert!(!gate(&brief, &record));
+        assert!(gate(&json!({"results_csv":"x,y\n1,2\n3,5\n"}), &record));
+        assert!(gate(&json!({}), &record));
+        let mut stale = record.clone();
+        stale["artifacts"]["render"]["results_chart"] = Value::Null;
+        assert!(gate(&brief, &stale));
+        stale["artifacts"]["render"]["results_chart"] = meta["results_chart"].clone();
+        stale["artifacts"]["render"]["figure_sha256"]["fig_results.tex"] =
+            json!(sha256_bytes(b"another chart"));
+        assert!(gate(&brief, &stale));
+        let bad = json!({"results_csv":"series,x,y\nA,10,70\nB,10,NaN\nC,10,90"});
+        assert!(write(&bad).unwrap_err().contains("record 3"));
         assert_eq!(
             meta["figure_sha256"]["fig_results.tex"],
             sha256_bytes(&std::fs::read(&chart).unwrap())
@@ -4007,12 +4075,13 @@ mod tests {
             "figure1_caption":"A count restores the mass of equal logits."});
         write_sources(
             &root,
-            &json!({"title":"When keys repeat","venue_label":"ACL"}),
+            &json!({"title":"When keys repeat","venue_label":"ACL","results_csv":"series,calls,accuracy (%)\nBaseline,10,70\nVariant,10,86"}),
             &plan,
             &Value::Null,
             &Value::Null,
             &[json!({"id":"abstract","latex":"We compare two treatments of repeated keys."}),
-              json!({"id":"introduction","title":"Introduction","latex":r"Figure~\ref{fig:overview} shows how dropping one copy changes the mass."})],
+              json!({"id":"introduction","title":"Introduction","latex":r"Figure~\ref{fig:overview} shows how dropping one copy changes the mass."}),
+              json!({"id":"experiments","title":"Experiments","latex":r"Figure~\ref{fig:results} compares the same budget."})],
             "@article{example,author={A. Researcher},title={An example},year={2024}}",
         ).unwrap();
         let result = tofu_paper::build_runner::build_project_explicit(
@@ -4030,6 +4099,7 @@ mod tests {
         let log = read_artifact_text(&result.artifacts, ".log").unwrap();
         let qa = gates::parse_compile_logs(&log, Some(&result.aux_labels), None);
         assert_eq!(qa["overview_page"], 1, "{qa}");
+        assert!(qa["results_page"].as_u64().is_some(), "{qa}");
         assert_eq!(qa["body_pages"], 1, "{qa}");
         assert_eq!(qa["overfull_count"], 0, "{qa}");
     }

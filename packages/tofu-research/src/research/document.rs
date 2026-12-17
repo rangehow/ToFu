@@ -2103,7 +2103,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
     static RE_BIB_ERR: OnceLock<Regex> = OnceLock::new();
     static RE_BODY_END: OnceLock<Regex> = OnceLock::new();
-    static RE_OVERVIEW: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_FIG_PAGE: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
     static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
@@ -2258,16 +2258,25 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
 
     let body_pages =
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
-    let overview_page = aux_text.and_then(|aux| {
-        RE_OVERVIEW
-            .get_or_init(|| Regex::new(r"(?m)^\\newlabel\{fig:overview\}\{\{[^}]*\}\{(\d+)\}").ok())
-            .as_ref()?
-            .captures(aux)?
-            .get(1)?
-            .as_str()
-            .parse::<u64>()
-            .ok()
-    });
+    let mut overview_page = None;
+    let mut results_page = None;
+    if let (Some(aux), Some(re)) = (
+        aux_text,
+        RE_FIG_PAGE
+            .get_or_init(|| {
+                Regex::new(r"(?m)^\\newlabel\{fig:(overview|results)\}\{\{[^}]*\}\{(\d+)\}").ok()
+            })
+            .as_ref(),
+    ) {
+        for label in re.captures_iter(aux) {
+            let page = label[2].parse::<u64>().ok().filter(|page| *page > 0);
+            match &label[1] {
+                "overview" => overview_page = page,
+                "results" => results_page = page,
+                _ => unreachable!(),
+            }
+        }
+    }
 
     let clean = overfull.is_empty()
         && float_too_large.is_empty()
@@ -2293,6 +2302,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "bibtex_errors": bib_errors,
         "body_pages": body_pages,
         "overview_page": overview_page,
+        "results_page": results_page,
     })
 }
 
@@ -2688,6 +2698,13 @@ Latency is 12.3 ms.
         assert_eq!(parsed["undefined_citations"], json!(["ghost2025"]));
         assert_eq!(parsed["body_pages"], 9);
         assert_eq!(parsed["overview_page"], 2);
+        let labels =
+            format!("{aux}\n\\newlabel{{fig:results}}{{{{2}}{{5}}{{Scores}}{{figure.2}}{{}}}}");
+        assert_eq!(
+            parse_compile_logs("", Some(&labels), None)["results_page"],
+            5
+        );
+        assert!(parsed["results_page"].is_null());
         assert!(parse_compile_logs("", None, None)["overview_page"].is_null());
     }
 

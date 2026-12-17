@@ -361,6 +361,54 @@ pub(crate) fn http_idempotency_command_id(
     format!("http:{}", sha256_hex(material.as_bytes()))
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+pub(in crate::routes) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+/// Preserve `candidate` iff it fits within `MAX_RECEIPT_COMMAND_ID_BYTES` UTF-8
+/// bytes and contains no ASCII control bytes; otherwise hash the canonical JSON
+/// array `[kind, owner_user_id, ...scope_parts]` with SHA-256 and emit
+/// `{safe_kind}:{owner_user_id}:{digest}`.
+///
+/// If `kind` contains ASCII control bytes or would push the formatted fallback
+/// past `MAX_RECEIPT_COMMAND_ID_BYTES` even for `i64::MIN` (20 decimal bytes),
+/// `"cmd"` is used as `safe_kind` while the original `kind` stays inside the
+/// hashed canonical JSON array.
+pub(in crate::routes) fn bounded_receipt_command_id(
+    kind: &str,
+    owner_user_id: i64,
+    candidate: String,
+    scope_parts: &[&str],
+) -> String {
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    const SHA256_HEX_BYTES: usize = 64;
+    const I64_MIN_DECIMAL_BYTES: usize = "-9223372036854775808".len();
+    const MAX_SAFE_KIND_BYTES: usize =
+        MAX_RECEIPT_COMMAND_ID_BYTES - 1 - I64_MIN_DECIMAL_BYTES - 1 - SHA256_HEX_BYTES;
+
+    let mut scope = Vec::with_capacity(scope_parts.len() + 2);
+    scope.push(Value::String(kind.to_owned()));
+    scope.push(Value::from(owner_user_id));
+    scope.extend(
+        scope_parts
+            .iter()
+            .map(|part| Value::String((*part).to_owned())),
+    );
+    let digest = crate::routes::sorted_json_sha256_hex(&Value::Array(scope));
+
+    let safe_kind =
+        if kind.len() <= MAX_SAFE_KIND_BYTES && !kind.bytes().any(|b| b.is_ascii_control()) {
+            kind
+        } else {
+            "cmd"
+        };
+    format!("{safe_kind}:{owner_user_id}:{digest}")
+}
+
 fn file_mutex_table() -> &'static Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> = OnceLock::new();
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -840,5 +888,142 @@ mod tests {
             );
             assert!(!called);
         }
+    }
+
+    #[test]
+    fn bounded_receipt_command_id_preserves_valid_and_hashes_overflow_or_control() {
+        use serde_json::json;
+
+        assert_eq!(MAX_RECEIPT_COMMAND_ID_BYTES, 200);
+        assert_eq!(i64::MIN.to_string().len(), 20);
+
+        let is_hex_64 =
+            |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+
+        // Short ASCII candidate is preserved verbatim.
+        assert_eq!(
+            bounded_receipt_command_id(
+                "queue-remove",
+                7,
+                "queue-remove:conv-1:q-1".to_owned(),
+                &["conv-1", "q-1"],
+            ),
+            "queue-remove:conv-1:q-1"
+        );
+
+        // Exact 200-byte ASCII and multi-byte UTF-8 candidates are preserved.
+        let exact_ascii = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            bounded_receipt_command_id("k", 7, exact_ascii.clone(), &["s"]),
+            exact_ascii
+        );
+        let exact_utf8 = format!("aa{}", "中".repeat(66));
+        assert_eq!(exact_utf8.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            bounded_receipt_command_id("k", 7, exact_utf8.clone(), &["s"]),
+            exact_utf8
+        );
+
+        // 201-byte ASCII and UTF-8 candidates fall back to `{kind}:{owner}:{64-hex}`.
+        let over_ascii = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES + 1);
+        let expected_digest =
+            crate::routes::sorted_json_sha256_hex(&json!(["queue-clear", 7, "conv-1", "q-1"]));
+        let hashed = bounded_receipt_command_id("queue-clear", 7, over_ascii, &["conv-1", "q-1"]);
+        assert_eq!(hashed, format!("queue-clear:7:{expected_digest}"));
+        assert!(hashed.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!hashed.bytes().any(|b| b.is_ascii_control()));
+
+        let over_utf8 = "中".repeat(67);
+        assert_eq!(over_utf8.len(), MAX_RECEIPT_COMMAND_ID_BYTES + 1);
+        let hashed_utf8 = bounded_receipt_command_id("queue-clear", 7, over_utf8, &["conv-1"]);
+        assert!(hashed_utf8.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(hashed_utf8.starts_with("queue-clear:7:"));
+        assert!(is_hex_64(&hashed_utf8["queue-clear:7:".len()..]));
+
+        // ASCII control bytes trigger fallback even when short.
+        for ctrl in [
+            "ok\r\nbad",
+            "ok\nbad",
+            "ok\rbad",
+            "ok\0bad",
+            "ok\x1fbad",
+            "ok\x7fbad",
+        ] {
+            let out = bounded_receipt_command_id("headless-task", 7, ctrl.to_owned(), &[ctrl]);
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{ctrl:?}");
+            assert!(!out.bytes().any(|b| b.is_ascii_control()), "{ctrl:?}");
+            let rest = out
+                .strip_prefix("headless-task:7:")
+                .expect("expected kind:owner prefix");
+            assert!(is_hex_64(rest), "{out:?}");
+        }
+
+        // Distinct owners and distinct JSON-array scope boundaries yield distinct digests.
+        let over = "x".repeat(MAX_RECEIPT_COMMAND_ID_BYTES + 1);
+        let owner_7 = bounded_receipt_command_id("k", 7, over.clone(), &["a", "b"]);
+        let owner_8 = bounded_receipt_command_id("k", 8, over.clone(), &["a", "b"]);
+        assert_ne!(
+            owner_7.strip_prefix("k:7:").unwrap(),
+            owner_8.strip_prefix("k:8:").unwrap()
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over.clone(), &["a:b", "c"]),
+            bounded_receipt_command_id("k", 7, over.clone(), &["a", "b:c"]),
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over.clone(), &["a,b", "c"]),
+            bounded_receipt_command_id("k", 7, over.clone(), &["a", "b,c"]),
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over.clone(), &["a\0b", "c"]),
+            bounded_receipt_command_id("k", 7, over.clone(), &["a", "b\0c"]),
+        );
+
+        // `safe_kind` boundary against `i64::MIN` (114 kept -> exact 200; 115 -> "cmd").
+        let max_kind = "k".repeat(114);
+        let at_limit = bounded_receipt_command_id(&max_kind, i64::MIN, over.clone(), &["s"]);
+        assert_eq!(at_limit.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_limit.starts_with(&format!("{max_kind}:{}:", i64::MIN)));
+
+        let too_long_kind_a = "a".repeat(115);
+        let too_long_kind_b = "b".repeat(250);
+        let fallback_a =
+            bounded_receipt_command_id(&too_long_kind_a, i64::MIN, over.clone(), &["s"]);
+        let fallback_b =
+            bounded_receipt_command_id(&too_long_kind_b, i64::MIN, over.clone(), &["s"]);
+        assert!(fallback_a.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(fallback_b.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(is_hex_64(
+            fallback_a
+                .strip_prefix(&format!("cmd:{}:", i64::MIN))
+                .unwrap()
+        ));
+        assert!(is_hex_64(
+            fallback_b
+                .strip_prefix(&format!("cmd:{}:", i64::MIN))
+                .unwrap()
+        ));
+        // Original `kind` remains hashed inside canonical JSON.
+        assert_ne!(fallback_a, fallback_b);
+        let expected_a =
+            crate::routes::sorted_json_sha256_hex(&json!([too_long_kind_a, i64::MIN, "s"]));
+        assert_eq!(fallback_a, format!("cmd:{}:{expected_a}", i64::MIN));
+
+        // Multi-byte `kind` exceeding 114 UTF-8 bytes and control-byte `kind` use "cmd".
+        let utf8_kind = "中".repeat(39);
+        assert_eq!(utf8_kind.len(), 117);
+        let fallback_utf8_kind =
+            bounded_receipt_command_id(&utf8_kind, i64::MIN, over.clone(), &["s"]);
+        assert!(fallback_utf8_kind.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(fallback_utf8_kind.starts_with(&format!("cmd:{}:", i64::MIN)));
+
+        let ctrl_kind_a = bounded_receipt_command_id("bad\nkind", i64::MIN, over.clone(), &["s"]);
+        let ctrl_kind_b = bounded_receipt_command_id("bad\0kind", i64::MIN, over, &["s"]);
+        for out in [&ctrl_kind_a, &ctrl_kind_b] {
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!out.bytes().any(|b| b.is_ascii_control()));
+            assert!(out.starts_with(&format!("cmd:{}:", i64::MIN)));
+        }
+        assert_ne!(ctrl_kind_a, ctrl_kind_b);
     }
 }

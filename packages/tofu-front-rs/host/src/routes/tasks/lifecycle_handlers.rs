@@ -1016,7 +1016,12 @@ pub(super) async fn handle_task_abort(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
     let payload = json!({"task_id":task_id, "user_id":owner, "source":"user"});
-    let command_id = format!("headless-task:{task_id}:stop");
+    let command_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "headless-task",
+        owner,
+        format!("headless-task:{task_id}:stop"),
+        &[task_id, "stop"],
+    );
     let receipt = match routes
         .command(
             "task_results.abort",
@@ -1049,4 +1054,100 @@ pub(super) async fn handle_task_abort(
         &json!({"aborted":true, "task_id":task_id, "status":"aborted"}),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::sync::{Arc, Mutex};
+
+    struct TaskAbortStore {
+        commands: Mutex<Vec<String>>,
+    }
+
+    impl ApiStoragePort for TaskAbortStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "task_results.replay_get");
+            Ok(json!({"status": "running", "updated_at_ms": 1}))
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            assert_eq!(operation, "task_results.abort");
+            self.commands
+                .lock()
+                .unwrap()
+                .push(command_id.expect("command_id present").to_owned());
+            Ok(json!({"signaled": true, "changed": true}))
+        }
+    }
+
+    fn test_principal(owner: i64) -> AuthContext {
+        AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: owner.to_string(),
+            tenant_id: Some("default".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_task_abort_bounds_long_and_control_task_ids() {
+        let store = Arc::new(TaskAbortStore {
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let p7 = test_principal(7);
+        let p8 = test_principal(8);
+        let long_task = "t".repeat(220);
+
+        for (task_id, principal) in [
+            ("task-123", &p7),
+            (long_task.as_str(), &p7),
+            (long_task.as_str(), &p7),
+            (long_task.as_str(), &p8),
+            ("task\r\n1", &p7),
+            ("task\0one", &p7),
+        ] {
+            let resp = handle_task_abort(
+                &routes,
+                &Method::POST,
+                "/api/v4/tasks/x/abort",
+                task_id,
+                Some(principal),
+                "req",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 6);
+        assert_eq!(cmds[0], "headless-task:task-123:stop");
+        assert_eq!(cmds[1], cmds[2]);
+        assert_ne!(cmds[1], cmds[3]);
+        assert!(cmds[1].starts_with("headless-task:7:"));
+        assert!(cmds[3].starts_with("headless-task:8:"));
+        for cmd in &cmds[1..] {
+            assert!(cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{cmd:?}");
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()), "{cmd:?}");
+        }
+        assert_ne!(cmds[4], cmds[5]);
+    }
 }

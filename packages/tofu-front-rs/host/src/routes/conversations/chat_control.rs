@@ -581,7 +581,13 @@ pub(super) async fn handle_chat_abort(
                 Value::String("chat_aborted_by_user".to_owned()),
             ),
         ]);
-        let cmd_id = format!("chat-abort-cancel:{owner_id}:{task_id}:{now_ms}");
+        let now_ms_str = now_ms.to_string();
+        let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+            "chat-abort-cancel",
+            owner_id,
+            format!("chat-abort-cancel:{owner_id}:{task_id}:{now_ms}"),
+            &[task_id, now_ms_str.as_str()],
+        );
         if let Ok(result) = routes
             .command("worker_job.request_cancel", cancel_payload, Some(cmd_id))
             .await
@@ -1560,15 +1566,14 @@ async fn schedule_compaction_or_get_pending(
         }),
     );
     payload.insert("expected_version".to_owned(), Value::from(0));
+    let cmd_id = crate::routes::wire_helpers::bounded_receipt_command_id(
+        "working-view-compaction",
+        owner_id,
+        format!("working-view-compaction:{id}"),
+        &[conv_id, id.as_str()],
+    );
     Some(
-        match routes
-            .command(
-                "record.put",
-                payload,
-                Some(format!("working-view-compaction:{id}")),
-            )
-            .await
-        {
+        match routes.command("record.put", payload, Some(cmd_id)).await {
             Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
                 response(id, requested_at, Some(reason.to_owned()), false).await
             }
@@ -2097,5 +2102,84 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{busy_body}");
         assert_eq!(busy_body["code"], "conversation_busy");
         assert!(busy_store.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn chat_abort_command_id_is_bounded_and_control_free() {
+        use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+        use crate::routes::ApiStoragePort;
+
+        struct AbortCaptureStore {
+            commands: Mutex<Vec<String>>,
+        }
+
+        impl ApiStoragePort for AbortCaptureStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                panic!("unexpected query {operation}");
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+                command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "worker_job.request_cancel");
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(command_id.expect("command_id present").to_owned());
+                Ok(json!({"accepted": true}))
+            }
+        }
+
+        let store = Arc::new(AbortCaptureStore {
+            commands: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["chat"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "7".into(),
+            tenant_id: Some("default".into()),
+        };
+
+        let long_task = format!("conversation-attempt:{}", "x".repeat(220));
+        let ctrl_task = "conversation-attempt:bad\r\nid".to_owned();
+        let short_task = "conversation-attempt:ok-1".to_owned();
+
+        for task_id in [&long_task, &ctrl_task, &short_task] {
+            let resp = handle_chat_abort(
+                &routes,
+                task_id,
+                &Method::POST,
+                "/api/v4/chat/abort",
+                Some(&principal),
+                "req",
+            )
+            .await
+            .expect("handled");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let cmds = store.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 3);
+        for cmd in &cmds[..2] {
+            assert!(cmd.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{cmd:?}");
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()), "{cmd:?}");
+            let rest = cmd.strip_prefix("chat-abort-cancel:7:").unwrap();
+            assert_eq!(rest.len(), 64, "{cmd:?}");
+        }
+        assert!(cmds[2].starts_with("chat-abort-cancel:7:conversation-attempt:ok-1:"));
+        assert!(cmds[2].len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
     }
 }

@@ -1,10 +1,12 @@
 /* ── Attach & Voice-input controls — strict design tokens ── */
 .attach-btn{display:inline-flex;width:32px;height:32px;min-width:32px;background:none;border:none;border-radius:var(--radius-sm);cursor:pointer;align-items:center;justify-content:center;color:var(--text-tertiary);transition:color .2s,background-color .2s,transform .15s;flex-shrink:0;padding:0;-webkit-tap-highlight-color:transparent}
 .attach-btn:hover{color:var(--text-primary);background:var(--bg-hover)}
+.attach-btn:focus-visible{outline:none;box-shadow:var(--focus-ring)}
 .attach-btn:active{transform:scale(.9)}
 .attach-btn svg{width:18px;height:18px;stroke-width:2}
 .mic-btn{position:relative;display:inline-flex;width:32px;height:32px;min-width:32px;background:none;border:none;border-radius:var(--radius-sm);cursor:pointer;align-items:center;justify-content:center;color:var(--text-tertiary);transition:color .2s,background-color .2s,transform .15s;flex-shrink:0;padding:0;-webkit-tap-highlight-color:transparent}
 .mic-btn:hover{color:var(--text-primary);background:var(--bg-hover)}
+.mic-btn:focus-visible{outline:none;box-shadow:var(--focus-ring)}
 .mic-btn:active{transform:scale(.9)}
 .mic-btn svg{width:18px;height:18px;stroke-width:2}
 .mic-btn:disabled{cursor:default;opacity:.6}

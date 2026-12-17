@@ -1940,56 +1940,10 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
 /// Deterministically classify an HTTP error as upstream quota exhaustion (monthly/daily
 /// plan quota exhausted, billing hard limit, credit balance depleted) as opposed to a
 /// short-lived burst rate limit.
+///
+/// Delegates to the single shared authority in `tofu_model_routing::health`.
 pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
-    if status == 402 {
-        return true;
-    }
-    if !matches!(status, 429 | 403) {
-        return false;
-    }
-    let trimmed = detail.trim();
-    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-        let check_codes = |obj: &serde_json::Map<String, Value>| -> bool {
-            for key in ["code", "type", "error_code"] {
-                if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-                    let lower = raw.to_ascii_lowercase();
-                    if matches!(
-                        lower.as_str(),
-                        "insufficient_quota"
-                            | "quota_exhausted"
-                            | "billing_hard_limit_reached"
-                            | "usage_limit_reached"
-                            | "token_plan_exhausted"
-                            | "allocation_quota_exceeded"
-                    ) {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-        if let Some(root) = parsed.as_object() {
-            if check_codes(root) {
-                return true;
-            }
-            if let Some(err) = root.get("error").and_then(Value::as_object) {
-                if check_codes(err) {
-                    return true;
-                }
-            }
-        }
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("insufficient_quota")
-        || lower.contains("quota_exhausted")
-        || lower.contains("quota has been exhausted")
-        || lower.contains("exceeded your current quota")
-        || lower.contains("billing_hard_limit")
-        || lower.contains("credit balance is too low")
-        || (lower.contains("token-plan") && lower.contains("exhaust"))
-        || (lower.contains("monthly quota") && lower.contains("exhaust"))
-        || (lower.contains("daily quota") && lower.contains("exhaust"))
-        || (lower.contains("quota") && lower.contains("will reset at"))
+    tofu_model_routing::health::is_quota_exhausted_http_error(status, detail)
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -6283,6 +6237,90 @@ impl ProviderCircuitBreaker {
         ep_state
     }
 
+    /// Returns `true` when at least one target in `targets` is currently
+    /// `Closed` or `HalfOpen` (not cooling down).
+    pub fn has_available_target(&self, targets: &[WireEndpointTarget]) -> bool {
+        targets
+            .iter()
+            .any(|t| self.state_for_target(t) != CircuitState::Open)
+    }
+
+    /// If `target` (or its shared credential/account scope) is currently `Open`,
+    /// returns `(reset_until_ms, is_exact_upstream_reset, is_quota_exhausted, detail)`.
+    pub fn target_open_until(
+        &self,
+        target: &WireEndpointTarget,
+    ) -> Option<(u64, bool, bool, Option<String>)> {
+        let now = self.now_ms();
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(u64, bool, bool, Option<String>)> = None;
+        let cred_key = target.credential_scope_key();
+        for key in [target.endpoint_key(), cred_key] {
+            if key.is_empty() {
+                continue;
+            }
+            let Some(entry) = map.get(&key) else {
+                continue;
+            };
+            let candidate = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                Some((
+                    reset,
+                    true,
+                    entry.quota_exhausted,
+                    entry.exhausted_detail.clone(),
+                ))
+            } else if let Some(opened_at) = entry.opened_at_ms {
+                let until = opened_at.saturating_add(self.cooldown_ms);
+                (until > now).then(|| {
+                    (
+                        until,
+                        false,
+                        entry.quota_exhausted,
+                        entry.exhausted_detail.clone(),
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(cand) = candidate {
+                if best.as_ref().is_none_or(|prev| cand.0 > prev.0) {
+                    best = Some(cand);
+                }
+            }
+        }
+        best
+    }
+
+    /// Return all currently active credential/account-scoped (`cred:...`)
+    /// `Open` entries as `(supply_id, reset_until_ms, is_quota_exhausted, detail)`.
+    pub fn active_credential_cooldowns(&self) -> Vec<(String, u64, bool, String)> {
+        let now = self.now_ms();
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (key, entry) in map.iter() {
+            if !key.starts_with("cred:") {
+                continue;
+            }
+            let until = if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                Some(reset)
+            } else {
+                entry
+                    .opened_at_ms
+                    .map(|opened| opened.saturating_add(self.cooldown_ms))
+                    .filter(|&ms| ms > now)
+            };
+            if let Some(reset_ms) = until {
+                out.push((
+                    key.clone(),
+                    reset_ms,
+                    entry.quota_exhausted,
+                    entry.exhausted_detail.clone().unwrap_or_default(),
+                ));
+            }
+        }
+        out
+    }
+
     /// If the target (or its credential/account scope) is currently open due to
     /// exact-reset quota exhaustion, returns `(reset_until_ms, detail)`.
     pub fn target_quota_exhausted_until(
@@ -6523,18 +6561,32 @@ impl ProviderCircuitBreaker {
             }
             CircuitState::Open
         } else {
-            let state = self.record_transient_failure(endpoint_key);
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry(endpoint_key.to_owned())
+                .or_insert(EndpointCircuit {
+                    consecutive_failures: 0,
+                    opened_at_ms: None,
+                    last_failure_ms: now,
+                    exact_reset_until_ms: None,
+                    quota_exhausted: false,
+                    exhausted_detail: None,
+                    quota: None,
+                });
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_failure_ms = now;
+            // Open immediately on HTTP 429/529 using the breaker's existing
+            // `cooldown_ms` contract (no extra failure-threshold round-trips
+            // against a rate-limited endpoint when a healthy sibling exists).
+            entry.opened_at_ms = Some(now);
             if let Some(q) = quota {
-                if let Some(entry) = self
-                    .endpoints
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(endpoint_key)
-                {
-                    entry.quota = Some(q);
-                }
+                entry.quota = Some(q);
             }
-            state
+            if self.cooldown_ms > 0 {
+                CircuitState::Open
+            } else {
+                CircuitState::HalfOpen
+            }
         }
     }
 
@@ -7099,6 +7151,213 @@ pub struct ResilientStreamingProvider<T> {
     pub oauth_manager: Option<Arc<OAuthTokenManager>>,
 }
 
+impl<T> ResilientStreamingProvider<T> {
+    /// Returns `true` when `self.routes` contains at least one model other than
+    /// `current_model` with at least one currently healthy (non-`Open`) target.
+    pub fn has_healthy_alternate_model(&self, current_model: &str) -> bool {
+        self.routes.iter().any(|(model, targets)| {
+            if model == current_model || targets.is_empty() {
+                return false;
+            }
+            match &self.circuit_breaker {
+                Some(cb) => cb.has_available_target(targets),
+                None => true,
+            }
+        })
+    }
+
+    /// Ranked unique provider identifiers (falling back to `endpoint_key()` when
+    /// `provider_id` is empty) of currently non-`Open` targets for `model`.
+    pub fn healthy_providers_for_model(&self, model: &str) -> Vec<String> {
+        let Some(targets) = self.routes.get(model) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for target in targets {
+            if self
+                .circuit_breaker
+                .as_ref()
+                .is_some_and(|cb| cb.state_for_target(target) == CircuitState::Open)
+            {
+                continue;
+            }
+            let id = if target.provider_id.is_empty() {
+                target.endpoint_key()
+            } else {
+                target.provider_id.clone()
+            };
+            if !out.iter().any(|existing| existing == &id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+}
+
+fn target_source_label(target: &WireEndpointTarget) -> String {
+    if !target.provider_id.is_empty() {
+        target.provider_id.clone()
+    } else if !target.base_url.is_empty() {
+        target.base_url.clone()
+    } else {
+        target.wire_model_id.clone()
+    }
+}
+
+fn build_failed_source_entry(
+    target: &WireEndpointTarget,
+    status: u16,
+    kind: &str,
+    now_ms: u64,
+    reset_at_ms: Option<u64>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("provider_id".to_owned(), json!(target_source_label(target)));
+    obj.insert("wire_model_id".to_owned(), json!(target.wire_model_id));
+    if !target.credential_id.is_empty() {
+        obj.insert("credential_id".to_owned(), json!(target.credential_id));
+    }
+    if !target.account_id.is_empty() {
+        obj.insert("account_id".to_owned(), json!(target.account_id));
+    }
+    obj.insert("status".to_owned(), json!(status));
+    obj.insert("kind".to_owned(), json!(kind));
+    if let Some(ms) = reset_at_ms.filter(|&m| m > now_ms) {
+        let delta_secs = ms.saturating_sub(now_ms).div_ceil(1000);
+        obj.insert("resets_at".to_owned(), json!(ms / 1000));
+        obj.insert("retry_after_seconds".to_owned(), json!(delta_secs));
+    }
+    Value::Object(obj)
+}
+
+fn build_all_open_error_detail(
+    model: &str,
+    targets: &[WireEndpointTarget],
+    cb: &ProviderCircuitBreaker,
+    now_ms: u64,
+) -> Option<String> {
+    let mut sources = Vec::new();
+    let mut earliest_ms: Option<u64> = None;
+    let mut all_quota = true;
+    let mut first_prev_detail: Option<String> = None;
+    for target in targets {
+        let (reset_ms, _exact, is_quota, prev_detail) = cb.target_open_until(target)?;
+        all_quota &= is_quota;
+        earliest_ms = Some(earliest_ms.map_or(reset_ms, |prev| prev.min(reset_ms)));
+        if first_prev_detail.is_none() {
+            first_prev_detail = prev_detail.filter(|s| !s.trim().is_empty());
+        }
+        let kind = if is_quota { "quota" } else { "ratelimit" };
+        sources.push(build_failed_source_entry(
+            target,
+            429,
+            kind,
+            now_ms,
+            Some(reset_ms),
+        ));
+    }
+    let reset_ms = earliest_ms?;
+    let delta_secs = reset_ms.saturating_sub(now_ms).div_ceil(1000);
+    let err_type = if all_quota {
+        "insufficient_quota"
+    } else {
+        "rate_limit_error"
+    };
+    let err_code = if all_quota {
+        "insufficient_quota"
+    } else {
+        "rate_limit_exceeded"
+    };
+    let source_names: Vec<String> = targets.iter().map(target_source_label).collect();
+    let message = first_prev_detail.unwrap_or_else(|| {
+        if all_quota {
+            format!(
+                "All configured sources for model `{model}` ({}) are quota-exhausted until unix_ms={reset_ms} (retry in {delta_secs}s).",
+                source_names.join(", ")
+            )
+        } else {
+            format!(
+                "All configured sources for model `{model}` ({}) are cooling down after HTTP 429 (earliest retry in {delta_secs}s, unix_ms={reset_ms}).",
+                source_names.join(", ")
+            )
+        }
+    });
+    Some(
+        json!({
+            "error": {
+                "type": err_type,
+                "code": err_code,
+                "resets_at": reset_ms / 1000,
+                "retry_after_seconds": delta_secs,
+                "sources": sources,
+                "message": message,
+            }
+        })
+        .to_string(),
+    )
+}
+
+fn enrich_rate_limit_error_detail(
+    status: u16,
+    model: &str,
+    raw_detail: &str,
+    failed_sources: &[Value],
+) -> String {
+    if failed_sources.is_empty() {
+        return raw_detail.to_owned();
+    }
+    let was_quota = is_quota_exhausted_http_error(status, raw_detail)
+        || failed_sources
+            .iter()
+            .all(|s| s.get("kind").and_then(Value::as_str) == Some("quota"));
+    let earliest_resets_at = failed_sources
+        .iter()
+        .filter_map(|s| s.get("resets_at").and_then(Value::as_u64))
+        .min();
+    let earliest_retry_secs = failed_sources
+        .iter()
+        .filter_map(|s| s.get("retry_after_seconds").and_then(Value::as_u64))
+        .min();
+    let raw_message = serde_json::from_str::<Value>(raw_detail.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let trimmed = raw_detail.trim();
+            if trimmed.is_empty() {
+                format!("HTTP {status} for model `{model}`")
+            } else {
+                trimmed.to_owned()
+            }
+        });
+    let (err_type, err_code) = if was_quota {
+        ("insufficient_quota", "insufficient_quota")
+    } else if status == 529 {
+        ("overloaded_error", "overloaded_error")
+    } else {
+        ("rate_limit_error", "rate_limit_exceeded")
+    };
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("type".to_owned(), json!(err_type));
+    err_obj.insert("code".to_owned(), json!(err_code));
+    err_obj.insert("message".to_owned(), json!(raw_message));
+    if let Some(resets_at) = earliest_resets_at {
+        err_obj.insert("resets_at".to_owned(), json!(resets_at));
+    }
+    if let Some(secs) = earliest_retry_secs {
+        err_obj.insert("retry_after_seconds".to_owned(), json!(secs));
+    }
+    err_obj.insert("sources".to_owned(), Value::Array(failed_sources.to_vec()));
+    json!({ "error": err_obj }).to_string()
+}
+
 impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
     fn sleep(&self, duration: Duration, cancel: &CancelToken) -> bool {
         match &self.sleep_fn {
@@ -7605,33 +7864,54 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         };
         let mut total_attempts: u32 = 0;
         let mut last_outcome: Option<ProviderOutcome> = None;
+        let mut failed_sources: Vec<Value> = Vec::new();
+        let mut first_failed_provider: Option<(String, &'static str)> = None;
+        let max_backoff_secs = self.retry.max_backoff.as_secs();
+        let max_backoff_ms = u64::try_from(self.retry.max_backoff.as_millis()).unwrap_or(u64::MAX);
+
+        if let Some(ref cb) = self.circuit_breaker {
+            if !cb.has_available_target(targets) {
+                let now_ms = cb.now_ms();
+                let all_exceed_exact_backoff = targets.iter().all(|t| {
+                    cb.target_open_until(t)
+                        .is_some_and(|(reset_ms, is_exact, is_quota, _)| {
+                            is_quota
+                                || (is_exact && reset_ms.saturating_sub(now_ms) > max_backoff_ms)
+                        })
+                });
+                if self.has_healthy_alternate_model(&request.model) || all_exceed_exact_backoff {
+                    if let Some(detail_json) =
+                        build_all_open_error_detail(&request.model, targets, cb, now_ms)
+                    {
+                        return (
+                            ProviderOutcome::HttpError {
+                                status: 429,
+                                partial_text: String::new(),
+                                detail: detail_json,
+                            },
+                            total_attempts,
+                        );
+                    }
+                }
+            }
+        }
 
         for pass in 0..=max_passes {
             let mut pass_retry_after: Option<u64> = None;
             let mut had_transient = false;
+            let mut had_rate_limit_or_overload = false;
+            let mut pass_all_have_long_reset = true;
+            let mut pass_saw_transient = false;
             let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
                 Some(cb) => cb.select_available_for_lineage(targets, &lineage_model_key),
                 None => targets.iter().collect(),
             };
             if candidate_targets.is_empty() {
                 if let Some(ref cb) = self.circuit_breaker {
-                    let earliest = targets
-                        .iter()
-                        .filter_map(|t| cb.target_quota_exhausted_until(t))
-                        .min_by_key(|(reset_ms, _)| *reset_ms);
-                    if let Some((reset_ms, prev_detail)) = earliest {
-                        let detail_json = serde_json::json!({
-                            "error": {
-                                "type": "insufficient_quota",
-                                "code": "insufficient_quota",
-                                "resets_at": reset_ms / 1000,
-                                "message": prev_detail.unwrap_or_else(|| format!(
-                                    "All configured supplies for model `{}` are quota-exhausted until unix_ms={reset_ms}.",
-                                    request.model
-                                )),
-                            }
-                        })
-                        .to_string();
+                    let now_ms = cb.now_ms();
+                    if let Some(detail_json) =
+                        build_all_open_error_detail(&request.model, targets, cb, now_ms)
+                    {
                         return (
                             ProviderOutcome::HttpError {
                                 status: 429,
@@ -7814,6 +8094,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 cb.record_transient_failure(&ep_key);
                             }
                             had_transient = true;
+                            pass_saw_transient = true;
+                            pass_all_have_long_reset = false;
                             last_outcome = Some(ProviderOutcome::Dropped {
                                 partial_text: String::new(),
                                 detail,
@@ -8073,17 +8355,29 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 } if self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
-                                    && is_quota_exhausted_http_error(*status, detail) =>
+                                    && (is_quota_exhausted_http_error(*status, detail)
+                                        || (*status == 429
+                                            && response_meta.quota.as_ref().is_some_and(
+                                                |q| {
+                                                    !q.has_credits_override
+                                                        && q.exhausted_reset_at_ms.is_some()
+                                                },
+                                            ))) =>
                                 {
                                     let now_ms = self
                                         .circuit_breaker
                                         .as_ref()
                                         .map(|cb| cb.now_ms())
                                         .unwrap_or_else(current_unix_ms);
+                                    let header_reset_ms =
+                                        header_retry_after.filter(|&secs| secs > 0).map(|secs| {
+                                            now_ms.saturating_add(secs.saturating_mul(1000))
+                                        });
                                     let body_reset_ms =
                                         parse_rate_limit_reset_from_body(detail, now_ms);
                                     let exact_reset_ms = [
                                         response_meta.retry_after_at_ms,
+                                        header_reset_ms,
                                         response_meta
                                             .quota
                                             .as_ref()
@@ -8094,13 +8388,27 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     .flatten()
                                     .filter(|&ms| ms > now_ms)
                                     .max();
-                                    if let Some(ref cb) = self.circuit_breaker {
-                                        cb.record_quota_exhausted(
-                                            target,
-                                            exact_reset_ms,
-                                            detail,
-                                            response_meta.quota.clone(),
-                                        );
+                                    let recorded_reset_ms =
+                                        if let Some(ref cb) = self.circuit_breaker {
+                                            Some(cb.record_quota_exhausted(
+                                                target,
+                                                exact_reset_ms,
+                                                detail,
+                                                response_meta.quota.clone(),
+                                            ))
+                                        } else {
+                                            exact_reset_ms
+                                        };
+                                    failed_sources.push(build_failed_source_entry(
+                                        target,
+                                        *status,
+                                        "quota",
+                                        now_ms,
+                                        recorded_reset_ms,
+                                    ));
+                                    if first_failed_provider.is_none() {
+                                        first_failed_provider =
+                                            Some((target_source_label(target), "quota"));
                                     }
                                     // Do NOT set `had_transient = true`: never retry a
                                     // quota-exhausted endpoint on pass 1..N; immediately
@@ -8123,11 +8431,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         .as_ref()
                                         .map(|cb| cb.now_ms())
                                         .unwrap_or_else(current_unix_ms);
-                                    if *status == 429 {
+                                    if matches!(*status, 429 | 529) {
+                                        had_rate_limit_or_overload = true;
+                                        let header_reset_ms = header_retry_after
+                                            .filter(|&secs| secs > 0)
+                                            .map(|secs| {
+                                                now_ms.saturating_add(secs.saturating_mul(1000))
+                                            });
                                         let body_reset_ms =
                                             parse_rate_limit_reset_from_body(detail, now_ms);
                                         let exact_reset_ms = [
                                             response_meta.retry_after_at_ms,
+                                            header_reset_ms,
                                             response_meta
                                                 .quota
                                                 .as_ref()
@@ -8145,23 +8460,49 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                                 response_meta.quota.clone(),
                                             );
                                         }
-                                        if let Some(reset_ms) = exact_reset_ms {
-                                            let delta_secs =
-                                                reset_ms.saturating_sub(now_ms).div_ceil(1000);
+                                        let delta_secs = exact_reset_ms
+                                            .map(|reset_ms| {
+                                                reset_ms.saturating_sub(now_ms).div_ceil(1000)
+                                            })
+                                            .or(header_retry_after);
+                                        if let Some(secs) = delta_secs {
                                             pass_retry_after = Some(
-                                                pass_retry_after
-                                                    .map_or(delta_secs, |p| p.max(delta_secs)),
+                                                pass_retry_after.map_or(secs, |p| p.min(secs)),
                                             );
                                         }
-                                    } else if let Some(ref cb) = self.circuit_breaker {
-                                        cb.record_transient_failure(&ep_key);
+                                        if !delta_secs.is_some_and(|s| s > max_backoff_secs) {
+                                            pass_all_have_long_reset = false;
+                                        }
+                                        let kind = if *status == 429 {
+                                            "ratelimit"
+                                        } else {
+                                            "overloaded"
+                                        };
+                                        failed_sources.push(build_failed_source_entry(
+                                            target,
+                                            *status,
+                                            kind,
+                                            now_ms,
+                                            exact_reset_ms,
+                                        ));
+                                        if first_failed_provider.is_none() {
+                                            first_failed_provider =
+                                                Some((target_source_label(target), kind));
+                                        }
+                                    } else {
+                                        pass_all_have_long_reset = false;
+                                        if let Some(ref cb) = self.circuit_breaker {
+                                            cb.record_transient_failure(&ep_key);
+                                        }
+                                        if let Some(secs) = header_retry_after {
+                                            pass_retry_after = Some(
+                                                pass_retry_after
+                                                    .map_or(secs, |prev| prev.min(secs)),
+                                            );
+                                        }
                                     }
                                     had_transient = true;
-                                    if let Some(secs) = header_retry_after {
-                                        pass_retry_after = Some(
-                                            pass_retry_after.map_or(secs, |prev| prev.max(secs)),
-                                        );
-                                    }
+                                    pass_saw_transient = true;
                                     last_outcome = Some(report.outcome);
                                     break;
                                 }
@@ -8207,6 +8548,27 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                                 );
                                             }
                                         }
+                                        if let Some((ref from_provider, reason)) =
+                                            first_failed_provider
+                                        {
+                                            let to_provider = target_source_label(target);
+                                            if !from_provider.is_empty() || !to_provider.is_empty()
+                                            {
+                                                if let Some(dispatch) = usage
+                                                    .get_mut("_dispatch")
+                                                    .and_then(Value::as_object_mut)
+                                                {
+                                                    dispatch.insert(
+                                                        "provider_failover".to_owned(),
+                                                        json!({
+                                                            "from_provider": from_provider,
+                                                            "to_provider": to_provider,
+                                                            "reason": reason,
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                     return (report.outcome, total_attempts);
                                 }
@@ -8220,6 +8582,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             if !had_transient || pass >= max_passes || total_attempts >= max_total {
                 break;
             }
+            // Never sleep/backoff on a rate-limited/overloaded model when
+            // another healthy fallback model is ready in `self.routes` — return
+            // immediately (0 ms) so `session.rs` switches sources at once.
+            if had_rate_limit_or_overload && self.has_healthy_alternate_model(&request.model) {
+                break;
+            }
+            // Also fail fast in 0 ms when every tried target explicitly
+            // declared an upstream reset strictly beyond `retry.max_backoff`
+            // (sleeping `max_backoff` would only poke a still-locked endpoint).
+            if pass_saw_transient && pass_all_have_long_reset {
+                break;
+            }
             let backoff = self.retry.backoff_for_retry(pass, pass_retry_after);
             if !self.sleep(backoff, cancel) {
                 return (
@@ -8231,12 +8605,32 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             }
         }
 
-        (
-            last_outcome.unwrap_or_else(|| ProviderOutcome::Internal {
+        let final_outcome = match last_outcome {
+            Some(ProviderOutcome::HttpError {
+                status,
+                partial_text,
+                detail,
+            }) if !failed_sources.is_empty()
+                && (matches!(status, 402 | 429 | 529)
+                    || is_quota_exhausted_http_error(status, &detail)) =>
+            {
+                ProviderOutcome::HttpError {
+                    status,
+                    partial_text,
+                    detail: enrich_rate_limit_error_detail(
+                        status,
+                        &request.model,
+                        &detail,
+                        &failed_sources,
+                    ),
+                }
+            }
+            Some(other) => other,
+            None => ProviderOutcome::Internal {
                 detail: "provider retry budget exhausted without outcome".into(),
-            }),
-            total_attempts,
-        )
+            },
+        };
+        (final_outcome, total_attempts)
     }
 }
 
@@ -9561,6 +9955,372 @@ mod context_overflow_classification_tests {
         assert!(!model_supports_vision(
             "claude-sonnet-4",
             Some(&text_only_mods)
+        ));
+    }
+
+    #[test]
+    fn same_model_two_source_429_switches_with_zero_sleep_and_skips_cooled_source() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TwoSourceTransport {
+            a_hits: Arc<AtomicUsize>,
+            b_hits: Arc<AtomicUsize>,
+            a_retry_after: Option<u64>,
+        }
+        impl StreamingTransportPort for TwoSourceTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                if request.url.contains("source-a.example") {
+                    self.a_hits.fetch_add(1, Ordering::SeqCst);
+                    return Ok(StreamingHttpBody {
+                        status: 429,
+                        retry_after_secs: self.a_retry_after,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"code":"rate_limit_exceeded","message":"Too Many Requests"}}"#
+                                .to_vec(),
+                        )),
+                    });
+                }
+                self.b_hits.fetch_add(1, Ordering::SeqCst);
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"from-b\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        for retry_after in [Some(30), None] {
+            let now_ms = 1_800_000_000_000u64;
+            let clock = Arc::new(AtomicU64::new(now_ms));
+            let clock_r = Arc::clone(&clock);
+            let cb = ProviderCircuitBreaker::with_clock(
+                3,
+                Duration::from_secs(30),
+                Arc::new(move || clock_r.load(Ordering::SeqCst)),
+            );
+            let target_a = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://source-a.example/v1".into(),
+                api_key: "sk-a".into(),
+                wire_model_id: "deepseek-v4.1-flash".into(),
+                provider_id: "free_pool_a".into(),
+                credential_id: "cred-a".into(),
+                ..WireEndpointTarget::default()
+            };
+            let target_b = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://source-b.example/v1".into(),
+                api_key: "sk-b".into(),
+                wire_model_id: "deepseek-v4.1-flash".into(),
+                provider_id: "opencode_go".into(),
+                credential_id: "cred-b".into(),
+                ..WireEndpointTarget::default()
+            };
+            let a_hits = Arc::new(AtomicUsize::new(0));
+            let b_hits = Arc::new(AtomicUsize::new(0));
+            let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+            let sleeps_r = Arc::clone(&sleeps);
+            let mut routes = HashMap::new();
+            routes.insert(
+                "deepseek-v4.1-flash".into(),
+                vec![target_a.clone(), target_b],
+            );
+            let provider = ResilientStreamingProvider {
+                routes,
+                transport: TwoSourceTransport {
+                    a_hits: Arc::clone(&a_hits),
+                    b_hits: Arc::clone(&b_hits),
+                    a_retry_after: retry_after,
+                },
+                retry: RetryBackoffConfig::default(),
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: String::new(),
+                working_dir: String::new(),
+                trace_id: "t-2src".into(),
+                sleep_fn: Some(Arc::new(move |d, _| {
+                    sleeps_r.lock().unwrap().push(d);
+                    true
+                })),
+                circuit_breaker: Some(Arc::clone(&cb)),
+                wire_extras: None,
+                oauth_manager: None,
+            };
+            let req = ProviderRequest::new(
+                "deepseek-v4.1-flash".into(),
+                vec![Message::text(super::super::types::Role::User, "hi")],
+                1,
+                false,
+            );
+            let cancel = CancelToken::new();
+            let cache = GeminiExplicitCacheRegistry::for_test();
+            let (out1, attempts1) = provider.stream_with_policy(
+                &req,
+                &mut |_| {},
+                &cancel,
+                None,
+                None,
+                None,
+                None,
+                false,
+                &cache,
+            );
+            assert_eq!(attempts1, 2, "retry_after={retry_after:?}");
+            assert!(
+                sleeps.lock().unwrap().is_empty(),
+                "must fail over with 0ms sleep, got {:?} (retry_after={retry_after:?})",
+                *sleeps.lock().unwrap()
+            );
+            match out1 {
+                ProviderOutcome::Completed { text, usage, .. } => {
+                    assert_eq!(text, "from-b");
+                    assert_eq!(
+                        usage["_dispatch"]["provider_failover"],
+                        json!({
+                            "from_provider": "free_pool_a",
+                            "to_provider": "opencode_go",
+                            "reason": "ratelimit",
+                        })
+                    );
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            assert_eq!(cb.state_for_target(&target_a), CircuitState::Open);
+
+            // Subsequent request while A is still cooling down skips A immediately (0 hits to A).
+            clock.store(now_ms + 10_000, Ordering::SeqCst);
+            let (out2, attempts2) = provider.stream_with_policy(
+                &req,
+                &mut |_| {},
+                &cancel,
+                None,
+                None,
+                None,
+                None,
+                false,
+                &cache,
+            );
+            assert!(matches!(out2, ProviderOutcome::Completed { .. }));
+            assert_eq!(attempts2, 1);
+            assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(b_hits.load(Ordering::SeqCst), 2);
+            assert!(sleeps.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn transient_429_returns_with_zero_sleep_when_healthy_alternate_model_exists_and_short_circuits_next_call(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Always429Transport {
+            hits: Arc<AtomicUsize>,
+            retry_after: Option<u64>,
+        }
+        impl StreamingTransportPort for Always429Transport {
+            fn open_stream(
+                &self,
+                _request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                Ok(StreamingHttpBody {
+                    status: 429,
+                    retry_after_secs: self.retry_after,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(b"Too Many Requests".to_vec())),
+                })
+            }
+        }
+
+        let now_ms = 1_800_000_000_000u64;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let target_a = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://token-plan.example/v1".into(),
+            api_key: "sk-a".into(),
+            wire_model_id: "model-a".into(),
+            provider_id: "bailian_token_plan".into(),
+            credential_id: "cred-a".into(),
+            ..WireEndpointTarget::default()
+        };
+        let target_b = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://opencode.example/v1".into(),
+            api_key: "sk-b".into(),
+            wire_model_id: "model-b".into(),
+            provider_id: "opencode_go".into(),
+            credential_id: "cred-b".into(),
+            ..WireEndpointTarget::default()
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_r = Arc::clone(&sleeps);
+        let mut routes = HashMap::new();
+        routes.insert("model-a".into(), vec![target_a]);
+        routes.insert("model-b".into(), vec![target_b]);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: Always429Transport {
+                hits: Arc::clone(&hits),
+                retry_after: Some(30),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-alt".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                sleeps_r.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let req = ProviderRequest::new(
+            "model-a".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let cache = GeminiExplicitCacheRegistry::for_test();
+        let (out1, attempts1) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert_eq!(attempts1, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(sleeps.lock().unwrap().is_empty());
+        let ProviderOutcome::HttpError {
+            status: 429,
+            detail,
+            ..
+        } = out1
+        else {
+            panic!("expected 429 HttpError");
+        };
+        assert!(!is_quota_exhausted_http_error(429, &detail));
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["error"]["retry_after_seconds"], 30);
+        assert_eq!(
+            parsed["error"]["sources"][0]["provider_id"],
+            "bailian_token_plan"
+        );
+
+        // Second call while model-a is Open and model-b is healthy: 0 wire calls, 0ms sleep.
+        let (out2, attempts2) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &cache,
+        );
+        assert_eq!(attempts2, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(sleeps.lock().unwrap().is_empty());
+        assert!(matches!(
+            out2,
+            ProviderOutcome::HttpError { status: 429, .. }
+        ));
+    }
+
+    #[test]
+    fn solo_model_fails_fast_without_sleep_when_retry_after_exceeds_max_backoff() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Long429Transport(Arc<AtomicUsize>);
+        impl StreamingTransportPort for Long429Transport {
+            fn open_stream(
+                &self,
+                _request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(StreamingHttpBody {
+                    status: 429,
+                    retry_after_secs: Some(60),
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(b"rate limit".to_vec())),
+                })
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let sleeps_r = Arc::clone(&sleeps);
+        let mut routes = HashMap::new();
+        routes.insert(
+            "solo".into(),
+            vec![WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://solo.example/v1".into(),
+                api_key: "sk-s".into(),
+                wire_model_id: "solo".into(),
+                provider_id: "solo_provider".into(),
+                ..WireEndpointTarget::default()
+            }],
+        );
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: Long429Transport(Arc::clone(&hits)),
+            retry: RetryBackoffConfig::default(), // max_backoff = 8s < 60s
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-long".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                sleeps_r.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let req = ProviderRequest::new(
+            "solo".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            false,
+        );
+        let (out, attempts) = provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+        assert_eq!(attempts, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(sleeps.lock().unwrap().is_empty());
+        assert!(matches!(
+            out,
+            ProviderOutcome::HttpError { status: 429, .. }
         ));
     }
 }

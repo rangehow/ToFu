@@ -104,6 +104,17 @@ pub struct NativeEnginePortsFactory {
     >,
 }
 
+struct ProjectedProvider {
+    provider: Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
+    lifecycle_projection: Option<(
+        tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
+        Vec<String>,
+    )>,
+    primary_inference_profile: Option<Value>,
+}
+
+const PROJECT_CONSULTATION_MARKER: &str = "_projectConsultationV1";
+
 struct SearchHosts {
     binary: PathBuf,
     config_dir: PathBuf,
@@ -574,23 +585,14 @@ impl NativeEnginePortsFactory {
         include_tools: bool,
     ) -> Result<Arc<dyn tofu_core_rs::engine::ports::ProviderPort>, HostError> {
         self.provider_with_projection(task, include_tools)
-            .map(|(provider, _)| provider)
+            .map(|built| built.provider)
     }
 
     fn provider_with_projection(
         &self,
         task: &StartRequest,
         include_tools: bool,
-    ) -> Result<
-        (
-            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
-            Option<(
-                tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
-                Vec<String>,
-            )>,
-        ),
-        HostError,
-    > {
+    ) -> Result<ProjectedProvider, HostError> {
         let owner_route = task
             .context
             .get("headlessCheckpoint")
@@ -658,7 +660,7 @@ impl NativeEnginePortsFactory {
             self.config.storage_client.is_some().then_some(&selection),
             false,
         )
-        .map(|(provider, _)| provider)
+        .map(|built| built.provider)
     }
 
     fn provider_with_owner_route(
@@ -666,16 +668,7 @@ impl NativeEnginePortsFactory {
         task: &StartRequest,
         owner_route: Option<&serde_json::Map<String, Value>>,
         include_tools: bool,
-    ) -> Result<
-        (
-            Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
-            Option<(
-                tofu_core_rs::engine::tools::surface::LifecycleSurfaceProjection,
-                Vec<String>,
-            )>,
-        ),
-        HostError,
-    > {
+    ) -> Result<ProjectedProvider, HostError> {
         let provider = task
             .context
             .get("provider")
@@ -1152,8 +1145,18 @@ impl NativeEnginePortsFactory {
                 .as_object()
                 .and_then(tofu_core_rs::engine::tools::surface::resolve_reasoning_config)
         });
-        Ok((
-            Arc::new(ResilientStreamingProvider {
+        let primary_inference_profile = routes
+            .get(&task.model)
+            .and_then(|targets| targets.first())
+            .and_then(|target| target.inference_profile.clone())
+            .or_else(|| {
+                provider
+                    .get("inferenceProfile")
+                    .or_else(|| provider.get("inference_profile"))
+                    .cloned()
+            });
+        Ok(ProjectedProvider {
+            provider: Arc::new(ResilientStreamingProvider {
                 routes,
                 transport,
                 retry: RetryBackoffConfig::default(),
@@ -1169,7 +1172,8 @@ impl NativeEnginePortsFactory {
                 oauth_manager: None,
             }),
             lifecycle_projection,
-        ))
+            primary_inference_profile,
+        })
     }
 
     fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {
@@ -1443,6 +1447,43 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 task.identity.turn_id.clone(),
             ),
         ))
+    }
+
+    fn declarative_hooks(
+        &self,
+        task: &StartRequest,
+    ) -> Option<Arc<tofu_core_rs::engine::hooks_declarative::DeclarativeHookRunner>> {
+        if task.context.get("headlessCheckpoint").is_some()
+            || task.context.get("plannerMode") == Some(&Value::Bool(true))
+            || task.context.get("planMode") == Some(&Value::Bool(true))
+            || task
+                .context
+                .get(PROJECT_CONSULTATION_MARKER)
+                .is_some_and(Value::is_string)
+            || task
+                .context
+                .get(tofu_contracts::project_file_grant::MARKER)
+                .is_some_and(Value::is_string)
+            || task
+                .context
+                .get(tofu_contracts::automation_agent::ATTEMPT_FIELD)
+                .is_some_and(Value::is_object)
+        {
+            return None;
+        }
+        let empty_ctx = serde_json::Map::new();
+        let ctx_obj = task.context.as_object().unwrap_or(&empty_ctx);
+        let role = SessionRole::resolve_from_config(
+            ctx_obj,
+            Some(&self.config.data_root),
+            task.identity.owner_user_id,
+        );
+        if role == SessionRole::Watchdog {
+            return None;
+        }
+        let ws = self.explicit_workspace(task)?;
+        let profile = tofu_core_rs::engine::tools::surface::ToolProfile::from_config(ctx_obj);
+        tofu_core_rs::engine::hooks_declarative::discover_turn_hooks(&ws, ctx_obj, profile)
     }
 
     fn on_turn_settled(
@@ -1719,7 +1760,22 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         if task.context.get("headlessCheckpoint").is_some() {
             return self.headless_ports(task);
         }
-        let (provider, lifecycle_projection) = self.provider_with_projection(task, true)?;
+        let ProjectedProvider {
+            provider,
+            lifecycle_projection,
+            primary_inference_profile,
+        } = self.provider_with_projection(task, true)?;
+        let read_vision_enabled = task
+            .context
+            .get("supportsVision")
+            .or_else(|| task.context.get("supports_vision"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                tofu_core_rs::engine::provider_wire::model_supports_vision(
+                    &task.model,
+                    primary_inference_profile.as_ref(),
+                )
+            });
         let workspace = self.workspace(task);
         let workspace_for_pm = workspace.clone();
         let mut tools = ProductionToolPort::new(
@@ -1730,7 +1786,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             None,
         )
         .with_domain_cli(tofu_core_rs::engine::tools::DomainCliPool::new())
-        .with_data_root(self.config.data_root.clone());
+        .with_data_root(self.config.data_root.clone())
+        .with_read_vision_enabled(read_vision_enabled);
         let has_project_workspace = task
             .context
             .get("projectPath")
@@ -2215,7 +2272,10 @@ mod tests {
                 }
             }),
         };
-        let (_, projection) = factory.provider_with_projection(&task, true).unwrap();
+        let projection = factory
+            .provider_with_projection(&task, true)
+            .unwrap()
+            .lifecycle_projection;
         let (proj, _) = projection.expect("lifecycle projection attached for non-empty tools");
         assert!(proj.search_gateway_active);
         assert!(proj.wire_extras.contains_key("_executable_tool_catalog"));
@@ -2284,5 +2344,172 @@ mod tests {
         assert_ne!(id_a, id_b);
         assert_ne!(id_a, id_v1);
         assert_ne!(next_command_nonce(), next_command_nonce());
+    }
+
+    #[test]
+    fn native_factory_gates_read_vision_by_model_and_profile() {
+        use tofu_core_rs::engine::cancel::CancelToken;
+        use tofu_core_rs::engine::types::{ToolCall, ToolRun};
+
+        let ws = tempfile::tempdir().unwrap();
+        let gif = b"GIF89a\x04\x00\x05\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF\x3B";
+        std::fs::write(ws.path().join("dot.gif"), gif).unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: data_root.path().to_path_buf(),
+            storage_client: None,
+            default_provider_base_url: Some("http://127.0.0.1:1/v1".into()),
+            default_provider_api_key: Some("k".into()),
+            default_protocol: Some("openai".into()),
+        });
+        let make_task = |model: &str, ctx: Value| StartRequest {
+            identity: TaskIdentity {
+                owner_user_id: 7,
+                task_id: format!("t-vis-{model}"),
+                conversation_id: "conv-vis".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            model: model.into(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: Vec::new(),
+            content: String::new(),
+            base_revision: 0,
+            context: ctx,
+        };
+        let ws_str = ws.path().to_string_lossy().to_string();
+        let read_call = ToolCall {
+            id: "r1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "dot.gif"}).to_string(),
+        };
+        let cancel = CancelToken::new();
+
+        // Vision model stages image bytes through `ProductionToolPort`.
+        let vis_ports = factory
+            .ports(&make_task("gpt-5.4", json!({"workspace": ws_str})))
+            .unwrap();
+        let ToolRun::Finished {
+            is_error: false, ..
+        } = vis_ports.tools.run(&read_call, &cancel)
+        else {
+            panic!("expected read_file ok");
+        };
+        assert_eq!(vis_ports.tools.drain_pending_tool_images().len(), 1);
+
+        // Known text-only model skips staging image bytes.
+        let txt_ports = factory
+            .ports(&make_task("deepseek-r1", json!({"workspace": ws_str})))
+            .unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = txt_ports.tools.run(&read_call, &cancel)
+        else {
+            panic!("expected read_file ok");
+        };
+        assert!(output.contains("does not support vision"), "{output}");
+        assert!(txt_ports.tools.drain_pending_tool_images().is_empty());
+
+        // Explicit inference_profile.vision = false overrides model name.
+        let prof_ports = factory
+            .ports(&make_task(
+                "gpt-5.4",
+                json!({
+                    "workspace": ws_str,
+                    "provider": {"inferenceProfile": {"vision": false}}
+                }),
+            ))
+            .unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = prof_ports.tools.run(&read_call, &cancel)
+        else {
+            panic!("expected read_file ok");
+        };
+        assert!(output.contains("does not support vision"), "{output}");
+        assert!(prof_ports.tools.drain_pending_tool_images().is_empty());
+    }
+
+    #[test]
+    fn native_factory_discovers_workspace_hooks_and_skips_restricted_contexts() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".tofu")).unwrap();
+        std::fs::write(
+            ws.path().join(".tofu/hooks.json"),
+            json!({"PreToolUse": [{"matcher": "write_file", "command": "exit 0"}]}).to_string(),
+        )
+        .unwrap();
+        let data_root = tempfile::tempdir().unwrap();
+        let factory = NativeEnginePortsFactory::new(NativeEngineConfig {
+            data_root: data_root.path().to_path_buf(),
+            storage_client: None,
+            default_provider_base_url: Some("http://127.0.0.1:1/v1".into()),
+            default_provider_api_key: Some("k".into()),
+            default_protocol: Some("openai".into()),
+        });
+        let ws_str = ws.path().to_string_lossy().to_string();
+        let task_with = |ctx: Value| StartRequest {
+            identity: TaskIdentity {
+                owner_user_id: 7,
+                task_id: "t-hook".into(),
+                conversation_id: "conv-hook".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            model: "gpt-5.4".into(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: Vec::new(),
+            content: String::new(),
+            base_revision: 0,
+            context: ctx,
+        };
+
+        assert!(factory
+            .declarative_hooks(&task_with(json!({"workspace": ws_str})))
+            .is_some());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, "enableAutoHooks": false})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, "toolProfile": "minimal"})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, "sessionRole": "watchdog"})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, "plannerMode": true})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(json!({"workspace": ws_str, "planMode": true})))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, "headlessCheckpoint": {}})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(
+                json!({"workspace": ws_str, PROJECT_CONSULTATION_MARKER: "c1"})
+            ))
+            .is_none());
+        assert!(factory
+            .declarative_hooks(&task_with(json!({
+                "workspace": ws_str,
+                tofu_contracts::project_file_grant::MARKER: "g1"
+            })))
+            .is_none());
+        assert!(factory.declarative_hooks(&task_with(json!({}))).is_none());
     }
 }

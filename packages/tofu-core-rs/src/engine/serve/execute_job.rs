@@ -2,6 +2,78 @@
 
 use super::*;
 
+fn last_non_meta_user_non_system_index(messages: &[Message]) -> Option<usize> {
+    let mut last_idx = None;
+    let mut non_system_idx = 0usize;
+    for msg in messages {
+        if msg.role == Role::System {
+            continue;
+        }
+        if msg.role == Role::User && !msg.is_meta {
+            last_idx = Some(non_system_idx);
+        }
+        non_system_idx += 1;
+    }
+    last_idx
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_distill_completed_turn(
+    workspace: &Path,
+    owner_user_id: u64,
+    conversation_id: &str,
+    config: &Map<String, Value>,
+    tool_profile: super::super::tools::surface::ToolProfile,
+    session_role: super::super::tools::SessionRole,
+    has_project_workspace: bool,
+    memory_enabled: bool,
+    standard_turn_tools_allowed: bool,
+    restricted_project: bool,
+    cancelled: bool,
+    outcome: &SessionOutcome,
+    start_non_system: Option<usize>,
+) -> super::super::memory_distill::DistillationReport {
+    let auto_distill = super::super::tools::surface::bool_toggle(
+        config,
+        "autoDistillMemory",
+        "auto_distill_memory",
+        true,
+    );
+    if !auto_distill
+        || !memory_enabled
+        || !has_project_workspace
+        || !workspace.is_dir()
+        || restricted_project
+        || !standard_turn_tools_allowed
+        || tool_profile.is_lean_coding()
+        || session_role == super::super::tools::SessionRole::Watchdog
+        || cancelled
+        || !outcome.terminal_committed
+        || outcome.kind != super::super::settlement::TerminalKind::Done
+    {
+        return super::super::memory_distill::DistillationReport::default();
+    }
+    let Some(start_idx) = start_non_system else {
+        return super::super::memory_distill::DistillationReport::default();
+    };
+    let turn_slice: Vec<Message> = outcome
+        .messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .skip(start_idx)
+        .cloned()
+        .collect();
+    if turn_slice.is_empty() {
+        return super::super::memory_distill::DistillationReport::default();
+    }
+    super::super::memory_distill::distill_turn_lessons(
+        workspace,
+        owner_user_id,
+        conversation_id,
+        &turn_slice,
+    )
+}
+
 pub(super) fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let Some(task_id) = str_field(&job, "taskId")
         .filter(|s| !s.is_empty())
@@ -1167,22 +1239,34 @@ fn execute_conversation_attempt(
             return;
         }
     };
-    let fallback_model = attempt_config
-        .get("fallbackModel")
-        .or_else(|| attempt_config.get("fallback_model"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let cfg_dir = if ctx.data_root.join("config").is_dir() {
-                ctx.data_root.join("config")
-            } else {
-                ctx.data_root.clone()
-            };
-            let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
-            let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
-            (!fb.is_empty() && fb != model).then_some(fb)
-        });
+    let fallback_disabled = attempt_config
+        .get("disableModelFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fallback_429_max_override = attempt_config
+        .get("fallbackMax429Attempts")
+        .or_else(|| attempt_config.get("fallback_max_429_attempts"))
+        .and_then(Value::as_i64);
+    let fallback_model = if fallback_disabled {
+        None
+    } else {
+        attempt_config
+            .get("fallbackModel")
+            .or_else(|| attempt_config.get("fallback_model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let cfg_dir = if ctx.data_root.join("config").is_dir() {
+                    ctx.data_root.join("config")
+                } else {
+                    ctx.data_root.clone()
+                };
+                let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+                let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+                (!fb.is_empty() && fb != model).then_some(fb)
+            })
+    };
     let auto_turn_retry_max = attempt_config
         .get("autoTurnRetryMax")
         .or_else(|| attempt_config.get("auto_turn_retry_max"))
@@ -1331,6 +1415,35 @@ fn execute_conversation_attempt(
                     trail.len()
                 );
                 attempt_config.remove("externalRuntime");
+                for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
+                    attempt_config.remove(stale_pin);
+                }
+                for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
+                    if attempt_config
+                        .get(provider_key)
+                        .and_then(Value::as_str)
+                        .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                    {
+                        attempt_config.remove(provider_key);
+                    }
+                }
+                let stale_model_ref = attempt_config
+                    .get("modelRef")
+                    .and_then(Value::as_object)
+                    .is_some_and(|mr| {
+                        mr.get("provider_id")
+                            .or_else(|| mr.get("providerId"))
+                            .and_then(Value::as_str)
+                            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                            || mr
+                                .get("model_id")
+                                .or_else(|| mr.get("modelId"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|mid| !mid.is_empty() && mid != native_model)
+                    });
+                if stale_model_ref {
+                    attempt_config.remove("modelRef");
+                }
                 attempt_config.insert("model".into(), json!(native_model));
                 model = native_model;
                 attempt_config.insert(
@@ -2515,6 +2628,18 @@ fn execute_conversation_attempt(
         media_tenant_id,
         turn_web_cfg.clone(),
     );
+    let primary_inference_profile = provider
+        .routes
+        .get(&model)
+        .and_then(|targets| targets.first())
+        .and_then(|target| target.inference_profile.as_ref());
+    let read_vision_enabled = attempt_config
+        .get("supportsVision")
+        .or_else(|| attempt_config.get("supports_vision"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            super::super::provider_wire::model_supports_vision(&model, primary_inference_profile)
+        });
     let mut tools = ProductionToolPort::new(
         workspace_dir,
         ctx.owner_user_id,
@@ -2530,7 +2655,8 @@ fn execute_conversation_attempt(
     .with_session_role(session_role)
     .with_data_root(ctx.data_root.clone())
     .with_disabled_tools(disabled_tools.clone())
-    .with_workspace_roots(extra_workspace_roots, read_only_roots);
+    .with_workspace_roots(extra_workspace_roots, read_only_roots)
+    .with_read_vision_enabled(read_vision_enabled);
     if let Some(ref wake) = ctx.channel_outbox_wake {
         tools = tools.with_channel_outbox_wake(Arc::clone(wake));
     }
@@ -2936,11 +3062,33 @@ fn execute_conversation_attempt(
         None
     };
 
+    let turn_tool_profile = super::super::tools::surface::ToolProfile::from_config(&attempt_config);
+    let turn_memory_enabled = super::super::tools::surface::bool_toggle(
+        &attempt_config,
+        "memoryEnabled",
+        "memory_enabled",
+        true,
+    ) && session_role != super::super::tools::SessionRole::Watchdog;
     let mut runtime_hooks: Vec<Arc<dyn super::super::ports::HarnessHook>> = Vec::new();
     if let Some(ref hook) = turn_shadow_checkpoint_hook {
         runtime_hooks.push(Arc::clone(hook) as Arc<dyn super::super::ports::HarnessHook>);
     }
+    if has_project_workspace
+        && standard_turn_tools_allowed
+        && session_role != super::super::tools::SessionRole::Watchdog
+    {
+        if let Some(hook) = super::super::hooks_declarative::discover_turn_hooks(
+            &tools.workspace,
+            &attempt_config,
+            turn_tool_profile,
+        ) {
+            runtime_hooks.push(hook as Arc<dyn super::super::ports::HarnessHook>);
+        }
+    }
 
+    let healthy_providers_probe = |candidate_model: &str| -> Vec<String> {
+        provider.healthy_providers_for_model(candidate_model)
+    };
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -2956,6 +3104,11 @@ fn execute_conversation_attempt(
         require_action_on_open_work,
         omit_trace_history: true,
         fallback_models: route_context.fallback_models,
+        fallback_disabled,
+        fallback_429_max_override,
+        model_providers: route_context.model_providers,
+        model_capabilities: route_context.model_capabilities,
+        healthy_providers_for_model: Some(&healthy_providers_probe),
         hooks: runtime_hooks,
     };
 
@@ -2978,6 +3131,7 @@ fn execute_conversation_attempt(
             .then(|| load_adopted_checkpoint(&ctx.client, &identity, &claim, &attempt_config))
     };
     let mut scheduled_retirement = None;
+    let mut distill_start_non_system: Option<usize> = None;
     let outcome: Result<SessionOutcome, (String, String)> = if let Some(adopted) =
         adopted_checkpoint
     {
@@ -3093,6 +3247,8 @@ fn execute_conversation_attempt(
                                     ),
                                     ..runtime_opts
                                 };
+                                distill_start_non_system =
+                                    last_non_meta_user_non_system_index(&resumed_messages);
                                 let mut outcome = run_with_runtime(
                                     &session_cfg,
                                     resumed_messages,
@@ -3410,6 +3566,13 @@ fn execute_conversation_attempt(
                             }
                         }
                         super::super::session::consolidate_system_messages(&mut messages);
+                        distill_start_non_system = Some(
+                            messages
+                                .iter()
+                                .filter(|m| m.role != Role::System)
+                                .count()
+                                .saturating_sub(1),
+                        );
                         if need_tail_ctx {
                             let last_user_text = messages
                                 .iter()
@@ -3700,6 +3863,23 @@ fn execute_conversation_attempt(
         let summary_opt = (!session_outcome.content.trim().is_empty())
             .then_some(session_outcome.content.as_str());
         let _ = hook.finalize_turn(summary_opt);
+    }
+    if let Ok(ref session_outcome) = outcome {
+        maybe_distill_completed_turn(
+            &tools.workspace,
+            ctx.owner_user_id,
+            conversation_id,
+            &attempt_config,
+            turn_tool_profile,
+            session_role,
+            has_project_workspace,
+            turn_memory_enabled,
+            standard_turn_tools_allowed,
+            restricted_project,
+            cancel.is_cancelled(),
+            session_outcome,
+            distill_start_non_system,
+        );
     }
     match outcome {
         Ok(session_outcome) => {
@@ -7819,5 +7999,270 @@ mod settlement_and_queue_tests {
             !cfg.contains_key("_coordinatorReportScope"),
             "attended _coordinatorReportScope must be stripped on nonhuman wakes"
         );
+    }
+
+    #[test]
+    fn post_turn_lesson_distillation_works_with_omit_trace_history_and_honors_guards() {
+        use super::super::super::memory_store::MemoryStore;
+        use super::super::super::ports::{
+            NullEventSink, ProviderPort, ProviderRequest, StreamItem, ToolPort,
+        };
+        use super::super::super::redaction::ExactValueRedactor;
+        use super::super::super::session::{
+            run_with_runtime, Ports, RuntimeOptions, SessionConfig,
+        };
+        use super::super::super::tools::surface::ToolProfile;
+        use super::super::super::tools::SessionRole;
+        use super::super::super::types::{
+            EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "tofu-serve-distill-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+
+        struct TwoStepProvider(AtomicUsize);
+        impl ProviderPort for TwoStepProvider {
+            fn stream(
+                &self,
+                _req: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-1".into(),
+                            name: "run_command".into(),
+                            arguments: json!({"command": "cargo test --locked"}).to_string(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    1 => ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-2".into(),
+                            name: "run_command".into(),
+                            arguments: json!({"command": "cargo test --locked --offline"})
+                                .to_string(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    _ => ProviderOutcome::Completed {
+                        text: "Tests pass offline.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                }
+            }
+        }
+
+        struct FakeCmdTool;
+        impl ToolPort for FakeCmdTool {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::Mutating
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                if call.arguments.contains("--offline") {
+                    ToolRun::Finished {
+                        output: "test result: ok. 1 passed\n".into(),
+                        is_error: false,
+                    }
+                } else {
+                    ToolRun::Finished {
+                        output: "error: network unavailable\n[exit code: 101]".into(),
+                        is_error: true,
+                    }
+                }
+            }
+        }
+
+        let initial_messages = vec![
+            Message::text(Role::System, "System"),
+            Message::text(Role::User, "Earlier turn"),
+            Message::text(Role::Assistant, "Earlier reply"),
+            Message::text(Role::User, "Run the tests cleanly"),
+        ];
+        let start_idx = initial_messages
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .count()
+            .saturating_sub(1);
+        let cfg = SessionConfig {
+            owner_user_id: 7,
+            task_id: "t-distill".into(),
+            attempt_id: "att-distill".into(),
+            turn_id: "turn-distill".into(),
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let store = MemoryStore::new();
+        let redactor = ExactValueRedactor::default();
+        let sink = NullEventSink;
+        let pause = |_s: f64| {};
+        let runtime = RuntimeOptions {
+            omit_trace_history: true,
+            ..RuntimeOptions::default()
+        };
+        let cancel = CancelToken::new();
+        let provider = TwoStepProvider(AtomicUsize::new(0));
+        let outcome = run_with_runtime(
+            &cfg,
+            initial_messages,
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &FakeCmdTool,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &cancel,
+        );
+        assert!(outcome.terminal_committed);
+        assert!(
+            outcome.events.is_empty(),
+            "omit_trace_history must stay honored"
+        );
+
+        let mut disabled_cfg = Map::new();
+        disabled_cfg.insert("autoDistillMemory".into(), json!(false));
+        assert_eq!(
+            maybe_distill_completed_turn(
+                &root,
+                7,
+                "c-1",
+                &disabled_cfg,
+                ToolProfile::Full,
+                SessionRole::Unspecified,
+                true,
+                true,
+                true,
+                false,
+                false,
+                &outcome,
+                Some(start_idx),
+            )
+            .extracted_candidates,
+            0
+        );
+        let empty_cfg = Map::new();
+        assert_eq!(
+            maybe_distill_completed_turn(
+                &root,
+                7,
+                "c-1",
+                &empty_cfg,
+                ToolProfile::CodingWithSearch,
+                SessionRole::Unspecified,
+                true,
+                true,
+                true,
+                false,
+                false,
+                &outcome,
+                Some(start_idx),
+            )
+            .extracted_candidates,
+            0
+        );
+        assert_eq!(
+            maybe_distill_completed_turn(
+                &root,
+                7,
+                "c-1",
+                &empty_cfg,
+                ToolProfile::Full,
+                SessionRole::Watchdog,
+                true,
+                true,
+                true,
+                false,
+                false,
+                &outcome,
+                Some(start_idx),
+            )
+            .extracted_candidates,
+            0
+        );
+        assert_eq!(
+            maybe_distill_completed_turn(
+                &root,
+                7,
+                "c-1",
+                &empty_cfg,
+                ToolProfile::Full,
+                SessionRole::Unspecified,
+                true,
+                true,
+                true,
+                true,
+                false,
+                &outcome,
+                Some(start_idx),
+            )
+            .extracted_candidates,
+            0
+        );
+        assert_eq!(
+            maybe_distill_completed_turn(
+                &root,
+                7,
+                "c-1",
+                &empty_cfg,
+                ToolProfile::Full,
+                SessionRole::Unspecified,
+                true,
+                false,
+                true,
+                false,
+                false,
+                &outcome,
+                Some(start_idx),
+            )
+            .extracted_candidates,
+            0
+        );
+        assert!(!root.join(".tofu/memory").exists());
+
+        let report = maybe_distill_completed_turn(
+            &root,
+            7,
+            "c-1",
+            &empty_cfg,
+            ToolProfile::Full,
+            SessionRole::Unspecified,
+            true,
+            true,
+            true,
+            false,
+            false,
+            &outcome,
+            Some(start_idx),
+        );
+        assert!(
+            !report.created_ids.is_empty(),
+            "expected distilled lesson with omit_trace_history=true, got {report:?}"
+        );
+        assert!(root.join(".tofu/memory/lessons").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

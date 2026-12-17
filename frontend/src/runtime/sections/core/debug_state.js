@@ -40,6 +40,7 @@ const _debugBootBridge = {
   ensureDebugRuntimeOwner: null,
   startResponsiveness: null,
   onBootReady: null,
+  noteContext: null,
   disposeResponsiveness: null,
   installOwner(owner) {
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {

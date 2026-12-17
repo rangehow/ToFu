@@ -15,10 +15,15 @@ use crate::contracts::{
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::{CancelHandle, Incoming, JsonLineProcess};
+use crate::process::{
+    ensure_executable_dir_in_path, resolve_cli_executable, CancelHandle, Incoming, JsonLineProcess,
+    TOOLCHAIN_ENV_VARS,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -282,8 +287,12 @@ impl AcpRuntime {
     }
 
     pub fn probe(&mut self) -> RuntimeProbe {
-        let environment = self.child_environment();
-        let Some(executable) = resolve_executable(&self.binding) else {
+        let mut environment = self.child_environment();
+        let Some(executable) = resolve_cli_executable(
+            &self.binding.executable,
+            self.executable_name(),
+            &environment,
+        ) else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
                 driver: self.binding.driver.clone(),
@@ -293,6 +302,7 @@ impl AcpRuntime {
                 issue: self.missing_issue().to_string(),
             };
         };
+        ensure_executable_dir_in_path(&executable, &mut environment);
         if let Err(error) = self.ensure_ready(&executable, &environment) {
             return RuntimeProbe {
                 state: if matches!(error, RuntimeError::AuthRequired { .. }) {
@@ -344,6 +354,14 @@ impl AcpRuntime {
         }
     }
 
+    fn executable_name(&self) -> &'static str {
+        if self.binding.driver == OPENCODE_DRIVER {
+            "opencode"
+        } else {
+            "agy"
+        }
+    }
+
     fn launch_arguments(&self) -> Vec<String> {
         if self.binding.driver == OPENCODE_DRIVER {
             vec!["acp".to_string()]
@@ -366,6 +384,7 @@ impl AcpRuntime {
         for (name, value) in std::env::vars() {
             if CHILD_ENV
                 .iter()
+                .chain(TOOLCHAIN_ENV_VARS.iter())
                 .any(|allowed| allowed.eq_ignore_ascii_case(&name))
             {
                 environment.insert(name, value);
@@ -604,9 +623,14 @@ impl AcpRuntime {
 
     /// End the CLI-owned account session through its advertised ACP capability.
     pub fn logout(&mut self, timeout: Duration) -> Result<(), RuntimeError> {
-        let executable = resolve_executable(&self.binding)
-            .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
-        let environment = self.child_environment();
+        let mut environment = self.child_environment();
+        let executable = resolve_cli_executable(
+            &self.binding.executable,
+            self.executable_name(),
+            &environment,
+        )
+        .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        ensure_executable_dir_in_path(&executable, &mut environment);
         let deadline = || {
             Instant::now()
                 .checked_add(timeout)
@@ -644,9 +668,14 @@ impl AcpRuntime {
         workspace: &str,
         metadata: &BTreeMap<String, Value>,
     ) -> Result<RuntimeSession, RuntimeError> {
-        let environment = self.child_environment();
-        let executable = resolve_executable(&self.binding)
-            .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        let mut environment = self.child_environment();
+        let executable = resolve_cli_executable(
+            &self.binding.executable,
+            self.executable_name(),
+            &environment,
+        )
+        .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        ensure_executable_dir_in_path(&executable, &mut environment);
         self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
             workspace.to_string()
@@ -995,35 +1024,6 @@ impl Drop for AcpRuntime {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
-    if !binding.executable.trim().is_empty() {
-        let path = PathBuf::from(&binding.executable);
-        return if path.is_file() { Some(path) } else { None };
-    }
-    let mut search: Vec<PathBuf> = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(':')
-        .map(PathBuf::from)
-        .filter(|part| part.is_absolute())
-        .collect();
-    if let Ok(home) = std::env::var("HOME") {
-        search.push(Path::new(&home).join(".local/bin"));
-        search.push(Path::new(&home).join(".opencode/bin"));
-    }
-    let executable = if binding.driver == OPENCODE_DRIVER {
-        "opencode"
-    } else {
-        "agy"
-    };
-    for directory in search {
-        let candidate = directory.join(executable);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn notification(

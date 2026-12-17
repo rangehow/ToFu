@@ -14,12 +14,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
-use tofu_model_routing::health::{classify_failure, target_for_failure, HealthTarget};
+use tofu_model_routing::health::{
+    classify_failure, is_quota_exhausted_http_error, target_for_failure, HealthTarget,
+};
 use tofu_model_routing::native_route::{
     capability_routes_for_authority, native_route_finalize, native_route_prepare,
 };
 use tofu_model_routing::selection::CompiledAuthority;
-use tofu_model_routing::traversal::{compile_candidates, compile_fallbacks, CompileOptions};
+use tofu_model_routing::traversal::{
+    compile_candidates, compile_fallbacks, diversify_fallback_candidates, CompileOptions,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct CompatCandidate {
@@ -294,7 +298,13 @@ pub(super) async fn resolve_compat_candidates(
                                 &orig_provider,
                                 &[],
                             ) {
-                                for fb in fallbacks {
+                                // Deprioritize the primary candidate's provider and
+                                // interleave remaining healthy providers round-robin so a
+                                // 429/quota hit on an account/plan jumps straight to a
+                                // different source instead of retrying other models on it.
+                                let diversified =
+                                    diversify_fallback_candidates(fallbacks, &orig_provider, false);
+                                for fb in diversified {
                                     if !list.iter().any(|existing| {
                                         existing.score.deployment_id == fb.score.deployment_id
                                             && existing.score.credential_id
@@ -549,6 +559,35 @@ pub(super) async fn resolve_compat_candidates(
     }])
 }
 
+/// Classify an upstream HTTP failure status + error body into the canonical
+/// health failure kind using the shared `tofu_model_routing::health` authority
+/// so quota/balance/plan-exhausted 429/402/403 responses cool down the entire
+/// credential/subscription account instead of only a single deployment.
+pub(super) fn classify_http_failure_kind(status_code: u16, detail: &str) -> &'static str {
+    if is_quota_exhausted_http_error(status_code, detail) {
+        "insufficient_quota"
+    } else if status_code == 429 {
+        "ratelimit"
+    } else {
+        "upstream_http_error"
+    }
+}
+
+/// Stable credential/account scope key for skipping sibling models on a source
+/// that just returned quota exhaustion within the same `/v1/*` request loop.
+pub(super) fn quota_scope_key(cand: &CompatCandidate) -> Option<String> {
+    if !cand.subscription_account_id.is_empty() {
+        Some(format!(
+            "acct:{}:{}",
+            cand.provider_id, cand.subscription_account_id
+        ))
+    } else if !cand.credential_id.is_empty() {
+        Some(format!("cred:{}:{}", cand.provider_id, cand.credential_id))
+    } else {
+        None
+    }
+}
+
 pub(super) fn record_candidate_failure(
     routes: &NativeRoutes,
     cand: &CompatCandidate,
@@ -687,5 +726,25 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             true
         ));
+    }
+
+    #[test]
+    fn classify_http_failure_kind_distinguishes_quota_from_transient_ratelimit() {
+        assert_eq!(
+            classify_http_failure_kind(429, r#"{"error":{"code":"insufficient_quota"}}"#),
+            "insufficient_quota"
+        );
+        assert_eq!(
+            classify_http_failure_kind(402, "Payment Required"),
+            "insufficient_quota"
+        );
+        assert_eq!(
+            classify_http_failure_kind(429, "Rate limit reached: too many requests per minute"),
+            "ratelimit"
+        );
+        assert_eq!(
+            classify_http_failure_kind(529, "overloaded"),
+            "upstream_http_error"
+        );
     }
 }

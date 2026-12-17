@@ -40,6 +40,7 @@ pub mod inventory;
 pub mod joint_placement;
 pub mod migration;
 pub mod model_cutover;
+pub mod mount_confinement;
 pub mod native_workspace;
 pub mod network;
 pub mod observations;

@@ -2,6 +2,7 @@
 //! reserved in storage before leaving this process. Recovery only reads its
 //! remote receipt, since Google can run an identical execution ID again.
 
+use super::super::fs_ops::resolve_confined_path;
 use super::super::storage_tools::StorageToolContext;
 use super::super::McpHostClient;
 use crate::engine::{
@@ -29,6 +30,7 @@ use tofu_resource_fabric::{
         file_path, normalize_inputs, remote_file_path, valid_run_id, DownloadFile, FileReceipt,
         InputFile, Run, RunResult, Terminal, NAMESPACE,
     },
+    mount_confinement::{canonicalize_for_policy, paths_overlap, resolve_protected_dirs},
 };
 
 fn before(reason: &str) -> ToolRun {
@@ -468,32 +470,46 @@ impl HomeWorkspace {
             .ok_or(error)?
             .canonicalize()
             .map_err(|_| error)?;
-        let config = config_dir.canonicalize().map_err(|_| error)?;
-        let data = config_dir
-            .parent()
-            .ok_or(error)?
-            .canonicalize()
-            .map_err(|_| error)?;
+        let _ = config_dir.canonicalize().map_err(|_| error)?;
+        let protected_raw = resolve_protected_dirs(Some(config_dir), None);
+        let mut protected_dirs = Vec::with_capacity(protected_raw.len());
+        for dir in &protected_raw {
+            protected_dirs.push(canonicalize_for_policy(dir).map_err(|_| error)?);
+        }
+        // Allow a workspace that is an ancestor of in-tree server directories
+        // (e.g. a checkout containing `data/`), because every transferred file
+        // is individually resolved and checked against `protected_dirs` below;
+        // reject any workspace at or inside a protected server directory.
         if !workspace.is_dir()
             || workspace.parent().is_none()
-            || workspace == data
-            || workspace.starts_with(&config)
+            || protected_dirs.iter().any(|dir| workspace.starts_with(dir))
         {
             return Err(error);
         }
-        let read_only: Vec<_> = if write {
-            self.read_only
-                .iter()
-                .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
-                .collect()
+        let read_only: Vec<PathBuf> = if write {
+            let mut roots = Vec::with_capacity(self.read_only.len());
+            for path in &self.read_only {
+                let canonical = canonicalize_for_policy(path).map_err(|_| {
+                    "The selected Home destination is read-only in this conversation."
+                })?;
+                roots.push(canonical);
+            }
+            roots
         } else {
             Vec::new()
         };
         for file in files {
-            let path = workspace.join(file);
-            if path.starts_with(&config)
-                || (data.starts_with(&workspace) && path.starts_with(&data))
-            {
+            let file_ref = file.as_ref();
+            if file_ref.is_absolute() {
+                return Err("Colab file transfers must stay inside the selected Home workspace.");
+            }
+            let Some(file_str) = file_ref.to_str() else {
+                return Err("Colab file transfers must stay inside the selected Home workspace.");
+            };
+            let path = resolve_confined_path(&workspace, file_str).map_err(|_| {
+                "Colab file transfers must stay inside the selected Home workspace."
+            })?;
+            if protected_dirs.iter().any(|dir| paths_overlap(&path, dir)) {
                 return Err("Colab file transfers cannot access Tofu server storage.");
             }
             if read_only.iter().any(|root| path.starts_with(root)) {
@@ -703,4 +719,149 @@ pub(in crate::engine::tools) fn execute(
             files: workspace.as_deref().map(|path| (path, inputs.as_slice())),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "tofu-colab-confine-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn colab_workspace_rejects_data_descendants_and_symlink_escapes() {
+        let _lock = super::super::storage::tests::MOUNT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let tmp = TempDir::new("ws");
+        let srv = tmp.0.join("srv");
+        let data_dir = srv.join("data");
+        let data_sub = data_dir.join("nested");
+        let config_dir = data_dir.join("config");
+        let logs_dir = srv.join("logs");
+        let uploads_dir = srv.join("uploads");
+        let project = srv.join("project");
+        let read_only = project.join("readonly");
+        for dir in [&data_sub, &config_dir, &logs_dir, &uploads_dir, &read_only] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(config_dir.join("auth.json"), "{}").unwrap();
+        fs::write(read_only.join("locked.bin"), "ro").unwrap();
+        fs::write(project.join("input.csv"), "a,b").unwrap();
+
+        let _g_data = super::super::storage::tests::EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = super::super::storage::tests::EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = super::super::storage::tests::EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = super::super::storage::tests::EnvGuard::remove("TOFU_UPLOADS_DIR");
+
+        // Workspace inside data/, config/, logs/, or uploads/ must be rejected.
+        for bad_ws in [&data_dir, &data_sub, &config_dir, &logs_dir, &uploads_dir] {
+            let hw = HomeWorkspace {
+                root: Some(bad_ws.clone()),
+                read_only: Vec::new(),
+            };
+            assert!(
+                hw.resolve(&config_dir, ["file.txt"], false).is_err(),
+                "expected protected workspace {} to be rejected",
+                bad_ws.display()
+            );
+        }
+
+        // Valid sibling workspace accepts a normal file and a nested new download destination.
+        let ok_hw = HomeWorkspace {
+            root: Some(project.clone()),
+            read_only: vec![read_only.clone()],
+        };
+        assert!(ok_hw.resolve(&config_dir, ["input.csv"], false).is_ok());
+        assert!(ok_hw
+            .resolve(&config_dir, ["results/out.bin"], true)
+            .is_ok());
+        assert!(ok_hw
+            .resolve(&config_dir, ["readonly/locked.bin"], true)
+            .is_err());
+
+        // Relocated TOFU_DATA_DIR is also protected.
+        let alt_data = tmp.0.join("alt").join("data");
+        fs::create_dir_all(alt_data.join("sub")).unwrap();
+        {
+            let _g_alt = super::super::storage::tests::EnvGuard::set("TOFU_DATA_DIR", &alt_data);
+            let alt_hw = HomeWorkspace {
+                root: Some(alt_data.join("sub")),
+                read_only: Vec::new(),
+            };
+            assert!(
+                alt_hw.resolve(&config_dir, ["x.txt"], false).is_err(),
+                "expected TOFU_DATA_DIR descendant workspace to be rejected"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink inside project pointing to config/ outside project.
+            symlink(config_dir.join("auth.json"), project.join("cfg_link")).unwrap();
+            assert!(
+                ok_hw.resolve(&config_dir, ["cfg_link"], false).is_err(),
+                "expected symlink to config to be rejected"
+            );
+
+            // Symlink inside project pointing into read_only directory (existing and dangling).
+            symlink(read_only.join("locked.bin"), project.join("ro_link")).unwrap();
+            symlink(read_only.join("future.bin"), project.join("ro_dangling")).unwrap();
+            assert!(
+                ok_hw.resolve(&config_dir, ["ro_link"], true).is_err(),
+                "expected symlink into read_only to be rejected on write"
+            );
+            assert!(
+                ok_hw.resolve(&config_dir, ["ro_dangling"], true).is_err(),
+                "expected dangling symlink into read_only to be rejected on write"
+            );
+
+            // Ancestor workspace (e.g. checkout containing in-tree data/) allows regular files
+            // outside protected dirs, but rejects symlinks reaching config/data/logs/uploads.
+            let ancestor_hw = HomeWorkspace {
+                root: Some(srv.clone()),
+                read_only: Vec::new(),
+            };
+            assert!(ancestor_hw
+                .resolve(&config_dir, ["project/input.csv"], false)
+                .is_ok());
+            symlink(config_dir.join("auth.json"), srv.join("sneaky_cfg")).unwrap();
+            symlink(uploads_dir.join("u.bin"), srv.join("sneaky_upload")).unwrap();
+            symlink(logs_dir.join("s.log"), srv.join("sneaky_log")).unwrap();
+            for bad in [
+                "sneaky_cfg",
+                "sneaky_upload",
+                "sneaky_log",
+                "logs/s.log",
+                "uploads/u.bin",
+            ] {
+                assert!(
+                    ancestor_hw.resolve(&config_dir, [bad], false).is_err(),
+                    "expected ancestor workspace path {bad} to be rejected"
+                );
+            }
+        }
+    }
 }

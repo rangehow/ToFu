@@ -168,12 +168,31 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn sanitize_builder_error(err: reqwest::Error) -> reqwest::Error {
+    let err = err.without_url();
+    // `reqwest::Proxy::all` wraps `url_bad_scheme(url)` inside an outer builder
+    // error, so `without_url()` alone leaves the credentialed URL on `source()`.
+    let has_nested_url = std::iter::successors(std::error::Error::source(&err), |s| s.source())
+        .any(|s| {
+            s.downcast_ref::<reqwest::Error>()
+                .is_some_and(|inner| inner.url().is_some())
+        });
+    if has_nested_url {
+        if let Err(clean) = reqwest::Proxy::all("http://") {
+            return clean.without_url();
+        }
+    }
+    err
+}
+
 fn client_builder(proxy_url: Option<&str>) -> Result<reqwest::ClientBuilder, reqwest::Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     // The authority selected the exact route. Do not re-read proxy environment here.
     let builder = reqwest::Client::builder().no_proxy();
     match proxy_url {
-        Some(proxy) => Ok(builder.proxy(reqwest::Proxy::all(proxy)?)),
+        Some(proxy) => {
+            Ok(builder.proxy(reqwest::Proxy::all(proxy).map_err(sanitize_builder_error)?))
+        }
         None => Ok(builder),
     }
 }
@@ -189,7 +208,7 @@ fn build_client(proxy_url: Option<&str>, exact: bool) -> Result<reqwest::Client,
     } else {
         builder.redirect(same_origin_redirect_policy())
     };
-    builder.build()
+    builder.build().map_err(sanitize_builder_error)
 }
 
 fn route_from(value: &Value) -> Option<Route> {
@@ -411,15 +430,23 @@ impl NetworkClient {
                 async move {
                     let request = build(&client, authorized.await?);
                     if let Some(expected) = expected {
-                        let request = request.build().map_err(NetworkError::Http)?;
+                        let request = request
+                            .build()
+                            .map_err(|e| NetworkError::Http(e.without_url()))?;
                         if request.url() != expected {
                             return Err(NetworkError::Authority(
                                 "request URL differs from admitted URL".into(),
                             ));
                         }
-                        return client.execute(request).await.map_err(NetworkError::Http);
+                        return client
+                            .execute(request)
+                            .await
+                            .map_err(|e| NetworkError::Http(e.without_url()));
                     }
-                    request.send().await.map_err(NetworkError::Http)
+                    request
+                        .send()
+                        .await
+                        .map_err(|e| NetworkError::Http(e.without_url()))
                 }
             },
             |error| match error {
@@ -474,7 +501,7 @@ pub async fn host_get(binding: Arc<dyn BindingCalls>, params: &Value) -> Result<
     let status = response.status().as_u16();
     match response.text().await {
         Ok(body) => Ok(json!({"status": status, "body": body})),
-        Err(error) => Ok(json!({"status": status, "error": scrub(&error)})),
+        Err(error) => Ok(json!({"status": status, "error": scrub(&error.without_url())})),
     }
 }
 
@@ -491,7 +518,7 @@ fn lift_error(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError
     match error {
         E::Sse(e) => E::Sse(e),
         E::Io(e) => E::Io(e),
-        E::Client(e) => E::Client(NetworkError::Http(e)),
+        E::Client(e) => E::Client(NetworkError::Http(e.without_url())),
         E::HttpStatus(e) => E::HttpStatus(e),
         E::UnexpectedEndOfStream => E::UnexpectedEndOfStream,
         E::UnexpectedServerResponse(m) => E::UnexpectedServerResponse(m),
@@ -704,5 +731,45 @@ impl StreamableHttpClient for RoutedHttpClient {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_builder_errors_strip_credentials_and_urls() {
+        for bad_proxy in [
+            "http://proxyuser:s3cr3t-pass@127.0.0.1:99999",
+            "http://proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@",
+            "data:proxyuser:s3cr3t-pass:bad",
+        ] {
+            let err = build_client(Some(bad_proxy), false).unwrap_err();
+            assert!(err.is_builder(), "expected builder error for {bad_proxy}");
+            assert!(
+                err.url().is_none(),
+                "expected stripped url for {bad_proxy}, got {:?}",
+                err.url()
+            );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            assert!(
+                !display.contains("s3cr3t-pass") && !display.contains("proxyuser"),
+                "Display leaked credentials for {bad_proxy}: {display}"
+            );
+            assert!(
+                !debug.contains("s3cr3t-pass") && !debug.contains("proxyuser"),
+                "Debug leaked credentials for {bad_proxy}: {debug}"
+            );
+            for src in std::iter::successors(std::error::Error::source(&err), |s| s.source()) {
+                let s = src.to_string();
+                assert!(
+                    !s.contains("s3cr3t-pass") && !s.contains("proxyuser"),
+                    "source leaked credentials for {bad_proxy}: {s}"
+                );
+            }
+        }
     }
 }

@@ -237,6 +237,13 @@ Turn, owner scope and optional budget. Recovery may reuse the receipt and the
 paid-round evidence; it does not re-run an unknown paid effect. A missing or
 corrupt receipt is a typed refusal, not an empty input.
 
+A lost acknowledgment for a project message can leave a gap that blocks later
+arrivals. Within the [mailbox contract](../contracts/project_messages_v1.json)
+CAS budget, a retryable ticket or locator write error sends the writer back
+to the message locator. It follows a committed claim or replays the same
+ticket command. The shared counter may already belong to another sender.
+Only the validated original message confirms the append.
+
 ## Deliverables indexing and coordination route resilience (2026-12-08)
 
 **Problem:** Three route-layer defects caused chronic latency and false outage

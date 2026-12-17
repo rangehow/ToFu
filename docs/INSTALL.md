@@ -110,9 +110,11 @@ any configured or installed SHA-256 pin before launching `init`. Source install
 also verifies the executable against the digest approved by preparation and
 adopts an updated project pin after deployment. On Linux, the manager
 starts the native SQL Sidecar for selected local SQLite deployments and opens
-the existing database at the configured data root. Deployments supplied with
-an external connection document attach to that authority. The installer
-reuses `tofu ctl start` and the runtime healthcheck to verify launch.
+the existing database at the configured data root. Setting
+`TOFU_STORAGE_CONNECTION_FILE` selects an existing authority. The installer
+skips local engine preparation and initialization, then uses `tofu ctl start`
+and the runtime healthcheck to verify launch. Startup validates and attaches
+to the supplied connection.
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 

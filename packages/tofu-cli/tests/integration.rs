@@ -248,6 +248,52 @@ fn write_source_install_checkout(project: &Path) {
 }
 
 #[test]
+fn external_storage_install_and_preflight_require_no_local_engine() {
+    let temp = TempDir::new("source-install-external");
+    let project = temp.path();
+    write_source_install_checkout(project);
+    let connection = project.join("external.json");
+    let document = json!({
+        "format": "tofu.storage-connection/v2",
+        "protocol": 2, "backend": "tofudb", "host": "127.0.0.1", "port": 1,
+        "token": "f".repeat(32), "ownerId": 1, "tenantId": 1, "pid": 1, "processStartTime": 1,
+        "projectPath": project, "dataDirectory": project.join("external-data"),
+        "binarySha256": "a".repeat(64), "serviceId": "b".repeat(32),
+        "searchProjectionDirectory": project.join("external-search"), "nativeFastpath": null,
+    })
+    .to_string();
+    fs::write(&connection, &document).unwrap();
+    fs::set_permissions(&connection, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        project.join(".env"),
+        "TOFU_STORAGE_CONNECTION_FILE=external.json\nTOFUDB_BIN=missing-engine\n",
+    )
+    .unwrap();
+
+    for args in [
+        ["ctl", "prepare-frontend", "--parts", "storage-engine"].as_slice(),
+        ["ctl", "prepare-frontend", "--parts", "all"].as_slice(),
+        ["install", "source", "--no-launch"].as_slice(),
+    ] {
+        let result = Command::new(tofu_bin())
+            .args(args)
+            .arg("--project")
+            .arg(project)
+            .current_dir(project)
+            .env_clear()
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("TOFU_ENGINE_DECISION"));
+    }
+    assert_eq!(fs::read_to_string(connection).unwrap(), document);
+    assert!(!project.join("data/tofudb-authority").exists());
+    assert!(!project.join("data/native-storage-connection.json").exists());
+}
+
+#[test]
 fn source_install_preserves_an_initialized_empty_native_authority() {
     let temp = TempDir::new("source-install");
     let project = temp.path();

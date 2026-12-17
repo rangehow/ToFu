@@ -541,10 +541,7 @@ fn prepare_rust_execution_plan(
 ) -> Result<Value, String> {
     let binary_sha256 = crate::fingerprint::cached_binary_sha256(project, binary)?;
     let data_root = datapaths::runtime_base(project, environment).join("data");
-    let storage_config = environment
-        .get("TOFU_STORAGE_CONNECTION_FILE")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
+    let storage_config = crate::resource_policy::configured_storage_connection(environment)
         .map(|path| project.join(path))
         .unwrap_or_else(|| data_root.join("native-storage-connection.json"));
     Ok(json!({
@@ -1582,9 +1579,7 @@ impl ResidentService {
                 .filter(|v| !v.is_empty())
                 .map(|path| self.project.join(path))
                 .or_else(|| {
-                    env.get("TOFU_STORAGE_CONNECTION_FILE")
-                        .map(|v| v.trim())
-                        .filter(|v| !v.is_empty())
+                    crate::resource_policy::configured_storage_connection(&env)
                         .map(|path| self.project.join(path))
                 })
                 .unwrap_or_else(|| self.connection_path());
@@ -2588,9 +2583,7 @@ impl ResidentService {
             .is_file()
             || crate::ownership::is_valid_project_root(&self.project);
         if self.kind == Kind::Storage
-            && (environment
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .is_some_and(|value| !value.trim().is_empty())
+            && (crate::resource_policy::configured_storage_connection(environment).is_some()
                 || !storage_root_supported)
         {
             return Ok(None);

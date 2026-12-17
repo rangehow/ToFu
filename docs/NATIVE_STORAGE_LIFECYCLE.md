@@ -839,6 +839,9 @@ the resident host was still serving an admitted engine.
 
 Decision: the manager prepares the storage engine and the frontend in separate
 children (`tofu ctl prepare-frontend --parts storage-engine|frontend`).
+When `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority, the manager
+prepares only the frontend. It leaves the connection document and the external
+authority under their owner's lifecycle.
 When engine preparation fails and this manager owns a ready storage host
 whose engine shares this source's storage contract (`native_engine.retention_refusal`,
 see "Engine certification gate"), `LifecycleManager.restart` retains that host

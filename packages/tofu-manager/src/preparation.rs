@@ -10,11 +10,12 @@
 use crate::child::{self, Spec};
 use crate::envpolicy::{read_dotenv, Env};
 use crate::json::{Object, ObjectExt};
+use crate::resource_policy::{configured_storage_connection, deployment_storage_backend};
 use crate::restart_preparation;
 use crate::timing::now;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DECISION_PREFIX: &str = "TOFU_ENGINE_DECISION ";
 const NATIVE_CHILD_SECONDS: f64 = 600.0 + 600.0 + 30.0;
@@ -139,6 +140,28 @@ pub fn run_frontend_preflight_with_cancel(
     engine_override: Option<&Value>,
     cancel: Option<&AtomicBool>,
 ) -> Preflight {
+    let parts = if parts != Parts::Frontend && configured_storage_connection(environment).is_some()
+    {
+        let deployment = if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(
+                "Worker artifact preparation was cancelled because a restart needs the generation."
+                    .into(),
+            )
+        } else {
+            deployment_storage_backend(project, environment)
+        };
+        if deployment.is_err() || parts == Parts::StorageEngine {
+            return Preflight {
+                ready: deployment.is_ok(),
+                error: deployment.err().unwrap_or_default(),
+                engine_decision: Object::new(),
+                previous_engine_sha256: None,
+            };
+        }
+        Parts::Frontend
+    } else {
+        parts
+    };
     let Some(tofu) = crate::server_binary::discover_tofu(project, source_root, environment) else {
         return Preflight {
             ready: false,
@@ -182,8 +205,7 @@ pub fn run_frontend_preflight_with_cancel(
         argv.push(crate::json::python_compact_sorted(engine_override));
     }
     let previous_engine_sha256 = if parts != Parts::Frontend
-        && crate::resource_policy::deployment_storage_backend(project, environment).as_deref()
-            == Ok("tofudb")
+        && deployment_storage_backend(project, environment).as_deref() == Ok("tofudb")
     {
         let binary = crate::native_engine::managed_engine_destination(project, environment);
         crate::fingerprint::cached_binary_sha256(project, &binary).ok()
@@ -331,6 +353,79 @@ mod tests {
         assert!(outcome.engine_decision.is_empty());
 
         std::fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_storage_skips_the_local_engine_and_keeps_frontend_preflight() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-external-preflight-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let fake_tofu = dir.join("fake-tofu");
+        let recorded_call = dir.join("recorded-call");
+        crate::write_executable(
+            &fake_tofu,
+            "#!/bin/sh\nprintf '%s\n' \"$6\" >> recorded-call\n[ \"$6\" = frontend ]\n",
+        );
+        let mut env = Env::from([
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+            (
+                "TOFU_CLI_BINARY".into(),
+                fake_tofu.to_string_lossy().into_owned(),
+            ),
+            (
+                "TOFU_STORAGE_CONNECTION_FILE".into(),
+                " external-connection.json ".into(),
+            ),
+        ]);
+
+        let storage =
+            run_frontend_preflight(&dir, &dir, &mut env, "start", Parts::StorageEngine, None);
+        assert!(storage.ready, "{}", storage.error);
+        assert!(storage.engine_decision.is_empty());
+        assert!(!recorded_call.exists());
+        assert!(storage
+            .verify_storage_plan(&serde_json::json!({"binarySha256": "a".repeat(64)}))
+            .is_err());
+
+        let all = run_frontend_preflight(&dir, &dir, &mut env, "start", Parts::All, None);
+        assert!(all.ready, "{}", all.error);
+        assert!(all.engine_decision.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&recorded_call).unwrap(),
+            "frontend\n"
+        );
+
+        env.insert("TOFU_DEPLOYMENT_MODE".into(), "invalid".into());
+        let invalid = run_frontend_preflight(&dir, &dir, &mut env, "start", Parts::All, None);
+        assert!(!invalid.ready);
+        assert!(invalid.error.contains("TOFU_DEPLOYMENT_MODE"));
+        env.remove("TOFU_DEPLOYMENT_MODE");
+
+        let cancelled = run_frontend_preflight_with_cancel(
+            &dir,
+            &dir,
+            &mut env,
+            "start",
+            Parts::StorageEngine,
+            None,
+            Some(&AtomicBool::new(true)),
+        );
+        assert!(!cancelled.ready);
+        assert!(cancelled.error.contains("was cancelled"));
+
+        env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), " ".into());
+        let local =
+            run_frontend_preflight(&dir, &dir, &mut env, "start", Parts::StorageEngine, None);
+        assert!(!local.ready);
+        assert_eq!(
+            std::fs::read_to_string(&recorded_call).unwrap(),
+            "frontend\nstorage-engine\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

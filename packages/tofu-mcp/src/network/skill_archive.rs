@@ -5,7 +5,7 @@ use crate::errors::CallError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -136,12 +136,23 @@ fn archive_path(data_root: &Path, directory: &str, owner: u64) -> Result<PathBuf
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(lease.join(".tofu-scratch.json"))
         .map_err(|_| invalid())?;
+    let limit = crate::queue_policy::BYTE_LIMIT as u64;
     if !file.metadata().is_ok_and(|metadata| {
-        metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.mode() & 0o077 == 0
+            && metadata.len() <= limit
     }) {
         return Err(invalid());
     }
-    let marker: Value = serde_json::from_reader(file).map_err(|_| invalid())?;
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| invalid())?;
+    if buf.len() as u64 > limit {
+        return Err(invalid());
+    }
+    let marker: Value = serde_json::from_slice(&buf).map_err(|_| invalid())?;
     if marker["kind"] != "task"
         || marker["owner_user_id"] != owner
         || !marker["task_id"]
@@ -366,5 +377,47 @@ mod tests {
         assert!(write_archive(&refused, exact, deadline, &live).is_err());
         assert!(!refused.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_path_rejects_oversize_scratch_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let relative = "engine-7-9/012345abcdef/skill-source-a3AbCd";
+        let lease = root
+            .path()
+            .join("automation-skill-transfers/engine-7-9/012345abcdef");
+        let stage = lease.join("skill-source-a3AbCd");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&stage)
+            .unwrap();
+        let base = serde_json::to_vec(
+            &json!({"kind":"task","task_id":"automation-run:fixture","owner_user_id":7}),
+        )
+        .unwrap();
+        let marker_path = lease.join(".tofu-scratch.json");
+        let write_marker = |bytes: &[u8]| {
+            let _ = fs::remove_file(&marker_path);
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&marker_path)
+                .unwrap();
+            file.write_all(bytes).unwrap();
+        };
+
+        let mut exact = base.clone();
+        exact.resize(crate::queue_policy::BYTE_LIMIT, b' ');
+        write_marker(&exact);
+        assert!(archive_path(root.path(), relative, 7).is_ok());
+
+        let mut oversize = base;
+        oversize.resize(crate::queue_policy::BYTE_LIMIT + 1, b' ');
+        write_marker(&oversize);
+        let err = archive_path(root.path(), relative, 7)
+            .expect_err("oversize scratch marker must be rejected");
+        assert!(matches!(err, CallError::Invalid(_)), "unexpected: {err:?}");
     }
 }

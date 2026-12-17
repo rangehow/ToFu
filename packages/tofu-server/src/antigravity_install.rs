@@ -158,6 +158,15 @@ fn prepare_at(
     }))
 }
 
+async fn read_staged_text(path: PathBuf, limit: usize) -> io::Result<String> {
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::slide_page_inventory::read_regular_nofollow_bounded(&path, limit as u64)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 async fn fetch_and_publish(
     platform: &str,
     staging: Staging,
@@ -174,7 +183,7 @@ async fn fetch_and_publish(
         "manifest_invalid",
     )
     .await?;
-    let raw = tokio::fs::read_to_string(manifest)
+    let raw = read_staged_text(manifest, MANIFEST_LIMIT)
         .await
         .map_err(|_| "manifest_invalid")?;
     let release = parse_antigravity_release(&raw).map_err(|_| "manifest_invalid")?;
@@ -427,5 +436,71 @@ mod security_tests {
             }
         };
         assert_eq!(res, Err("install_failed"), "FIFO lock must be rejected");
+    }
+
+    #[tokio::test]
+    async fn read_staged_manifest_rejects_symlink_oversize_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+
+        let missing = read_staged_text(root.path().join("missing.json"), MANIFEST_LIMIT)
+            .await
+            .expect_err("missing manifest must return NotFound");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+
+        let target = root.path().join("real.json");
+        fs::write(&target, b"{\"version\":\"1.0.0\"}").expect("write target");
+        let link = root.path().join("manifest.json");
+        symlink(&target, &link).expect("symlink");
+        let err = read_staged_text(link, MANIFEST_LIMIT)
+            .await
+            .expect_err("symlink manifest must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let oversize = root.path().join("oversize.json");
+        File::create(&oversize)
+            .expect("create oversize")
+            .set_len((MANIFEST_LIMIT as u64) + 1)
+            .expect("set_len");
+        let err = read_staged_text(oversize, MANIFEST_LIMIT)
+            .await
+            .expect_err("oversize manifest must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let bad_utf8 = root.path().join("bad-utf8.json");
+        fs::write(&bad_utf8, [0xff, 0xfe]).expect("write bad utf8");
+        let err = read_staged_text(bad_utf8, MANIFEST_LIMIT)
+            .await
+            .expect_err("invalid utf8 must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let fifo = root.path().join("manifest.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let res = match tokio::time::timeout(
+            Duration::from_secs(2),
+            read_staged_text(fifo.clone(), MANIFEST_LIMIT),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("antigravity manifest read blocked on FIFO");
+            }
+        };
+        assert_eq!(
+            res.expect_err("FIFO manifest must be rejected").kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

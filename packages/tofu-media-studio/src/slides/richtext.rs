@@ -569,6 +569,12 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A final newline starts a blank paragraph in both DrawingML and the preview.
+pub(super) fn plain_paragraphs(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 pub fn parse_rich_text(text: &Value, theme: &Value) -> Vec<Paragraph> {
     let raw_s = match text {
         Value::String(s) => s.as_str(),
@@ -579,10 +585,8 @@ pub fn parse_rich_text(text: &Value, theme: &Value) -> Vec<Paragraph> {
         return Vec::new();
     }
     if !rich_markup_re().is_match(raw_s) {
-        return raw_s
-            .split('\n')
+        return plain_paragraphs(raw_s)
             .map(|line| {
-                let line = line.strip_suffix('\r').unwrap_or(line);
                 let mut paragraph = Paragraph::default();
                 if !line.is_empty() {
                     paragraph.runs.push(Run {

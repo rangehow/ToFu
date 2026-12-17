@@ -16,7 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use url::Url;
 
 use crate::error::{PaperError, PaperResult};
@@ -178,11 +178,6 @@ fn re_alnum_ascii() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Za-z0-9]+").expect("static regex"))
 }
 
-fn re_non_alnum_lower() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[^a-z0-9]+").expect("static regex"))
-}
-
 fn re_ws() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\s+").expect("static regex"))
@@ -296,9 +291,29 @@ pub fn ascii_fold(text: &str) -> String {
 }
 
 pub fn normalize_title(text: &str) -> String {
-    let folded = ascii_fold(text).to_ascii_lowercase();
-    let replaced = re_non_alnum_lower().replace_all(&folded, " ");
-    re_ws().replace_all(replaced.trim(), " ").into_owned()
+    // ASCII-only folding can reduce unrelated titles to the same acronym.
+    // Fold accents on Latin letters but retain marks such as Indic vowels.
+    let mut title = String::with_capacity(text.len());
+    let mut pending_space = false;
+    let mut keep_marks = false;
+    for ch in translate_ligatures(text).nfkd() {
+        if is_combining_mark(ch) {
+            if keep_marks {
+                title.push(ch);
+            }
+        } else if ch.is_alphanumeric() {
+            if pending_space {
+                title.push(' ');
+                pending_space = false;
+            }
+            title.extend(ch.to_lowercase());
+            keep_marks = !ch.is_ascii();
+        } else {
+            pending_space = !title.is_empty();
+            keep_marks = false;
+        }
+    }
+    title.nfc().collect()
 }
 
 /// Exact Python `difflib.SequenceMatcher(None, a, b).ratio()` over char slices.
@@ -3136,6 +3151,39 @@ mod deep_pass2_tests {
             collect_bib_entries(same, "refs.bib")[0]["doi"],
             "10.1000/Edition"
         );
+    }
+
+    #[test]
+    fn citation_titles_cannot_match_on_a_shared_ascii_fragment_alone() {
+        let row = select_and_classify_crossref_items(&json!({
+            "entry": {"key": "scan", "title": "AI 医学图像分割", "doi": "10.1000/scan"},
+            "by_doi": true,
+            "data": {"message": {"title": ["AI 交通流量预测"], "DOI": "10.1000/scan"}},
+        }))
+        .unwrap();
+        assert_eq!(row["status"], "mismatch", "{row}");
+        assert_eq!(row["evidence"]["matched_title"], "AI 交通流量预测");
+    }
+
+    #[test]
+    fn citation_titles_without_ascii_still_require_a_record_identifier() {
+        for (id, status) in [("W123", "verified"), ("", "mismatch")] {
+            let row = select_and_classify_openalex_results(&json!({
+                "entry": {"key": "scan", "title": "医学图像分割"},
+                "data": {"results": [{"display_name": "医学图像分割", "id": id}]},
+            }))
+            .unwrap();
+            assert_eq!(row["status"], status, "{row}");
+            assert_eq!(row["evidence"]["openalex_id"], id);
+            assert_eq!(row["evidence"]["matched_title"], "医学图像分割");
+        }
+    }
+
+    #[test]
+    fn citation_titles_fold_latin_accents_but_keep_distinct_vowels() {
+        assert_eq!(normalize_title("  ÉTUDE :  Cœur!"), "etude coeur");
+        assert_ne!(normalize_title("दिन"), normalize_title("दीन"));
+        assert_eq!(title_similarity("。\u{301}", "。\u{301}"), 0.0);
     }
 
     #[test]

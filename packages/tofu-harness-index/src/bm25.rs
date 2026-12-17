@@ -940,12 +940,15 @@ impl Bm25Index {
 
     /// Executes Phase-1 exact Okapi BM25 scoring with an active [`SearchFilter`], deferring
     /// full `LightDocMeta` materialization until after RRF truncation in [`crate::HybridIndex::search`].
+    /// Reports only IDs actually rejected by the filter. Unexamined candidates beyond
+    /// the limit may still match during vector retrieval.
     pub(crate) fn search_bm25_filtered_deferred<K: KvRead + ?Sized>(
         &self,
         kv: &K,
         query: &str,
         filter: &SearchFilter,
         limit: usize,
+        mut on_rejected: impl FnMut(String),
     ) -> Result<Vec<DeferredFilteredBm25Hit>, IndexError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -981,6 +984,7 @@ impl Bm25Index {
                 },
             };
             if !matched {
+                on_rejected(cand.doc_id);
                 continue;
             }
             let matched_terms =

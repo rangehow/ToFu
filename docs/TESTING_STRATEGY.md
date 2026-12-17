@@ -20,8 +20,10 @@ still govern the Rust and browser suites.
 - `make test-behavior` (`tofu-xtask test-behavior`, pass `BEHAVIOR_ARGS="--plan"`
   or `BEHAVIOR_ARGS="--base main"`) computes the exact behavioral verification
   surface for changed files across Rust crates/integration targets, contracts,
-  docs, deploy scripts, frontend checks, `vitest --related`, Node tests, and
+  docs, deploy scripts, frontend checks, `vitest related --run`, Node tests, and
   the TypeScript SDK, running all selected tracks concurrently.
+  A change to `tests/fixtures/archived_turn_segments.json` selects the task
+  assembler and both storage authorities even when only the fixture changes.
 - `make test-full` adds the standalone runtime owners.
 - `make test-native` runs the focused standalone suites.
 - `make test-contract-wiring` runs the authz matcher, registration,
@@ -107,6 +109,15 @@ Tests specify outcomes; they do not freeze the implementation.
   prerequisite.
 
 ## Wall-clock policy
+
+The browser suite measures office layout and task history in separate
+Vitest project phases after the parallel unit files. Concurrent worker
+startup can consume a whole layout budget while the measured process is
+descheduled. Each file still runs once with its original timing assertions.
+
+World drawer and paper showcase tests await the actual component factories
+before checking mounts. To close a drawer during loading, the fixture signals
+entry to its module factory and holds the import until after Escape.
 
 The per-test hang guard, not the assertion, owns wall-clock limits. A test that
 waits for another thread or process releases it from observed state, never from

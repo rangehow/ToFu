@@ -769,23 +769,30 @@ impl Engine {
         let mut recovery_ids = BTreeSet::new();
         let mut history_recovery_ids = BTreeSet::new();
         let mut has_payload_references = false;
-        recovery_ids.extend(state.history_manifest_block_id);
-        recovery_ids.extend(state.authority_state_root.flatten());
-        history_recovery_ids.extend(state.history_manifest_block_id);
-        history_recovery_ids.extend(state.authority_state_root.flatten());
-        for record in &recovery.records {
-            check_cancelled()?;
-            // Replay below remains the authority for malformed/ambiguous tails.
-            if TransactionEnvelope::visit_recovery_ids(&record.payload, |id, is_carried_or_root| {
-                has_payload_references = true;
-                recovery_ids.insert(id);
-                if is_carried_or_root {
-                    history_recovery_ids.insert(id);
+        // Without a selected catalog there are no packed or historical
+        // locations to resolve. Skip the entire envelope prepass and its
+        // ID indexes. Replay still verifies every carried hash, checks
+        // identifier-only references and records loose sync obligations.
+        let has_catalog =
+            state.payload_manifest_block_id.is_some() || state.history_manifest_block_id.is_some();
+        if has_catalog {
+            recovery_ids.extend(state.history_manifest_block_id);
+            recovery_ids.extend(state.authority_state_root.flatten());
+            history_recovery_ids.extend(state.history_manifest_block_id);
+            history_recovery_ids.extend(state.authority_state_root.flatten());
+            for record in &recovery.records {
+                check_cancelled()?;
+                // Replay below remains the authority for malformed/ambiguous tails.
+                let visit = |id, is_carried_or_root| {
+                    has_payload_references = true;
+                    recovery_ids.insert(id);
+                    if is_carried_or_root {
+                        history_recovery_ids.insert(id);
+                    }
+                };
+                if TransactionEnvelope::visit_recovery_ids(&record.payload, visit).is_err() {
+                    break;
                 }
-            })
-            .is_err()
-            {
-                break;
             }
         }
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);

@@ -5408,13 +5408,6 @@ impl EntityDatabase {
                 .authority_state_update
                 .ok_or_else(|| invalid_data("latest transaction has no authority state root"))?,
         };
-        if let Some(root) = root {
-            Tree {
-                backend: &engine,
-                page_cache: None,
-            }
-            .load_root(root)?;
-        }
         let overlay_enabled = write_overlay_enabled();
         let database = Self {
             persona: EntityPersona::Writer(engine),
@@ -5442,8 +5435,9 @@ impl EntityDatabase {
                 Self::MERGE_CHUNK_ENTRIES_INITIAL,
             ),
         };
-        // Replayed deltas are committed data regardless of the write-mode
-        // flag: reads merge the store whenever it is non-empty.
+        // Replay starts by loading and verifying the root through the
+        // new page cache, even for a complete tree without deltas.
+        // Replayed deltas are committed data regardless of the write mode.
         database.replay_overlay_deltas()?;
         Ok(database)
     }

@@ -218,6 +218,26 @@ struct LeaseState {
     generation: u64,
 }
 
+/// The sole loader keeps this guard through validation and trusted recovery.
+/// Returning an error or unwinding must never publish a partially restored lease.
+struct LeaseLoad<'a> {
+    state: &'a LeaseState,
+    snapshot: Option<Value>,
+}
+impl LeaseLoad<'_> {
+    fn publish(mut self) -> Option<Value> {
+        self.state.ready.store(true, Ordering::Release);
+        self.snapshot.take()
+    }
+}
+impl Drop for LeaseLoad<'_> {
+    fn drop(&mut self) {
+        if !self.state.ready.load(Ordering::Acquire) {
+            self.state.poisoned.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Financial and elapsed-time restoration remains an explicitly trusted owner.
 pub trait Recovery {
     fn restore(
@@ -400,14 +420,11 @@ impl crate::agent_checkpoint::Port for Policy<'_, '_> {
         identity: crate::agent_checkpoint::Identity<'_>,
     ) -> Result<Option<Value>, Value> {
         self.identity(identity)?;
-        let state = self.lease.load().map_err(journal_error)?;
-        if let Some(state) = &state {
-            if let Err(error) = self.recovery.restore(identity, state) {
-                self.lease.state.poisoned.store(true, Ordering::Release);
-                return Err(error);
-            }
+        let load = self.lease.load_frontier().map_err(journal_error)?;
+        if let Some(state) = &load.snapshot {
+            self.recovery.restore(identity, state)?;
         }
-        Ok(state)
+        Ok(load.publish())
     }
     fn begin(
         &self,
@@ -446,7 +463,7 @@ impl crate::agent_checkpoint::Port for Policy<'_, '_> {
         state: &Value,
     ) -> Result<Vec<crate::agent_checkpoint::ReconciledTool>, Value> {
         self.identity(identity)?;
-        let record = self.lease.owned().map_err(journal_error)?;
+        let record = self.lease.ready_header().map_err(journal_error)?;
         if record.value["phase"] != "tools_pending" {
             return Err(journal_error(Error::Ineligible));
         }
@@ -895,6 +912,19 @@ impl<'s> Journal<'s> {
     }
 }
 impl Lease<'_, '_> {
+    fn not_ready(&self) -> Error {
+        if self.state.poisoned.load(Ordering::Acquire) {
+            Error::Poisoned
+        } else {
+            Error::Ineligible
+        }
+    }
+    fn ready_header(&self) -> Result<Header, Error> {
+        if !self.state.ready.load(Ordering::Acquire) {
+            return Err(self.not_ready());
+        }
+        self.owned()
+    }
     fn owned(&self) -> Result<Header, Error> {
         if self.state.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
@@ -926,12 +956,19 @@ impl Lease<'_, '_> {
     }
     /// Caller must restore pricing/time authority before handing this state to Agent.
     pub fn load(&self) -> Result<Option<Value>, Error> {
+        Ok(self.load_frontier()?.publish())
+    }
+    fn load_frontier(&self) -> Result<LeaseLoad<'_>, Error> {
         if self.state.loading.swap(true, Ordering::AcqRel) {
             return Err(Error::Ineligible);
         }
+        let mut load = LeaseLoad {
+            state: &self.state,
+            snapshot: None,
+        };
         let record = self.owned()?;
-        let result = match record.value["phase"].as_str() {
-            Some("new") => Ok(None),
+        load.snapshot = match record.value["phase"].as_str() {
+            Some("new") => None,
             Some("completed" | "tools_pending") => {
                 let state = self
                     .journal
@@ -940,35 +977,21 @@ impl Lease<'_, '_> {
                         self.journal.scope.owner,
                         &self.journal.scope.task_id,
                         record.version,
-                    )
-                    .and_then(|s| s.ok_or(Error::Invalid));
-                let result = state.and_then(|s| {
-                    self.journal.validate_frontier(
-                        &s,
-                        record.value["next_round"].as_u64().ok_or(Error::Invalid)?,
-                        record.value["phase"] == "tools_pending",
-                    )?;
-                    Ok(Some(s))
-                });
-                if result.is_err() {
-                    self.state.poisoned.store(true, Ordering::Release);
-                }
-                result
+                    )?
+                    .ok_or(Error::Invalid)?;
+                self.journal.validate_frontier(
+                    &state,
+                    record.value["next_round"].as_u64().ok_or(Error::Invalid)?,
+                    record.value["phase"] == "tools_pending",
+                )?;
+                Some(state)
             }
-            _ => Err(Error::Ineligible),
+            _ => return Err(Error::Ineligible),
         };
-        if result.is_ok() {
-            self.state.ready.store(true, Ordering::Release);
-        } else {
-            self.state.poisoned.store(true, Ordering::Release);
-        }
-        result
+        Ok(load)
     }
     pub fn begin(&self, round: u64) -> Result<(), Error> {
-        if !self.state.ready.load(Ordering::Acquire) {
-            return Err(Error::Ineligible);
-        }
-        let mut record = self.owned()?;
+        let mut record = self.ready_header()?;
         if record.value["next_round"].as_u64() != Some(round)
             || !matches!(record.value["phase"].as_str(), Some("new" | "completed"))
         {
@@ -978,7 +1001,7 @@ impl Lease<'_, '_> {
         self.commit(&record, SnapshotWrite::Keep)
     }
     pub fn complete(&self, state: &Value) -> Result<(), Error> {
-        let mut record = self.owned()?;
+        let mut record = self.ready_header()?;
         let pending = record.value["phase"] == "tools_pending";
         if record.value["phase"] != "inflight" && !pending {
             return Err(Error::Ineligible);
@@ -1008,10 +1031,7 @@ impl Lease<'_, '_> {
     /// Commit the paid response and entire unresolved batch before any tool.
     /// A lost ACK poisons this lease; neither begin nor release can bypass it.
     pub fn pending(&self, state: &Value) -> Result<(), Error> {
-        if !self.state.ready.load(Ordering::Acquire) {
-            return Err(Error::Ineligible);
-        }
-        let mut record = self.owned()?;
+        let mut record = self.ready_header()?;
         if record.value["phase"] != "inflight" {
             return Err(Error::Ineligible);
         }
@@ -1024,30 +1044,43 @@ impl Lease<'_, '_> {
         record.value["next_round"] = json!(next);
         self.commit(&record, SnapshotWrite::Replace(state))
     }
+    /// Cleanup can precede the first load. Claim its slot until the durable
+    /// transition returns, so a concurrent callback cannot restore a closing
+    /// lease. A refused release of pending tools must still allow a later load.
+    fn close(&self, change: impl FnOnce(&mut Value) -> Result<(), Error>) -> Result<(), Error> {
+        let unused = !self.state.ready.load(Ordering::Acquire);
+        if unused && self.state.loading.swap(true, Ordering::AcqRel) {
+            return Err(self.not_ready());
+        }
+        let result = self.owned().and_then(|mut record| {
+            change(&mut record.value)?;
+            self.commit(&record, SnapshotWrite::Keep)
+        });
+        if unused {
+            self.state.loading.store(false, Ordering::Release);
+        }
+        result
+    }
     /// Explicit release only after the execution owner has joined all effects.
     /// Dropping this handle intentionally leaves its durable lease fenced.
     pub fn release(&self) -> Result<(), Error> {
-        if self.state.loading.load(Ordering::Acquire) && !self.state.ready.load(Ordering::Acquire) {
-            return Err(Error::Ineligible);
-        }
-        let mut record = self.owned()?;
-        if !matches!(record.value["phase"].as_str(), Some("new" | "completed")) {
-            return Err(Error::Ineligible);
-        }
-        record.value["lease"] = Value::Null;
-        self.commit(&record, SnapshotWrite::Keep)
+        self.close(|header| {
+            if !matches!(header["phase"].as_str(), Some("new" | "completed")) {
+                return Err(Error::Ineligible);
+            }
+            header["lease"] = Value::Null;
+            Ok(())
+        })
     }
     /// Terminal publication cannot be replaced by recovery or a later begin.
     pub fn seal(&self) -> Result<(), Error> {
-        if self.state.loading.load(Ordering::Acquire) && !self.state.ready.load(Ordering::Acquire) {
-            return Err(Error::Ineligible);
-        }
-        let mut record = self.owned()?;
-        if record.value["phase"] == "terminal" {
-            return Err(Error::Ineligible);
-        }
-        record.value["phase"] = json!("terminal");
-        self.commit(&record, SnapshotWrite::Keep)
+        self.close(|header| {
+            if header["phase"] == "terminal" {
+                return Err(Error::Ineligible);
+            }
+            header["phase"] = json!("terminal");
+            Ok(())
+        })
     }
 }
 

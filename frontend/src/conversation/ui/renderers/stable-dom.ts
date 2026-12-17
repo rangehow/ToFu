@@ -302,6 +302,7 @@ export function setManagedHtml(node: HTMLElement, html: string): boolean {
 function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?: string): boolean {
   let boundary = 0;
   let retained: Element | null = null;
+  let hasExpandedCode = false;
   if (previous) {
     // Compute the shared boundary once; comparing every growing prefix would
     // make completion quadratic in the number of already-rendered blocks.
@@ -310,7 +311,9 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
         && previous.charCodeAt(unchangedLength) === html.charCodeAt(unchangedLength)) {
       unchangedLength++;
     }
-    for (const child of Array.from(node.children)) {
+    const children = Array.from(node.children);
+    hasExpandedCode = children.some(isExpandedCodeBlock);
+    for (const child of children) {
       const serialized = child.outerHTML;
       const start = previous.indexOf(serialized, boundary);
       const end = start + serialized.length;
@@ -320,13 +323,32 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
       boundary = end;
     }
   }
-  if (!retained) return setManagedHtml(node, html);
+  if (!retained && !hasExpandedCode) return setManagedHtml(node, html);
   // Only complete parser/sanitizer output authorizes this replacement. A
   // changed multi-block tail must not destroy an identical reading prefix.
   const template = node.ownerDocument.createElement('template');
   template.innerHTML = html.slice(boundary);
-  while (retained.nextSibling) node.removeChild(retained.nextSibling);
   const appendedSingleElement = template.content.children.length === 1;
+  // Highlighting can change every fence in the suffix. Keep matching expanded
+  // blocks connected so the reader's focused control never leaves the document.
+  if (hasExpandedCode) {
+    let current = retained ? retained.nextElementSibling : node.firstElementChild;
+    for (const next of Array.from(template.content.children)) {
+      if (!current) break;
+      if (isExpandedCodeBlock(current) && patchStreamingPre(current, next)) {
+        while (current.previousSibling && current.previousSibling !== retained) {
+          current.previousSibling.remove();
+        }
+        while (template.content.firstChild !== next) {
+          node.insertBefore(template.content.firstChild!, current);
+        }
+        next.remove();
+        retained = current;
+      }
+      current = current.nextElementSibling;
+    }
+  }
+  while (node.lastChild && node.lastChild !== retained) node.lastChild.remove();
   node.appendChild(template.content);
   const managedNode = node as ManagedHtmlElement;
   managedNode._tofuRenderedHtml = html;
@@ -393,13 +415,16 @@ function codeHeaderLanguage(header: Element): string {
   return (header.querySelector('span')?.textContent ?? '').split(' · ')[0];
 }
 
+function isExpandedCodeBlock(element: Element): boolean {
+  return element.tagName === 'PRE' && element.getAttribute('data-collapsed') === 'false'
+    && element.classList.contains('code-long');
+}
+
 function patchStreamingPre(tail: Element, nextTail: Element): boolean {
   if (tail.tagName !== 'PRE' || nextTail.tagName !== 'PRE') return false;
   const tailCode = directTagChild(tail, 'CODE');
   const nextCode = directTagChild(nextTail, 'CODE');
   if (!tailCode || !nextCode) return false;
-  if (!isPlainTextElement(tailCode) || !isPlainTextElement(nextCode)) return false;
-  if (!sameAttributes(tailCode, nextCode)) return false;
   const tailHeader = directClassChild<HTMLElement>(tail as HTMLElement, 'code-header');
   const nextHeader = directClassChild<HTMLElement>(nextTail as HTMLElement, 'code-header');
   if (Boolean(tailHeader) !== Boolean(nextHeader)) return false;
@@ -413,10 +438,34 @@ function patchStreamingPre(tail: Element, nextTail: Element): boolean {
   }
   const prevText = tailCode.textContent ?? '';
   const nextText = nextCode.textContent ?? '';
-  if (nextText.startsWith(prevText)) {
+  const append = nextText.startsWith(prevText);
+  // Markdown can terminate a still-growing line with a synthetic newline.
+  const beforeNewline = !append && prevText.endsWith('\n') && nextText.endsWith('\n')
+    && nextText.startsWith(prevText.slice(0, -1));
+  if (!append && !beforeNewline) return false;
+
+  const toggle = isExpandedCodeBlock(tail) && tailHeader?.querySelector('button.code-collapse-btn');
+  const nextToggle = toggle && nextHeader?.querySelector('button.code-collapse-btn');
+  const expanded = toggle && nextToggle && nextTail.getAttribute('data-collapsed') === 'true'
+    && sameAttributes(toggle, nextToggle);
+  const plain = isPlainTextElement(tailCode) && isPlainTextElement(nextCode);
+  if (!expanded && (!plain || !sameAttributes(tailCode, nextCode))) return false;
+  if (expanded) {
+    syncElementAttributes(tailCode, nextCode);
+    // Keep the reader's choice and the label supplied by the delegated action.
+    nextTail.setAttribute('data-collapsed', 'false');
+    setStableText(nextToggle, toggle.textContent ?? '');
+  }
+  if (!plain) {
+    // Upgrade the markup without detaching the horizontal scroll container.
+    if (!tailCode.isEqualNode(nextCode)) {
+      const contents = nextCode.ownerDocument.createRange();
+      contents.selectNodeContents(nextCode);
+      tailCode.replaceChildren(contents.extractContents());
+    }
+  } else if (append) {
     appendPlainTextDelta(tailCode, nextText);
-  } else if (prevText.endsWith('\n') && nextText.endsWith('\n')
-      && nextText.startsWith(prevText.slice(0, -1))) {
+  } else {
     const inserted = nextText.slice(prevText.length - 1, nextText.length - 1);
     if (inserted) {
       if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
@@ -425,8 +474,6 @@ function patchStreamingPre(tail: Element, nextTail: Element): boolean {
         setStableText(tailCode, nextText);
       }
     }
-  } else {
-    return false;
   }
   syncElementAttributes(tail, nextTail);
   if (tailHeader && nextHeader && tailHeader.innerHTML !== nextHeader.innerHTML) {

@@ -66,6 +66,22 @@ export function openConversationTurn(conversationId: string, turn: { turnId: str
 
 export function cancelPendingReveal(): void { pendingReveal?.(); }
 
+let warmedMarkdownEnsure: (() => unknown) | null = null;
+
+/** Pre-warm the lazy markdown vendor chunk without blocking or rejecting the caller. */
+function prewarmMarkdownVendors(): void {
+  const ensure = readLiveRuntimeBinding('ensureMarkdownVendors') as (() => unknown) | undefined;
+  if (typeof ensure !== 'function' || warmedMarkdownEnsure === ensure) return;
+  warmedMarkdownEnsure = ensure;
+  try {
+    void Promise.resolve(ensure()).catch(() => {
+      if (warmedMarkdownEnsure === ensure) warmedMarkdownEnsure = null;
+    });
+  } catch {
+    if (warmedMarkdownEnsure === ensure) warmedMarkdownEnsure = null;
+  }
+}
+
 /** The classic application's ports; a mode replaces only what it shows differently. */
 export function runtimeOpenPorts(overrides: Partial<DeliverableOpenPorts> = {}): DeliverableOpenPorts {
   return {
@@ -75,6 +91,7 @@ export function runtimeOpenPorts(overrides: Partial<DeliverableOpenPorts> = {}):
     },
     openTurn: openConversationTurn,
     markdown(source) {
+      prewarmMarkdownVendors();
       const render = readLiveRuntimeBinding('renderMarkdown') as ((text: string) => string) | undefined;
       if (typeof render === 'function') return render(source);
       const node = document.createElement('p');
@@ -90,6 +107,7 @@ function reportCard(
   ports: DeliverableOpenPorts,
 ): { host: HTMLElement; load?: (isCurrent: () => boolean) => void } {
   const copy = deliverableCopy(item);
+  prewarmMarkdownVendors();
   if (item.kind === 'completion') {
     // No report message exists: the task's final progress note, under what it is.
     const host = document.createElement('div');

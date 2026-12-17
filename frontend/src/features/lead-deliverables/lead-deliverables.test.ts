@@ -348,4 +348,133 @@ describe('lazy tool-card loading for report dialogs', () => {
     await flush();
     expect(staleDialog.querySelector('[role="alert"]')).toBeNull();
   });
+
+  describe('markdown vendor pre-warming', () => {
+    const runtimeWindow = window as unknown as Record<string, unknown>;
+
+    afterEach(() => {
+      delete runtimeWindow.ensureMarkdownVendors;
+      delete runtimeWindow.renderMarkdown;
+    });
+
+    it('pre-warms ensureMarkdownVendors in parallel with async report loading and on completion cards, skipping non-reports', async () => {
+      const nonReportEnsure = vi.fn(() => Promise.resolve());
+      runtimeWindow.ensureMarkdownVendors = nonReportEnsure;
+      const { createDeliverableOpener: createLazyOpener } = await import('./open');
+      const { open } = ports();
+      const nonReportOpener = createLazyOpener(open);
+      expect(nonReportOpener.open(item(30, { id: 'artifact:x', kind: 'file', artifactId: 'x', summary: undefined }))).toBe(true);
+      expect(nonReportOpener.open(item(31, { id: 'merge:x:w', kind: 'merge', summary: undefined,
+        result: { conversationId: 'worker', turnId: 'wt', ordinal: 1 } }))).toBe(true);
+      expect(nonReportEnsure).not.toHaveBeenCalled();
+
+      let resolveEnsure!: () => void;
+      const reportEnsure = vi.fn(() => new Promise<void>(resolve => { resolveEnsure = resolve; }));
+      runtimeWindow.ensureMarkdownVendors = reportEnsure;
+      runtimeWindow.renderMarkdown = vi.fn((source: string) => `<p>${source}</p>`);
+
+      const loader = setupDeferredToolCards();
+      const { createDeliverableOpener: createReportOpener, runtimeOpenPorts: createReportPorts } = await import('./open');
+      const opener = createReportOpener(createReportPorts());
+
+      loader.defer();
+      expect(opener.open(item(32, { summary: 'Parallel **report**' }))).toBe(true);
+      // Starts warming immediately before the lazy tool-cards chunk settles.
+      expect(reportEnsure).toHaveBeenCalledTimes(1);
+
+      loader.resolveWithFake();
+      const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+      await vi.waitFor(() => {
+        expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
+      });
+      expect(dialog.textContent).toContain('Parallel **report**');
+      expect(reportEnsure).toHaveBeenCalledTimes(1);
+
+      resolveEnsure();
+      await flush();
+      dialog.close();
+
+      expect(opener.open(item(33, { kind: 'completion', id: 'completion:33', summary: 'All done' }))).toBe(true);
+      expect(reportEnsure).toHaveBeenCalledTimes(1);
+      document.querySelector<HTMLDialogElement>('dialog')?.close();
+
+      const completionEnsure = vi.fn(() => Promise.resolve());
+      runtimeWindow.ensureMarkdownVendors = completionEnsure;
+      const { open: stubPorts } = ports();
+      expect(createLazyOpener(stubPorts).open(item(34, { kind: 'completion', id: 'completion:34', summary: 'Fresh completion' }))).toBe(true);
+      expect(completionEnsure).toHaveBeenCalledTimes(1);
+    });
+
+    it('pre-warms ensureMarkdownVendors once when runtimeOpenPorts().markdown is invoked before warming', async () => {
+      const { runtimeOpenPorts } = await import('./open');
+      const ensure = vi.fn(() => Promise.resolve());
+      const render = vi.fn((source: string) => `<em>${source}</em>`);
+      runtimeWindow.ensureMarkdownVendors = ensure;
+      runtimeWindow.renderMarkdown = render;
+
+      const runtimePorts = runtimeOpenPorts();
+      expect(runtimePorts.markdown('first')).toBe('<em>first</em>');
+      expect(runtimePorts.markdown('second')).toBe('<em>second</em>');
+      expect(ensure).toHaveBeenCalledTimes(1);
+      expect(render).toHaveBeenCalledTimes(2);
+
+      const fallbackEnsure = vi.fn(() => Promise.resolve());
+      runtimeWindow.ensureMarkdownVendors = fallbackEnsure;
+      delete runtimeWindow.renderMarkdown;
+      expect(runtimePorts.markdown('plain')).toBe('<p>plain</p>');
+      expect(fallbackEnsure).toHaveBeenCalledTimes(1);
+    });
+
+    it('swallows ensureMarkdownVendors rejections and synchronous throws cleanly and retries after failure', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (event: PromiseRejectionEvent) => { unhandled.push(event.reason); };
+      window.addEventListener('unhandledrejection', onUnhandled);
+      try {
+        const { createDeliverableOpener: createLazyOpener, runtimeOpenPorts } = await import('./open');
+        const flakyEnsure = vi.fn()
+          .mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValueOnce(undefined);
+        runtimeWindow.ensureMarkdownVendors = flakyEnsure;
+        runtimeWindow.renderMarkdown = (source: string) => `<p>${source}</p>`;
+
+        const runtimePorts = runtimeOpenPorts();
+        expect(runtimePorts.markdown('first')).toBe('<p>first</p>');
+        await flush();
+        expect(flakyEnsure).toHaveBeenCalledTimes(1);
+        expect(unhandled).toEqual([]);
+
+        expect(runtimePorts.markdown('retry')).toBe('<p>retry</p>');
+        await flush();
+        expect(flakyEnsure).toHaveBeenCalledTimes(2);
+        expect(unhandled).toEqual([]);
+
+        const throwingEnsure = vi.fn(() => { throw new Error('sync boom'); });
+        runtimeWindow.ensureMarkdownVendors = throwingEnsure;
+        expect(() => createLazyOpener(runtimePorts).open(
+          item(35, { kind: 'completion', id: 'completion:35', summary: 'Still opens' }),
+        )).not.toThrow();
+        expect(document.querySelector('dialog')?.textContent).toContain('Still opens');
+        expect(throwingEnsure).toHaveBeenCalled();
+        document.querySelector<HTMLDialogElement>('dialog')?.close();
+
+        const loader = setupDeferredToolCards();
+        const reportRejectEnsure = vi.fn(() => Promise.reject(new Error('chunk failed')));
+        runtimeWindow.ensureMarkdownVendors = reportRejectEnsure;
+        const { createDeliverableOpener: createReportOpener } = await import('./open');
+        const { open } = ports();
+        loader.defer();
+        expect(createReportOpener(open).open(item(36, { summary: 'Renders despite preload error' }))).toBe(true);
+        await flush();
+        loader.resolveWithFake();
+        const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+        await vi.waitFor(() => {
+          expect(dialog.querySelector('details[data-tool-card="report_to_user"]')).not.toBeNull();
+        });
+        expect(reportRejectEnsure).toHaveBeenCalledTimes(1);
+        expect(unhandled).toEqual([]);
+      } finally {
+        window.removeEventListener('unhandledrejection', onUnhandled);
+      }
+    });
+  });
 });

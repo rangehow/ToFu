@@ -1259,18 +1259,22 @@ pub(super) async fn submit(
                                     .chain(std::iter::once("local_cli"))
                                     .map(str::to_owned)
                                     .collect();
+                            let tenant = crate::routes::tenant_id_str(Some(principal));
+                            let mut health = routes.route_health_for_owner(owner, &tenant).await;
+                            let now_s = crate::routes::now_seconds();
                             let compile_opts = tofu_model_routing::traversal::CompileOptions {
                                 required_capabilities: vec!["text".into()],
                                 required_context: 1,
                                 required_protocols: protocols,
-                                now: crate::routes::now_seconds(),
+                                now: now_s,
+                                health_now: Some(now_s),
                                 ..Default::default()
                             };
                             if let Ok(out) = tofu_model_routing::traversal::compile_candidates(
                                 &authority,
                                 &sel,
                                 &compile_opts,
-                                None,
+                                Some(&mut health),
                             ) {
                                 if resolve_cli_route {
                                     if let Some(winner) = out.candidates.first() {
@@ -2990,6 +2994,7 @@ mod tests {
     async fn native_gemini_beats_local_cli_and_local_cli_only_fails_fast_when_auto_disabled() {
         struct PersonalRoutingStore {
             routing_row: Value,
+            records: Mutex<std::collections::HashMap<(String, String), Value>>,
             writes: Mutex<Vec<(String, Map<String, Value>)>>,
         }
 
@@ -3005,11 +3010,23 @@ mod tests {
             fn query(
                 &self,
                 operation: &str,
-                _payload: &Map<String, Value>,
+                payload: &Map<String, Value>,
             ) -> Result<Value, RouteStorageError> {
                 match operation {
                     "conversation.get" => Ok(json!({"metadata":{"rev":1,"settings":{}}})),
                     "model_routing.get" => Ok(self.routing_row.clone()),
+                    "record.get" => {
+                        let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                        let key = payload["key"].as_str().unwrap_or("").to_owned();
+                        Ok(self
+                            .records
+                            .lock()
+                            .unwrap()
+                            .get(&(ns.clone(), key.clone()))
+                            .cloned()
+                            .map(|value| json!({"namespace": ns, "key": key, "value": value, "version": 1}))
+                            .unwrap_or(Value::Null))
+                    }
                     other => panic!("unexpected query {other}"),
                 }
             }
@@ -3185,6 +3202,7 @@ mod tests {
         });
         let store = Arc::new(PersonalRoutingStore {
             routing_row: json!({"revision": revision, "document": routing_doc}),
+            records: Mutex::default(),
             writes: Mutex::default(),
         });
         let data_dir =
@@ -3244,9 +3262,60 @@ mod tests {
             {"kind": "video", "attachmentId": "vid_0123456789abcdef"}
         ]);
         let (gem_media_status, gem_media_resp) =
-            request(&routes, "conv-gem-media", "chat", None, gem_body).await;
+            request(&routes, "conv-gem-media", "chat", None, gem_body.clone()).await;
         assert_eq!(gem_media_status, StatusCode::OK, "{gem_media_resp}");
         assert_eq!(store.writes.lock().unwrap().len(), 2);
+
+        // 4. Exhausting owner 99's `cred_google` does not affect owner 7;
+        //    exhausting owner 7's `cred_google` in `SupplyHealthLedger` removes
+        //    the native route so only `local_cli` remains and `allow_cli_auto == false`
+        //    fails fast with HTTP 400.
+        let now_ms = crate::routes::now_millis();
+        let mut ledger = tofu_resource_fabric::supply::SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                "google_ai",
+                "cred_google",
+                "",
+            ),
+            "quota exhausted",
+            Some(now_ms + 3 * 86_400_000),
+            now_ms,
+        );
+        store.records.lock().unwrap().insert(
+            (
+                tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(99),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let (other_status, other_resp) = request(
+            &routes,
+            "conv-gem-media-other",
+            "chat",
+            None,
+            gem_body.clone(),
+        )
+        .await;
+        assert_eq!(other_status, StatusCode::OK, "{other_resp}");
+
+        store.records.lock().unwrap().insert(
+            (
+                tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(7),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let (exh_status, exh_resp) =
+            request(&routes, "conv-gem-media-exh", "chat", None, gem_body).await;
+        assert_eq!(exh_status, StatusCode::BAD_REQUEST, "{exh_resp}");
+        assert!(
+            exh_resp
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("local cli"),
+            "{exh_resp}"
+        );
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

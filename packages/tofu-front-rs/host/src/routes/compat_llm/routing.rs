@@ -7,7 +7,10 @@ use crate::routes::http_client::{
     resolve_owner_provider_target, resolve_secret_plaintext, ResolvedProviderTarget,
 };
 use crate::routes::oauth_live_quota::{resolve_claude_bearer, resolve_codex_bearer};
-use crate::routes::{now_seconds, tenant_id_str, update_json_file_atomic, NativeRoutes};
+use crate::routes::{
+    hydrate_health_table_from_ledger, load_owner_supply_health, new_route_health_table, now_millis,
+    now_seconds, tenant_id_str, update_json_file_atomic, NativeRoutes,
+};
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -28,6 +31,8 @@ use tofu_model_routing::traversal::{
 #[derive(Clone, Debug)]
 pub(super) struct CompatCandidate {
     pub target: ResolvedProviderTarget,
+    pub owner_id: i64,
+    pub tenant_id: String,
     pub provider_id: String,
     pub deployment_id: String,
     pub connection_id: String,
@@ -203,7 +208,8 @@ pub(super) async fn resolve_compat_candidates(
                 } else {
                     "text"
                 };
-                let now = now_seconds();
+                let now_ms = u64::try_from(now_millis()).unwrap_or(0);
+                let now = (now_ms as f64) / 1000.0;
                 let options = CompileOptions {
                     required_capabilities: vec![cap.into()],
                     required_protocols: protocols.clone(),
@@ -266,24 +272,36 @@ pub(super) async fn resolve_compat_candidates(
                 };
 
                 if let Some(selection) = primary_selection {
+                    let ledger = load_owner_supply_health(routes, owner_id).await;
                     let mut compiled_list = {
-                        let mut health = routes
-                            .route_health
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
+                        let mut health = routes.route_health_for_owner_with_ledger(
+                            owner_id, &tenant, &ledger, now_ms, now,
+                        );
                         let mut list =
                             compile_candidates(&authority, &selection, &options, Some(&mut health))
                                 .map(|t| t.candidates)
                                 .unwrap_or_default();
                         if list.is_empty() && !permit_cross_model {
                             // When every same-model route is in temporary health cooldown and
-                            // cross-model fallback is disallowed, still surface the same-model
-                            // candidates (rather than hard-failing with 503 for the entire
-                            // cooldown window) so upstream either succeeds on recovery or
-                            // returns the true upstream status (e.g., 429).
-                            list = compile_candidates(&authority, &selection, &options, None)
-                                .map(|t| t.candidates)
-                                .unwrap_or_default();
+                            // cross-model fallback is disallowed, still surface transiently
+                            // cooled same-model candidates (rather than hard-failing with 503)
+                            // while continuing to exclude durably exhausted credentials from
+                            // the owner's `SupplyHealthLedger` until their exact reset time.
+                            let mut durable_health = new_route_health_table();
+                            hydrate_health_table_from_ledger(
+                                &mut durable_health,
+                                &ledger,
+                                now_ms,
+                                now,
+                            );
+                            list = compile_candidates(
+                                &authority,
+                                &selection,
+                                &options,
+                                Some(&mut durable_health),
+                            )
+                            .map(|t| t.candidates)
+                            .unwrap_or_default();
                         }
                         if permit_cross_model {
                             let orig_provider = list
@@ -519,6 +537,8 @@ pub(super) async fn resolve_compat_candidates(
                                 extra_headers,
                                 paid_chat: None,
                             },
+                            owner_id,
+                            tenant_id: tenant.clone(),
                             provider_id: cand_provider_id,
                             deployment_id: cand_deployment_id,
                             connection_id: cand_connection_id,
@@ -550,6 +570,8 @@ pub(super) async fn resolve_compat_candidates(
     )
     .await?;
     Ok(vec![CompatCandidate {
+        owner_id,
+        tenant_id: tenant,
         provider_id: target.provider_id.clone(),
         deployment_id: target.wire_model.clone(),
         connection_id: target.base_url.clone(),
@@ -596,19 +618,20 @@ pub(super) fn record_candidate_failure(
 ) {
     let target = cand.health_target(status_code, kind);
     let reason = classify_failure(status_code, kind);
-    let mut health = routes
-        .route_health
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    health.record_failure(target, reason, None, now_seconds());
+    routes.record_route_failure(
+        &cand.tenant_id,
+        cand.owner_id,
+        target,
+        reason,
+        None,
+        now_seconds(),
+    );
 }
 
 pub(super) fn record_candidate_success(routes: &NativeRoutes, cand: &CompatCandidate) {
-    let mut health = routes
-        .route_health
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    health.record_success(
+    routes.record_route_success(
+        &cand.tenant_id,
+        cand.owner_id,
         &cand.provider_id,
         &cand.deployment_id,
         &cand.connection_id,
@@ -746,5 +769,274 @@ mod tests {
             classify_http_failure_kind(529, "overloaded"),
             "upstream_http_error"
         );
+    }
+
+    struct RoutingTestStore {
+        doc: Value,
+        records: std::sync::Mutex<std::collections::HashMap<(String, String), Value>>,
+    }
+
+    impl crate::routes::ApiStoragePort for RoutingTestStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            match operation {
+                "model_routing.get" => Ok(json!({ "document": self.doc, "revision": 1 })),
+                "record.get" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let guard = self.records.lock().unwrap();
+                    if let Some(val) = guard.get(&(ns.clone(), key.clone())) {
+                        return Ok(
+                            json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                        );
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn dual_local_doc() -> Value {
+        json!({
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [{ "creator_id": "openai", "name": "OpenAI" }],
+            "models": [{
+                "creator_id": "openai",
+                "model_id": "gpt-test",
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "quality_rank": 90
+            }],
+            "providers": [
+                { "provider_id": "prov_a", "name": "Primary", "scope": "public" },
+                { "provider_id": "prov_b", "name": "Backup", "scope": "public" }
+            ],
+            "provider_accesses": [
+                { "provider_access_id": "acc_a", "provider_id": "prov_a", "enabled": true },
+                { "provider_access_id": "acc_b", "provider_id": "prov_b", "enabled": true }
+            ],
+            "connections": [
+                { "connection_id": "conn_a", "provider_access_id": "acc_a", "base_url": "http://127.0.0.1:19991/v1", "protocol": "openai", "enabled": true, "priority": 1 },
+                { "connection_id": "conn_b", "provider_access_id": "acc_b", "base_url": "http://127.0.0.1:19992/v1", "protocol": "openai", "enabled": true, "priority": 2 }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_a",
+                    "provider_access_id": "acc_a",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["conn_a"],
+                        "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                    }
+                },
+                {
+                    "credential_id": "cred_b",
+                    "provider_access_id": "acc_b",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["conn_b"],
+                        "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                    }
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off_a",
+                    "provider_access_id": "acc_a",
+                    "identity_state": "confirmed",
+                    "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 1
+                },
+                {
+                    "offering_id": "off_b",
+                    "provider_access_id": "acc_b",
+                    "identity_state": "confirmed",
+                    "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 2
+                }
+            ],
+            "deployments": [
+                { "deployment_id": "dep_a", "offering_id": "off_a", "connection_id": "conn_a", "wire_model_id": "gpt-test", "priority": 1 },
+                { "deployment_id": "dep_b", "offering_id": "off_b", "connection_id": "conn_b", "wire_model_id": "gpt-test", "priority": 2 }
+            ],
+            "revocation_history": []
+        })
+    }
+
+    fn owner_ctx(owner_id: i64, tenant_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            key_id: format!("k-{owner_id}"),
+            name: format!("u-{owner_id}"),
+            scopes: std::collections::BTreeSet::from(["chat".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: String::new(),
+            tenant_id: tenant_id.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_compat_candidates_isolates_owners_and_respects_durable_exhaustion_on_retry() {
+        use tofu_resource_fabric::supply::{SupplyHealthLedger, SUPPLY_HEALTH_NAMESPACE};
+
+        let now_ms = crate::routes::now_millis();
+        let mut ledger = SupplyHealthLedger::default();
+        // Multi-day reset (3 days out, well past 300s).
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("prov_a", "cred_a", ""),
+            "monthly quota exhausted",
+            Some(now_ms + 3 * 86_400_000),
+            now_ms,
+        );
+        let mut records = std::collections::HashMap::new();
+        records.insert(
+            (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(1),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let store = Arc::new(RoutingTestStore {
+            doc: dual_local_doc(),
+            records: std::sync::Mutex::new(records),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+
+        // 1. Owner 1 skips durably exhausted cred_a and selects cred_b;
+        //    owner 2 (and owner 1 in no-ledger) still sees cred_a first.
+        let cands_1 = resolve_compat_candidates(
+            &routes,
+            &owner_ctx(1, Some("t1")),
+            1,
+            Some("gpt-test"),
+            None,
+            None,
+            false,
+            "text",
+        )
+        .await
+        .expect("owner 1 resolves backup");
+        let ids_1: Vec<&str> = cands_1.iter().map(|c| c.credential_id.as_str()).collect();
+        assert_eq!(
+            ids_1,
+            vec!["cred_b"],
+            "durably exhausted cred_a leaked: {ids_1:?}"
+        );
+
+        let cands_2 = resolve_compat_candidates(
+            &routes,
+            &owner_ctx(2, Some("t1")),
+            2,
+            Some("gpt-test"),
+            None,
+            None,
+            false,
+            "text",
+        )
+        .await
+        .expect("owner 2 resolves primary");
+        assert_eq!(cands_2[0].credential_id, "cred_a");
+
+        // 2. When owner 1's backup cred_b is ALSO transiently cooled, same-model retry
+        //    only surfaces transiently cooled cred_b and STILL excludes durably exhausted cred_a.
+        record_candidate_failure(&routes, &cands_1[0], Some(529), "upstream_http_error");
+        let retry_1 = resolve_compat_candidates(
+            &routes,
+            &owner_ctx(1, Some("t1")),
+            1,
+            Some("gpt-test"),
+            None,
+            None,
+            false,
+            "text",
+        )
+        .await
+        .expect("transiently cooled cred_b still surfaced");
+        let retry_ids: Vec<&str> = retry_1.iter().map(|c| c.credential_id.as_str()).collect();
+        assert_eq!(
+            retry_ids,
+            vec!["cred_b"],
+            "same-model retry must not resurrect durably exhausted cred_a: {retry_ids:?}"
+        );
+
+        // 3. Transient failure recorded for owner 1 in tenant t1 does not bleed into owner 2 or tenant t2.
+        let cands_2_after = resolve_compat_candidates(
+            &routes,
+            &owner_ctx(2, Some("t1")),
+            2,
+            Some("gpt-test"),
+            None,
+            None,
+            false,
+            "text",
+        )
+        .await
+        .expect("owner 2 unaffected");
+        let ids_2_after: Vec<&str> = cands_2_after
+            .iter()
+            .map(|c| c.credential_id.as_str())
+            .collect();
+        assert_eq!(ids_2_after, vec!["cred_a", "cred_b"]);
+
+        // 4. When ALL same-model credentials are durably exhausted, retry returns Err.
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("prov_b", "cred_b", ""),
+            "monthly quota exhausted",
+            Some(now_ms + 3 * 86_400_000),
+            now_ms,
+        );
+        store.records.lock().unwrap().insert(
+            (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(1),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        let err = resolve_compat_candidates(
+            &routes,
+            &owner_ctx(1, Some("t1")),
+            1,
+            Some("gpt-test"),
+            None,
+            None,
+            false,
+            "text",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("gpt-test"), "unexpected err: {err}");
     }
 }

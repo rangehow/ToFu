@@ -437,7 +437,7 @@ pub struct NativeRoutes {
     storage_health: Mutex<Value>,
     storage_ready: AtomicBool,
     pub(crate) mcp_server: mcp_server::McpServerState,
-    pub(crate) route_health: Mutex<tofu_model_routing::health::HealthTable>,
+    pub(crate) route_health: SharedOwnerRouteHealth,
     pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
     webhook_dispatcher_attached: OnceLock<()>,
     webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache,
@@ -529,7 +529,7 @@ impl NativeRoutes {
             })),
             storage_ready: AtomicBool::new(true),
             mcp_server: mcp_server::McpServerState::default(),
-            route_health: Mutex::new(tofu_model_routing::health::HealthTable::new(1024, 300.0)),
+            route_health: Arc::new(Mutex::new(OwnerRouteHealth::default())),
             rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
             webhook_dispatcher_attached: OnceLock::new(),
             webhook_subscription_cache: crate::webhooks_engine::WebhookSubscriptionCache::default(),
@@ -580,6 +580,85 @@ impl NativeRoutes {
 
     pub fn rate_limiter(&self) -> Arc<crate::rate_limit::ApiKeyRateLimiter> {
         Arc::clone(&self.rate_limiter)
+    }
+
+    /// Return an owner- and tenant-scoped `HealthTable` combining live
+    /// in-process transient cooldowns with the owner's durable
+    /// `SupplyHealthLedger` quota exhaustions (preserving exact
+    /// `cooled_until_ms` reset horizons without truncating to a flat TTL).
+    pub(super) async fn route_health_for_owner(
+        &self,
+        owner_user_id: i64,
+        tenant_id: &str,
+    ) -> tofu_model_routing::health::HealthTable {
+        let now_ms = u64::try_from(now_millis()).unwrap_or(0);
+        let now_s = (now_ms as f64) / 1000.0;
+        let ledger = load_owner_supply_health(self, owner_user_id).await;
+        self.route_health_for_owner_with_ledger(owner_user_id, tenant_id, &ledger, now_ms, now_s)
+    }
+
+    pub(super) fn route_health_for_owner_with_ledger(
+        &self,
+        owner_user_id: i64,
+        tenant_id: &str,
+        ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+        now_ms: u64,
+        now_s: f64,
+    ) -> tofu_model_routing::health::HealthTable {
+        let mut table = self
+            .route_health
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .snapshot_for_owner(tenant_id, owner_user_id, now_s);
+        hydrate_health_table_from_ledger(&mut table, ledger, now_ms, now_s);
+        table
+    }
+
+    pub(super) fn record_route_failure(
+        &self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        target: tofu_model_routing::health::HealthTarget,
+        reason: &str,
+        cooldown_seconds: Option<f64>,
+        now_s: f64,
+    ) {
+        self.route_health
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .record_failure(
+                tenant_id,
+                owner_user_id,
+                target,
+                reason,
+                cooldown_seconds,
+                now_s,
+            );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_route_success(
+        &self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        provider_id: &str,
+        deployment_id: &str,
+        connection_id: &str,
+        credential_id: &str,
+        subscription_account_id: &str,
+    ) {
+        self.route_health
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .record_success(
+                tenant_id,
+                owner_user_id,
+                provider_id,
+                deployment_id,
+                connection_id,
+                credential_id,
+                subscription_account_id,
+            );
     }
 
     pub fn ensure_webhook_dispatcher(self: &Arc<Self>) {
@@ -1424,6 +1503,283 @@ impl NativeRoutes {
     }
 }
 
+/// Evict-only retention capacity for per-owner/tenant transient route-health
+/// tables (reuses the existing `NativeRoutes::route_health` `1024` capacity).
+const ROUTE_HEALTH_MAX_OWNERS: usize = 1024;
+const ROUTE_HEALTH_MAX_ENTRIES: i64 = 1024;
+/// Matches `tofu-core-rs`'s `bootstrap_turn.rs` `HealthTable` transient window.
+/// Durable `SupplyHealthLedger` quota exhaustions are recorded via
+/// `HealthTable::record_unavailable_until`, which preserves multi-day exact
+/// reset timestamps without truncating to this TTL.
+const ROUTE_HEALTH_TRANSIENT_TTL_SECONDS: f64 = 3600.0;
+
+pub(super) type SharedOwnerRouteHealth = Arc<Mutex<OwnerRouteHealth>>;
+
+/// Process-local, tenant- and owner-scoped transient route-health store.
+///
+/// Durable quota exhaustions remain authoritative in `SupplyHealthLedger` and
+/// are overlaid onto a fresh clone at read time so resets take effect
+/// immediately and multi-day resets survive process restarts.
+#[derive(Debug, Default)]
+pub(crate) struct OwnerRouteHealth {
+    // LRU-ordered oldest-to-newest, keyed by `(tenant_id, owner_user_id)`.
+    tables: Vec<((String, i64), tofu_model_routing::health::HealthTable)>,
+}
+
+impl OwnerRouteHealth {
+    pub(super) fn snapshot_for_owner(
+        &self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        now_s: f64,
+    ) -> tofu_model_routing::health::HealthTable {
+        if owner_user_id <= 0 {
+            return new_route_health_table();
+        }
+        let tenant = tenant_id.trim();
+        let Some((_, existing)) = self
+            .tables
+            .iter()
+            .find(|((t, o), _)| *o == owner_user_id && t == tenant)
+        else {
+            return new_route_health_table();
+        };
+        let mut cloned = existing.clone();
+        cloned.prune(now_s);
+        cloned
+    }
+
+    pub(super) fn record_failure(
+        &mut self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        target: tofu_model_routing::health::HealthTarget,
+        reason: &str,
+        cooldown_seconds: Option<f64>,
+        now_s: f64,
+    ) {
+        if owner_user_id <= 0 {
+            return;
+        }
+        let tenant = tenant_id.trim();
+        let mut table = if let Some(pos) = self
+            .tables
+            .iter()
+            .position(|((t, o), _)| *o == owner_user_id && t == tenant)
+        {
+            self.tables.remove(pos).1
+        } else {
+            new_route_health_table()
+        };
+        table.record_failure(target, reason, cooldown_seconds, now_s);
+        self.tables
+            .push(((tenant.to_owned(), owner_user_id), table));
+        if self.tables.len() > ROUTE_HEALTH_MAX_OWNERS {
+            let drop_count = self.tables.len() - ROUTE_HEALTH_MAX_OWNERS;
+            self.tables.drain(0..drop_count);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_success(
+        &mut self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        provider_id: &str,
+        deployment_id: &str,
+        connection_id: &str,
+        credential_id: &str,
+        subscription_account_id: &str,
+    ) {
+        if owner_user_id <= 0 {
+            return;
+        }
+        let tenant = tenant_id.trim();
+        let Some(pos) = self
+            .tables
+            .iter()
+            .position(|((t, o), _)| *o == owner_user_id && t == tenant)
+        else {
+            return;
+        };
+        let (key, mut table) = self.tables.remove(pos);
+        table.record_success(
+            provider_id,
+            deployment_id,
+            connection_id,
+            credential_id,
+            subscription_account_id,
+        );
+        self.tables.push((key, table));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_unavailable(
+        &self,
+        target: &tofu_model_routing::health::HealthTarget,
+        now: f64,
+    ) -> bool {
+        self.tables
+            .iter()
+            .any(|(_, table)| table.target_unavailable(target, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_unavailable_for_owner(
+        &self,
+        tenant_id: &str,
+        owner_user_id: i64,
+        target: &tofu_model_routing::health::HealthTarget,
+        now: f64,
+    ) -> bool {
+        let tenant = tenant_id.trim();
+        self.tables
+            .iter()
+            .find(|((t, o), _)| *o == owner_user_id && t == tenant)
+            .is_some_and(|(_, table)| table.target_unavailable(target, now))
+    }
+}
+
+pub(super) fn new_route_health_table() -> tofu_model_routing::health::HealthTable {
+    tofu_model_routing::health::HealthTable::new(
+        ROUTE_HEALTH_MAX_ENTRIES,
+        ROUTE_HEALTH_TRANSIENT_TTL_SECONDS,
+    )
+}
+
+fn supply_health_query_payload(owner_user_id: i64) -> Option<Map<String, Value>> {
+    let owner_u64 = u64::try_from(owner_user_id).ok().filter(|&id| id > 0)?;
+    let ledger_key = tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(owner_u64);
+    Some(Map::from_iter([
+        (
+            "namespace".to_owned(),
+            Value::String(tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned()),
+        ),
+        ("key".to_owned(), Value::String(ledger_key)),
+        ("user_id".to_owned(), Value::from(owner_user_id)),
+    ]))
+}
+
+fn decode_supply_health_row(
+    row: Result<Value, RouteStorageError>,
+) -> tofu_resource_fabric::supply::SupplyHealthLedger {
+    row.ok()
+        .filter(|value| !value.is_null())
+        .and_then(|value| {
+            serde_json::from_value::<tofu_resource_fabric::supply::SupplyHealthLedger>(
+                value["value"].clone(),
+            )
+            .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Shared loader for one owner's durable [`SupplyHealthLedger`].
+pub(super) async fn load_owner_supply_health(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+) -> tofu_resource_fabric::supply::SupplyHealthLedger {
+    let Some(payload) = supply_health_query_payload(owner_user_id) else {
+        return tofu_resource_fabric::supply::SupplyHealthLedger::default();
+    };
+    decode_supply_health_row(routes.query("record.get", payload).await)
+}
+
+pub(in crate::routes) async fn load_owner_supply_health_from_store(
+    store: &RouteStore,
+    owner_user_id: i64,
+) -> tofu_resource_fabric::supply::SupplyHealthLedger {
+    let Some(payload) = supply_health_query_payload(owner_user_id) else {
+        return tofu_resource_fabric::supply::SupplyHealthLedger::default();
+    };
+    decode_supply_health_row(store.query("record.get", payload).await)
+}
+
+fn parse_credential_supply_id(supply_id: &str) -> Option<(&str, &str, &str)> {
+    let rest = supply_id.strip_prefix("cred:")?;
+    let cli_prefix = tofu_resource_fabric::supply::LOCAL_CLI_PROVIDER_PREFIX;
+    let (provider, tail) = if let Some(after_cli) = rest.strip_prefix(cli_prefix) {
+        let (cli_name, tail) = after_cli.split_once(':')?;
+        (&rest[..cli_prefix.len() + cli_name.len()], tail)
+    } else {
+        rest.split_once(':')?
+    };
+    let (cred_id, acct_id) = tail.split_once(':').unwrap_or((tail, ""));
+    Some((provider, cred_id, acct_id))
+}
+
+/// Hydrate durable un-expired `SupplyHealthStatus::Exhausted` credential
+/// entries into `health`, matching `tofu-core-rs`'s `bootstrap_turn.rs`
+/// semantics (keeping multi-account `oauth_*` sibling accounts isolated and
+/// preserving exact multi-day `cooled_until_ms` reset timestamps).
+pub(super) fn hydrate_health_table_from_ledger(
+    health: &mut tofu_model_routing::health::HealthTable,
+    ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+    now_ms: u64,
+    now_s: f64,
+) {
+    for (supply_id, rec) in &ledger.entries {
+        if rec.status != tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
+            continue;
+        }
+        let Some(until_ms) = rec
+            .cooled_until_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+            .filter(|&ms| ms > now_ms)
+        else {
+            continue;
+        };
+        let Some((provider, cred_id, acct_id)) = parse_credential_supply_id(supply_id) else {
+            continue;
+        };
+        let is_multi_account_oauth = provider.starts_with("oauth_") && !acct_id.is_empty();
+        let detail = rec.detail.as_deref().unwrap_or("");
+        let reason = if detail.is_empty() {
+            "insufficient_quota"
+        } else {
+            detail
+        };
+        let until_s = (until_ms as f64) / 1000.0;
+        if !cred_id.is_empty() && !is_multi_account_oauth {
+            health.record_unavailable_until(
+                tofu_model_routing::health::HealthTarget::new("credential", cred_id, ""),
+                reason,
+                until_s,
+                now_s,
+            );
+        }
+        if !acct_id.is_empty() && !provider.is_empty() {
+            health.record_unavailable_until(
+                tofu_model_routing::health::HealthTarget::new(
+                    "subscription_account",
+                    acct_id,
+                    provider,
+                ),
+                reason,
+                until_s,
+                now_s,
+            );
+        }
+    }
+}
+
+pub(in crate::routes) async fn route_health_for_owner_from_store(
+    store: &RouteStore,
+    transient: &Mutex<OwnerRouteHealth>,
+    owner_user_id: i64,
+    tenant_id: &str,
+) -> tofu_model_routing::health::HealthTable {
+    let now_ms = u64::try_from(now_millis()).unwrap_or(0);
+    let now_s = (now_ms as f64) / 1000.0;
+    let ledger = load_owner_supply_health_from_store(store, owner_user_id).await;
+    let mut table = transient
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .snapshot_for_owner(tenant_id, owner_user_id, now_s);
+    hydrate_health_table_from_ledger(&mut table, &ledger, now_ms, now_s);
+    table
+}
+
 #[cfg(test)]
 mod storage_health_tests {
     use super::*;
@@ -1627,5 +1983,175 @@ mod storage_health_tests {
         prune_scoped_task_notifier(7001, "conv-b");
         prune_scoped_task_notifier(7001, "");
         prune_scoped_task_notifier(7002, "conv-a");
+    }
+
+    #[tokio::test]
+    async fn owner_route_health_isolates_owners_tenants_and_hydrates_multiday_resets() {
+        use std::collections::HashMap;
+        use tofu_model_routing::health::HealthTarget;
+        use tofu_resource_fabric::supply::{SupplyHealthLedger, SUPPLY_HEALTH_NAMESPACE};
+
+        struct LedgerStore {
+            records: Mutex<HashMap<(String, String), Value>>,
+        }
+
+        impl ApiStoragePort for LedgerStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.get" {
+                    let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                    let key = payload["key"].as_str().unwrap_or("").to_owned();
+                    if let Some(val) = self.records.lock().unwrap().get(&(ns.clone(), key.clone()))
+                    {
+                        return Ok(
+                            json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                        );
+                    }
+                }
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let now_ms = u64::try_from(now_millis()).unwrap_or(0);
+        let now_s = (now_ms as f64) / 1000.0;
+        let reset_ms = (now_ms as i64) + 5 * 86_400_000;
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openai", "cred_api", ""),
+            "monthly quota exhausted",
+            Some(reset_ms),
+            now_ms as i64,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("oauth_codex", "shared_oauth", "acct_a"),
+            "account quota exhausted",
+            Some(reset_ms),
+            now_ms as i64,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("local_cli:opencode", "cred_cli", ""),
+            "cli quota exhausted",
+            Some(reset_ms),
+            now_ms as i64,
+        );
+
+        let store = Arc::new(LedgerStore {
+            records: Mutex::new(HashMap::from([(
+                (
+                    SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                    SupplyHealthLedger::storage_key(1),
+                ),
+                serde_json::to_value(&ledger).unwrap(),
+            )])),
+        });
+
+        // Fresh NativeRoutes (simulating restart) hydrates durable multi-day resets for owner 1 only.
+        let routes = NativeRoutes::with_store(store.clone());
+        let target_api = HealthTarget::new("credential", "cred_api", "");
+        let target_shared = HealthTarget::new("credential", "shared_oauth", "");
+        let target_acct_a = HealthTarget::new("subscription_account", "acct_a", "oauth_codex");
+        let target_acct_b = HealthTarget::new("subscription_account", "acct_b", "oauth_codex");
+        let target_cli = HealthTarget::new("credential", "cred_cli", "");
+        let target_transient = HealthTarget::new("deployment", "dep_x", "");
+
+        let mut h_owner1 = routes.route_health_for_owner(1, "t1").await;
+        // Survives well past the old flat 300s TTL and the 3600s transient window.
+        assert!(
+            h_owner1
+                .candidate_state("openai", "", "", "cred_api", "", now_s + 301.0)
+                .0
+        );
+        assert!(
+            h_owner1
+                .candidate_state("openai", "", "", "cred_api", "", now_s + 4.0 * 86_400.0)
+                .0
+        );
+        assert!(!h_owner1.target_unavailable(&target_shared, now_s + 301.0));
+        assert!(h_owner1.target_unavailable(&target_acct_a, now_s + 4.0 * 86_400.0));
+        assert!(!h_owner1.target_unavailable(&target_acct_b, now_s + 301.0));
+        assert!(h_owner1.target_unavailable(&target_cli, now_s + 4.0 * 86_400.0));
+        // Recovers once the exact reset timestamp elapses.
+        assert!(
+            !h_owner1
+                .candidate_state(
+                    "openai",
+                    "",
+                    "",
+                    "cred_api",
+                    "",
+                    now_s + 5.0 * 86_400.0 + 1.0,
+                )
+                .0
+        );
+
+        let h_owner2 = routes.route_health_for_owner(2, "t1").await;
+        assert!(!h_owner2.target_unavailable(&target_api, now_s));
+
+        // Transient failure isolation across owner and tenant boundaries.
+        routes.record_route_failure("t1", 1, target_transient.clone(), "deployment", None, now_s);
+        assert!(routes
+            .route_health_for_owner(1, "t1")
+            .await
+            .target_unavailable(&target_transient, now_s));
+        assert!(!routes
+            .route_health_for_owner(2, "t1")
+            .await
+            .target_unavailable(&target_transient, now_s));
+        assert!(!routes
+            .route_health_for_owner(1, "t2")
+            .await
+            .target_unavailable(&target_transient, now_s));
+        routes.record_route_success("t1", 1, "openai", "dep_x", "", "", "");
+        assert!(!routes
+            .route_health_for_owner(1, "t1")
+            .await
+            .target_unavailable(&target_transient, now_s));
+
+        // Resetting durable ledger takes effect immediately with no stale TTL.
+        ledger.reset(None, reset_ms);
+        store.records.lock().unwrap().insert(
+            (
+                SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                SupplyHealthLedger::storage_key(1),
+            ),
+            serde_json::to_value(&ledger).unwrap(),
+        );
+        assert!(!routes
+            .route_health_for_owner(1, "t1")
+            .await
+            .target_unavailable(&target_api, now_s));
+
+        // Bounded evict-only retention evicts the oldest owner entry beyond capacity.
+        let mut bounded = OwnerRouteHealth::default();
+        for owner in 1..=(ROUTE_HEALTH_MAX_OWNERS as i64 + 1) {
+            bounded.record_failure(
+                "t1",
+                owner,
+                target_transient.clone(),
+                "deployment",
+                None,
+                now_s,
+            );
+        }
+        assert_eq!(bounded.tables.len(), ROUTE_HEALTH_MAX_OWNERS);
+        assert!(!bounded.target_unavailable_for_owner("t1", 1, &target_transient, now_s));
+        assert!(bounded.target_unavailable_for_owner(
+            "t1",
+            ROUTE_HEALTH_MAX_OWNERS as i64 + 1,
+            &target_transient,
+            now_s,
+        ));
     }
 }

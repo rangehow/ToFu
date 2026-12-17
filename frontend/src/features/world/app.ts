@@ -15,7 +15,7 @@ import type {
 } from '../../api/project-coordination.generated';
 import type { CoordinatorProgressPruneResponse } from '../../api/endpoint-registry/project';
 import { projectBrief, type TurnRef } from './brief';
-import { createOfficeDrawer, type DeskTab, type SessionsFilter } from './drawers';
+import { createOfficeDrawer, type DeskTab, type OfficeDrawer, type SessionsFilter } from './drawers';
 import { reportEvents } from './events';
 import { createHud, type HudChipKind, type PushState } from './hud';
 import { createWorldLive, type LiveTeam, type PushPort, type WorldLive } from './live';
@@ -113,6 +113,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   const stage = document.createElement('div');
   stage.className = 'w-stage';
   let frame = 0;
+  let disposed = false;
   let office: Office | null = null;
   let inputs = new Map<string, TeamInput>();
   const held = new Map<string, Map<string, { at: number; reads: number }>>();
@@ -177,40 +178,52 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }).catch(() => {});
   }
   const journals = createJournals(live.deliverables, schedule);
-  const drawer = createOfficeDrawer({
-    openConversation: (conversationId, title, projectPath) => {
-      openDockedChat(conversationId, null, { title, projectPath });
-    },
-    openPersonBrief: personId => open({ kind: 'person', id: personId }),
-    openDocument: documentId => open({ kind: 'document', id: documentId }),
-    newChat: () => startNewChatInOffice(),
-    createProject: shell.createProject,
-    openResources: shell.openResources,
-    selectPayrollDate: date => {
-      live.readPayroll?.(date);
-      schedule();
-    },
-    refreshPayroll: () => {
-      live.readPayroll?.(live.state.payrollDate || localIsoDate(now()));
-      schedule();
-    },
-    refreshDesk: () => {
-      live.readConversations?.();
-      live.readActivity?.();
-      live.readPayroll?.();
-      schedule();
-    },
-    onDeskTabChange: tab => {
-      deskTab = tab;
-      if (tab === 'sessions') live.readConversations?.();
-      if (tab === 'harness') live.readActivity?.();
-      schedule();
-    },
-    onFilterChange: filter => {
-      deskFilter = filter;
-      schedule();
-    },
-  });
+  // Keep a minimal hidden placeholder until the first payroll/desk open so cold start builds no drawer DOM.
+  const drawerPlaceholder = document.createElement('section');
+  drawerPlaceholder.className = 'w-drawer';
+  drawerPlaceholder.hidden = true;
+  drawerPlaceholder.tabIndex = -1;
+  drawerPlaceholder.setAttribute('aria-labelledby', 'w-panel-name');
+  let drawer: OfficeDrawer | null = null;
+  function ensureDrawer(): OfficeDrawer {
+    if (drawer) return drawer;
+    drawer = createOfficeDrawer({
+      openConversation: (conversationId, title, projectPath) => {
+        openDockedChat(conversationId, null, { title, projectPath });
+      },
+      openPersonBrief: personId => open({ kind: 'person', id: personId }),
+      openDocument: documentId => open({ kind: 'document', id: documentId }),
+      newChat: () => startNewChatInOffice(),
+      createProject: shell.createProject,
+      openResources: shell.openResources,
+      selectPayrollDate: date => {
+        live.readPayroll?.(date);
+        schedule();
+      },
+      refreshPayroll: () => {
+        live.readPayroll?.(live.state.payrollDate || localIsoDate(now()));
+        schedule();
+      },
+      refreshDesk: () => {
+        live.readConversations?.();
+        live.readActivity?.();
+        live.readPayroll?.();
+        schedule();
+      },
+      onDeskTabChange: tab => {
+        deskTab = tab;
+        if (tab === 'sessions') live.readConversations?.();
+        if (tab === 'harness') live.readActivity?.();
+        schedule();
+      },
+      onFilterChange: filter => {
+        deskFilter = filter;
+        schedule();
+      },
+    });
+    if (drawerPlaceholder.parentNode) drawerPlaceholder.replaceWith(drawer.element);
+    return drawer;
+  }
 
   const panel = createPanel({
     close: () => closePanel(),
@@ -447,7 +460,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
   stage.append(scene.element, marqueeBar, controls, empty, loader);
-  root.append(hud.element, stage, panel.head, panel.body, drawer.element);
+  root.append(hud.element, stage, panel.head, panel.body, drawerPlaceholder);
 
   function schedule() { if (!frame) frame = requestAnimationFrame(render); }
 
@@ -599,7 +612,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function switchPersonToBrief(personId: string) {
-    drawer.hide();
+    drawer?.hide();
     activeConvId = personId;
     if (!showBrief(personId, true, 'brief').found) return;
     dock('brief');
@@ -617,7 +630,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       shell.openConversation(conversationId, turn);
       return;
     }
-    drawer.hide();
+    drawer?.hide();
     activeConvId = conversationId;
     const person = personOf(conversationId);
     const team = person ? office?.teams.find(each => each.key === person.team) : undefined;
@@ -654,7 +667,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       shell.openQuestion(conversationId, question);
       return;
     }
-    drawer.hide();
+    drawer?.hide();
     activeConvId = conversationId;
     const person = personOf(conversationId);
     const team = person ? office?.teams.find(each => each.key === person.team) : undefined;
@@ -684,7 +697,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       shell.classic();
       return;
     }
-    drawer.hide();
+    drawer?.hide();
     activeConvId = '';
     activeConvTitle = t('world.chat.newTitle');
     activeConvProjectPath = '';
@@ -718,7 +731,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     dock('payroll');
     live.readPayroll?.(live.state.payrollDate || localIsoDate(now()));
     renderActiveDrawer(now());
-    drawer.focus();
+    drawer?.focus();
     schedule();
   }
 
@@ -741,11 +754,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     if (tab === 'harness') live.readActivity?.();
     live.readPayroll?.();
     renderActiveDrawer(now());
-    drawer.focus();
+    drawer?.focus();
     schedule();
   }
 
   function renderActiveDrawer(time: number) {
+    if (disposed) return;
     if (dockMode === 'payroll') {
       const teamColors = new Map<string, string>();
       const teamNames = new Map<string, string>();
@@ -754,7 +768,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         teamColors.set(key, team.color);
         teamNames.set(key, team.name);
       }
-      drawer.renderPayroll({
+      ensureDrawer().renderPayroll({
         payroll: live.state.payroll ?? null,
         status: live.state.payrollStatus ?? 'idle',
         date: live.state.payrollDate || localIsoDate(time),
@@ -763,7 +777,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
         teamNames,
       });
     } else if (dockMode === 'desk') {
-      drawer.renderDesk({
+      ensureDrawer().renderDesk({
         tab: deskTab,
         filter: deskFilter,
         office,
@@ -870,7 +884,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       openDockedChat(personId, null);
       return;
     }
-    drawer.hide();
+    drawer?.hide();
     activeConvId = personId;
     if (target.kind === 'person' && target.mode === 'board') panel.expandTasks();
     if (!showBrief(personId, true, 'brief').found) return;
@@ -886,7 +900,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     if (activeJournal) journals.close(activeJournal.id, activeJournal.path);
     activeJournal = undefined;
     activeConvId = '';
-    drawer.hide();
+    drawer?.hide();
     panel.hide();
     dock('closed');
     scene.select(null);
@@ -1081,7 +1095,6 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     event.preventDefault();
   }
   document.addEventListener('keydown', onKey);
-  let disposed = false;
   const minute = window.setInterval(() => { if (!disposed) schedule(); }, 60_000);
   void live.start();
 
@@ -1101,7 +1114,10 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
                 if (dockMode === 'chat') shell.setChatSuspended?.(true);
                 shell.setDockWide?.(false);
                 shell.dock('closed');
-                hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove(); drawer.element.remove();
+                panel.hide();
+                drawer?.hide();
+                hud.element.remove(); stage.remove(); panel.head.remove(); panel.body.remove();
+                (drawer ? drawer.element : drawerPlaceholder).remove();
               }
             }
           }

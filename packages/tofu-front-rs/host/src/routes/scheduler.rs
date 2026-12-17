@@ -44,6 +44,10 @@ mod timer_check;
 mod timer_workspace;
 
 const TIMER_LIST_PAGE_SIZE: usize = 50;
+/// `failureBackoffMilliseconds` from `contracts/durable_worker_runtime_v1.json`
+/// (matches `tofu_core_rs::engine::serve::FAILURE_BACKOFF_MS`; `tofu-front-host`
+/// does not depend on `tofu-core-rs`).
+const FAILURE_BACKOFF_MS: u64 = 1_000;
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 enum SchedulerRoute {
@@ -1363,6 +1367,31 @@ enum TimerDeliveryError {
     Identity,
 }
 
+fn is_transient_timer_storage_error(error: &RouteStorageError) -> bool {
+    if error.retryable {
+        return true;
+    }
+    if error.is_resource_bound_refusal() {
+        return false;
+    }
+    !matches!(
+        error.code.as_str(),
+        "database_not_found"
+            | "database_forbidden"
+            | "database_protocol_error"
+            | "database_invalid_payload"
+            | "database_unsupported"
+    )
+}
+
+fn is_transient_timer_exec_error(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT | StatusCode::REQUEST_TIMEOUT
+        )
+}
+
 fn timer_identity(owner: u64, timer_id: &str) -> Map<String, Value> {
     Map::from_iter([
         ("timer_id".into(), json!(timer_id)),
@@ -1489,11 +1518,11 @@ pub async fn advance_due_timers(
                     continue;
                 }
             }
-            let mut retry = || {
-                if let Some(interval) = timer["interval_ms"].as_u64() {
-                    note_due(now.saturating_add(interval));
-                }
-            };
+            let interval_ms = timer["interval_ms"].as_u64().filter(|&ms| ms > 0);
+            let failure_delay_ms = interval_ms.map_or(FAILURE_BACKOFF_MS, |interval| {
+                interval.min(FAILURE_BACKOFF_MS)
+            });
+            let poll_delay_ms = interval_ms.unwrap_or(FAILURE_BACKOFF_MS);
             {
                 let Some(id) = timer["id"].as_str() else {
                     report_error("invalid_timer_page");
@@ -1503,7 +1532,9 @@ pub async fn advance_due_timers(
                     Ok(current) => current,
                     Err(error) => {
                         report_error(&error.code);
-                        retry();
+                        if is_transient_timer_storage_error(&error) {
+                            note_due(now.saturating_add(failure_delay_ms));
+                        }
                         continue;
                     }
                 };
@@ -1516,7 +1547,9 @@ pub async fn advance_due_timers(
                             Ok(check) => check,
                             Err(error) => {
                                 report_error(&error.code);
-                                retry();
+                                if is_transient_timer_storage_error(&error) {
+                                    note_due(now.saturating_add(failure_delay_ms));
+                                }
                                 continue;
                             }
                         };
@@ -1531,7 +1564,9 @@ pub async fn advance_due_timers(
                             Ok(None) => {}
                             Err(error) => {
                                 report_error(&error.code);
-                                retry();
+                                if is_transient_timer_storage_error(&error) {
+                                    note_due(now.saturating_add(failure_delay_ms));
+                                }
                                 continue;
                             }
                         }
@@ -1543,7 +1578,9 @@ pub async fn advance_due_timers(
                             Ok(None) => {}
                             Err(error) => {
                                 report_error(&error.code);
-                                retry();
+                                if is_transient_timer_exec_error(error.status) {
+                                    note_due(now.saturating_add(failure_delay_ms));
+                                }
                                 continue;
                             }
                         }
@@ -1553,7 +1590,7 @@ pub async fn advance_due_timers(
                             checked["outcome"].as_str(),
                             Some("wait" | "not_due" | "stale_poll")
                         ) {
-                            retry();
+                            note_due(now.saturating_add(poll_delay_ms));
                         }
                         continue;
                     }
@@ -1568,7 +1605,7 @@ pub async fn advance_due_timers(
                             Some("busy" | "project_follow_up_suspended")
                         ) =>
                     {
-                        retry()
+                        note_due(now.saturating_add(poll_delay_ms));
                     }
                     Ok(value)
                         if matches!(
@@ -1577,15 +1614,17 @@ pub async fn advance_due_timers(
                         ) => {}
                     Ok(_) => {
                         report_error("timer_delivery_unavailable");
-                        retry();
+                        note_due(now.saturating_add(failure_delay_ms));
                     }
                     Err(TimerDeliveryError::Read(error) | TimerDeliveryError::Commit(error)) => {
                         report_error(&error.code);
-                        retry();
+                        if is_transient_timer_storage_error(&error) {
+                            note_due(now.saturating_add(failure_delay_ms));
+                        }
                     }
                     Err(TimerDeliveryError::Identity) => {
                         report_error("timer_delivery_identity_unavailable");
-                        retry();
+                        note_due(now.saturating_add(failure_delay_ms));
                     }
                 }
             }
@@ -1934,5 +1973,195 @@ mod tests {
         assert_eq!(seen[0].billing.wallet, "");
         drop(seen);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn failure_backoff_matches_durable_worker_runtime_contract() {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/durable_worker_runtime_v1.json"
+        ))
+        .expect("durable_worker_runtime_v1.json");
+        assert_eq!(
+            contract["failureBackoffMilliseconds"].as_u64(),
+            Some(FAILURE_BACKOFF_MS)
+        );
+    }
+
+    struct OneShotTimerStore {
+        list_entry: Value,
+        get_result: Result<Value, RouteStorageError>,
+        command_result: Result<Value, RouteStorageError>,
+    }
+
+    impl crate::routes::ApiStoragePort for OneShotTimerStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "timer.list" => Ok(json!([self.list_entry.clone()])),
+                "timer.get" => self.get_result.clone(),
+                "conversation.get" => Ok(json!({
+                    "metadata": {"rev": 2, "settings": {"model": "local/timer-model"}}
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.command_result.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_shot_timer_schedules_failure_backoff_on_transient_errors_only() {
+        let now_u64 = || crate::routes::now_millis() as u64;
+        let one_shot_entry = || {
+            json!({
+                "id": "timer-oneshot",
+                "due_at_ms": 1,
+                "interval_ms": null,
+                "last_poll_decision": "",
+            })
+        };
+
+        // Transient `timer.get` error -> scheduled at `now + FAILURE_BACKOFF_MS`.
+        let store = Arc::new(OneShotTimerStore {
+            list_entry: one_shot_entry(),
+            get_result: Err(RouteStorageError::new(
+                "database_unavailable",
+                "transient outage",
+                true,
+                None,
+                None,
+            )),
+            command_result: Ok(json!({"outcome": "started"})),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let mut errors = Vec::new();
+        let before = now_u64();
+        let next_due = advance_due_timers(
+            &routes,
+            7,
+            || false,
+            |code| {
+                errors.push(code.to_owned());
+            },
+        )
+        .await
+        .unwrap();
+        let after = now_u64();
+        let due = next_due.expect("one-shot transient error must schedule backoff");
+        assert!(
+            due >= before.saturating_add(FAILURE_BACKOFF_MS)
+                && due <= after.saturating_add(FAILURE_BACKOFF_MS),
+            "expected due near now + {FAILURE_BACKOFF_MS}, got {due} (before={before}, after={after})"
+        );
+        assert_eq!(errors, vec!["database_unavailable"]);
+
+        // Transient literal `timer.update` error -> also scheduled at `now + FAILURE_BACKOFF_MS`.
+        let check_err_store = Arc::new(OneShotTimerStore {
+            list_entry: one_shot_entry(),
+            get_result: Ok(json!({
+                "id": "timer-oneshot",
+                "status": "active",
+                "poll_count": 0,
+                "last_poll_decision": "",
+                "condition_kind": "code",
+                "condition_command": "true",
+            })),
+            command_result: Err(RouteStorageError::new(
+                "database_timeout",
+                "timed out",
+                true,
+                None,
+                None,
+            )),
+        });
+        let routes = NativeRoutes::with_store(check_err_store);
+        let before = now_u64();
+        let next_due = advance_due_timers(&routes, 7, || false, |_| {})
+            .await
+            .unwrap();
+        let after = now_u64();
+        let due = next_due.expect("one-shot literal check error must schedule backoff");
+        assert!(
+            due >= before.saturating_add(FAILURE_BACKOFF_MS)
+                && due <= after.saturating_add(FAILURE_BACKOFF_MS)
+        );
+
+        // Terminal/cancelled/missing or already-started one-shot timers must NOT be rescheduled.
+        for (get_result, command_result) in [
+            (
+                Ok(json!({"id": "timer-oneshot", "status": "completed"})),
+                Ok(json!({"outcome": "started"})),
+            ),
+            (
+                Ok(json!({"id": "timer-oneshot", "status": "cancelled"})),
+                Ok(json!({"outcome": "started"})),
+            ),
+            (Ok(Value::Null), Ok(json!({"outcome": "started"}))),
+            (
+                Ok(json!({
+                    "id": "timer-oneshot",
+                    "conv_id": "conv-1",
+                    "status": "active",
+                    "last_poll_decision": "ready",
+                })),
+                Ok(json!({"outcome": "started"})),
+            ),
+            (
+                Err(RouteStorageError::new(
+                    "database_not_found",
+                    "missing",
+                    false,
+                    None,
+                    None,
+                )),
+                Ok(json!({"outcome": "started"})),
+            ),
+        ] {
+            let routes = NativeRoutes::with_store(Arc::new(OneShotTimerStore {
+                list_entry: one_shot_entry(),
+                get_result,
+                command_result,
+            }));
+            let next_due = advance_due_timers(&routes, 7, || false, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(next_due, None);
+        }
+
+        // Recurring timer shorter than `FAILURE_BACKOFF_MS` caps against `interval_ms`.
+        let short_recurring = Arc::new(OneShotTimerStore {
+            list_entry: json!({
+                "id": "timer-short",
+                "due_at_ms": 1,
+                "interval_ms": 250,
+                "last_poll_decision": "",
+            }),
+            get_result: Err(RouteStorageError::new(
+                "database_unavailable",
+                "transient",
+                true,
+                None,
+                None,
+            )),
+            command_result: Ok(json!({"outcome": "started"})),
+        });
+        let routes = NativeRoutes::with_store(short_recurring);
+        let before = now_u64();
+        let due = advance_due_timers(&routes, 7, || false, |_| {})
+            .await
+            .unwrap()
+            .expect("short recurring retry");
+        let after = now_u64();
+        assert!(due >= before.saturating_add(250) && due <= after.saturating_add(250));
     }
 }

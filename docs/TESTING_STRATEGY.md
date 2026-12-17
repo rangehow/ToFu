@@ -115,9 +115,10 @@ Vitest project phases after the parallel unit files. Concurrent worker
 startup can consume a whole layout budget while the measured process is
 descheduled. Each file still runs once with its original timing assertions.
 
-World drawer and paper showcase tests await the actual component factories
-before checking mounts. To close a drawer during loading, the fixture signals
-entry to its module factory and holds the import until after Escape.
+For a UI action that starts a dynamic import, await `vi.dynamicImportSettled()`
+before checking the mounted controls. To exercise a pending import, signal
+entry to the module factory, perform the action (such as closing the drawer
+with Escape), then release the import and check the result after it settles.
 
 The per-test hang guard, not the assertion, owns wall-clock limits. A test that
 waits for another thread or process releases it from observed state, never from

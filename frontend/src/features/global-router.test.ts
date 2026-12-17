@@ -110,7 +110,8 @@ describe('Global Router entry (the main coordinator)', () => {
     // The topbar already names the chat: the header explains it instead of repeating the name.
     expect(view.textContent).not.toContain('globalRouter.entry');
     expect(view.querySelector('.global-router-header-subtitle')!.textContent).toBe('globalRouter.headerSubtitle');
-    await vi.waitFor(() => expect(view.querySelector('.router-worker-model select')).not.toBeNull());
+    await vi.dynamicImportSettled();
+    expect(view.querySelector('.router-worker-model select')).not.toBeNull();
     expect(view.querySelector<HTMLSelectElement>('.router-worker-model select')!.selectedOptions[0].textContent)
       .toBe('routerWorkerModel.ownerDefault');
   });
@@ -166,7 +167,8 @@ describe('Global Router entry (the main coordinator)', () => {
     expect(card.hasAttribute('aria-current')).toBe(false);
     setActive('coordinator-router'); entry.refresh();
     expect(view.hidden).toBe(false);
-    await vi.waitFor(() => expect(view.textContent).toContain('strong-model'));
+    await vi.dynamicImportSettled();
+    expect(view.textContent).toContain('strong-model');
   });
 
   it('announces each available ensure, never a passive read or a failed ensure', async () => {
@@ -209,7 +211,8 @@ describe('Global Router entry (the main coordinator)', () => {
     expect(ports.changed).toHaveBeenCalledTimes(1);
     expect(view.querySelector('.router-worker-model')).toBeNull();
     setActive('coordinator-router'); entry.refresh();
-    await vi.waitFor(() => expect(view.querySelector('.router-worker-model select')).not.toBeNull());
+    await vi.dynamicImportSettled();
+    expect(view.querySelector('.router-worker-model select')).not.toBeNull();
     // The state already carries the Worker model; the control does not read it again.
     expect(ports.workerModel.read).not.toHaveBeenCalled();
     const select = view.querySelector<HTMLSelectElement>('.router-worker-model select')!;
@@ -254,7 +257,8 @@ describe('Global Router entry (the main coordinator)', () => {
     entry.refresh();
     expect(observer.takeRecords().filter(record => record.type === 'attributes').map(record => record.attributeName).sort())
       .toEqual(['aria-current', 'hidden']);
-    await vi.waitFor(() => expect(view.querySelector('.router-worker-model')).not.toBeNull());
+    await vi.dynamicImportSettled();
+    expect(view.querySelector('.router-worker-model')).not.toBeNull();
     observer.takeRecords();
     entry.refresh();
     expect(observer.takeRecords()).toEqual([]);

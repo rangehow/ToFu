@@ -119,12 +119,17 @@ fn run_landing_source_pin(args: &[String]) -> Result<Value, String> {
 }
 
 fn worktree_top(path: &Path) -> Result<std::path::PathBuf, String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
         .arg(path)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .map_err(|error| format!("running git: {error}"))?;
+        .args(["rev-parse", "--show-toplevel"]);
+    let output = crate::git_lanes_engine::git_output_with_input_bounded(
+        &mut cmd,
+        None,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|error| format!("running git: {error}"))?;
     if !output.status.success() {
         return Err(format!("{} is not inside a Git checkout", path.display()));
     }

@@ -1275,12 +1275,18 @@ fn verify_generated_tree(
     let mut archive_arguments = vec!["archive", &archive_arg, tree, "--"];
     archive_arguments.extend(sources.iter().map(String::as_str));
     cl_git(root, &archive_arguments, env, &[], None, true)?;
-    let extracted = Command::new("tar")
+    let mut tar_cmd = Command::new("tar");
+    tar_cmd
         .args(["-xf"])
         .arg(&archive)
-        .current_dir(snapshot.path())
-        .output()
-        .map_err(|error| landing_err(format!("extracting merged {family} sources: {error}")))?;
+        .current_dir(snapshot.path());
+    let extracted = git_lanes_engine::git_output_with_input_bounded(
+        &mut tar_cmd,
+        None,
+        git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+        git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|error| landing_err(format!("extracting merged {family} sources: {error}")))?;
     if !extracted.status.success() {
         return Err(landing_err(format!(
             "could not extract merged {family} sources"
@@ -1292,11 +1298,19 @@ fn verify_generated_tree(
             &snapshot.path().join("node_modules"),
         )?;
     }
-    let verified = Command::new(&generator[0])
-        .args(&generator[1..])
-        .current_dir(snapshot.path())
-        .output()
-        .map_err(|error| landing_err(format!("running the {family} generator: {error}")))?;
+    let mut gen_cmd = Command::new(&generator[0]);
+    gen_cmd.args(&generator[1..]).current_dir(snapshot.path());
+    let verified = git_lanes_engine::git_output_with_input_bounded_opts(
+        &mut gen_cmd,
+        None,
+        git_lanes_engine::BoundedSubprocessOptions {
+            timeout: git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+            max_output_bytes: git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+            fail_on_stdout_truncate: false,
+            discard_stdout: true,
+        },
+    )
+    .map_err(|error| landing_err(format!("running the {family} generator: {error}")))?;
     if !verified.status.success() {
         return Err(landing_err(format!(
             "merged {family} artifacts failed verification: {}",

@@ -29,17 +29,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::git_lanes_engine::SUBPROCESS_POLL_INTERVAL;
+
 const DEFAULT_RADAR_TTL_MS: u64 = 30 * 60 * 1000;
 const RADAR_JOURNAL_DIRNAME: &str = "tofu-radar";
-/// Reuses `topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS` (180 s) as the
-/// liveness deadline for local green-spine `git` subprocesses; `tofu-project`
-/// has no dedicated Git timeout constant or timeout-bounded Git runner
-/// (`git_landing_engine::cl_git` and `worktree_prune::run_git` both wait
-/// without a deadline).
-const GREEN_SPINE_GIT_TIMEOUT: Duration =
-    Duration::from_millis(crate::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS.unsigned_abs());
-/// Matches `SUBPROCESS_POLL_INTERVAL` in `tofu-paper` and `tofu-front-rs/host`.
-const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Reuses `git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT`
+/// (`topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS`, 180 s) as the liveness
+/// deadline for local green-spine `git` subprocesses.
+const GREEN_SPINE_GIT_TIMEOUT: Duration = crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT;
 /// Matches the `AlreadyExists` retry bound in `git_landing_engine::TempDirGuard`.
 const PROBE_DIR_CREATE_ATTEMPTS: usize = 64;
 
@@ -64,6 +61,11 @@ struct RadarTouchRecord {
     pid: u32,
 }
 
+fn read_regular_utf8_nofollow_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let bytes = crate::fs_compat::read_regular_nofollow_bounded(path, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Resolve `<git-common-dir>/tofu-radar` in pure Rust without spawning `git`.
 /// Works for a canonical git common dir (`canonical_repo_key`), a normal repo
 /// checkout (`.git/` directory), or a linked git worktree (`.git` file with
@@ -79,31 +81,34 @@ fn resolve_radar_journal_dir(project_root: &str) -> Option<PathBuf> {
         let canon = std::fs::canonicalize(&dot_git).unwrap_or(dot_git);
         return Some(canon.join(RADAR_JOURNAL_DIRNAME));
     }
-    if dot_git.is_file() {
-        if let Ok(raw) = std::fs::read_to_string(&dot_git) {
-            if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
-                let raw_dir = rest.trim();
-                let gitdir = if Path::new(raw_dir).is_absolute() {
-                    PathBuf::from(raw_dir)
-                } else {
-                    p.join(raw_dir)
-                };
-                if let Ok(common_rel) = std::fs::read_to_string(gitdir.join("commondir")) {
-                    let common_rel = common_rel.trim();
-                    if !common_rel.is_empty() {
-                        let common = if Path::new(common_rel).is_absolute() {
-                            PathBuf::from(common_rel)
-                        } else {
-                            gitdir.join(common_rel)
-                        };
-                        let canon = std::fs::canonicalize(&common).unwrap_or(common);
-                        return Some(canon.join(RADAR_JOURNAL_DIRNAME));
-                    }
-                }
-                if gitdir.join("HEAD").is_file() {
-                    let canon = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+    if let Some(raw) =
+        read_regular_utf8_nofollow_bounded(&dot_git, crate::worktree_prune::MAX_GIT_POINTER_BYTES)
+    {
+        if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
+            let raw_dir = rest.trim();
+            let gitdir = if Path::new(raw_dir).is_absolute() {
+                PathBuf::from(raw_dir)
+            } else {
+                p.join(raw_dir)
+            };
+            if let Some(common_rel) = read_regular_utf8_nofollow_bounded(
+                &gitdir.join("commondir"),
+                crate::worktree_prune::MAX_GIT_POINTER_BYTES,
+            ) {
+                let common_rel = common_rel.trim();
+                if !common_rel.is_empty() {
+                    let common = if Path::new(common_rel).is_absolute() {
+                        PathBuf::from(common_rel)
+                    } else {
+                        gitdir.join(common_rel)
+                    };
+                    let canon = std::fs::canonicalize(&common).unwrap_or(common);
                     return Some(canon.join(RADAR_JOURNAL_DIRNAME));
                 }
+            }
+            if gitdir.join("HEAD").is_file() {
+                let canon = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+                return Some(canon.join(RADAR_JOURNAL_DIRNAME));
             }
         }
     }
@@ -160,7 +165,10 @@ fn scan_radar_journal_path_overlaps(
             continue;
         }
         let path = entry.path();
-        let Ok(raw) = std::fs::read(&path) else {
+        let Ok(raw) = crate::fs_compat::read_regular_nofollow_bounded(
+            &path,
+            crate::context_core::MAX_GUIDANCE_BYTES as u64,
+        ) else {
             continue;
         };
         let Ok(record) = serde_json::from_slice::<RadarTouchRecord>(&raw) else {
@@ -211,7 +219,10 @@ fn scan_all_radar_journal_live(
                 continue;
             }
             let path = file.path();
-            let Ok(raw) = std::fs::read(&path) else {
+            let Ok(raw) = crate::fs_compat::read_regular_nofollow_bounded(
+                &path,
+                crate::context_core::MAX_GUIDANCE_BYTES as u64,
+            ) else {
                 continue;
             };
             let Ok(record) = serde_json::from_slice::<RadarTouchRecord>(&raw) else {
@@ -612,7 +623,10 @@ pub struct GreenSpineReport {
 /// Loads optional `.tofu/green-spine.json` or `TOFU_GREEN_SPINE_CHECK_CMD` for a repo.
 pub fn load_green_spine_config(repo_root: &Path) -> Option<GreenSpineConfig> {
     let cfg_path = repo_root.join(".tofu").join("green-spine.json");
-    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+    if let Some(raw) = read_regular_utf8_nofollow_bounded(
+        &cfg_path,
+        crate::context_core::MAX_GUIDANCE_BYTES as u64,
+    ) {
         if let Ok(cfg) = serde_json::from_str::<GreenSpineConfig>(&raw) {
             if !cfg.check_command.trim().is_empty() {
                 return Some(cfg);
@@ -636,15 +650,17 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
 ) -> std::io::Result<mpsc::Receiver<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
-    let Some(mut pipe) = pipe else {
+    let Some(pipe) = pipe else {
         let _ = tx.send(Vec::new());
         return Ok(rx);
     };
     std::thread::Builder::new()
         .name("tofu-gs-pipe".into())
         .spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
+            let (buf, _truncated) = crate::git_lanes_engine::read_pipe_bounded_and_drain(
+                pipe,
+                crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+            );
             let _ = tx.send(buf);
         })?;
     Ok(rx)
@@ -1748,5 +1764,257 @@ mod tests {
             "timeout must return promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn spawn_pipe_reader_caps_retained_bytes_and_drains_excess() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        struct CountingReader {
+            remaining: usize,
+            total_read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'a');
+                self.remaining -= n;
+                self.total_read.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let cap = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let total = cap + 4096;
+        let observed = Arc::new(AtomicUsize::new(0));
+        let rx = spawn_pipe_reader(Some(CountingReader {
+            remaining: total,
+            total_read: Arc::clone(&observed),
+        }))
+        .expect("spawn reader");
+        let buf = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader completes");
+        assert_eq!(buf.len(), cap, "retained bytes must be capped");
+        assert!(buf.iter().all(|&b| b == b'a'));
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            total,
+            "excess bytes must be drained to EOF"
+        );
+
+        let empty_rx = spawn_pipe_reader::<std::io::Empty>(None).expect("spawn empty reader");
+        assert!(empty_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("empty reader")
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn green_spine_raw_reads_reject_symlinks_fifos_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        fn mkfifo(path: &Path) {
+            let status = Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        }
+
+        fn run_without_blocking<T, F>(label: &str, fifo: &Path, f: F) -> T
+        where
+            T: Send + 'static,
+            F: FnOnce() -> T + Send + 'static,
+        {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(val) => val,
+                Err(_) => {
+                    // Unblock the wedged reader thread before failing.
+                    let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+                    panic!("{label} blocked on FIFO {}", fifo.display());
+                }
+            }
+        }
+
+        let tmp = crate::tempdir_guard::TempDirGuard::new("tofu-gs-reads-").expect("tempdir");
+        let max_guidance = crate::context_core::MAX_GUIDANCE_BYTES;
+        let max_pointer = crate::worktree_prune::MAX_GIT_POINTER_BYTES as usize;
+
+        // 1. `.git` pointer file in resolve_radar_journal_dir
+        let target_gitdir = tmp.path().join("target-gitdir");
+        std::fs::create_dir_all(&target_gitdir).unwrap();
+        std::fs::write(target_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let valid_dotgit_src = tmp.path().join("valid-dotgit");
+        let dotgit_text = format!("gitdir: {}\n", target_gitdir.display());
+        std::fs::write(&valid_dotgit_src, &dotgit_text).unwrap();
+
+        let wt_sym = tmp.path().join("wt-sym");
+        std::fs::create_dir_all(&wt_sym).unwrap();
+        symlink(&valid_dotgit_src, wt_sym.join(".git")).unwrap();
+        assert_eq!(
+            resolve_radar_journal_dir(wt_sym.to_str().unwrap()),
+            None,
+            "symlink .git must be rejected"
+        );
+
+        let wt_fifo = tmp.path().join("wt-fifo");
+        std::fs::create_dir_all(&wt_fifo).unwrap();
+        let dotgit_fifo = wt_fifo.join(".git");
+        mkfifo(&dotgit_fifo);
+        let wt_fifo_str = wt_fifo.to_str().unwrap().to_owned();
+        assert_eq!(
+            run_without_blocking(".git FIFO", &dotgit_fifo, move || {
+                resolve_radar_journal_dir(&wt_fifo_str)
+            }),
+            None
+        );
+
+        let wt_big = tmp.path().join("wt-big");
+        std::fs::create_dir_all(&wt_big).unwrap();
+        let mut big_dotgit = format!("gitdir: {}", target_gitdir.display()).into_bytes();
+        big_dotgit.resize(max_pointer + 1, b' ');
+        std::fs::write(wt_big.join(".git"), &big_dotgit).unwrap();
+        assert_eq!(
+            resolve_radar_journal_dir(wt_big.to_str().unwrap()),
+            None,
+            "oversized .git must be rejected"
+        );
+
+        // 2. `commondir` pointer file in resolve_radar_journal_dir (no HEAD fallback in gitdir)
+        let wt_common = tmp.path().join("wt-common");
+        let gd_common = tmp.path().join("gd-common");
+        let common_dir = tmp.path().join("common-dir");
+        std::fs::create_dir_all(&wt_common).unwrap();
+        std::fs::create_dir_all(&gd_common).unwrap();
+        std::fs::create_dir_all(&common_dir).unwrap();
+        std::fs::write(
+            wt_common.join(".git"),
+            format!("gitdir: {}\n", gd_common.display()),
+        )
+        .unwrap();
+        let valid_commondir_src = tmp.path().join("valid-commondir");
+        std::fs::write(&valid_commondir_src, format!("{}\n", common_dir.display())).unwrap();
+
+        let commondir_path = gd_common.join("commondir");
+        symlink(&valid_commondir_src, &commondir_path).unwrap();
+        assert_eq!(
+            resolve_radar_journal_dir(wt_common.to_str().unwrap()),
+            None,
+            "symlink commondir must be rejected"
+        );
+        std::fs::remove_file(&commondir_path).unwrap();
+
+        mkfifo(&commondir_path);
+        let wt_common_str = wt_common.to_str().unwrap().to_owned();
+        assert_eq!(
+            run_without_blocking("commondir FIFO", &commondir_path, move || {
+                resolve_radar_journal_dir(&wt_common_str)
+            }),
+            None
+        );
+        std::fs::remove_file(&commondir_path).unwrap();
+
+        let mut big_common = common_dir.to_string_lossy().as_bytes().to_vec();
+        big_common.resize(max_pointer + 1, b' ');
+        std::fs::write(&commondir_path, &big_common).unwrap();
+        assert_eq!(
+            resolve_radar_journal_dir(wt_common.to_str().unwrap()),
+            None,
+            "oversized commondir must be rejected"
+        );
+        std::fs::write(&commondir_path, format!("{}\n", common_dir.display())).unwrap();
+        let expected_radar = std::fs::canonicalize(&common_dir)
+            .unwrap()
+            .join(RADAR_JOURNAL_DIRNAME);
+        assert_eq!(
+            resolve_radar_journal_dir(wt_common.to_str().unwrap()),
+            Some(expected_radar)
+        );
+
+        // 3. Radar journal entries in scan_radar_journal_path_overlaps & scan_all_radar_journal_live
+        let radar_dir = tmp.path().join("radar");
+        let path_dir = radar_dir.join(radar_key_hash("src/lib.rs"));
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let valid_record = serde_json::to_vec(&RadarTouchRecord {
+            actor: "other".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            ts_ms: 50_000,
+            pid: 1,
+        })
+        .unwrap();
+        let valid_rec_src = tmp.path().join("valid-rec.json");
+        std::fs::write(&valid_rec_src, &valid_record).unwrap();
+
+        let rec_sym = path_dir.join("sym.json");
+        symlink(&valid_rec_src, &rec_sym).unwrap();
+        assert!(scan_radar_journal_path_overlaps(&radar_dir, "me", "src/lib.rs", 1).is_empty());
+        assert!(scan_all_radar_journal_live(&radar_dir, 1).is_empty());
+        std::fs::remove_file(&rec_sym).unwrap();
+
+        let rec_big = path_dir.join("big.json");
+        let mut big_rec = vec![b' '; max_guidance];
+        big_rec.extend_from_slice(&valid_record);
+        std::fs::write(&rec_big, &big_rec).unwrap();
+        assert!(scan_radar_journal_path_overlaps(&radar_dir, "me", "src/lib.rs", 1).is_empty());
+        assert!(scan_all_radar_journal_live(&radar_dir, 1).is_empty());
+        std::fs::remove_file(&rec_big).unwrap();
+
+        let rec_fifo = path_dir.join("fifo.json");
+        mkfifo(&rec_fifo);
+        let rd1 = radar_dir.clone();
+        assert!(
+            run_without_blocking("radar overlap FIFO", &rec_fifo, move || {
+                scan_radar_journal_path_overlaps(&rd1, "me", "src/lib.rs", 1)
+            })
+            .is_empty()
+        );
+        let rd2 = radar_dir.clone();
+        assert!(run_without_blocking("radar live FIFO", &rec_fifo, move || {
+            scan_all_radar_journal_live(&rd2, 1)
+        })
+        .is_empty());
+        std::fs::remove_file(&rec_fifo).unwrap();
+
+        // 4. `.tofu/green-spine.json` in load_green_spine_config
+        let repo_cfg = tmp.path().join("repo-cfg");
+        let tofu_dir = repo_cfg.join(".tofu");
+        std::fs::create_dir_all(&tofu_dir).unwrap();
+        let valid_cfg = br#"{"checkCommand":"true"}"#;
+        let valid_cfg_src = tmp.path().join("valid-cfg.json");
+        std::fs::write(&valid_cfg_src, valid_cfg).unwrap();
+        let cfg_path = tofu_dir.join("green-spine.json");
+
+        symlink(&valid_cfg_src, &cfg_path).unwrap();
+        assert!(load_green_spine_config(&repo_cfg).is_none());
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        let mut big_cfg = vec![b' '; max_guidance];
+        big_cfg.extend_from_slice(valid_cfg);
+        std::fs::write(&cfg_path, &big_cfg).unwrap();
+        assert!(load_green_spine_config(&repo_cfg).is_none());
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        mkfifo(&cfg_path);
+        let rc = repo_cfg.clone();
+        assert!(run_without_blocking("config FIFO", &cfg_path, move || {
+            load_green_spine_config(&rc)
+        })
+        .is_none());
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        std::fs::write(&cfg_path, valid_cfg).unwrap();
+        let loaded = load_green_spine_config(&repo_cfg).expect("valid config loads");
+        assert_eq!(loaded.check_command, "true");
     }
 }

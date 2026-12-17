@@ -1190,9 +1190,11 @@ impl LandingQueue {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = match crate::git_lanes_engine::git_output_with_input(
+        let output = match crate::git_lanes_engine::git_output_with_input_bounded(
             &mut cmd,
             Some(payload.as_bytes()),
+            crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+            crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
         ) {
             Ok(output) => output,
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return Ok(None),

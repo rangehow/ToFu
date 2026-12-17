@@ -233,7 +233,8 @@ Surface-owned node passed to it and never hydrates or mutates TurnStore.
 
 The browser's lazy renderer runs cleanup through the same modules that mounted
 the controls. Replacing or retiring a block aborts pending tool output, file
-inspection and usage checks. Submitted recovery commands keep running, but a
+inspection and usage checks. Disposal also stops the shared wait clock when
+the last timed block retires. Submitted recovery commands keep running, but a
 late reply cannot overwrite a replayed Goal conclusion on the same block.
 
 Failure receipt copy uses its own document's clipboard capability, falls back

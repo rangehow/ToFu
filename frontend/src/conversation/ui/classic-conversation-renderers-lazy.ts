@@ -21,6 +21,7 @@ import {
   renderTextBlock,
   disposeRichMarkdown,
   disposeThinkingBody,
+  disposeLiveStatusAnimation,
   renderThinkingBlock,
   renderLiveStatusBlock,
 } from './renderers/text-blocks';
@@ -114,6 +115,7 @@ export function createLazyClassicConversationRenderers(
 
   return {
     disposeBlock(node) {
+      disposeLiveStatusAnimation(node);
       bumpEpoch(node);
       activityBlockLoader.get()?.disposeUsageRecoveryNotice(node);
       workflowBlocksLoader.get()?.disposeGoalRecoveryNotice(node);

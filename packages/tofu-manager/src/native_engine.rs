@@ -540,22 +540,40 @@ fn deployment_binary(plan: &Value) -> &str {
 
 /// Exact port of `native_engine.retention_refusal`.
 pub fn retention_refusal(root: &Path, plan: &Value) -> String {
+    retention_refusal_for_source(root, root, plan)
+}
+
+pub(crate) fn retention_refusal_for_source(
+    project: &Path,
+    source_root: &Path,
+    plan: &Value,
+) -> String {
     let binary_sha256 = plan
         .get("binarySha256")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if binary_sha256.is_empty() || !root.join("packages/tofu-db/Cargo.toml").is_file() {
-        return String::new();
+    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let source_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    if !source_root.join("packages/tofu-db/Cargo.toml").is_file() {
+        if source_root == project {
+            return String::new();
+        }
+        return format!(
+            "the selected storage source {} has no TofuDB manifest",
+            source_root.display()
+        );
     }
-    let contract = match storage_contract_sha256(&root) {
+    if !is_sha256(binary_sha256) {
+        return "the retained storage host has no valid engine SHA-256".into();
+    }
+    let contract = match storage_contract_sha256(&source_root) {
         Ok(c) => c,
         Err(exc) => {
             return format!("the storage contract of this source could not be read: {exc}");
         }
     };
     storage_contract_refusal(
-        &root,
+        &project,
         Path::new(deployment_binary(plan)),
         binary_sha256,
         &contract,
@@ -1318,6 +1336,17 @@ pub fn restore_known_good(
 
 pub fn managed_engine_root(root: &Path) -> PathBuf {
     root.join(MANAGED_ENGINE_ROOT)
+}
+
+/// The source snapshot selected for storage admission, or the deployment checkout.
+pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
+    let path = environment
+        .get(ENGINE_SOURCE_ROOT_ENV)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .unwrap_or(project);
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {

@@ -763,7 +763,6 @@ impl LifecycleManager {
         );
         let engine_decision = engine.engine_decision.clone();
         if !engine.ready {
-            let mut s = self.lock();
             if engine_decision.str_of("decision") == "refused" || validated_override.is_some() {
                 let message = if engine_decision.str_of("message").is_empty() {
                     engine.error.clone()
@@ -771,38 +770,16 @@ impl LifecycleManager {
                     engine_decision.str_of("message").to_owned()
                 };
                 return self.refuse_restart(
-                    &mut s,
+                    &mut self.lock(),
                     "storage engine",
                     &message,
                     obj(json!({"engineDecision": engine_decision})),
-                );
-            }
-            let Some(retained) = self.storage.retained_plan() else {
-                return self.refuse_restart(
-                    &mut s,
-                    "storage engine preparation",
-                    &engine.error,
-                    Object::new(),
-                );
-            };
-            let incompatible = self.retained_engine_refusal(&retained);
-            if !incompatible.is_empty() {
-                return self.refuse_restart(
-                    &mut s,
-                    "storage engine preparation",
-                    &format!("{}\n{incompatible}", engine.error),
-                    Object::new(),
                 );
             }
             retention_reason = format!("storage engine preparation failed: {}", engine.error)
                 .chars()
                 .take(1000)
                 .collect();
-            mlog!(
-                Warning,
-                "storage engine preparation failed; retaining the serving storage host and replacing only the application: {}",
-                engine.error
-            );
         }
         let engine_prepared = Instant::now();
         let mut prepared = match self.prepare_resident_services(
@@ -815,6 +792,14 @@ impl LifecycleManager {
             Ok(prepared) => prepared,
             Err(error) => {
                 let mut s = self.lock();
+                if !engine.ready {
+                    return self.refuse_restart(
+                        &mut s,
+                        "storage engine preparation",
+                        &format!("{}\n{error}", engine.error),
+                        Object::new(),
+                    );
+                }
                 return self.refuse_restart(
                     &mut s,
                     "resident preparation",
@@ -823,6 +808,9 @@ impl LifecycleManager {
                 );
             }
         };
+        if !retention_reason.is_empty() {
+            mlog!(Warning, "storage engine preparation failed. Retaining the serving storage host while replacing the application: {}", engine.error);
+        }
         let resident_prepared = Instant::now();
         prepared.server = Some(server.clone());
         prepared.runtime = Some(runtime.clone());

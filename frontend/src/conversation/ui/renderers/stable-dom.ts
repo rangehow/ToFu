@@ -299,20 +299,25 @@ export function setManagedHtml(node: HTMLElement, html: string): boolean {
   return true;
 }
 
+function commonPrefixLength(previous: string, next: string): number {
+  let length = 0;
+  while (length < previous.length && length < next.length
+    && previous.charCodeAt(length) === next.charCodeAt(length)) {
+    length++;
+  }
+  return length;
+}
+
 function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?: string): boolean {
   let boundary = 0;
   let retained: Element | null = null;
-  let hasExpandedCode = false;
+  let hasPatchableBlock = false;
   if (previous) {
     // Compute the shared boundary once; comparing every growing prefix would
     // make completion quadratic in the number of already-rendered blocks.
-    let unchangedLength = 0;
-    while (unchangedLength < previous.length && unchangedLength < html.length
-        && previous.charCodeAt(unchangedLength) === html.charCodeAt(unchangedLength)) {
-      unchangedLength++;
-    }
+    const unchangedLength = commonPrefixLength(previous, html);
     const children = Array.from(node.children);
-    hasExpandedCode = children.some(isExpandedCodeBlock);
+    hasPatchableBlock = node.lastElementChild?.tagName === 'P' || children.some(isExpandedCodeBlock);
     for (const child of children) {
       const serialized = child.outerHTML;
       const start = previous.indexOf(serialized, boundary);
@@ -323,19 +328,20 @@ function replaceChangedMarkdownSuffix(node: HTMLElement, html: string, previous?
       boundary = end;
     }
   }
-  if (!retained && !hasExpandedCode) return setManagedHtml(node, html);
+  if (!retained && !hasPatchableBlock) return setManagedHtml(node, html);
   // Only complete parser/sanitizer output authorizes this replacement. A
   // changed multi-block tail must not destroy an identical reading prefix.
   const template = node.ownerDocument.createElement('template');
   template.innerHTML = html.slice(boundary);
   const appendedSingleElement = template.content.children.length === 1;
-  // Highlighting can change every fence in the suffix. Keep matching expanded
-  // blocks connected so the reader's focused control never leaves the document.
-  if (hasExpandedCode) {
+  // The last tokens can arrive with highlighting. Keep expanded fences and
+  // the unchanged part of the final paragraph connected through settlement.
+  if (hasPatchableBlock) {
     let current = retained ? retained.nextElementSibling : node.firstElementChild;
     for (const next of Array.from(template.content.children)) {
       if (!current) break;
-      if (isExpandedCodeBlock(current) && patchStreamingPre(current, next)) {
+      if ((current === node.lastElementChild && patchInlinePrefix(current, next))
+        || (isExpandedCodeBlock(current) && patchStreamingPre(current, next))) {
         while (current.previousSibling && current.previousSibling !== retained) {
           current.previousSibling.remove();
         }
@@ -418,6 +424,39 @@ function codeHeaderLanguage(header: Element): string {
 function isExpandedCodeBlock(element: Element): boolean {
   return element.tagName === 'PRE' && element.getAttribute('data-collapsed') === 'false'
     && element.classList.contains('code-long');
+}
+
+/** Retain only the matching inline prefix. A revised link target, for example,
+ * must replace the link even if its visible label is unchanged. */
+function patchInlinePrefix(tail: Element, nextTail: Element): boolean {
+  if ((tail.tagName !== 'P' && tail.tagName !== 'LI') || nextTail.tagName !== tail.tagName
+    || tail.attributes.length || nextTail.attributes.length) return false;
+  let retained: ChildNode | null = null;
+  let next = nextTail.firstChild;
+  for (let child = tail.firstChild; child && next; child = child.nextSibling) {
+    if (child.nodeType === 3 && next.nodeType === 3) {
+      const text = child as Text;
+      const value = (next as Text).data;
+      if (value.startsWith(text.data)) {
+        if (value.length > text.length) text.appendData(value.slice(text.length));
+      } else {
+        // Markdown delimiters can rewrite the end of a selected text node.
+        const prefix = commonPrefixLength(text.data, value);
+        if (!prefix) break;
+        text.replaceData(prefix, text.length - prefix, value.slice(prefix));
+      }
+    } else if (!child.isEqualNode(next)) break;
+    retained = child;
+    next = next.nextSibling;
+  }
+  if (!retained) return false;
+  while (retained.nextSibling) retained.nextSibling.remove();
+  while (next) {
+    const sibling = next.nextSibling;
+    tail.appendChild(next);
+    next = sibling;
+  }
+  return true;
 }
 
 function patchStreamingPre(tail: Element, nextTail: Element): boolean {
@@ -516,14 +555,11 @@ function patchStreamingList(tail: Element, nextTail: Element): boolean {
       && cachedLiOuterHtml(oldItems[retainedCount]) === newItems[retainedCount].outerHTML) {
     retainedCount++;
   }
-  // If the first differing <li> is a plain-text growing item, patch its Text node in place.
+  // The first changed item can still contain a focused link.
   if (retainedCount < oldItems.length && retainedCount < newItems.length) {
     const oldLi = oldItems[retainedCount];
     const newLi = newItems[retainedCount];
-    if (!oldLi.attributes.length && !newLi.attributes.length
-        && isPlainTextElement(oldLi) && isPlainTextElement(newLi)
-        && (newLi.textContent ?? '').startsWith(oldLi.textContent ?? '')) {
-      appendPlainTextDelta(oldLi, newLi.textContent ?? '');
+    if (patchInlinePrefix(oldLi, newLi)) {
       liOuterHtmlCache.delete(oldLi);
       retainedCount++;
     }
@@ -799,14 +835,11 @@ function patchStreamingListFromOffsets(
 
   const newSuffixItems = Array.from(suffixList.children);
   let suffixIndex = 0;
-  // If the first differing old <li> is a plain-text growing item, patch its Text node in place.
+  // Keep the same inline prefix as the full-list path.
   if (retainedCount < oldLen && suffixIndex < newSuffixItems.length) {
     const oldLi = tail.children[retainedCount];
     const newLi = newSuffixItems[suffixIndex];
-    if (!oldLi.attributes.length && !newLi.attributes.length
-        && isPlainTextElement(oldLi) && isPlainTextElement(newLi)
-        && (newLi.textContent ?? '').startsWith(oldLi.textContent ?? '')) {
-      appendPlainTextDelta(oldLi, newLi.textContent ?? '');
+    if (patchInlinePrefix(oldLi, newLi)) {
       liOuterHtmlCache.delete(oldLi);
       retainedCount += 1;
       suffixIndex += 1;
@@ -892,25 +925,12 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
   template.innerHTML = html.slice(boundary);
   const nextTail = template.content.firstChild;
   const trailingSiblingCount = template.content.children.length - 1;
-  // Growing plain paragraphs, growing plain-text <pre><code> blocks, growing
-  // <ul>/<ol> lists, and growing GFM <table> blocks patch O(delta) in place to
-  // preserve DOM identity, scrollLeft, and native selection. Any other final
-  // block is replaced alone without re-serializing earlier blocks.
-  let patchedInPlace = false;
-  if (tail.tagName === 'P' && !tail.attributes.length
-      && tail.childNodes.length === 1 && tail.firstChild?.nodeType === 3
-      && nextTail?.nodeType === 1 && (nextTail as Element).tagName === 'P'
-      && !(nextTail as Element).attributes.length
-      && nextTail.childNodes.length === 1 && nextTail.firstChild?.nodeType === 3
-      && nextTail.textContent!.startsWith(tail.textContent ?? '')) {
-    (tail.firstChild as Text).appendData(nextTail.textContent!.slice(tail.textContent!.length));
-    patchedInPlace = true;
-  } else if (nextTail?.nodeType === 1
-      && (patchStreamingPre(tail, nextTail as Element)
-        || patchStreamingList(tail, nextTail as Element)
-        || patchStreamingTable(tail, nextTail as Element))) {
-    patchedInPlace = true;
-  }
+  // Patch growing blocks in place to preserve focus, scroll and native selection.
+  const patchedInPlace = nextTail?.nodeType === 1
+    && (patchInlinePrefix(tail, nextTail as Element)
+      || patchStreamingPre(tail, nextTail as Element)
+      || patchStreamingList(tail, nextTail as Element)
+      || patchStreamingTable(tail, nextTail as Element));
   if (patchedInPlace && nextTail) {
     while (tail.nextSibling) node.removeChild(tail.nextSibling);
     template.content.removeChild(nextTail);

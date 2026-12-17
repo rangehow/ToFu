@@ -13,6 +13,65 @@ afterEach(() => {
 });
 
 describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
+  it.each(['', '<li>First</li>'])('keeps a focused link in a growing list item after "%s"', prefix => {
+    const host = makeHost();
+    const start = '<ul>' + prefix + '<li>Read <a href="#guide">the guide</a> for details';
+    setStreamingMarkdownHtml(host, start + '</li></ul>');
+    const link = host.querySelector('a')!;
+    link.focus();
+    const next = start + ' and <strong>examples</strong>.</li></ul>';
+    setStreamingMarkdownHtml(host, next);
+    expect(host.innerHTML).toBe(next);
+    expect(document.activeElement).toBe(link);
+    const revised = next.replace('#guide', '#appendix');
+    setStreamingMarkdownHtml(host, revised);
+    expect(host.innerHTML).toBe(revised);
+    expect(link.isConnected).toBe(false);
+  });
+
+  it.each([
+    ['streaming', setStreamingMarkdownHtml],
+    ['settlement', setCompletedMarkdownHtml],
+  ] as const)('keeps link focus and selected prose as a formatted paragraph grows during %s', (_, paint) => {
+    const host = makeHost();
+    const start = '<p>Read <a href="#guide">the guide</a> for details';
+    setStreamingMarkdownHtml(host, start + '</p>');
+    const link = host.querySelector('a')!;
+    link.focus();
+    const text = link.nextSibling!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, 5, text, 12);
+
+    const next = start + ' and <strong>examples</strong>.</p>\n<p>Next step</p>';
+    paint(host, next);
+    expect(host.innerHTML).toBe(next);
+    expect(document.activeElement).toBe(link);
+    expect(selection.toString()).toBe('details');
+  });
+
+  it('keeps selection through CJK emphasis formatting but replaces a revised link on replay', () => {
+    const host = makeHost();
+    const start = '<p>查看 <a href="#guide">指南</a> 中的详细说明、';
+    setStreamingMarkdownHtml(host, start + '**</p>');
+    const link = host.querySelector('a')!;
+    const text = link.nextSibling!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, 3, text, 7);
+
+    // Markdown preparation adds a zero-width space when the first letter arrives.
+    setStreamingMarkdownHtml(host, start + '\u200B**示例</p>');
+    expect(selection.toString()).toBe('详细说明');
+    const resolved = start + '\u200B<strong>示例</strong></p>';
+    setStreamingMarkdownHtml(host, resolved);
+    expect(host.innerHTML).toBe(resolved);
+    expect(selection.toString()).toBe('详细说明');
+
+    const revised = resolved.replace('#guide', '#appendix');
+    setCompletedMarkdownHtml(host, revised);
+    expect(host.innerHTML).toBe(revised);
+    expect(link.isConnected).toBe(false);
+  });
+
   it('appends into the existing <pre><code> Text node, preserves scrollLeft, and syncs code-long & line counts in place', () => {
     const host = makeHost();
     const header = (label: string, long = false) =>

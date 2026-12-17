@@ -121,14 +121,13 @@ mod tests {
         assert!(!valid_keys(&bad));
         assert_eq!(verification(&[bad]), "invalid");
         assert_eq!(verification(&[]), "unrestricted");
-        assert_eq!(
-            verification(&[a.clone(), b.clone()]),
-            verification(&[b.clone(), a.clone(), a.clone()])
-        );
-        assert_ne!(verification(&[a.clone()]), verification(&[a.clone(), b]));
-        let embedded = verification_for(std::slice::from_ref(&a), Some(&a));
+        let rotated = verification(&[a.clone(), b.clone()]);
+        assert_eq!(rotated, verification(&[b, a.clone(), a.clone()]));
+        let single = std::slice::from_ref(&a);
+        assert_ne!(verification(single), rotated);
+        let embedded = verification_for(single, Some(&a));
         assert_eq!(embedded, format!("embedded/{:x}", Sha256::digest([1; 32])));
-        assert!(verification_for(&[a], None).starts_with("runtime/"));
+        assert!(verification_for(single, None).starts_with("runtime/"));
     }
 
     #[test]

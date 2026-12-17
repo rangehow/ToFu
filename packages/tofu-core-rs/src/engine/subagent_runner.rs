@@ -8,12 +8,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use tofu_paper::build_runner::toolchain::subprocess_output_max_bytes;
 use tofu_project::green_spine::{
     load_green_spine_config, verify_and_bisect_green_spine, GreenSpineConfig, GreenSpineReport,
     IntegrationRadar,
@@ -29,6 +30,8 @@ use super::ports::{
 use super::redaction::SettlementRedactor;
 use super::resident::ActiveTurnRegistry;
 use super::session::{run_with_runtime, LedgerBinding, Ports, RuntimeOptions, SessionConfig};
+use super::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
+use super::tools::paper_studio::run_bounded_subprocess;
 use super::tools::tool_role_policy::SessionRole;
 use super::tools::ProductionToolPort;
 use super::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
@@ -324,19 +327,74 @@ pub fn canonical_path_string(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn git_cmd_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("failed spawning git {}: {e}", args.join(" ")))?;
+fn build_git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    cmd
+}
+
+fn run_git_command_bounded(
+    cmd: &mut Command,
+    label: &str,
+    context: &str,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    reject_stdout_truncated: bool,
+) -> Result<String, String> {
+    let output = run_bounded_subprocess(cmd, timeout, max_stream_bytes, context).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("{label} timed out: {e}")
+        } else {
+            format!("failed spawning {label}: {e}")
+        }
+    })?;
     if output.status.success() {
+        if reject_stdout_truncated && output.stdout_truncated {
+            return Err(format!(
+                "{label} stdout exceeded the output limit ({max_stream_bytes} bytes)"
+            ));
+        }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         Err(if !stderr.is_empty() { stderr } else { stdout })
     }
+}
+
+fn run_git_status_bounded(dir: &Path, args: &[&str], context: &str) -> std::io::Result<ExitStatus> {
+    let mut cmd = build_git_command(dir, args);
+    run_bounded_subprocess(
+        &mut cmd,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+        context,
+    )
+    .map(|out| out.status)
+}
+
+fn is_git_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
+    run_git_status_bounded(
+        dir,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        "subagent_runner_git_merge_base",
+    )
+    .is_ok_and(|s| s.success())
+}
+
+pub fn git_cmd_output(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = build_git_command(dir, args);
+    let label = format!("git {}", args.join(" "));
+    run_git_command_bounded(
+        &mut cmd,
+        &label,
+        "subagent_runner_git",
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+        true,
+    )
 }
 
 pub fn is_git_worktree(dir: &Path) -> bool {
@@ -469,11 +527,12 @@ pub fn auto_checkpoint_worktree(workspace: &Path, agent_id: &str) -> Result<bool
         return Ok(false);
     }
     git_cmd_output(workspace, &["add", "-A"])?;
-    let staged = Command::new("git")
-        .current_dir(workspace)
-        .args(["diff", "--cached", "--quiet"])
-        .status()
-        .map_err(|e| format!("git diff --cached failed: {e}"))?;
+    let staged = run_git_status_bounded(
+        workspace,
+        &["diff", "--cached", "--quiet"],
+        "subagent_runner_git_diff_cached",
+    )
+    .map_err(|e| format!("git diff --cached failed: {e}"))?;
     if staged.success() {
         return Ok(false);
     }
@@ -562,11 +621,7 @@ pub fn land_subagent_branch(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .ok_or_else(|| format!("Landing receipt for `{branch}` missing commit SHA"))?;
-            let is_anc = Command::new("git")
-                .current_dir(project_path)
-                .args(["merge-base", "--is-ancestor", &tip, "HEAD"])
-                .status()
-                .is_ok_and(|s| s.success());
+            let is_anc = is_git_ancestor(project_path, &tip, "HEAD");
             if !is_anc {
                 return Err(format!(
                     "Landing receipt reported landed ({landed_sha}), but `{tip}` is not an ancestor of HEAD"
@@ -591,11 +646,7 @@ pub fn land_subagent_branch(
             })
         }
         Some("already-merged") => {
-            let is_anc = Command::new("git")
-                .current_dir(project_path)
-                .args(["merge-base", "--is-ancestor", &tip, "HEAD"])
-                .status()
-                .is_ok_and(|s| s.success());
+            let is_anc = is_git_ancestor(project_path, &tip, "HEAD");
             if !is_anc {
                 return Err(format!(
                     "Landing reported already-merged for `{branch}`, but `{tip}` is not reachable from HEAD"
@@ -1091,10 +1142,9 @@ fn file_contains_conflict_markers(path: &Path) -> bool {
 }
 
 fn run_git_rebase_continue(workspace: &Path) -> Result<String, String> {
-    let output = Command::new("git")
-        .current_dir(workspace)
-        .env("GIT_EDITOR", "true")
-        .args([
+    let mut cmd = build_git_command(
+        workspace,
+        &[
             "-c",
             "user.name=ToFu Swarm",
             "-c",
@@ -1103,16 +1153,18 @@ fn run_git_rebase_continue(workspace: &Path) -> Result<String, String> {
             "commit.gpgsign=false",
             "rebase",
             "--continue",
-        ])
-        .output()
-        .map_err(|e| format!("failed spawning git rebase --continue: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Err(if !stderr.is_empty() { stderr } else { stdout })
-    }
+        ],
+    );
+    cmd.env("GIT_EDITOR", "true");
+    // Caller discards stdout; do not falsely report a completed rebase as failed on verbose output.
+    run_git_command_bounded(
+        &mut cmd,
+        "git rebase --continue",
+        "subagent_runner_git_rebase_continue",
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+        false,
+    )
 }
 
 /// Deterministic `before_settle` hook enforcing that an in-progress rebase is
@@ -1929,5 +1981,75 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_git_helper_sets_non_interactive_env_and_rejects_truncated_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+
+        let cmd = build_git_command(&repo, &["status", "--porcelain"]);
+        let has_prompt_disabled = cmd
+            .get_envs()
+            .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v.and_then(|s| s.to_str()) == Some("0"));
+        assert!(
+            has_prompt_disabled,
+            "git command must set GIT_TERMINAL_PROMPT=0"
+        );
+
+        let mut head_cmd = build_git_command(&repo, &["rev-parse", "HEAD"]);
+        let err = run_git_command_bounded(
+            &mut head_cmd,
+            "git rev-parse HEAD",
+            "test_subagent_git_trunc",
+            Duration::from_secs(5),
+            8,
+            true,
+        )
+        .expect_err("truncated machine-parsed git stdout must be rejected");
+        assert!(err.contains("output limit"), "unexpected error: {err}");
+
+        let head = git_cmd_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(head.len(), 40);
+        assert!(is_git_worktree(&repo));
+        assert!(!auto_checkpoint_worktree(&repo, "agent-a").unwrap());
+        std::fs::write(repo.join("new.txt"), "hello\n").unwrap();
+        assert!(auto_checkpoint_worktree(&repo, "agent-a").unwrap());
+        assert!(!auto_checkpoint_worktree(&repo, "agent-a").unwrap());
+        let head2 = git_cmd_output(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert!(is_git_ancestor(&repo, &head, &head2));
+        assert!(!is_git_ancestor(&repo, &head2, &head));
+        assert!(run_git_rebase_continue(&repo).is_err());
+
+        // Non-machine-parsed output (reject_stdout_truncated = false) returns Ok even when capped.
+        let mut head_cmd_unparsed = build_git_command(&repo, &["rev-parse", "HEAD"]);
+        let partial = run_git_command_bounded(
+            &mut head_cmd_unparsed,
+            "git rev-parse HEAD",
+            "test_subagent_git_unparsed",
+            Duration::from_secs(5),
+            8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(partial.len(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_git_helper_reports_timeout() {
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("1");
+        let err = run_git_command_bounded(
+            &mut slow,
+            "sleep 1",
+            "test_subagent_git_timeout",
+            Duration::from_millis(80),
+            1024,
+            true,
+        )
+        .expect_err("hung subprocess must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

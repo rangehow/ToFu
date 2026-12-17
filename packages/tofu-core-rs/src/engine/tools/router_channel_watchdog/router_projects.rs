@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{json, Map, Value};
+use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOutput};
 
 use crate::engine::tools::coordination_runtime::{
     append_owner_delegation_audit, binding_key, check_owner_standing_delegation,
@@ -10,10 +11,31 @@ use crate::engine::tools::coordination_runtime::{
     resolve_conversation_model, router_home_path, sha256_hex, watchdog_home_path,
     CoordinationContext, COORDINATION_BINDING_NAMESPACE,
 };
+use crate::engine::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
+use crate::engine::tools::paper_studio::run_bounded_subprocess;
 use crate::engine::tools::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
 
 use super::*;
+
+fn build_router_project_git_init_command(project_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(project_dir)
+        .arg("init");
+    cmd
+}
+
+fn init_router_project_git_repo(project_dir: &Path) -> std::io::Result<BoundedOutput> {
+    let mut cmd = build_router_project_git_init_command(project_dir);
+    run_bounded_subprocess(
+        &mut cmd,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+        "router_projects_git_init",
+    )
+}
 
 pub(super) fn read_project_dispatch_lifecycle(
     client: &tofu_storage_client::StorageV2Client,
@@ -303,11 +325,7 @@ pub(in crate::engine::tools) fn tool_router_project(
                     .unwrap_or(true)
                     && !path_obj.join(".git").exists()
                 {
-                    let _ = Command::new("git")
-                        .arg("-C")
-                        .arg(path_obj)
-                        .arg("init")
-                        .output();
+                    let _ = init_router_project_git_repo(path_obj);
                 }
             } else if !path_obj.is_dir() {
                 return ToolRun::Finished {
@@ -698,5 +716,28 @@ pub(in crate::engine::tools) fn tool_router_project(
             output: format!("Error: unsupported router_project action {other:?}"),
             is_error: true,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_project_git_init_sets_non_interactive_env_and_initializes_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = build_router_project_git_init_command(dir.path());
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == "GIT_TERMINAL_PROMPT" && v.and_then(|s| s.to_str()) == Some("0")
+        }));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "-C");
+        assert_eq!(args[1], dir.path().as_os_str());
+        assert_eq!(args[2], "init");
+
+        let out = init_router_project_git_repo(dir.path()).unwrap();
+        assert!(out.status.success());
+        assert!(dir.path().join(".git").is_dir());
     }
 }

@@ -62,6 +62,25 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Run a non-interactive subprocess with `stdin` closed (`Stdio::null()`),
+/// delegating to `tofu-paper`'s shared bounded runner with the engine's
+/// `REAP_GRACE_MS` teardown grace window.
+pub(in crate::engine) fn run_bounded_subprocess(
+    command: &mut Command,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    context: &str,
+) -> std::io::Result<toolchain::BoundedOutput> {
+    command.stdin(Stdio::null());
+    toolchain::run_command_bounded_with_grace(
+        command,
+        timeout,
+        max_stream_bytes,
+        Duration::from_millis(super::command::REAP_GRACE_MS),
+        context,
+    )
+}
+
 /// Run a paper-pipeline helper/compiler subprocess through `tofu-paper`'s
 /// shared bounded runner while honoring the engine's `REAP_GRACE_MS`.
 pub(in crate::engine) fn run_paper_subprocess(
@@ -70,13 +89,7 @@ pub(in crate::engine) fn run_paper_subprocess(
     max_stream_bytes: usize,
     context: &str,
 ) -> std::io::Result<toolchain::BoundedOutput> {
-    toolchain::run_command_bounded_with_grace(
-        command,
-        timeout,
-        max_stream_bytes,
-        Duration::from_millis(super::command::REAP_GRACE_MS),
-        context,
-    )
+    run_bounded_subprocess(command, timeout, max_stream_bytes, context)
 }
 
 fn run_pdflatex_cmd(
@@ -2614,6 +2627,64 @@ mod tests {
                 dir.path().display()
             )),
             "{logged}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bounded_subprocess_closes_stdin_caps_stdout_and_kills_on_timeout() {
+        use std::time::Instant;
+
+        // Even when the caller attached a live pipe writer, stdin must be forced to Stdio::null()
+        // so a subprocess reading stdin hits EOF immediately instead of hanging until timeout.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::from(reader));
+        let cat_out = run_bounded_subprocess(
+            &mut cat,
+            Duration::from_millis(200),
+            1024,
+            "test_bounded_stdin_null",
+        )
+        .expect("run_bounded_subprocess must close stdin to Stdio::null()");
+        assert!(cat_out.status.success());
+        assert!(cat_out.stdout.is_empty());
+        assert!(!cat_out.stdout_truncated);
+
+        // Oversized stdout is capped at max_stream_bytes and flagged truncated.
+        let cap = 128usize;
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=4 2>/dev/null | tr '\\0' 'x'",
+        ]);
+        let chatty_out = run_bounded_subprocess(
+            &mut chatty,
+            Duration::from_secs(5),
+            cap,
+            "test_bounded_stdout_cap",
+        )
+        .expect("chatty subprocess must complete");
+        assert!(chatty_out.status.success());
+        assert_eq!(chatty_out.stdout.len(), cap);
+        assert!(chatty_out.stdout_truncated);
+
+        // Hung subprocess is killed promptly when the timeout elapses.
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("2");
+        let start = Instant::now();
+        let err = run_bounded_subprocess(
+            &mut slow,
+            Duration::from_millis(100),
+            1024,
+            "test_bounded_timeout",
+        )
+        .expect_err("hung subprocess must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "hung subprocess was not terminated promptly: {:?}",
+            start.elapsed()
         );
     }
 }

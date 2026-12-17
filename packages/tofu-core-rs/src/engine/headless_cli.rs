@@ -11,13 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOutput};
 
 use super::agent_runner::{
     infer_protocol, parse_reasoning_effort, AgentRunner, StandaloneRunConfig,
@@ -37,7 +38,10 @@ use super::tools::checkpoint_git::{
     default_persistent_checkpoint_store_root, ShadowGitCheckpointService, WorkspaceCheckpointPort,
     WorkspaceRewindResult,
 };
+use super::tools::command::{ProcessGroupReaperGuard, COMMAND_POLL_MS, REAP_GRACE_MS};
+use super::tools::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
 use super::tools::fs_ops::{resolve_confined_path, workspace_relative_display};
+use super::tools::paper_studio::run_bounded_subprocess;
 use super::tools::surface::ToolProfile;
 use super::types::{Message, Role, ToolCall};
 
@@ -1069,28 +1073,62 @@ pub fn complete_slash_commands(prefix: &str) -> Vec<&'static SlashCommandSpec> {
         .collect()
 }
 
+fn build_workspace_ls_files_command(workspace: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"]);
+    cmd
+}
+
+fn collect_workspace_files_via_git_bounded(
+    workspace: &Path,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> Option<Vec<String>> {
+    let mut cmd = build_workspace_ls_files_command(workspace);
+    let out = run_bounded_subprocess(
+        &mut cmd,
+        timeout,
+        max_stream_bytes,
+        "headless_cli_git_ls_files",
+    )
+    .ok()?;
+    if !out.status.success() || out.stdout_truncated {
+        return None;
+    }
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
 /// Collect workspace-relative file paths for `@path` fuzzy completion,
 /// preferring `git ls-files` inside Git repos (fast on FUSE mounts) and falling
 /// back to a bounded walk skipping `.git`/`target`/`node_modules`/`.venv`.
 pub fn collect_workspace_files(workspace: &Path) -> Vec<String> {
+    collect_workspace_files_bounded(
+        workspace,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+    )
+}
+
+fn collect_workspace_files_bounded(
+    workspace: &Path,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> Vec<String> {
     if workspace.join(".git").exists() {
-        if let Ok(out) = Command::new("git")
-            .current_dir(workspace)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-            .output()
+        if let Some(files) =
+            collect_workspace_files_via_git_bounded(workspace, timeout, max_stream_bytes)
         {
-            if out.status.success() {
-                let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                files.sort();
-                files.dedup();
-                return files;
-            }
+            return files;
         }
     }
     let mut out = Vec::new();
@@ -3057,7 +3095,182 @@ fn validate_schema_node(
     }
 }
 
-fn run_verify_shell_command(workspace: &Path, cmd: &str) -> Result<(i32, String, String), String> {
+fn read_pipe_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = count.min(remaining);
+                    out.extend_from_slice(&buf[..take]);
+                    if count > take {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+type BoundedPipeReader = (thread::JoinHandle<()>, mpsc::Receiver<(Vec<u8>, bool)>);
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    reader: R,
+    max_bytes: usize,
+) -> BoundedPipeReader {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let _ = tx.send(read_pipe_bounded_and_drain(reader, max_bytes));
+    });
+    (handle, rx)
+}
+
+fn join_bounded_pipe_reader(
+    reader: BoundedPipeReader,
+    deadline: Instant,
+    context: &str,
+    label: &str,
+) -> (Vec<u8>, bool) {
+    let (handle, rx) = reader;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let received = if remaining.is_zero() {
+        rx.try_recv().map_err(|err| match err {
+            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+        })
+    } else {
+        rx.recv_timeout(remaining)
+    };
+    match received {
+        Ok(value) => {
+            let _ = handle.join();
+            value
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            (Vec::new(), true)
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "tofu-core-rs {context}: detached blocked {label} reader after reap grace elapsed"
+            );
+            drop(handle);
+            (Vec::new(), true)
+        }
+    }
+}
+
+/// Run a subprocess without an artificial wall-clock timeout (because
+/// `tofu_paper::build_runner::toolchain::run_command_bounded_with_grace`
+/// computes `Instant::now() + timeout`, which panics on `Duration::MAX`),
+/// while still forcing `Stdio::null()`, isolating the Unix process group,
+/// observing `cancel`, and concurrently draining stdout/stderr up to
+/// `max_stream_bytes` with `REAP_GRACE_MS` reader-join grace.
+fn run_bounded_streams_without_timeout(
+    command: &mut Command,
+    max_stream_bytes: usize,
+    reap_grace: Duration,
+    cancel: &CancelToken,
+    context: &str,
+) -> io::Result<BoundedOutput> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("{context} cancelled"),
+        ));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut guard = ProcessGroupReaperGuard::for_child(command.spawn()?);
+    let stdout_task = guard
+        .child_mut()
+        .and_then(|child| child.stdout.take())
+        .map(|pipe| spawn_bounded_pipe_reader(pipe, max_stream_bytes));
+    let stderr_task = guard
+        .child_mut()
+        .and_then(|child| child.stderr.take())
+        .map(|pipe| spawn_bounded_pipe_reader(pipe, max_stream_bytes));
+
+    let status = loop {
+        let polled = match guard.child_mut() {
+            Some(child) => child.try_wait(),
+            None => break Err(io::Error::other(format!("{context} lost child handle"))),
+        };
+        match polled {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    let _ = guard.reap_now();
+                    break Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("{context} cancelled"),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
+            }
+            Err(err) => {
+                let _ = guard.reap_now();
+                break Err(err);
+            }
+        }
+    };
+    let _ = guard.reap_now();
+
+    let drain_deadline = Instant::now() + reap_grace;
+    match status {
+        Ok(status) => {
+            let (stdout, stdout_truncated) = stdout_task
+                .map(|task| join_bounded_pipe_reader(task, drain_deadline, context, "stdout"))
+                .unwrap_or((Vec::new(), false));
+            let (stderr, stderr_truncated) = stderr_task
+                .map(|task| join_bounded_pipe_reader(task, drain_deadline, context, "stderr"))
+                .unwrap_or((Vec::new(), false));
+            Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            })
+        }
+        Err(err) => {
+            if let Some(task) = stdout_task {
+                let _ = join_bounded_pipe_reader(task, drain_deadline, context, "stdout");
+            }
+            if let Some(task) = stderr_task {
+                let _ = join_bounded_pipe_reader(task, drain_deadline, context, "stderr");
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_verify_shell_command_bounded(
+    workspace: &Path,
+    cmd: &str,
+    timeout: Option<Duration>,
+    max_stream_bytes: usize,
+    cancel: &CancelToken,
+) -> Result<(i32, String, String), String> {
+    if cancel.is_cancelled() {
+        return Err(format!("--verify-cmd `{cmd}` cancelled"));
+    }
     let mut command = {
         #[cfg(unix)]
         {
@@ -3075,13 +3288,60 @@ fn run_verify_shell_command(workspace: &Path, cmd: &str) -> Result<(i32, String,
     if workspace.is_dir() {
         command.current_dir(workspace);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("failed spawning --verify-cmd `{cmd}`: {e}"))?;
+    command.stdin(Stdio::null());
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let bounded_timeout = timeout.filter(|d| {
+        Instant::now()
+            .checked_add(*d)
+            .and_then(|deadline| deadline.checked_add(reap_grace))
+            .is_some()
+    });
+    let result = match bounded_timeout {
+        Some(limit) => run_bounded_subprocess(
+            &mut command,
+            limit,
+            max_stream_bytes,
+            "headless_cli_verify_cmd",
+        ),
+        None => run_bounded_streams_without_timeout(
+            &mut command,
+            max_stream_bytes,
+            reap_grace,
+            cancel,
+            "headless_cli_verify_cmd",
+        ),
+    };
+    let output = result.map_err(|e| match e.kind() {
+        io::ErrorKind::TimedOut => format!("--verify-cmd `{cmd}` timed out: {e}"),
+        io::ErrorKind::Interrupted if cancel.is_cancelled() => {
+            format!("--verify-cmd `{cmd}` cancelled")
+        }
+        _ => format!("failed spawning --verify-cmd `{cmd}`: {e}"),
+    })?;
     let code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok((code, stdout, stderr))
+}
+
+/// Execute `--verify-cmd <CMD>` with `Stdio::null()` and bounded concurrent
+/// stdout/stderr draining (`subprocess_output_max_bytes()`). Uses the exact
+/// caller-supplied `--command-timeout` when provided; otherwise runs without an
+/// arbitrary timeout (matching `CommandVerificationHook`) so long build/test
+/// suites complete cleanly, while still observing `cancel`.
+fn run_verify_shell_command(
+    workspace: &Path,
+    cmd: &str,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+) -> Result<(i32, String, String), String> {
+    run_verify_shell_command_bounded(
+        workspace,
+        cmd,
+        timeout,
+        subprocess_output_max_bytes(),
+        cancel,
+    )
 }
 
 fn fork_session_to_new_file(
@@ -4458,7 +4718,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             if result.outcome.kind == TerminalKind::Done && !cancel.is_cancelled() {
                 let mut verify_attempt = 0usize;
                 loop {
-                    match run_verify_shell_command(&workspace, cmd_str) {
+                    match run_verify_shell_command(&workspace, cmd_str, command_timeout, &cancel) {
                         Ok((code, stdout_txt, stderr_txt)) => {
                             let passed = code == 0;
                             if let Some(sink) = &ndjson_sink {
@@ -5847,5 +6107,127 @@ mod sandbox_and_timeout_cli_tests {
         );
         assert_eq!(code, 0);
         let _ = fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod bounded_subprocess_tests {
+    use super::*;
+
+    #[test]
+    fn collect_workspace_files_uses_git_and_rejects_truncated_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(Command::new("git")
+            .current_dir(repo)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(repo.join("alpha.txt"), "a\n").unwrap();
+        fs::write(repo.join("beta_long_filename.txt"), "b\n").unwrap();
+        fs::write(repo.join("ignored.log"), "skip\n").unwrap();
+
+        let cmd = build_workspace_ls_files_command(repo);
+        assert!(cmd.get_envs().any(|(k, v)| {
+            k == "GIT_TERMINAL_PROMPT" && v.and_then(|s| s.to_str()) == Some("0")
+        }));
+
+        let files = collect_workspace_files(repo);
+        assert_eq!(
+            files,
+            vec![".gitignore", "alpha.txt", "beta_long_filename.txt"]
+        );
+
+        // Tight cap forces truncation: git helper must return None and caller falls back to walk.
+        assert!(collect_workspace_files_via_git_bounded(repo, Duration::from_secs(5), 4).is_none());
+        let walked = collect_workspace_files_bounded(repo, Duration::from_secs(5), 4);
+        assert!(walked.contains(&"alpha.txt".to_owned()), "{walked:?}");
+        assert!(
+            walked.contains(&"beta_long_filename.txt".to_owned()),
+            "{walked:?}"
+        );
+        assert!(walked.contains(&"ignored.log".to_owned()), "{walked:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_verify_shell_command_bounds_streams_timeout_overflow_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::new();
+
+        // Basic parity with no timeout.
+        let (code, out, err) = run_verify_shell_command_bounded(
+            dir.path(),
+            "printf 'ok\\n'; printf 'warn\\n' >&2",
+            None,
+            1024,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "ok\n", "warn\n"));
+
+        // Non-zero exit preserved.
+        let (code, _, _) =
+            run_verify_shell_command_bounded(dir.path(), "exit 7", None, 1024, &cancel).unwrap();
+        assert_eq!(code, 7);
+
+        // Stdin closed to EOF immediately, even if caller configured a live pipe writer.
+        let (code, out, _) =
+            run_verify_shell_command_bounded(dir.path(), "cat", None, 1024, &cancel).unwrap();
+        assert_eq!((code, out.as_str()), (0, ""));
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let mut cat = Command::new("/bin/cat");
+        cat.stdin(Stdio::from(reader));
+        let cat_out = run_bounded_streams_without_timeout(
+            &mut cat,
+            1024,
+            Duration::from_millis(REAP_GRACE_MS),
+            &cancel,
+            "test_verify_stdin_null",
+        )
+        .expect("unbounded-timeout verify runner must force Stdio::null()");
+        assert!(cat_out.status.success());
+        assert!(cat_out.stdout.is_empty());
+
+        // Oversized stdout/stderr capped at max_stream_bytes for both None and Some(timeout).
+        let cap = 64usize;
+        let noisy = "dd if=/dev/zero bs=1024 count=4 2>/dev/null | tr '\\0' 'o'; \
+                     dd if=/dev/zero bs=1024 count=4 2>/dev/null | tr '\\0' 'e' >&2";
+        for timeout in [None, Some(Duration::from_secs(5)), Some(Duration::MAX)] {
+            let (code, out, err) =
+                run_verify_shell_command_bounded(dir.path(), noisy, timeout, cap, &cancel).unwrap();
+            assert_eq!(code, 0, "timeout={timeout:?}");
+            assert_eq!(out.len(), cap, "stdout not capped for timeout={timeout:?}");
+            assert_eq!(err.len(), cap, "stderr not capped for timeout={timeout:?}");
+        }
+
+        // Explicit timeout kills hung command and reports clear timeout error.
+        let start = Instant::now();
+        let err = run_verify_shell_command_bounded(
+            dir.path(),
+            "sleep 1",
+            Some(Duration::from_millis(80)),
+            1024,
+            &cancel,
+        )
+        .expect_err("explicit timeout must stop hung verify command");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < Duration::from_millis(1200));
+
+        // Cancel stops unbounded-timeout verify command promptly.
+        let cancel_req = CancelToken::new();
+        let trigger = cancel_req.clone();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            trigger.cancel("test_cancel");
+        });
+        let c_start = Instant::now();
+        let err = run_verify_shell_command_bounded(dir.path(), "sleep 1", None, 1024, &cancel_req)
+            .expect_err("cancelled verify command must terminate");
+        handle.join().unwrap();
+        assert!(err.contains("cancelled"), "unexpected error: {err}");
+        assert!(c_start.elapsed() < Duration::from_millis(1200));
     }
 }

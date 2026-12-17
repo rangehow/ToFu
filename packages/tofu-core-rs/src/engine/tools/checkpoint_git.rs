@@ -18,16 +18,19 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_paper::build_runner::toolchain::subprocess_output_max_bytes;
 
+use super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
 use super::fs_ops::{
     atomic_write_file, atomic_write_file_before_publish, atomic_write_file_with_mode,
     resolve_confined_path, workspace_relative_display, FileEditMutex,
 };
+use super::paper_studio::run_bounded_subprocess;
 
 const DEFAULT_SHADOW_EXCLUDES: &str = "\
 .git
@@ -261,16 +264,26 @@ fn prepare_shadow_repo(
     })
 }
 
-fn init_shadow_repo(git_dir: &Path) -> Result<(), String> {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+fn build_init_shadow_repo_command(git_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         // No template hooks or sample files in a private object store.
         .args(["init", "--bare", "--quiet", "--template="])
-        .arg(git_dir)
-        .output()
-        .map_err(|err| format!("failed initializing shadow git repo: {err}"))?;
+        .arg(git_dir);
+    cmd
+}
+
+fn init_shadow_repo(git_dir: &Path) -> Result<(), String> {
+    let mut cmd = build_init_shadow_repo_command(git_dir);
+    let out = run_bounded_subprocess(
+        &mut cmd,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+        "checkpoint_git_init",
+    )
+    .map_err(|err| format!("failed initializing shadow git repo: {err}"))?;
     if !out.status.success() {
         return Err(format!(
             "git init --bare failed: {}",
@@ -456,12 +469,12 @@ fn capture_workspace_tree(git_dir: &Path, canonical_ws: &Path) -> Result<String,
     Ok(oid)
 }
 
-fn create_shadow_commit(
+fn build_shadow_commit_command(
     git_dir: &Path,
     tree_oid: &str,
     parent_commit: Option<&str>,
     label: &str,
-) -> Result<String, String> {
+) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_DIR", git_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -476,13 +489,50 @@ fn create_shadow_commit(
         cmd.args(["-p", parent]);
     }
     cmd.args(["-m", label]);
-    let out = cmd
-        .output()
-        .map_err(|err| format!("git commit-tree failed: {err}"))?;
+    cmd
+}
+
+fn create_shadow_commit(
+    git_dir: &Path,
+    tree_oid: &str,
+    parent_commit: Option<&str>,
+    label: &str,
+) -> Result<String, String> {
+    create_shadow_commit_bounded(
+        git_dir,
+        tree_oid,
+        parent_commit,
+        label,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+    )
+}
+
+fn create_shadow_commit_bounded(
+    git_dir: &Path,
+    tree_oid: &str,
+    parent_commit: Option<&str>,
+    label: &str,
+    timeout: Duration,
+    max_stream_bytes: usize,
+) -> Result<String, String> {
+    let mut cmd = build_shadow_commit_command(git_dir, tree_oid, parent_commit, label);
+    let out = run_bounded_subprocess(
+        &mut cmd,
+        timeout,
+        max_stream_bytes,
+        "checkpoint_git_commit_tree",
+    )
+    .map_err(|err| format!("git commit-tree failed: {err}"))?;
     if !out.status.success() {
         return Err(format!(
             "git commit-tree failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if out.stdout_truncated {
+        return Err(format!(
+            "git commit-tree stdout exceeded the output limit ({max_stream_bytes} bytes)"
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -2949,5 +2999,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ws);
         let _ = fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn shadow_git_init_and_commit_tree_enforce_non_interactive_env_and_reject_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("shadow.git");
+        fs::create_dir_all(&git_dir).unwrap();
+
+        let init_cmd = build_init_shadow_repo_command(&git_dir);
+        assert!(init_cmd.get_envs().any(|(k, v)| {
+            k == "GIT_TERMINAL_PROMPT" && v.and_then(|s| s.to_str()) == Some("0")
+        }));
+        init_shadow_repo(&git_dir).unwrap();
+        assert!(git_dir.join("HEAD").is_file());
+
+        let commit_cmd = build_shadow_commit_command(&git_dir, EMPTY_TREE_OID, None, "initial");
+        assert!(commit_cmd.get_envs().any(|(k, v)| {
+            k == "GIT_TERMINAL_PROMPT" && v.and_then(|s| s.to_str()) == Some("0")
+        }));
+
+        let oid = create_shadow_commit(&git_dir, EMPTY_TREE_OID, None, "initial").unwrap();
+        assert_eq!(oid.len(), 40, "unexpected commit oid: {oid}");
+
+        let err = create_shadow_commit_bounded(
+            &git_dir,
+            EMPTY_TREE_OID,
+            Some(&oid),
+            "truncated",
+            Duration::from_secs(5),
+            8,
+        )
+        .expect_err("truncated commit-tree stdout must be rejected");
+        assert!(err.contains("output limit"), "unexpected error: {err}");
     }
 }

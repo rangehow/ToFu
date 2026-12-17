@@ -11,7 +11,8 @@ This domain owns discoverable instruction packages. A skill can improve model be
 | Concern | Owner |
 |---|---|
 | Compact task index | `lib/skills/` |
-| Installed-skill registry and eligibility | `lib/skills/` |
+| Installed-skill discovery and eligibility | [Package discovery](../../packages/tofu-front-rs/host/src/routes/skills/discovery.rs) and [shared memory projection](../../packages/tofu-front-rs/host/src/routes/memory/merge_and_projection.rs) |
+| Skill and memory Markdown fields | [Frontmatter parser](../../packages/tofu-memory/src/frontmatter.rs) |
 | On-demand instruction/resource reads | `lib/skills/` |
 | Explicit selection and usage receipts | `lib/skills/` |
 | Repository development guides | `.agents/skills/` |
@@ -30,6 +31,18 @@ This domain owns discoverable instruction packages. A skill can improve model be
 
 Settings library discovery, source identity and explicit filesystem destinations
 are specified in [Skill library and filesystem scope](../SKILL_LIBRARY.md).
+
+Separate field parsers lost paragraph breaks in nested YAML and treated braces
+inside JSON strings as object boundaries. Installation, discovery and memory
+reads share the field parser. It borrows the Markdown body and passes the
+original indented block, including its last newline, to YAML. Flat HTTP reads
+keep their own fence and empty-list-item handling. Replacing the whole header
+with a YAML decoder would change legacy comma lists and boolean aliases.
+Only skill discovery supplies a vault lookup bound to the owner and package.
+The first missing environment variable can trigger one bounded vault read
+per scan. Subsequent checks reuse the ordered metadata, and a new scan reads
+fresh state. No ciphertext is retained in the lookup.
+Flat memory eligibility checks the process environment alone for required variables.
 
 On Linux, the personal Home owner can upload a global ZIP through the Skills
 settings. The shared installer validates the archive and skill metadata,

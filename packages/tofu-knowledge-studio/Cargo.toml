@@ -14,6 +14,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-memory = { path = "../tofu-memory" }
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crc32fast.workspace = true
@@ -25,7 +26,6 @@ memchr.workspace = true
 percent-encoding = "2"
 regex.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
-serde_yaml = "0.9"
 sha2.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

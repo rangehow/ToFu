@@ -247,6 +247,12 @@ The silent baseline stays available for later subtitle revisions. This protects
 the final MP4 publication boundary; companion files are not a multi-file atomic
 transaction. Scene-edit operations retain their existing revision contracts.
 
+Cinema previews and MP4 renders blend shots before drawing timed overlays.
+The compositor saves the outgoing frame without overlays so a crossfade cannot
+carry expired text into the next shot. Burned vector captions use the global
+frame time and include the cue start but exclude its end. SRT timestamps
+convert from total milliseconds once so adjacent cues switch on the shared frame.
+
 Subtitle burn evidence is preserved through the subtitle node into the final
 owner-facing result: `safe_box_checked` counts verified samples and
 `subtitle_vertical_inconclusive` retains timestamped bounding boxes for samples

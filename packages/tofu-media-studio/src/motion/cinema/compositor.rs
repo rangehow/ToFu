@@ -13,6 +13,7 @@
 //! optional curved anchor-following title typography, fade-in credit watermark, and
 //! cut-boundary cache eviction so memory stays bounded to one shot at a time.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -552,7 +553,7 @@ fn prebuild_typography_overlays(
 }
 
 fn apply_prerendered_overlays(
-    frame: &mut RgbF32,
+    frame: &mut Cow<'_, RgbF32>,
     cutlist: &CinemaCutList,
     arc_model: &ShotArcModel,
     zoom_scale: f64,
@@ -573,10 +574,10 @@ fn apply_prerendered_overlays(
                 } else {
                     1.0
                 };
-                layer.composite_onto(frame, in_a.min(out_a));
+                layer.composite_onto(frame.to_mut(), in_a.min(out_a));
             } else {
                 let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
-                overlay_curved_title(frame, title, &arc_fn);
+                overlay_curved_title(frame.to_mut(), title, &arc_fn);
             }
         }
     }
@@ -595,15 +596,15 @@ fn apply_prerendered_overlays(
             } else {
                 1.0
             };
-            layer.composite_onto(frame, in_a.min(out_a));
+            layer.composite_onto(frame.to_mut(), in_a.min(out_a));
         }
     }
 
-    if !overlays.subtitle_cues.is_empty() {
+    if overlays.has_vector_subtitles() {
         let t_s = global_idx as f64 / cutlist.fps.max(1.0);
         for (start_s, end_s, layer) in &overlays.subtitle_cues {
-            if t_s >= *start_s && t_s <= *end_s {
-                layer.composite_onto(frame, 1.0);
+            if t_s >= *start_s && t_s < *end_s {
+                layer.composite_onto(frame.to_mut(), 1.0);
                 break;
             }
         }
@@ -615,15 +616,15 @@ fn apply_prerendered_overlays(
             let t = (elapsed as f32 / credit.fade_in_frames.max(1) as f32).clamp(0.0, 1.0);
             let alpha = t * credit.opacity.clamp(0.0, 1.0);
             if let Some(layer) = &overlays.credit_layer {
-                layer.composite_onto(frame, alpha);
+                layer.composite_onto(frame.to_mut(), alpha);
             } else {
-                overlay_credit_watermark(frame, credit, global_idx);
+                overlay_credit_watermark(frame.to_mut(), credit, global_idx);
             }
         }
     }
 }
 
-fn render_single_shot_frame(
+fn render_single_shot_frame<'a>(
     source: &LoadedShotSource,
     shot: &CutShot,
     local_idx: usize,
@@ -632,7 +633,8 @@ fn render_single_shot_frame(
     arc_model: &ShotArcModel,
     has_lock: bool,
     overlays: &PreRenderedOverlays,
-) -> RgbF32 {
+    transition_tail: &'a mut Option<RgbF32>,
+) -> Cow<'a, RgbF32> {
     let w = cutlist.width;
     let h = cutlist.height;
     let zoom_scale = (shot.zoom_start_scale + shot.zoom_rate * local_idx as f64).max(0.5);
@@ -701,11 +703,23 @@ fn render_single_shot_frame(
         frame = apply_print_grade(&frame, cutlist.grade.soften, cutlist.grade.chroma_scale);
     }
 
+    let frame = apply_shot_transition(frame, transition_tail.as_ref(), shot, local_idx);
+    // Keep timed overlays out of the next shot's transition. Streaming borrows
+    // the clean tail unless an active overlay needs to paint on this frame.
+    let mut output = if local_idx + 1 == shot.frames {
+        Cow::Borrowed(transition_tail.insert(frame))
+    } else {
+        Cow::Owned(frame)
+    };
     apply_prerendered_overlays(
-        &mut frame, cutlist, arc_model, zoom_scale, global_idx, overlays,
+        &mut output,
+        cutlist,
+        arc_model,
+        zoom_scale,
+        global_idx,
+        overlays,
     );
-
-    frame
+    output
 }
 
 fn annotate_sheet_tile(
@@ -850,10 +864,8 @@ pub fn render_cutlist_frames(
         // Load shot source once and drop at cut boundary (strict memory eviction).
         let source = load_shot_source(shot, base_dir, ffmpeg, cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        let mut last_shot_frame: Option<RgbF32> = None;
-
         for local_idx in 0..shot.frames {
-            let raw_frame = render_single_shot_frame(
+            let frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -862,8 +874,8 @@ pub fn render_cutlist_frames(
                 &arc_model,
                 lock_rec.is_some(),
                 &overlays,
+                &mut prev_tail_frame,
             );
-            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -875,13 +887,9 @@ pub fn render_cutlist_frames(
                     lock_rec.is_some(),
                 ));
             }
-            if local_idx + 1 == shot.frames {
-                last_shot_frame = Some(frame.clone());
-            }
-            all_frames.push(frame);
+            all_frames.push(frame.into_owned());
             global_idx += 1;
         }
-        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
@@ -1231,10 +1239,8 @@ pub fn render_cutlist_video_with_rasterizer(
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
         let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        let mut last_shot_frame: Option<RgbF32> = None;
-
         for local_idx in 0..shot.frames {
-            let raw_frame = render_single_shot_frame(
+            let frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -1243,8 +1249,8 @@ pub fn render_cutlist_video_with_rasterizer(
                 &arc_model,
                 lock_rec.is_some(),
                 &overlays,
+                &mut prev_tail_frame,
             );
-            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -1258,12 +1264,8 @@ pub fn render_cutlist_video_with_rasterizer(
             }
             let raw = frame.to_raw_rgb24();
             stdin.write_all(&raw)?;
-            if local_idx + 1 == shot.frames {
-                last_shot_frame = Some(frame);
-            }
             global_idx += 1;
         }
-        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
@@ -1671,4 +1673,83 @@ pub fn render_ab_comparison_video(
         "height": h,
         "fps": fps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burned_subtitles_switch_on_the_cue_boundary_during_a_crossfade() {
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1, "fps": 25, "width": 2, "height": 2, "grade": {"enabled": false},
+            "burn_subtitles": true,
+            "shots": [
+                {"id": "a", "modality": "still", "source_path": "a.png", "frames": 41},
+                {"id": "b", "modality": "still", "source_path": "b.png", "frames": 4,
+                 "transition": "crossfade", "transition_frames": 2}
+            ]
+        }))
+        .unwrap();
+        let source = LoadedShotSource::SinglePlate(RgbF32::zeros(2, 2));
+        // Frame 41 lands exactly on 1.640 s. The cues paint different pixels.
+        let (cues, skipped) = crate::motion::srt::parse_srt(
+            "1\n00:00:00,000 --> 00:00:01,640\nLeft\n\n2\n00:00:01,640 --> 00:00:01,720\nRight",
+        );
+        assert_eq!(skipped, 0);
+        let pixel = |index: usize, rgba: [u8; 4]| {
+            let mut data = vec![0; 16];
+            data[index * 4..index * 4 + 4].copy_from_slice(&rgba);
+            RgbaLayer {
+                width: 2,
+                height: 2,
+                data,
+            }
+        };
+        let mut overlays = PreRenderedOverlays::empty();
+        overlays.subtitle_cues = vec![
+            (cues[0].start, cues[0].end, pixel(0, [255, 0, 0, 255])),
+            (cues[1].start, cues[1].end, pixel(1, [0, 255, 0, 255])),
+        ];
+        overlays.lower_thirds.push((
+            LowerThirdSpec {
+                title: "Outgoing".into(),
+                subtitle: None,
+                start_frame: 40,
+                end_frame: 41,
+                accent_hex: None,
+            },
+            pixel(2, [0, 0, 255, 255]),
+        ));
+        let mut transition_tail = None;
+        let mut render = |shot: &CutShot, local, global| {
+            let arc = ShotArcModel::from_lock(None, &cutlist, shot);
+            render_single_shot_frame(
+                &source,
+                shot,
+                local,
+                global,
+                &cutlist,
+                &arc,
+                false,
+                &overlays,
+                &mut transition_tail,
+            )
+            .into_owned()
+        };
+        let tail = render(&cutlist.shots[0], 40, 40);
+        assert_eq!(tail.get(0, 0), [1.0, 0.0, 0.0]);
+        assert_eq!(tail.get(0, 1), [0.0, 0.0, 1.0]);
+        for local in 0..=2 {
+            let frame = render(&cutlist.shots[1], local, 41 + local);
+            assert_eq!(
+                frame.get(0, 0),
+                [0.0; 3],
+                "expired cue at frame {}",
+                41 + local
+            );
+            assert_eq!(frame.get(1, 0)[1], if local < 2 { 1.0 } else { 0.0 });
+            assert_eq!(frame.get(0, 1), [0.0; 3], "expired lower third");
+        }
+    }
 }

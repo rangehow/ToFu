@@ -4,7 +4,8 @@
  */
 import {resolvePath} from '../../api/transport';
 import {goToWorkspace} from '../../application-shell/page-host';
-import {createButton, createChoice} from '../../ui';
+import {createButton} from '../../ui';
+import {renderClientAccess} from './client-access';
 import {openDevicesOverlay} from '../devices/navigation';
 import {clientLink} from '../devices/client-links';
 import {featureRegistry} from '../../feature-registry';
@@ -119,9 +120,9 @@ function stgDesktopOsIcon(osKey: string | undefined): string {
 }
 
 const platforms = {
-  windows: {name: 'Windows', bundle: 'Windows ZIP', formats: ['zip']},
-  macos: {name: 'macOS', bundle: 'macOS DMG', formats: ['dmg']},
-  linux: {name: 'Linux', bundle: 'Linux', formats: ['tar.gz', 'deb']},
+  windows: {name: 'Windows', formats: ['zip']},
+  macos: {name: 'macOS', formats: ['dmg']},
+  linux: {name: 'Linux', formats: ['tar.gz', 'deb']},
 };
 type Platform = keyof typeof platforms;
 function platform(os?: string): Platform | undefined {
@@ -157,7 +158,7 @@ function downloadRow(p: DesktopDownloadPick, link: string, recommend: boolean, d
       target="_blank" rel="noopener noreferrer" title="${escapeHtml(title)}">
     <span class="stg-mobile-platform" aria-hidden="true">${stgDesktopOsIcon(p.os)}</span>
     <span class="stg-desktop-details">
-      <span class="stg-mobile-name">${escapeHtml(p.label || p.arch || p.filename || '')}</span>
+      <span class="stg-mobile-name">${escapeHtml(platforms[p.os as Platform].name + ' · ' + (p.arch || p.filename || ''))}</span>
       <span class="stg-mobile-version">${escapeHtml(facts)}</span>
       ${recommend && !older ? '<span class="stg-desktop-rec">' + escapeHtml(t('settings.desktopRecommend')) + '</span>' : ''}
     </span>
@@ -165,41 +166,40 @@ function downloadRow(p: DesktopDownloadPick, link: string, recommend: boolean, d
   </a>${older ? '<p class="stg-desktop-older">' + escapeHtml(older) + '</p>' : ''}</div>`;
 }
 
-export function stgDownloadLinks(d: DesktopStatus | null, arch: string, target = platform(d?.visitor_os)): string {
+export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string {
   if (!d) return escapeHtml(t('settings.clientReadError'));
-  if (!target) return escapeHtml(t('settings.desktopPlatform'));
-  const rejected = (d.rejected_downloads ?? []).filter(r => r?.filename && (!r.os || r.os === target));
+  const rejected = (d.rejected_downloads ?? []).filter(r => r?.filename);
   const picks = (d.downloads ?? []).flatMap(p => {
-    const link = p && downloadLink(p, target);
+    const target = platform(p?.os);
+    const link = target && downloadLink(p, target);
     return link && !rejected.some(r => r.filename === p.filename) ? [{p, link}] : [];
   });
-  const want = target === d.visitor_os && stgArchMatch(arch);
+  const want = stgArchMatch(arch);
+  const priority = (p: DesktopDownloadPick) => p.os !== d.visitor_os ? 0 : want && p.arch === want ? 2 : 1;
+  picks.sort((a, b) => priority(b.p) - priority(a.p));
   const html: string[] = [];
   if (picks.length) {
     html.push('<div class="stg-desktop-downloads">', ...picks.map(({p, link}) =>
-      downloadRow(p, link, picks.length > 1 && p.arch === want, d)), '</div>');
-    if (target === 'windows') html.push('<p class="stg-desktop-tip">', escapeHtml(t('settings.desktopWindowsTip')), '</p>');
-  } else {
-    html.push('<div class="stg-desktop-status-card" data-distribution-status="',
-      escapeHtml(d.distribution_status || 'unavailable'), '"><strong>',
-      escapeHtml(t('settings.desktopEmpty', {package: platforms[target].bundle})),
-      '</strong><span>', escapeHtml(t('settings.desktopWeb')), '</span></div>');
-  }
-  if (rejected.length) {
-    html.push('<details class="stg-desktop-blocked"><summary>',
-      escapeHtml(t('settings.desktopBlocked')), ' (', String(rejected.length), ')</summary>',
-      ...rejected.map(r => '<div><code>' + escapeHtml(r.filename || '') + '</code> · ' +
-        escapeHtml(t(r.legacy ? 'settings.desktopLegacy' : 'settings.desktopInvalid')) + '</div>'),
-      '</details>');
+      downloadRow(p, link, priority(p) === 2, d)), '</div>');
+    if (picks.some(({p}) => p.os === 'windows')) {
+      html.push('<p class="stg-desktop-tip">', escapeHtml(t('settings.desktopWindowsTip')), '</p>');
+    }
   }
   const page = clientLink(d.download_url);
-  if (page) html.push('<a class="stg-desktop-all" href="', escapeHtml(page),
-    '" target="_blank" rel="noopener noreferrer">', escapeHtml(t('settings.desktopDownloadAll')), '</a>');
+  if (rejected.length || page) {
+    html.push('<details class="stg-desktop-blocked"><summary>',
+      escapeHtml(t('settings.desktopBlocked')), '</summary>',
+      ...rejected.map(r => '<div><code>' + escapeHtml(r.filename || '') + '</code> · ' +
+        escapeHtml(t(r.legacy ? 'settings.desktopLegacy' : 'settings.desktopInvalid')) + '</div>'));
+    if (page) html.push('<a class="stg-desktop-all" href="', escapeHtml(page),
+      '" target="_blank" rel="noopener noreferrer">', escapeHtml(t('settings.desktopDownloadAll')), '</a>');
+    html.push('</details>');
+  }
   return html.join('');
 }
 
 function resourceButton(id: string, label: string, path: string, session: SettingsReadSession | null) {
-  const button = createButton({label, wrap: true, variant: path === 'resources' ? 'secondary' : 'primary',
+  const button = createButton({label, wrap: true, variant: path === 'resources/remote' ? 'secondary' : 'primary',
     onClick: () => {
       if (session && !session.isCurrent()) return;
       globals().closeSettings?.();
@@ -212,53 +212,41 @@ function resourceButton(id: string, label: string, path: string, session: Settin
 
 export function renderSettingsDesktopCard(session = currentSettingsReadSession()): void {
   const rows = document.getElementById('settingsDesktopRows');
-  const controls = document.getElementById('settingsDesktopPlatforms');
   const actions = document.getElementById('settingsDesktopActions');
-  if (!rows || !controls || !actions) return;
-  actions.replaceChildren(resourceButton('settingsDesktopHub', t('settings.desktopHub'), 'resources', session),
-    resourceButton('settingsDesktopPair', t('settings.desktopPair'), 'resources/add', session));
-  let selected: Platform | undefined;
-  let revision = 0;
+  if (!rows || !actions) return;
   const current = () => (!session || session.isCurrent()) && document.getElementById('settingsDesktopRows') === rows
-    && controls.contains(refresh);
+    && actions.contains(refresh);
   const load = async () => {
-    if (!current()) return;
-    const request = ++revision;
-    rows.textContent = t('settings.loading');
+    if (!current() || refresh.disabled) return;
     refresh.disabled = true;
     try {
       const [arch, d] = await Promise.all([stgResolveArch(),
-        globals().Api?.desktop?.status('', {signal: session?.scope.signal, os: selected})]);
-      if (!current() || request !== revision) return;
-      if (!selected) {
-        selected = platform(d?.visitor_os);
-        for (const input of controls.querySelectorAll('input')) input.checked = input.value === selected;
-      }
-      rows.innerHTML = stgDownloadLinks(d ?? null, arch, selected);
+        globals().Api?.desktop?.status('', {signal: session?.scope.signal, os: 'all'})]);
+      if (current()) rows.innerHTML = stgDownloadLinks(d ?? null, arch);
     } catch {
-      if (current() && request === revision) rows.textContent = t('settings.clientReadError');
+      if (current()) rows.textContent = t('settings.clientReadError');
     } finally {
-      if (current() && request === revision) refresh.disabled = false;
+      if (current()) refresh.disabled = false;
     }
   };
   const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => void load()});
   refresh.id = 'settingsDesktopRefresh';
-  controls.replaceChildren(...Object.entries(platforms).map(([value, {name}]) =>
-    createChoice({type: 'radio', name: 'desktopPlatform', label: name, value, onChange: checked => {
-      if (checked) { selected = platform(value); void load(); }
-    }}).el), refresh);
+  actions.replaceChildren(refresh, resourceButton('settingsDesktopPair', t('settings.desktopPair'), 'resources/add', session));
+  rows.textContent = t('settings.loading');
+  session?.scope.listen(document, 'visibilitychange', () => {
+    if (!document.hidden && rows.getClientRects().length) void load();
+  });
   void load();
 }
 
 function projectMobileClient(card: HTMLElement, data: ClientHealth | null | undefined): void {
   const android = clientLink(data?.mobile_client_url);
   const ios = clientLink(data?.ios_client_url);
-  for (const [key, url, unavailable] of [
-    ['Android', android, t('settings.mobileNoApk')], ['Ios', ios, t('settings.mobileComingSoon')],
-  ] as const) {
+  for (const [key, url] of [['Android', android], ['Ios', ios]] as const) {
     const row = card.querySelector<HTMLAnchorElement>('#settingsMobile' + key);
     const badge = card.querySelector<HTMLElement>('#settingsMobile' + key + 'Badge');
     if (!row || !badge) continue;
+    row.hidden = !url;
     if (url) {
       row.href = url;
       row.target = '_blank';
@@ -268,9 +256,11 @@ function projectMobileClient(card: HTMLElement, data: ClientHealth | null | unde
       row.removeAttribute('target');
       row.removeAttribute('title');
     }
-    badge.className = url ? 'stg-mobile-get' : 'stg-mobile-soon';
-    badge.textContent = url ? t('settings.mobileDownload') + ' ↓' : data ? unavailable : '';
+    badge.className = 'stg-mobile-get';
+    badge.textContent = url ? t('settings.mobileDownload') + ' ↓' : '';
   }
+  const rows = card.querySelector<HTMLElement>('#settingsMobileRows');
+  if (rows) rows.hidden = !android && !ios;
   const version = card.querySelector<HTMLElement>('#settingsMobileAndroidVersion');
   if (version) version.textContent = android && data?.mobile_client_version ? 'v' + data.mobile_client_version : '';
 }
@@ -281,17 +271,16 @@ export function renderSettingsClientInfo(session: SettingsReadSession): void {
   const rows = document.getElementById('settingsMobileRows');
   const bridge = globals();
   const load = async () => {
-    if (!session.isCurrent()) return;
+    if (!session.isCurrent() || refresh.disabled || !actions?.contains(refresh)) return;
     refresh.disabled = true;
     if (rows) rows.hidden = true;
     message.textContent = t('settings.loading');
     let data: ClientHealth | null | undefined;
     try { data = await bridge.Api?.health?.info({signal: session.scope.signal}); }
     catch { data = null; }
-    if (!session.isCurrent() || document.getElementById('settingsMobileCard') !== card) return;
+    if (!session.isCurrent() || !actions.contains(refresh) || document.getElementById('settingsMobileCard') !== card) return;
     if (card) projectMobileClient(card, data);
     refresh.disabled = false;
-    if (rows) rows.hidden = !data;
     message.textContent = data ? '' : t('settings.clientReadError');
     if (!data) return;
     const version = document.getElementById('settingsVersion');
@@ -304,8 +293,13 @@ export function renderSettingsClientInfo(session: SettingsReadSession): void {
   const message = document.createElement('div');
   message.setAttribute('role', 'status');
   const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => void load()});
-  actions?.replaceChildren(refresh, resourceButton('settingsMobileConnect', t('settings.mobileConnect'), 'resources/remote', session));
+  actions?.replaceChildren(refresh, resourceButton('settingsMobileConnect', t('settings.mobileConnect'), 'resources/remote', session),
+    resourceButton('settingsDesktopHub', t('settings.desktopHub'), 'resources', session));
+  session.scope.listen(document, 'visibilitychange', () => {
+    if (!document.hidden && card?.getClientRects().length) void load();
+  });
   card?.querySelector('[role="status"]')?.remove();
   card?.append(message);
+  renderClientAccess(session);
   void load();
 }

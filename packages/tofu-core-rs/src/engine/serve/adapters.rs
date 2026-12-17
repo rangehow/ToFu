@@ -3765,6 +3765,31 @@ impl StorageArtifactOffloader {
     }
 }
 
+fn artifact_offload_command_id(
+    owner_user_id: u64,
+    attempt_id: &str,
+    artifact_key: &str,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let candidate_prefix = format!("artifact-offload:{attempt_id}:{artifact_key}");
+    let (payload_out, cmd_id) = super::execute_job::record_put_command_id(
+        owner_user_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "artifact-offload:{owner_user_id}:{}",
+                tofu_bytes_util::sha256_hex(attempt_id.as_bytes())
+            )
+        },
+        Value::Object(payload),
+    );
+    let payload_map = match payload_out {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    (payload_map, cmd_id)
+}
+
 impl ArtifactOffloadPort for StorageArtifactOffloader {
     fn offload_tool_result(
         &self,
@@ -3809,7 +3834,12 @@ impl ArtifactOffloadPort for StorageArtifactOffloader {
                 "updated_at_ms": now_unix_ms(),
             }),
         );
-        let cmd_id = format!("artifact-offload:{}:{artifact_key}", self.attempt_id);
+        let (payload, cmd_id) = artifact_offload_command_id(
+            self.owner_user_id,
+            &self.attempt_id,
+            &artifact_key,
+            payload,
+        );
         let receipt = self
             .client
             .command("record.put", Some(&payload), Some(&cmd_id), None)
@@ -5572,5 +5602,109 @@ mod checkpoint_projection_tests {
             "HeartbeatGuard must wake immediately on cancel instead of waiting HEARTBEAT_INTERVAL_MS: {:?}",
             started.elapsed()
         );
+    }
+}
+
+#[cfg(test)]
+mod artifact_offload_command_id_tests {
+    use super::artifact_offload_command_id;
+    use crate::engine::serve::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES;
+    use serde_json::{json, Map};
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn artifact_offload_record_put_command_id_is_content_addressed_and_bounded() {
+        assert_eq!(
+            MAX_RECEIPT_COMMAND_ID_BYTES,
+            tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+        let artifact_key = "tool-k";
+        let p1 = Map::from_iter([
+            ("namespace".into(), json!("subagent_artifact_v1")),
+            ("key".into(), json!(format!("u7:conv-1:{artifact_key}"))),
+            ("expected_version".into(), json!(0)),
+            (
+                "value".into(),
+                json!({
+                    "key": artifact_key,
+                    "content": "hello",
+                    "updated_at_ms": 1_700_000_000_000u64,
+                }),
+            ),
+        ]);
+        let p2 = Map::from_iter([
+            (
+                "value".into(),
+                json!({
+                    "updated_at_ms": 1_700_000_000_000u64,
+                    "content": "hello",
+                    "key": artifact_key,
+                }),
+            ),
+            ("expected_version".into(), json!(0)),
+            ("key".into(), json!(format!("u7:conv-1:{artifact_key}"))),
+            ("namespace".into(), json!("subagent_artifact_v1")),
+        ]);
+        let mut p_diff = p1.clone();
+        p_diff["value"]["updated_at_ms"] = json!(1_700_000_000_001u64);
+
+        let (ret, id1) = artifact_offload_command_id(7, "att-1", artifact_key, p1.clone());
+        let (_, id2) = artifact_offload_command_id(7, "att-1", artifact_key, p2);
+        let (_, id_diff) = artifact_offload_command_id(7, "att-1", artifact_key, p_diff.clone());
+        let (_, id_owner) = artifact_offload_command_id(8, "att-1", artifact_key, p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(id1, id2);
+        let suffix = id1.strip_prefix("artifact-offload:att-1:tool-k:").unwrap();
+        assert!(is_lower_hex_of_len(suffix, 16));
+        assert_ne!(id1, id_diff);
+        assert_ne!(id1, id_owner);
+
+        // Exact 200 vs 201 byte boundary.
+        let exact_att = "a".repeat(159);
+        let (_, at_200) = artifact_offload_command_id(7, &exact_att, artifact_key, p1.clone());
+        assert_eq!(at_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_200.starts_with(&format!("artifact-offload:{exact_att}:{artifact_key}:")));
+        let over_att = "a".repeat(160);
+        let (_, at_201) = artifact_offload_command_id(7, &over_att, artifact_key, p1.clone());
+        assert!(at_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let rest_201 = at_201.strip_prefix("artifact-offload:7:").unwrap();
+        let (att_hex_201, body_hex_201) = rest_201.split_once(':').unwrap();
+        assert_eq!(
+            att_hex_201,
+            tofu_bytes_util::sha256_hex(over_att.as_bytes())
+        );
+        assert!(is_lower_hex_of_len(body_hex_201, 64));
+
+        for (bad_att, bad_key) in [
+            ("a".repeat(250), artifact_key.to_owned()),
+            ("请".repeat(100), artifact_key.to_owned()),
+            ("att\0nul".to_owned(), artifact_key.to_owned()),
+            ("att\ncrlf".to_owned(), artifact_key.to_owned()),
+            ("att\x7fdel".to_owned(), artifact_key.to_owned()),
+            ("att-1".to_owned(), "k".repeat(250)),
+            ("att-1".to_owned(), "key\0bad".to_owned()),
+        ] {
+            let (_, fb1) = artifact_offload_command_id(7, &bad_att, &bad_key, p1.clone());
+            let (_, fb_other_att) =
+                artifact_offload_command_id(7, &format!("{bad_att}x"), &bad_key, p1.clone());
+            let (_, fb_diff) = artifact_offload_command_id(7, &bad_att, &bad_key, p_diff.clone());
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let rest = fb1.strip_prefix("artifact-offload:7:").unwrap();
+            let (att_hex, body_hex) = rest.split_once(':').unwrap();
+            assert_eq!(att_hex, tofu_bytes_util::sha256_hex(bad_att.as_bytes()));
+            assert!(is_lower_hex_of_len(body_hex, 64));
+            assert_ne!(fb1, fb_other_att);
+            assert_ne!(fb1, fb_diff);
+        }
+
+        let (_, fb_extreme) =
+            artifact_offload_command_id(u64::MAX, &"a".repeat(250), &"k".repeat(250), p1);
+        assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!fb_extreme.bytes().any(|b| b.is_ascii_control()));
     }
 }

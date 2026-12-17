@@ -4,6 +4,101 @@ use super::*;
 
 const TURN_PRINCIPAL_TENANT_ID_KEY: &str = "_turnPrincipalTenantId";
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+pub(super) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+pub(super) fn record_put_command_id(
+    owner_user_id: u64,
+    candidate_prefix: &str,
+    fallback_prefix: impl FnOnce() -> String,
+    payload: Value,
+) -> (Value, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), payload);
+    let mut envelope = Value::Object(envelope);
+    envelope.sort_all_objects();
+    let digest = tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let payload_out = match envelope {
+        Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let candidate = format!("{candidate_prefix}:{}", &digest[..16]);
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        format!("{}:{digest}", fallback_prefix())
+    };
+    (payload_out, cmd_id)
+}
+
+fn coordinator_deadline_command_id(
+    owner_user_id: u64,
+    task_id: &str,
+    fencing_token: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("{task_id}:deadline:{fencing_token}");
+    record_put_command_id(
+        owner_user_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "coord-deadline:{owner_user_id}:{fencing_token}:{}",
+                tofu_bytes_util::sha256_hex(task_id.as_bytes())
+            )
+        },
+        payload,
+    )
+}
+
+fn scoped_record_put_command_id(
+    kind: &str,
+    owner_user_id: u64,
+    scope_id: &str,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("{kind}:{scope_id}");
+    record_put_command_id(
+        owner_user_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "{kind}:{owner_user_id}:{}",
+                tofu_bytes_util::sha256_hex(scope_id.as_bytes())
+            )
+        },
+        payload,
+    )
+}
+
+fn channel_outbox_seq_command_id(
+    owner_user_id: u64,
+    item_id: &str,
+    attempt: u32,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("ch-outbox-seq:{item_id}:{attempt}");
+    record_put_command_id(
+        owner_user_id,
+        &candidate_prefix,
+        || {
+            format!(
+                "ch-outbox-seq:{owner_user_id}:{attempt}:{}",
+                tofu_bytes_util::sha256_hex(item_id.as_bytes())
+            )
+        },
+        payload,
+    )
+}
+
 fn normalize_tenant_id(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|value| !value.is_empty())
 }
@@ -301,7 +396,8 @@ fn execute_coordinator_deadline_job(ctx: &ServeContext, task_id: &str, claim: &W
         "namespace":tofu_contracts::coordinator_board::namespace(),
         (tofu_contracts::coordinator_deadline::DELIVERY):delivery,
     });
-    let command = format!("{task_id}:deadline:{}", claim.fencing_token);
+    let (payload, command) =
+        coordinator_deadline_command_id(ctx.owner_user_id, task_id, claim.fencing_token, payload);
     if let Err(error) = ctx
         .client
         .command("record.put", payload.as_object(), Some(&command), None)
@@ -2525,7 +2621,12 @@ fn execute_conversation_attempt(
                     "value": projection.next_baseline,
                     "expected_version": expected_ver,
                 });
-                let cmd_id = format!("tool-baseline:{attempt_id}");
+                let (put_p, cmd_id) = scoped_record_put_command_id(
+                    "tool-baseline",
+                    ctx.owner_user_id,
+                    attempt_id,
+                    put_p,
+                );
                 let _ = ctx
                     .client
                     .command("record.put", put_p.as_object(), Some(&cmd_id), None);
@@ -4367,7 +4468,12 @@ fn execute_conversation_attempt(
                 "value": {"names": final_disclosed},
                 "expected_version": ver,
             });
-            let cmd_id = format!("tool-disclosure:{attempt_id}");
+            let (put_p, cmd_id) = scoped_record_put_command_id(
+                "tool-disclosure",
+                ctx.owner_user_id,
+                attempt_id,
+                put_p,
+            );
             let _ = ctx
                 .client
                 .command("record.put", put_p.as_object(), Some(&cmd_id), None);
@@ -4479,10 +4585,16 @@ fn persist_dag_worker_checkpoint(
             "recordedAtMs": now_unix_ms(),
         },
     });
+    let (receipt_payload, cmd_id) = scoped_record_put_command_id(
+        "dag-checkpoint-rec",
+        ctx.owner_user_id,
+        attempt_id,
+        receipt_payload,
+    );
     let _ = ctx.client.command(
         "record.put",
         receipt_payload.as_object(),
-        Some(&format!("dag-checkpoint-rec:{attempt_id}")),
+        Some(&cmd_id),
         None,
     );
     Ok(checkpoint_sha)
@@ -4524,12 +4636,11 @@ fn record_dag_worker_checkpoint_failure(
             "recordedAtMs": now_unix_ms(),
         },
     });
-    let _ = ctx.client.command(
-        "record.put",
-        payload.as_object(),
-        Some(&format!("dag-checkpoint-err:{attempt_id}")),
-        None,
-    );
+    let (payload, cmd_id) =
+        scoped_record_put_command_id("dag-checkpoint-err", ctx.owner_user_id, attempt_id, payload);
+    let _ = ctx
+        .client
+        .command("record.put", payload.as_object(), Some(&cmd_id), None);
 }
 
 /// On terminal settlement of a channel-originated turn or a failed nonhuman
@@ -5232,7 +5343,7 @@ fn enqueue_canonical_channel_outbox(
                 "expected_version": ver,
                 "value": Value::Object(thread_obj),
             });
-            let cmd_id = format!("ch-outbox-seq:{item_id}:{attempt}");
+            let (put, cmd_id) = channel_outbox_seq_command_id(owner, &item_id, attempt, put);
             match client.command("record.put", put.as_object(), Some(&cmd_id), None) {
                 Ok(_) => {
                     allocated = Some(next_seq);
@@ -5280,13 +5391,10 @@ fn enqueue_canonical_channel_outbox(
         "expected_version": 0,
         "value": built,
     });
+    let (put_item, put_cmd_id) =
+        scoped_record_put_command_id("ch-outbox-put", owner, &item_id, put_item);
     if client
-        .command(
-            "record.put",
-            put_item.as_object(),
-            Some(&format!("ch-outbox-put:{item_id}")),
-            None,
-        )
+        .command("record.put", put_item.as_object(), Some(&put_cmd_id), None)
         .is_err()
     {
         return false;
@@ -5300,12 +5408,9 @@ fn enqueue_canonical_channel_outbox(
         "expected_version": 0,
         "value": {"itemId": item_id},
     });
-    let _ = client.command(
-        "record.put",
-        put_index.as_object(),
-        Some(&format!("ch-outbox-idx:{item_id}")),
-        None,
-    );
+    let (put_index, idx_cmd_id) =
+        scoped_record_put_command_id("ch-outbox-idx", owner, &item_id, put_index);
+    let _ = client.command("record.put", put_index.as_object(), Some(&idx_cmd_id), None);
     true
 }
 
@@ -8608,5 +8713,189 @@ mod tenant_scope_tests {
             "_turnPrincipalTenantId": "2",
         }));
         assert!(resolve_attempt_tenant_id(&wrong_partition, 1, "conv-1", Some(1)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod command_id_hygiene_tests {
+    use super::{
+        channel_outbox_seq_command_id, coordinator_deadline_command_id,
+        scoped_record_put_command_id, MAX_RECEIPT_COMMAND_ID_BYTES,
+    };
+    use serde_json::{json, Map, Value};
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn expected_digest(owner: u64, payload: &Value) -> String {
+        let mut envelope = json!({
+            "operation": "record.put",
+            "owner_user_id": owner,
+            "payload": payload,
+        });
+        envelope.sort_all_objects();
+        tofu_bytes_util::sha256_hex(&serde_json::to_vec(&envelope).unwrap())
+    }
+
+    fn reordered_payload() -> (Value, Value) {
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!("dag.worker_checkpoint.v1"));
+        p1.insert("key".into(), json!("u7:conv-1"));
+        p1.insert("expected_version".into(), json!(2));
+        p1.insert(
+            "value".into(),
+            json!({
+                "attemptId": "att-1",
+                "recordedAtMs": 1_700_000_000_000u64,
+                "nested": {"a": 1, "b": 2},
+            }),
+        );
+
+        let mut p2 = Map::new();
+        p2.insert(
+            "value".into(),
+            json!({
+                "nested": {"b": 2, "a": 1},
+                "recordedAtMs": 1_700_000_000_000u64,
+                "attemptId": "att-1",
+            }),
+        );
+        p2.insert("expected_version".into(), json!(2));
+        p2.insert("key".into(), json!("u7:conv-1"));
+        p2.insert("namespace".into(), json!("dag.worker_checkpoint.v1"));
+
+        (Value::Object(p1), Value::Object(p2))
+    }
+
+    fn bad_ids() -> Vec<String> {
+        vec![
+            "x".repeat(250),
+            "请".repeat(100),
+            "id\0nul".to_owned(),
+            "id\rcr".to_owned(),
+            "id\nlf".to_owned(),
+            "id\x7fdel".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn execute_job_record_put_command_id_is_content_addressed_and_bounded() {
+        assert_eq!(
+            MAX_RECEIPT_COMMAND_ID_BYTES,
+            tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+        let (p1, p2) = reordered_payload();
+        let digest = expected_digest(7, &p1);
+        let mut p_diff = p1.clone();
+        p_diff["value"]["recordedAtMs"] = json!(1_700_000_000_001u64);
+
+        // 1. Coordinator deadline site.
+        let (ret, d1) = coordinator_deadline_command_id(7, "task-1", 3, p1.clone());
+        let (_, d2) = coordinator_deadline_command_id(7, "task-1", 3, p2.clone());
+        let (_, d_diff) = coordinator_deadline_command_id(7, "task-1", 3, p_diff.clone());
+        let (_, d_owner) = coordinator_deadline_command_id(8, "task-1", 3, p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(d1, d2);
+        assert_eq!(d1, format!("task-1:deadline:3:{}", &digest[..16]));
+        assert_ne!(d1, d_diff);
+        assert_ne!(d1, d_owner);
+        for bad in bad_ids() {
+            let (_, fb1) = coordinator_deadline_command_id(7, &bad, 3, p1.clone());
+            let (_, fb2) = coordinator_deadline_command_id(7, &format!("{bad}z"), 3, p1.clone());
+            let (_, fb_diff) = coordinator_deadline_command_id(7, &bad, 3, p_diff.clone());
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let rest = fb1.strip_prefix("coord-deadline:7:3:").unwrap();
+            let (id_hex, body_hex) = rest.split_once(':').unwrap();
+            assert_eq!(id_hex, tofu_bytes_util::sha256_hex(bad.as_bytes()));
+            assert_eq!(body_hex, digest);
+            assert!(is_lower_hex_of_len(body_hex, 64));
+            assert_ne!(fb1, fb2);
+            assert_ne!(fb1, fb_diff);
+        }
+        let (_, d_extreme) =
+            coordinator_deadline_command_id(u64::MAX, &"t".repeat(250), u64::MAX, p1.clone());
+        assert!(d_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+
+        // 2. Six `{kind}:{scope_id}` sites.
+        for kind in [
+            "tool-baseline",
+            "tool-disclosure",
+            "dag-checkpoint-rec",
+            "dag-checkpoint-err",
+            "ch-outbox-put",
+            "ch-outbox-idx",
+        ] {
+            let (ret, s1) = scoped_record_put_command_id(kind, 7, "scope-1", p1.clone());
+            let (_, s2) = scoped_record_put_command_id(kind, 7, "scope-1", p2.clone());
+            let (_, s_diff) = scoped_record_put_command_id(kind, 7, "scope-1", p_diff.clone());
+            let (_, s_owner) = scoped_record_put_command_id(kind, 8, "scope-1", p1.clone());
+            assert_eq!(ret, p1, "{kind}");
+            assert_eq!(s1, s2, "{kind}");
+            assert_eq!(s1, format!("{kind}:scope-1:{}", &digest[..16]), "{kind}");
+            assert_ne!(s1, s_diff, "{kind}");
+            assert_ne!(s1, s_owner, "{kind}");
+
+            for bad in bad_ids() {
+                let (_, fb1) = scoped_record_put_command_id(kind, 7, &bad, p1.clone());
+                let (_, fb2) =
+                    scoped_record_put_command_id(kind, 7, &format!("{bad}z"), p1.clone());
+                let (_, fb_diff) = scoped_record_put_command_id(kind, 7, &bad, p_diff.clone());
+                assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{kind}");
+                assert!(
+                    fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES,
+                    "{kind}"
+                );
+                assert!(!fb1.bytes().any(|b| b.is_ascii_control()), "{kind}");
+                let rest = fb1.strip_prefix(&format!("{kind}:7:")).unwrap();
+                let (id_hex, body_hex) = rest.split_once(':').unwrap();
+                assert_eq!(id_hex, tofu_bytes_util::sha256_hex(bad.as_bytes()));
+                assert_eq!(body_hex, digest);
+                assert_ne!(fb1, fb2, "{kind}");
+                assert_ne!(fb1, fb_diff, "{kind}");
+            }
+            let (_, fb_extreme) =
+                scoped_record_put_command_id(kind, u64::MAX, &"s".repeat(250), p1.clone());
+            assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{kind}");
+        }
+
+        // Exact 200 vs 201 byte boundary for `tool-baseline`.
+        let exact_id = "a".repeat(169);
+        let (_, at_200) = scoped_record_put_command_id("tool-baseline", 7, &exact_id, p1.clone());
+        assert_eq!(at_200.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_200.starts_with(&format!("tool-baseline:{exact_id}:")));
+        let over_id = "a".repeat(170);
+        let (_, at_201) = scoped_record_put_command_id("tool-baseline", 7, &over_id, p1.clone());
+        assert!(at_201.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_201.ends_with(&format!(":{digest}")));
+
+        // 3. Channel outbox sequence CAS site.
+        let (ret, q1) = channel_outbox_seq_command_id(7, "item-1", 0, p1.clone());
+        let (_, q2) = channel_outbox_seq_command_id(7, "item-1", 0, p2);
+        let (_, q_diff) = channel_outbox_seq_command_id(7, "item-1", 0, p_diff.clone());
+        let (_, q_attempt) = channel_outbox_seq_command_id(7, "item-1", 1, p1.clone());
+        assert_eq!(ret, p1);
+        assert_eq!(q1, q2);
+        assert_eq!(q1, format!("ch-outbox-seq:item-1:0:{}", &digest[..16]));
+        assert_ne!(q1, q_diff);
+        assert_ne!(q1, q_attempt);
+        for bad in bad_ids() {
+            let (_, fb1) = channel_outbox_seq_command_id(7, &bad, 2, p1.clone());
+            let (_, fb2) = channel_outbox_seq_command_id(7, &format!("{bad}z"), 2, p1.clone());
+            let (_, fb_diff) = channel_outbox_seq_command_id(7, &bad, 2, p_diff.clone());
+            assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+            let rest = fb1.strip_prefix("ch-outbox-seq:7:2:").unwrap();
+            let (id_hex, body_hex) = rest.split_once(':').unwrap();
+            assert_eq!(id_hex, tofu_bytes_util::sha256_hex(bad.as_bytes()));
+            assert_eq!(body_hex, digest);
+            assert_ne!(fb1, fb2);
+            assert_ne!(fb1, fb_diff);
+        }
+        let (_, q_extreme) =
+            channel_outbox_seq_command_id(u64::MAX, &"i".repeat(250), u32::MAX, p1);
+        assert!(q_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
     }
 }

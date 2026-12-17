@@ -18,7 +18,7 @@ import type { createUsersEndpoints } from './api/endpoint-registry/users';
 import { installPageVisibilityAnimationGuard, setUiTranslator, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
 import { type FeatureCallable } from './runtime-bridge';
-import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
+import { connectFeatureRuntime, featureRegistry, getFeatureBinding } from './feature-registry';
 import {
   ApiError,
   installLegacyApiBindings,
@@ -31,7 +31,6 @@ import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/fe
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import { getSharedPageWakeCoordinator } from './core/page-wake-coordinator';
 import type { TurnRuntime } from './core/turn-runtime';
-import './conversation/application/turn-intent';
 import { startBootSplash } from './boot-splash';
 import { createCoalescedBootRequest, type BootstrapReadyPayload } from './features/world/boot-coalesce';
 
@@ -294,6 +293,107 @@ const lazySingleton = <T>(load: () => Promise<T>): (() => Promise<T>) => {
   let cached: Promise<T> | null = null;
   return () => cached ?? (cached = load().catch((error: unknown) => { cached = null; throw error; }));
 };
+/* Typed turn-intent dispatch & composer chip: lazy-loaded on first submit or attach.
+ * Once loaded, `turn-intent.ts` replaces these 5 bindings directly on `featureRegistry`. */
+type TurnIntentModule = typeof import('./conversation/application/turn-intent');
+type PendingComposerIntent = import('./conversation/application/turn-intent').PendingComposerIntent;
+type TypedTurnIntent = Parameters<TurnIntentModule['attachPendingComposerIntent']>[0];
+type AttachTurnIntentOptions = Parameters<TurnIntentModule['attachPendingComposerIntent']>[1];
+type TurnIntentPayload = ReturnType<TurnIntentModule['normalizeTurnIntentPayload']>;
+const TURN_INTENT_SYNTAX_RE = /^[a-z][a-z0-9._-]{0,127}$/;
+const normalizePendingTurnIntent = (input: TypedTurnIntent): {
+  payload: TurnIntentPayload;
+  pending: PendingComposerIntent;
+} => {
+  const intent = String(input?.intent || '').trim();
+  if (!TURN_INTENT_SYNTAX_RE.test(intent)) {
+    throw new Error(`Invalid turn intent identifier: ${intent}`);
+  }
+  const payload: TurnIntentPayload = { intent };
+  if (input.params && typeof input.params === 'object' && !Array.isArray(input.params)) {
+    const cleanParams: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(input.params)) {
+      if (v !== undefined) cleanParams[k] = v;
+    }
+    if (Object.keys(cleanParams).length > 0) payload.params = cleanParams;
+  }
+  const displayLabel = typeof input.displayLabel === 'string' ? input.displayLabel.trim() : '';
+  if (displayLabel) payload.displayLabel = displayLabel.slice(0, 500);
+  return {
+    payload,
+    pending: {
+      intent: payload.intent as PendingComposerIntent['intent'],
+      ...(payload.params ? { params: payload.params } : {}),
+      ...(payload.displayLabel ? { displayLabel: payload.displayLabel } : {}),
+      badgeLabel: payload.displayLabel || payload.intent,
+    },
+  };
+};
+let loadedTurnIntent: TurnIntentModule | null = null;
+let turnIntentSeq = 0;
+let pendingTurnIntentAttach: {
+  seq: number;
+  intent: TypedTurnIntent;
+  options?: AttachTurnIntentOptions;
+  payload: TurnIntentPayload;
+  pending: PendingComposerIntent;
+} | null = null;
+const loadTurnIntent = lazySingleton(async () => {
+  const mod = await import('./conversation/application/turn-intent');
+  loadedTurnIntent = mod;
+  if (pendingTurnIntentAttach) {
+    const queued = pendingTurnIntentAttach;
+    pendingTurnIntentAttach = null;
+    if (queued.seq === turnIntentSeq && !mod.peekPendingComposerIntent?.()) {
+      mod.attachPendingComposerIntent(queued.intent, queued.options);
+    }
+  }
+  return mod;
+});
+Object.assign(featureRegistry, {
+  submitTurnIntent: async (
+    ...args: Parameters<TurnIntentModule['submitTurnIntent']>
+  ) => (await loadTurnIntent()).submitTurnIntent(...args),
+  attachPendingComposerIntent: (
+    intent: TypedTurnIntent,
+    options?: AttachTurnIntentOptions,
+  ): PendingComposerIntent => {
+    if (loadedTurnIntent) {
+      return loadedTurnIntent.attachPendingComposerIntent(intent, options);
+    }
+    const normalized = normalizePendingTurnIntent(intent);
+    const seq = ++turnIntentSeq;
+    pendingTurnIntentAttach = { seq, intent, options, ...normalized };
+    void loadTurnIntent().catch((error: unknown) => {
+      if (pendingTurnIntentAttach?.seq === seq) pendingTurnIntentAttach = null;
+      console.warn('[turn-intent] lazy load failed:', error);
+    });
+    return normalized.pending;
+  },
+  peekPendingComposerIntent: (): PendingComposerIntent | null => (
+    loadedTurnIntent
+      ? loadedTurnIntent.peekPendingComposerIntent()
+      : (pendingTurnIntentAttach?.pending ?? null)
+  ),
+  consumePendingComposerIntent: (doc?: Document): TurnIntentPayload | null => {
+    if (loadedTurnIntent) return loadedTurnIntent.consumePendingComposerIntent(doc);
+    if (!pendingTurnIntentAttach) return null;
+    const { payload } = pendingTurnIntentAttach;
+    pendingTurnIntentAttach = null;
+    turnIntentSeq += 1;
+    return payload;
+  },
+  clearPendingComposerIntent: (doc?: Document): void => {
+    turnIntentSeq += 1;
+    pendingTurnIntentAttach = null;
+    if (loadedTurnIntent) {
+      loadedTurnIntent.clearPendingComposerIntent(doc);
+      return;
+    }
+    const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined);
+    targetDoc?.getElementById('composerTurnIntentChip')?.remove();
+  },
+});
 /* Page-jump links (`[label](page:<key>)` in assistant markdown) lazy-load their registry on click. */
 registerAction('jumpToPage', (key) => {
   void import('./features/ui-nav').then(m => m.jumpToPage(key)).catch((error: unknown) => {

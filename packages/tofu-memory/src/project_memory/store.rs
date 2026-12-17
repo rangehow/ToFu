@@ -932,59 +932,24 @@ fn extract_git_blob_oid(raw_ref: &str) -> Option<&str> {
 /// Pure-Rust Git blob OID (`SHA-1("blob <len>\0<bytes>")`) matching
 /// `git hash-object` bit-for-bit without spawning a subprocess.
 pub(crate) fn compute_git_blob_oid_bytes(data: &[u8]) -> String {
-    let header = format!("blob {}\0", data.len());
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
+    use sha1::Digest;
+    let digest = sha1::Sha1::new()
+        .chain_update(format!("blob {}\0", data.len()))
+        .chain_update(data);
+    format!("{:x}", digest.finalize())
+}
 
-    let total_len = header.len() + data.len();
-    let mut padded = Vec::with_capacity(total_len + 72);
-    padded.extend_from_slice(header.as_bytes());
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
+#[cfg(test)]
+mod git_blob_tests {
+    #[test]
+    fn git_object_id_includes_decimal_byte_count_and_nul() {
+        assert_eq!(
+            super::compute_git_blob_oid_bytes(b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            super::compute_git_blob_oid_bytes(b"hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
     }
-    let bit_len = (total_len as u64).wrapping_mul(8);
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in padded.chunks_exact(64) {
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let off = i * 4;
-            *slot =
-                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
 }

@@ -6,6 +6,15 @@ layer boundaries, and cross-crate invariants; domain contracts under
 [`docs/README.md`](README.md) and [`docs/PACKAGE_MAP.md`](PACKAGE_MAP.md) to
 jump straight to a crate owner.
 
+## Stable byte identities
+
+Git blob IDs, UUIDv5 names and existing provider digests must survive upgrades.
+Independent padding and string encoders duplicated that work and could copy
+entire files. Owners now use the workspace SHA-1 and UUIDv5 libraries, retaining
+their input bytes, namespace and output format. Existing MD5 wire and path
+identities share the block reader in `tofu-bytes-util`. It borrows full blocks
+and pads only the tail. Changing algorithms would invalidate stored identities.
+
 ## Non-negotiable invariants
 
 1. **Single default-deny access boundary.** Authentication and authorization are

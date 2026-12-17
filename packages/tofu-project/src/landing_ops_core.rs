@@ -1454,15 +1454,8 @@ pub fn cl_entry_of(
             h.update(&data);
             format!("{:x}", h.finalize())
         } else {
-            let mut buf = Vec::with_capacity(header.len() + data.len());
-            buf.extend_from_slice(header.as_bytes());
-            buf.extend_from_slice(&data);
-            let digest = crate::dispatch_changes_budget::sha1_bytes(&buf);
-            let mut out = String::with_capacity(40);
-            for b in digest {
-                out.push_str(&format!("{b:02x}"));
-            }
-            out
+            let digest = sha1::Sha1::new().chain_update(&header).chain_update(&data);
+            format!("{:x}", digest.finalize())
         };
         return Ok(Some(json!({"mode": "120000", "oid": hex})));
     }

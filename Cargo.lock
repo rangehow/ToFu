@@ -3279,6 +3279,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "subtle",
  "tar",
@@ -3530,6 +3531,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1",
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-harness-index",
@@ -3652,6 +3654,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "tofu-bytes-util",
@@ -3682,10 +3685,12 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-contracts",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3714,6 +3719,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "tofu-bytes-util",
@@ -3875,6 +3881,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "uuid",
 ]
 
 [[package]]

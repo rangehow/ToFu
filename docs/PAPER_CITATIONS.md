@@ -40,6 +40,11 @@ OpenAlex work ID. Normalization accepts a bare work ID or its complete
 OpenAlex URL. An unrelated URL ending in a work ID supplies no evidence.
 The arXiv fallback derives its DOI only from a complete supported Atom identifier.
 
+Title comparison retains Unicode letters, numbers and marks on non-ASCII
+letters while folding Latin accents. This keeps a shared acronym from
+replacing the rest of a mixed-script title. The record's original spelling
+remains in `evidence.matched_title`.
+
 When a citation supplies a year or first author, verification requires
 corresponding evidence from the record. Missing evidence yields `mismatch`
 even when the DOI and title match. Unnamed authors retain their positions

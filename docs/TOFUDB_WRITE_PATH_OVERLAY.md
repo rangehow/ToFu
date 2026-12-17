@@ -140,6 +140,14 @@ root/WAL format remains sufficient and older readers replay the same suffix.
 
 ### Exclusive full drain
 
+Embedded writers can call `EntityDatabase::checkpoint()` to perform this
+drain and publish an [indexed checkpoint](TOFUDB_ROTATION_WINDOW.md#embedded-checkpoints)
+in one maintenance call. The return value is the sequence covered by the
+checkpoint. A caller that only needs a materialized tree can keep using
+`merge_overlay_fully()`, which leaves WAL rotation to its existing owner.
+The [embedded Rust example](../packages/tofu-db/examples/embedded_kv.rs)
+keeps a reader pinned across a checkpoint, then closes and reopens the store.
+
 The caller of `merge_overlay_fully` already holds the writer until the
 entire suffix has been published. Applying the online slice limit to a
 bulk load previously produced several intermediate, separately synced

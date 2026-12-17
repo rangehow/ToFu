@@ -398,6 +398,48 @@ fn a_store_that_never_meets_a_refusal_keeps_the_original_layout() {
     );
 }
 
+/// An interrupted publication can leave any level of the overflow directory
+/// tree visible across a process restart without making its name durable.
+#[test]
+fn a_retry_after_reopen_publishes_the_overflow_path_before_acknowledging_the_block() {
+    let payloads = payloads_in_shard(SHARD, 2, "retry after reopen");
+    let second = BlockId::for_payload(&payloads[1]);
+    for occurrence in 1.. {
+        let vfs = DeterministicVfs::new(None);
+        let store = store(&vfs);
+        let first = store.put_loose(&payloads[0]).unwrap();
+        vfs.cap_directory_entries(&primary_shard(SHARD), 1).unwrap();
+        vfs.arm_operation_fault(
+            Operation::SyncDirectory,
+            occurrence,
+            FaultAction::ErrorBefore(io::ErrorKind::Other),
+        )
+        .unwrap();
+        let outcome = store.put_loose(&payloads[1]);
+        if !vfs.operation_fault_fired().unwrap() {
+            assert_eq!(outcome.unwrap(), second);
+            assert!(occurrence > 1);
+            break;
+        }
+        assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::Other);
+        drop(store);
+        vfs.arm_fault(None).unwrap();
+        let retried = reopen(&vfs);
+        assert_eq!(retried.put_loose(&payloads[1]).unwrap(), second);
+        drop(retried);
+
+        vfs.crash().unwrap();
+        let recovered = reopen(&vfs);
+        assert_eq!(recovered.get(first).unwrap(), payloads[0]);
+        assert_eq!(
+            recovered.get(second).unwrap_or_else(|error| {
+                panic!("retry after directory sync #{occurrence}: {error}")
+            }),
+            payloads[1]
+        );
+    }
+}
+
 /// Every operation of the first overflow can fail or lose its sync: the store
 /// still opens, the earlier block stays intact, a reported success survives
 /// power loss, and a retry publishes the block durably.

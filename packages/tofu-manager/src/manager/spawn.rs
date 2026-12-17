@@ -356,7 +356,6 @@ mod tests {
     use crate::envpolicy::Env;
     use crate::server_binary::PreparedServer;
     use std::fs::OpenOptions;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -394,9 +393,7 @@ mod tests {
 
     fn write_stub_server(dir: &std::path::Path, name: &str, body: &str) -> PreparedServer {
         let binary = dir.join(name);
-        std::fs::write(&binary, body).expect("write stub server");
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod stub server");
+        crate::write_executable(&binary, body);
         let sha256 = crate::certification::sha256_file(&binary).expect("hash stub server");
         PreparedServer {
             binary,

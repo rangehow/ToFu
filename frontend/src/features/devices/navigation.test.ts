@@ -43,6 +43,22 @@ it('dismisses a direct link in place and refuses a late close from another route
   expect(onRoute).toHaveBeenLastCalledWith('devices');
 });
 
+it('can return to desktop downloads after Settings has already loaded', async () => {
+  const { jumpToSettingsTab } = await import('./navigation');
+  const jump = vi.fn();
+  const invokeFeature = vi.fn(async (_name: string, args: readonly unknown[], stub: unknown) => {
+    if (stub === jump) throw new Error('Would reject the registered Settings owner as its own stub');
+    jump(...args);
+  });
+  vi.stubGlobal('TofuModules', { resolveAction: () => jump, invokeFeature });
+  try {
+    await jumpToSettingsTab('desktop-downloads');
+    expect(jump).toHaveBeenCalledWith('desktop-downloads');
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('awaits the lazy Settings owner before revealing its existing browser-access section', async () => {
   const { openBrowserAccessSettings } = await import('./navigation');
   const jump = vi.fn();
@@ -60,7 +76,7 @@ it('awaits the lazy Settings owner before revealing its existing browser-access 
     expect(document.getElementById('browserAccessList')).toBeNull();
     ready();
     await navigation;
-    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], jump);
+    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], expect.any(Function));
     expect(jump).not.toHaveBeenCalled();
     expect(document.querySelector('details')?.open).toBe(true);
     expect(document.activeElement?.id).toBe('browserAccessList');

@@ -21,7 +21,7 @@ pub(in crate::engine) fn specification() -> Value {
             "idea":{"type":"object"},"survey_md":{"type":"string"},
             "sources_text":{"type":"string"},"references_bib":{"type":"string"},
             "venue_label":{"type":"string"},"page_limit":{"type":"integer"},
-            "results_csv":{"type":"string"},"figure_caption":{"type":"string"},
+            "results_csv":{"type":"string","description":"Measured results for the experiments section. Use method,score[,err] or series,x,y[,err] with a header and at least two rows. Errors must be nonnegative. Use distinct categories or series/x pairs."},"figure_caption":{"type":"string"},
             "figures_spec":{"type":"array"},
             "tables_spec":{"type":"array"},
             "required_arms":{"type":"array","items":{"type":"string"}},
@@ -68,6 +68,8 @@ fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
     let mut view = json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
         "self_review":artifacts["intake"].get("self_review").cloned().unwrap_or_else(|| json!(record["brief"]["writer_model"] == record["brief"]["judge_model"])),
         "overview_page":artifacts["render"]["compile_qa"]["overview_page"],
+        "results_page":artifacts["render"]["compile_qa"]["results_page"],
+        "results_chart":artifacts["render"]["results_chart"],
         "error":record["error"],"errors":artifacts[stage]["errors"],
         "claims":artifacts["evidence"]["claims"],"experiment_requests":artifacts["evidence"]["experiment_requests"],
         "delivery":artifacts["deliver"]["dir"]});
@@ -124,6 +126,14 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
     }
     if !args["idea"].is_object() {
         return error("idea object is required".into());
+    }
+    if let Some(csv) = args["results_csv"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Err(reason) = tofu_research::research::figures::render_results_csv(csv, "x", "y") {
+            return error(format!("results_csv: {reason}"));
+        }
     }
     let (judge_model, judge_provider) = match review_route(model, args) {
         Ok(route) => route,

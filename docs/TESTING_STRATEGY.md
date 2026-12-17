@@ -100,6 +100,9 @@ Tests specify outcomes; they do not freeze the implementation.
   subject.
 - Each test owns its database, directories, ports, environment and cleanup.
   Bind ephemeral ports (`127.0.0.1:0`) and use temporary roots.
+- A model routing cache test that compares a warm request with a later hit
+  holds `CATALOG_TEST_LOCK` across both. Signed catalog sync replaces the
+  process-wide overlays used in the cache key even with separate test roots.
 - Never reach the production Tofu on `15000`/`15001` or an inherited `PORT` /
   `TOFU_SUPERVISOR_PORT`. Give the code under test an explicit address of a
   server the test started.

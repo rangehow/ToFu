@@ -12,6 +12,8 @@ mod py_compat;
 mod text_blocks;
 mod toolcalls;
 
+pub use toolcalls::repair_tool_call_maps;
+
 use serde_json::Value;
 
 /// Reconstruct provider-neutral wire messages from stored evidence. Route
@@ -36,7 +38,7 @@ pub fn reconstruct_snapshot_messages(messages: &[Value]) -> Vec<Value> {
             _ => {}
         }
     }
-    let (clean, _) = toolcalls::fix_tool_call_wire_shape(&clean);
+    let (clean, _) = toolcalls::fix_tool_call_wire_shape(clean);
     let clean = toolcalls::repair_adjacent_tool_runs(&clean);
     let (clean, _) = messages::drop_empty_assistant_messages(&clean);
     let mut clean = messages::merge_consecutive_same_role(&clean).merged;
@@ -122,6 +124,47 @@ mod tests {
         );
         assert_eq!(res["dropped_messages"], json!(1));
         assert_eq!(res["stripped_keys"], json!(["_isMeta", "toolRounds"]));
+    }
+
+    #[test]
+    fn receipts_claim_each_occurrence_once_in_declaration_order() {
+        let healed = toolcalls::op_fix_tool_call_wire_shape(&json!({"messages": [
+            {"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"},{"id":"a"},{"id":"c"}]},
+            {"role":"tool","tool_call_id":"c"},
+            {"role":"tool","tool_call_id":"a"},
+            {"role":"tool"},
+            {"role":"tool","tool_call_id":"a"},
+            {"role":"tool","tool_call_id":"c"},
+            {"role":"assistant","tool_calls":[{"id":true}]},
+            {"role":"tool","tool_call_id":true}
+        ]}))
+        .unwrap();
+        let rows = &healed["messages"];
+        let calls = &rows[0]["tool_calls"];
+        assert_ne!(calls[0]["id"], calls[2]["id"]);
+        for (i, call) in [3, 0, 1, 2].into_iter().enumerate() {
+            assert_eq!(rows[i + 1]["tool_call_id"], calls[call]["id"]);
+        }
+        assert_eq!(rows[6]["tool_call_id"], "True");
+        assert_eq!(healed["stats"]["paired_tid"], 1);
+        assert_eq!(healed["stats"]["dropped_tool"], 1);
+    }
+
+    #[test]
+    fn reverse_order_receipts_keep_their_ids() {
+        let calls: Vec<_> = (0..1024).map(|i| json!({"id":i})).collect();
+        let mut messages = vec![json!({"role":"assistant","tool_calls":calls})];
+        messages.extend(
+            (0..calls.len())
+                .rev()
+                .map(|i| json!({"role":"tool","tool_call_id":i})),
+        );
+        let healed = toolcalls::op_fix_tool_call_wire_shape(&json!({"messages":messages})).unwrap();
+        let rows = healed["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), calls.len() + 1);
+        for (i, row) in rows[1..].iter().rev().enumerate() {
+            assert_eq!(row["tool_call_id"], i.to_string());
+        }
     }
 
     #[test]

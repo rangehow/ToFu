@@ -9,6 +9,16 @@ conversation, Turn and attempt identity, runs zero or more model/tool rounds,
 and settles through the same durable event path on success, refusal,
 cancellation or crash.
 
+## Tool receipts in provider requests
+
+Live requests and snapshot reconstruction use the same JSON writer and call
+repair in `tofu-core-utils` (`pyjson` and `llm_sanitize/toolcalls.rs`). They
+retain their distinct spelling of non-string IDs. The first unclaimed call
+receives an unlabelled result. Named results consume one matching occurrence
+by original or repaired ID. A cursor handles ordered results and a per-run
+index handles reordering, avoiding repeated scans and array shifts. A single
+map from ID to call would lose repeated IDs and allow aliases to claim twice.
+
 ## Usage in benchmark exports
 
 Receiving partial output before cancellation can leave a round without

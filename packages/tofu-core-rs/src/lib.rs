@@ -15,7 +15,7 @@ pub mod canonical;
 pub mod engine;
 pub mod engine_cli;
 pub mod family;
-pub mod pyjson;
+pub use tofu_core_utils::pyjson;
 pub mod reasoning;
 pub mod round;
 pub mod route;

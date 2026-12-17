@@ -187,15 +187,15 @@ export function createConversationViewportPort(
     if (following && (options.canFollowLatest?.() ?? true)) writeBottom(measured);
   }) : null;
   paneResize?.observe(viewport);
-  const followLatest = (force = true): void => {
+  const followLatest = (force = true, defer = false): void => {
     if (disposed || (!force && (!following || !(options.canFollowLatest?.() ?? true)))) return;
     if (!following) cancelLayout();
     following = true;
-    // Streaming tail follow (force = false) runs directly after DOM writes in
-    // commitLatest; reading scrollHeight/clientHeight synchronously there forces
-    // a synchronous layout reflow on every token. Defer to the single post-layout
-    // frame (which runs before paint), preserving immediate pinning when forced.
-    if (force) writeBottom();
+    // Streaming tail follow (force = false) and deferred reset follow (defer = true)
+    // run directly after DOM writes in commitLatest; reading scrollHeight/clientHeight
+    // synchronously there forces a layout reflow. Defer to the single post-layout
+    // frame (and pre-paint paneResize), preserving immediate pinning when forced without defer.
+    if (force && !defer) writeBottom();
     // One deferred layout write per frame, regardless of stream burst size.
     if (cancelScheduled) return;
     const epoch = ++layoutEpoch;
@@ -359,7 +359,7 @@ export function createConversationViewportPort(
       lastScrollTop = viewport.scrollTop;
     },
     suspendFollow,
-    followLatest(_root, intent) { followLatest(intent?.force !== false); },
+    followLatest(_root, intent) { followLatest(intent?.force !== false, intent?.defer === true); },
     dispose() {
       if (disposed) return;
       disposed = true;

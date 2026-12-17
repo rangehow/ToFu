@@ -28,23 +28,27 @@ export function installChromeGeometry(scope: LifecycleScope, document: Document,
   const area = document.querySelector<HTMLElement>('.input-area');
   const wrapper = document.querySelector<HTMLElement>('.chat-wrapper');
   if (!area || !wrapper) return;
-  const previous = wrapper.style.getPropertyValue('--input-area-h');
-  const priority = wrapper.style.getPropertyPriority('--input-area-h');
-  scope.add(() => { if (previous) wrapper.style.setProperty('--input-area-h', previous, priority); else wrapper.style.removeProperty('--input-area-h'); });
+  const target = wrapper.ownerDocument?.getElementById('scrollToBottomBtn')
+    ?? wrapper.querySelector<HTMLElement>('.scroll-to-bottom-btn')
+    ?? wrapper;
+  const previous = target.style.getPropertyValue('--input-area-h');
+  const priority = target.style.getPropertyPriority('--input-area-h');
+  scope.add(() => { if (previous) target.style.setProperty('--input-area-h', previous, priority); else target.style.removeProperty('--input-area-h'); });
   function publish(entries?: readonly ResizeObserverEntry[]) {
     if (scope.signal.aborted || !area || !wrapper) return;
     const observed = entries?.[0]?.borderBoxSize?.[0]?.blockSize;
     const hasObserved = typeof observed === 'number' && Number.isFinite(observed);
     if (!hasObserved && isHiddenByWorldWorkspace(document, wrapper)) return;
     const height = hasObserved ? Math.max(0, Math.round(observed)) : area.offsetHeight;
-    const current = wrapper.style.getPropertyValue('--input-area-h');
+    const current = target.style.getPropertyValue('--input-area-h');
     if (height === 0 && (!current || isHiddenByWorldWorkspace(document, wrapper))) return;
     const value = `${height}px`;
     if (current === value) return;
-    // Read scroll geometry before writing the ancestor custom property so
-    // updateScrollButton() never forces a full-chat style recalc + layout.
+    // Read scroll geometry before writing the custom property, and scope the
+    // write to the leaf scroll-to-bottom button (its sole CSS consumer) so
+    // ResizeObserver never invalidates styles across the entire chat subtree.
     ports.updateScrollButton();
-    wrapper.style.setProperty('--input-area-h', value);
+    target.style.setProperty('--input-area-h', value);
   }
   const Resize = document.defaultView?.ResizeObserver;
   if (typeof Resize !== 'function') {

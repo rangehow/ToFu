@@ -106,7 +106,7 @@ export interface ScrollAnchorPort<Snapshot = unknown> {
   readonly following?: boolean;
   capture(root: HTMLElement): Snapshot;
   restore(root: HTMLElement, snapshot: Snapshot): void;
-  followLatest?(root: HTMLElement, options?: { force?: boolean }): void;
+  followLatest?(root: HTMLElement, options?: { force?: boolean; defer?: boolean }): void;
   /** Exact navigation shares follow/layout cancellation and scoped geometry. A target narrows the
    * alignment to one block of the Turn (an ask_human question) and highlights it. */
   scrollToTurn?(root: HTMLElement, turnId: string, onScroll?: () => void, target?: RevealTarget): boolean;

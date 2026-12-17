@@ -255,6 +255,13 @@ WebVTT boundary to the first global frame at or after that millisecond using
 integer arithmetic. The start frame is included and the end frame is excluded,
 so adjacent cues switch on the same frame even at fractional rates.
 
+Speech recommendations and narrated slide cuts use cumulative positions in
+the stitched 48 kHz WAV. Each shot runs to the first frame at or after its
+trailing pause, with at least one frame per shot. The 24 and 30 fps totals
+sum those allocations. Rounding each clip separately would add frames
+throughout the film. SRT, WebVTT and cue timestamps share millisecond rounding
+of the speech boundaries, excluding pauses.
+
 Subtitle burn evidence is preserved through the subtitle node into the final
 owner-facing result: `safe_box_checked` counts verified samples and
 `subtitle_vertical_inconclusive` retains timestamped bounding boxes for samples

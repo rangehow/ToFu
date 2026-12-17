@@ -228,14 +228,7 @@ pub fn run_frontend_preflight_with_cancel(
         .unwrap_or_default();
     restart_preparation::log_phases(&output.stderr);
     let project_after = read_dotenv(&project.join(".env")).unwrap_or_default();
-    for key in ["TOFUDB_BIN", "TOFUDB_EXPECTED_SHA256"] {
-        if let Some(value) = project_after.get(key).filter(|value| !value.is_empty()) {
-            let current = environment.get(key);
-            if current.is_none() || current == project_before.get(key) {
-                environment.insert(key.to_owned(), value.clone());
-            }
-        }
-    }
+    adopt_prepared_engine_settings(environment, &project_before, &project_after);
     crate::mlog!(
         Info,
         "{label} passed in {:.1}s (operation={operation})",
@@ -246,6 +239,22 @@ pub fn run_frontend_preflight_with_cancel(
         error: String::new(),
         engine_decision: decision,
         previous_engine_sha256,
+    }
+}
+
+/// Adopt deployment settings updated by preflight when they came from the project.
+pub fn adopt_prepared_engine_settings(
+    environment: &mut Env,
+    project_before: &Env,
+    project_after: &Env,
+) {
+    for key in ["TOFUDB_BIN", "TOFUDB_EXPECTED_SHA256"] {
+        if let Some(value) = project_after.get(key).filter(|value| !value.is_empty()) {
+            let current = environment.get(key);
+            if current.is_none() || current == project_before.get(key) {
+                environment.insert(key.to_owned(), value.clone());
+            }
+        }
     }
 }
 

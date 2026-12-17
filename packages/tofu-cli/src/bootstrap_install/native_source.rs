@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tofu_manager::{
     datapaths, envpolicy, log_retention,
-    native_engine::managed_engine_destination,
+    native_engine::{managed_engine_destination, pinned_engine_digest},
     resource_policy::{
         deployment_storage_backend, sqlite_authority_bytes, tofudb_authority_has_data,
     },
@@ -117,6 +117,7 @@ fn load_key(path: &Path) -> Result<String, String> {
 pub(crate) fn initialize_storage(
     project: &Path,
     environment: &envpolicy::Env,
+    approved_engine_sha256: Option<&str>,
 ) -> Result<(), String> {
     let backend = deployment_storage_backend(project, environment)?;
     if environment
@@ -136,19 +137,24 @@ pub(crate) fn initialize_storage(
     if sqlite_authority_bytes(&data).is_some() {
         return Err("Existing SQLite data requires an explicit storage migration before TofuDB initialization".into());
     }
-    let mut binary = managed_engine_destination(project, environment);
+    let binary = managed_engine_destination(project, environment);
     if !binary.is_file() {
-        let exe_name = tofu_manager::win32::exe_name("tofu-db");
-        for candidate in [
-            project.join("bin").join(&exe_name),
-            project.join("target/release").join(&exe_name),
-            project.join("current/bin").join(&exe_name),
-        ] {
-            if candidate.is_file() {
-                binary = candidate;
-                break;
-            }
-        }
+        return Err(format!(
+            "Could not run {}: storage engine is missing or is not a regular file",
+            binary.display()
+        ));
+    }
+    let digest = pinned_engine_digest(&binary, environment).map_err(|error| {
+        format!(
+            "Storage initialization could not verify {}: {error}",
+            binary.display()
+        )
+    })?;
+    if approved_engine_sha256.is_some_and(|approved| approved != digest) {
+        return Err(format!(
+            "Storage engine {} changed after preparation.",
+            binary.display()
+        ));
     }
     let mut command = Command::new(&binary);
     command
@@ -234,11 +240,12 @@ fn install(options: Options) -> Result<(), String> {
     validate_checkout(&project)?;
     let _lock = lock_installation(&project)?;
     let dotenv = project.join(".env");
-    let mut environment = match envpolicy::read_dotenv(&dotenv) {
+    let project_env_before = match envpolicy::read_dotenv(&dotenv) {
         Ok(values) => values,
         Err(_) if !dotenv.exists() => envpolicy::Env::new(),
         Err(error) => return Err(error),
     };
+    let mut environment = project_env_before.clone();
     environment.extend(envpolicy::process_environment());
     let mut updates = envpolicy::Env::new();
     if let Some(port) = options.port {
@@ -249,8 +256,17 @@ fn install(options: Options) -> Result<(), String> {
     }
     environment.extend(updates.clone());
     install_frontend(&project, &environment)?;
-    prepare::prepare_native_engine_artifact(&project, &environment, None)?;
-    initialize_storage(&project, &environment)?;
+    let approved_engine_sha256 =
+        prepare::prepare_native_engine_artifact(&project, &environment, None)?;
+    if approved_engine_sha256.is_some() {
+        let project_env_after = envpolicy::read_dotenv(&dotenv)?;
+        tofu_manager::preparation::adopt_prepared_engine_settings(
+            &mut environment,
+            &project_env_before,
+            &project_env_after,
+        );
+    }
+    initialize_storage(&project, &environment, approved_engine_sha256.as_deref())?;
     // Dev-host hardening (non-fatal): keep VS Code's fileWatcher away from
     // build/runtime trees even when the opened folder is $HOME, not this
     // checkout. See `vscode_settings` for the root-cause write-up.
@@ -503,17 +519,17 @@ mod tests {
             "TOFU_STORAGE_CONNECTION_FILE".into(),
             dir.join("conn.json").to_string_lossy().into_owned(),
         );
-        assert_eq!(initialize_storage(&dir, &external_env), Ok(()));
+        assert_eq!(initialize_storage(&dir, &external_env, None), Ok(()));
 
         // Existing SQLite database selects sqlite implicitly (skipping TofuDB init),
         // and refuses automatic TofuDB initialization when TofuDB is explicitly requested.
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).expect("create data dir");
         fs::write(data_dir.join("tofu.db"), b"sqlite-placeholder").expect("write tofu.db");
-        assert_eq!(initialize_storage(&dir, &env), Ok(()));
+        assert_eq!(initialize_storage(&dir, &env, None), Ok(()));
         let mut explicit_tofudb_env = env.clone();
         explicit_tofudb_env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into());
-        let migration_err = initialize_storage(&dir, &explicit_tofudb_env).unwrap_err();
+        let migration_err = initialize_storage(&dir, &explicit_tofudb_env, None).unwrap_err();
         assert_eq!(
             migration_err,
             "Existing SQLite data requires an explicit storage migration before TofuDB initialization"
@@ -526,7 +542,7 @@ mod tests {
             "TOFUDB_BIN".into(),
             missing_bin.to_string_lossy().into_owned(),
         );
-        let missing_err = initialize_storage(&dir, &env).unwrap_err();
+        let missing_err = initialize_storage(&dir, &env, None).unwrap_err();
         assert!(
             missing_err.starts_with(&format!("Could not run {}:", missing_bin.display())),
             "unexpected error: {missing_err}"
@@ -543,7 +559,7 @@ mod tests {
                 "TOFUDB_BIN".into(),
                 failing_bin.to_string_lossy().into_owned(),
             );
-            let fail_err = initialize_storage(&dir, &env).unwrap_err();
+            let fail_err = initialize_storage(&dir, &env, None).unwrap_err();
             assert!(
                 fail_err.starts_with("Native storage initialization failed ("),
                 "unexpected failure error: {fail_err}"
@@ -562,7 +578,7 @@ mod tests {
             .expect("write ok bin");
             fs::set_permissions(&ok_bin, fs::Permissions::from_mode(0o700)).expect("chmod ok bin");
             env.insert("TOFUDB_BIN".into(), ok_bin.to_string_lossy().into_owned());
-            assert_eq!(initialize_storage(&dir, &env), Ok(()));
+            assert_eq!(initialize_storage(&dir, &env, None), Ok(()));
             let recorded = fs::read_to_string(&args_log).expect("read init args");
             assert_eq!(
                 recorded.lines().collect::<Vec<_>>(),
@@ -578,10 +594,63 @@ mod tests {
                 "TOFUDB_BIN".into(),
                 failing_bin.to_string_lossy().into_owned(),
             );
-            assert_eq!(initialize_storage(&dir, &env), Ok(()));
+            assert_eq!(initialize_storage(&dir, &env, None), Ok(()));
         }
 
         fs::remove_dir_all(&dir).expect("remove dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_storage_refuses_missing_selected_engine_even_if_a_default_exists() {
+        let dir = scratch("init-explicit-engine");
+        let fallback = dir.join("bin/tofu-db");
+        fs::create_dir(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, "#!/bin/sh\nmkdir -p \"$3\"\n").unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
+        let configured = dir.join("missing-engine");
+        let env = envpolicy::Env::from([
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+            (
+                "TOFUDB_BIN".into(),
+                configured.to_string_lossy().into_owned(),
+            ),
+        ]);
+
+        let result = initialize_storage(&dir, &env, None);
+        assert!(!dir.join("data/tofudb-authority").exists());
+        assert!(result
+            .unwrap_err()
+            .contains(configured.to_string_lossy().as_ref()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialize_storage_checks_the_engine_pin_before_writing_authority() {
+        let dir = scratch("init-engine-digest");
+        let binary = dir.join("tofu-db");
+        fs::write(&binary, "#!/bin/sh\nmkdir -p \"$3\"\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut env = envpolicy::Env::from([
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+            ("TOFUDB_BIN".into(), binary.to_string_lossy().into_owned()),
+            ("TOFUDB_EXPECTED_SHA256".into(), "0".repeat(64)),
+        ]);
+
+        let result = initialize_storage(&dir, &env, None);
+        assert!(!dir.join("data/tofudb-authority").exists());
+        assert!(result
+            .unwrap_err()
+            .contains("does not match its SHA-256 pin"));
+        let digest = tofu_manager::certification::sha256_file(&binary).unwrap();
+        env.insert("TOFUDB_EXPECTED_SHA256".into(), digest.clone());
+        let result = initialize_storage(&dir, &env, Some(&"0".repeat(64)));
+        assert!(result.unwrap_err().contains("changed after preparation"));
+        assert!(!dir.join("data/tofudb-authority").exists());
+        initialize_storage(&dir, &env, Some(&digest)).unwrap();
+        assert!(dir.join("data/tofudb-authority").is_dir());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

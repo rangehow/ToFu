@@ -1473,7 +1473,8 @@ fn uncertified_engine_override(
     })))
 }
 
-fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, String> {
+/// Measure the selected engine and verify the configured or installed pin.
+pub fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, String> {
     let digest = sha256_file(binary).map_err(|error| error.to_string())?;
     verify_engine_pin(binary, environment, &digest)?;
     Ok(digest)

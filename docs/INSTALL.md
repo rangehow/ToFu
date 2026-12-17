@@ -104,8 +104,11 @@ worker, storage authorities, MCP host, desktop node/tray and frontend build
 tool. A prebuilt bundle carries the same binaries plus the validated Vite
 graph, so the same
 `tofu install source` step revalidates the frontend and prepares storage
-without a compiler, Node or npm. A fresh
-TofuDB authority is initialized through its own binary. On Linux, the manager
+without a compiler, Node or npm. Source install and desktop first run use
+the selected TofuDB executable to initialize a fresh authority. They verify
+any configured or installed SHA-256 pin before launching `init`. Source install
+also verifies the executable against the digest approved by preparation and
+adopts an updated project pin after deployment. On Linux, the manager
 starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Deployments supplied with
 an external connection document attach to that authority. The installer

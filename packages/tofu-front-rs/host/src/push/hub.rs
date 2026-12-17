@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 
 pub type SocketId = u64;
+pub type ObserverId = u64;
 
 /// Structured event delivered to non-WebSocket hub observers (such as the
 /// outbound signed webhook dispatcher).
@@ -77,21 +78,49 @@ struct HubMeta {
     socket_owners: HashMap<SocketId, String>,
 }
 
+enum ObserverSender {
+    Unbounded(mpsc::UnboundedSender<PushEventEnvelope>),
+    Bounded(mpsc::Sender<PushEventEnvelope>),
+}
+
+impl ObserverSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Unbounded(tx) => tx.is_closed(),
+            Self::Bounded(tx) => tx.is_closed(),
+        }
+    }
+}
+
+struct ObserverEntry {
+    id: ObserverId,
+    enabled: bool,
+    sender: ObserverSender,
+}
+
+#[derive(Default)]
+struct ObserversState {
+    next_id: ObserverId,
+    entries: Vec<ObserverEntry>,
+}
+
 /// Owner-partitioned subscription router.
 ///
 /// Lock order is strictly `meta -> owners -> owner_shard` (never reversed),
-/// and the hot `deliver` / `has_subscriber` paths never touch `meta` and hold
-/// only a shared read guard on `owners` long enough to clone the single target
-/// owner's shard `Arc`.
+/// `observers` is an independent leaf lock (never nested with `meta` or
+/// `owners`), and the hot `deliver` / `has_subscriber` paths never touch
+/// `meta` and hold only a shared read guard on `owners` long enough to clone
+/// the single target owner's shard `Arc`.
 #[derive(Default)]
 pub struct PushHub {
     draining: AtomicBool,
     generation: AtomicU64,
-    has_observers: AtomicBool,
+    active_observers: AtomicUsize,
+    observer_dropped: AtomicU64,
     client_count: AtomicUsize,
     meta: Mutex<HubMeta>,
     owners: RwLock<HashMap<String, Arc<Mutex<OwnerPushState>>>>,
-    observers: Mutex<Vec<mpsc::UnboundedSender<PushEventEnvelope>>>,
+    observers: Mutex<ObserversState>,
 }
 
 enum DeliveryTargets {
@@ -105,44 +134,155 @@ impl PushHub {
         Self::default()
     }
 
-    /// Register an observer channel that receives every non-draining published
-    /// frame even when zero WebSocket clients are currently attached.
-    pub fn register_observer(&self, tx: mpsc::UnboundedSender<PushEventEnvelope>) {
-        let mut observers = self
+    /// Register an initially-enabled observer channel that receives every
+    /// non-draining published frame even when zero WebSocket clients are
+    /// currently attached.
+    pub fn register_observer(&self, tx: mpsc::UnboundedSender<PushEventEnvelope>) -> ObserverId {
+        self.register_observer_inner(ObserverSender::Unbounded(tx), true)
+    }
+
+    /// Register a bounded observer channel with an explicit initial activation
+    /// state. While disabled, the observer does not count toward
+    /// [`Self::has_observers`] and does not trigger [`Self::deliver_lazy`]
+    /// frame serialization. When full, published frames are dropped without
+    /// blocking and counted in [`Self::observer_dropped_count`].
+    pub fn register_bounded_observer(
+        &self,
+        tx: mpsc::Sender<PushEventEnvelope>,
+        enabled: bool,
+    ) -> ObserverId {
+        self.register_observer_inner(ObserverSender::Bounded(tx), enabled)
+    }
+
+    fn register_observer_inner(&self, sender: ObserverSender, enabled: bool) -> ObserverId {
+        let mut state = self
             .observers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        observers.push(tx);
-        self.has_observers.store(true, Ordering::Release);
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        let id = state.next_id;
+        if self.draining.load(Ordering::Acquire) || sender.is_closed() {
+            // Drop `sender` immediately when draining or already closed so the
+            // receiver observes closure and never leaks an observer slot.
+            return id;
+        }
+        state.entries.push(ObserverEntry {
+            id,
+            enabled,
+            sender,
+        });
+        let active = state.entries.iter().filter(|e| e.enabled).count();
+        self.active_observers.store(active, Ordering::Release);
+        id
     }
 
-    /// Whether at least one live observer (e.g. outbound webhook dispatcher)
-    /// is listening on this hub.
+    /// Enable or disable a registered observer by ID. Returns `true` if the
+    /// observer is still registered and live, or `false` if unknown/closed.
+    pub fn set_observer_enabled(&self, id: ObserverId, enabled: bool) -> bool {
+        let mut state = self
+            .observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut found_live = false;
+        state.entries.retain_mut(|entry| {
+            if entry.sender.is_closed() {
+                return false;
+            }
+            if entry.id == id {
+                entry.enabled = enabled;
+                found_live = true;
+            }
+            true
+        });
+        let active = state.entries.iter().filter(|e| e.enabled).count();
+        self.active_observers.store(active, Ordering::Release);
+        found_live
+    }
+
+    /// Remove a registered observer by ID and refresh the active-observer count.
+    pub fn unregister_observer(&self, id: ObserverId) -> bool {
+        let mut state = self
+            .observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let before = state.entries.len();
+        state.entries.retain(|entry| entry.id != id);
+        let removed = state.entries.len() != before;
+        let active = state.entries.iter().filter(|e| e.enabled).count();
+        self.active_observers.store(active, Ordering::Release);
+        removed
+    }
+
+    /// Total frames dropped because a bounded observer queue was full.
+    pub fn observer_dropped_count(&self) -> u64 {
+        self.observer_dropped.load(Ordering::Acquire)
+    }
+
+    /// Whether at least one live, enabled observer (e.g. outbound webhook
+    /// dispatcher with active subscriptions) is listening on this hub.
     pub fn has_observers(&self) -> bool {
-        self.has_observers.load(Ordering::Acquire)
+        self.active_observers.load(Ordering::Acquire) > 0
     }
 
     fn notify_observers(&self, channel: &str, task_id: &str, owner: &str, text: &Arc<str>) {
-        if !self.has_observers.load(Ordering::Acquire) {
+        if self.active_observers.load(Ordering::Acquire) == 0 {
             return;
         }
-        let mut observers = self
-            .observers
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if observers.is_empty() {
-            self.has_observers.store(false, Ordering::Release);
-            return;
+        let full_notice: Option<(ObserverId, usize, u64)>;
+        {
+            let mut state = self
+                .observers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut remaining = state.entries.iter().filter(|e| e.enabled).count();
+            if remaining == 0 {
+                state.entries.retain(|entry| !entry.sender.is_closed());
+                self.active_observers.store(0, Ordering::Release);
+                return;
+            }
+            let mut env = Some(PushEventEnvelope {
+                channel: channel.to_owned(),
+                task_id: task_id.to_owned(),
+                owner_user_id: owner.to_owned(),
+                payload: Arc::clone(text),
+            });
+            let mut notice = None;
+            state.entries.retain(|entry| {
+                if !entry.enabled {
+                    return !entry.sender.is_closed();
+                }
+                let frame = if remaining == 1 {
+                    env.take()
+                } else {
+                    env.clone()
+                };
+                remaining = remaining.saturating_sub(1);
+                let Some(frame) = frame else {
+                    return true;
+                };
+                match &entry.sender {
+                    ObserverSender::Unbounded(tx) => tx.send(frame).is_ok(),
+                    ObserverSender::Bounded(tx) => match tx.try_send(frame) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let dropped = self.observer_dropped.fetch_add(1, Ordering::AcqRel) + 1;
+                            if notice.is_none() && (dropped == 1 || dropped.is_power_of_two()) {
+                                notice = Some((entry.id, tx.max_capacity(), dropped));
+                            }
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    },
+                }
+            });
+            let active = state.entries.iter().filter(|e| e.enabled).count();
+            self.active_observers.store(active, Ordering::Release);
+            full_notice = notice;
         }
-        let env = PushEventEnvelope {
-            channel: channel.to_owned(),
-            task_id: task_id.to_owned(),
-            owner_user_id: owner.to_owned(),
-            payload: Arc::clone(text),
-        };
-        observers.retain(|tx| tx.send(env.clone()).is_ok());
-        if observers.is_empty() {
-            self.has_observers.store(false, Ordering::Release);
+        if let Some((observer_id, capacity, dropped_total)) = full_notice {
+            eprintln!(
+                "[Push] observer_queue_full observer_id={observer_id} capacity={capacity} dropped_total={dropped_total} channel={channel} task={task_id} owner={owner}"
+            );
         }
     }
 
@@ -391,7 +531,7 @@ impl PushHub {
         if self.draining.load(Ordering::Acquire) {
             return 0;
         }
-        let has_observers = self.has_observers.load(Ordering::Acquire);
+        let has_observers = self.has_observers();
         if !has_observers && self.client_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
@@ -546,6 +686,14 @@ impl PushHub {
         }
         for client in &clients {
             client.disconnect();
+        }
+        {
+            let mut observers = self
+                .observers
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            observers.entries.clear();
+            self.active_observers.store(0, Ordering::Release);
         }
         clients.len()
     }
@@ -857,5 +1005,82 @@ mod tests {
         hub.reset();
         assert_eq!(hub.client_count(), 0);
         let _ = b;
+    }
+
+    #[test]
+    fn bounded_observer_gates_deliver_lazy_and_drops_when_full_without_blocking() {
+        let hub = PushHub::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        let id = hub.register_bounded_observer(tx, false);
+        assert!(!hub.has_observers());
+
+        let mut built = 0usize;
+        assert_eq!(
+            hub.deliver_lazy("chat", "t1", "1", None, || {
+                built += 1;
+                Arc::from("skipped-while-disabled")
+            }),
+            0
+        );
+        assert_eq!(built, 0);
+        assert!(rx.try_recv().is_err());
+
+        assert!(hub.set_observer_enabled(id, true));
+        assert!(hub.has_observers());
+        for seq in 0..4 {
+            assert_eq!(
+                hub.deliver_lazy("chat", "t1", "1", None, || {
+                    built += 1;
+                    Arc::from(format!("frame-{seq}"))
+                }),
+                0
+            );
+        }
+        assert_eq!(built, 4);
+        assert_eq!(hub.observer_dropped_count(), 2);
+        assert_eq!(&*rx.try_recv().expect("frame 0").payload, "frame-0");
+        assert_eq!(&*rx.try_recv().expect("frame 1").payload, "frame-1");
+        assert!(rx.try_recv().is_err());
+
+        assert!(hub.set_observer_enabled(id, false));
+        assert!(!hub.has_observers());
+        hub.deliver_lazy("chat", "t1", "1", None, || {
+            built += 1;
+            Arc::from("skipped-after-disable")
+        });
+        assert_eq!(built, 4);
+
+        // `reset` releases WebSocket sockets without tearing down observers.
+        assert!(hub.set_observer_enabled(id, true));
+        hub.reset();
+        assert!(hub.has_observers());
+
+        // `close_for_shutdown` clears observers and closes their channel senders.
+        hub.close_for_shutdown();
+        assert!(!hub.has_observers());
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            mpsc::error::TryRecvError::Disconnected
+        );
+    }
+
+    #[test]
+    fn active_observer_count_tracks_multiple_observers_independently() {
+        let hub = PushHub::new();
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        let (tx_b, _rx_b) = mpsc::channel(4);
+        let id_a = hub.register_bounded_observer(tx_a, true);
+        let id_b = hub.register_bounded_observer(tx_b, false);
+        assert!(hub.has_observers());
+
+        assert!(hub.set_observer_enabled(id_b, true));
+        assert!(hub.set_observer_enabled(id_a, false));
+        assert!(hub.has_observers());
+
+        assert!(hub.set_observer_enabled(id_b, false));
+        assert!(!hub.has_observers());
+
+        assert!(hub.unregister_observer(id_a));
+        assert!(!hub.unregister_observer(id_a));
     }
 }

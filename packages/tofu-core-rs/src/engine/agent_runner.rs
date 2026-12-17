@@ -236,15 +236,6 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
     let static_ctx_block = if let Some(frozen) = frozen_static_ctx {
         (!frozen.is_empty()).then_some(frozen)
     } else {
-        let mut parts: Vec<String> = Vec::new();
-        if input.profile.is_lean_coding() {
-            if let Some(ws) = input.workspace {
-                let display = ws.to_string_lossy();
-                if !display.is_empty() {
-                    parts.push(format!("<cwd>\n{display}\n</cwd>"));
-                }
-            }
-        }
         let stable_ctx = match input.precomputed_stable_ctx.clone() {
             Some(pre) => Some(pre),
             None if input.profile == ToolProfile::MinimalCoding => {
@@ -256,6 +247,19 @@ pub fn assemble_layer1_system_prompt(input: &Layer1AssemblyInput<'_>) -> Option<
                 build_stable_turn1_context(input.data_root, input.workspace, input.owner_user_id)
             }
         };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(ws) = input.workspace {
+            let display = ws.to_string_lossy();
+            if !display.is_empty() {
+                let contains_cwd =
+                    |text: &str| text.contains("<cwd>") && text.contains(display.as_ref());
+                let already_present = base_prompt.as_deref().is_some_and(contains_cwd)
+                    || stable_ctx.as_deref().is_some_and(contains_cwd);
+                if !already_present {
+                    parts.push(format!("<cwd>\n{display}\n</cwd>"));
+                }
+            }
+        }
         if let Some(s) = stable_ctx.filter(|s| !s.trim().is_empty()) {
             parts.push(s);
         }
@@ -380,6 +384,7 @@ pub struct PreparedSurface {
     pub system_prompt: Option<String>,
     pub system_prompt_bytes: usize,
     pub tool_schema_bytes: usize,
+    lifecycle_projection: Option<LifecycleSurfaceProjection>,
 }
 
 /// Per-server standalone `.mcp.json` connection status for `/mcp` diagnostics.
@@ -581,6 +586,32 @@ pub fn assemble_layer4_turn_context(input: Layer4TailInput<'_>) -> Option<Messag
     if let Some(proj) = input.lifecycle_projection {
         if let Some(ref delta) = proj.catalog_delta_content {
             tail_notes.push(delta.clone());
+        }
+        if proj.search_gateway_active {
+            // Advertise only bare connected MCP server names (never individual
+            // `mcp__*` tool names or schemas, preserving the 2026-11-13
+            // search-only invariant) with zero bytes emitted when none exist.
+            let mut mcp_servers: std::collections::BTreeSet<&str> =
+                std::collections::BTreeSet::new();
+            for spec in &proj.executable_catalog {
+                let Some(name) = spec["function"]["name"].as_str() else {
+                    continue;
+                };
+                if proj.wire_visible_names.contains(name) {
+                    continue;
+                }
+                let server = crate::tools_catalog::gateway_search::mcp_server_name(name);
+                if !server.is_empty() {
+                    mcp_servers.insert(server);
+                }
+            }
+            if !mcp_servers.is_empty() {
+                let names: Vec<&str> = mcp_servers.into_iter().collect();
+                tail_notes.push(format!(
+                    "<connected_mcp_servers>\nConnected MCP servers: {} (call `search_tools(namespace=\"<server>\")` to inspect available tools, then invoke via `execute`).\n</connected_mcp_servers>",
+                    names.join(", ")
+                ));
+            }
         }
     }
     if !input.initial_disclosed_tools.is_empty() {
@@ -1468,7 +1499,6 @@ impl CompactionWorkerPort for InMemoryContextLedgerPort {
 struct StandaloneLedgerToolPort {
     inner: ProductionToolPort,
     ledger: Arc<InMemoryContextLedgerPort>,
-    read_tracker: Arc<Mutex<ReadFileTracker>>,
     frame: LedgerFrame,
     seen_compaction_gen: AtomicU64,
     declarative_hooks: Option<Arc<DeclarativeHookRunner>>,
@@ -1782,18 +1812,11 @@ impl ToolPort for StandaloneLedgerToolPort {
     }
 
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
-        let mut images = self.inner.drain_pending_tool_images();
-        if let Ok(mut tracker) = self.read_tracker.lock() {
-            images.extend(tracker.drain_staged_images());
-        }
-        images
+        self.inner.drain_pending_tool_images()
     }
 
     fn discard_pending_tool_images(&self) {
         self.inner.discard_pending_tool_images();
-        if let Ok(mut tracker) = self.read_tracker.lock() {
-            tracker.clear_staged_images();
-        }
     }
 
     fn drain_mcp_catalog_delta(&self) -> Option<super::ports::McpCatalogTailNotice> {
@@ -2837,14 +2860,17 @@ impl AgentRunner {
         };
 
         let system_prompt_bytes = sys_prompt.as_ref().map_or(0, String::len);
-        let tool_schema_bytes = json_serialized_byte_len(&projection.wire_tools);
+        let wire_tools = projection.wire_tools.clone();
+        let wire_extras = projection.wire_extras.clone();
+        let tool_schema_bytes = json_serialized_byte_len(&wire_tools);
 
         PreparedSurface {
-            wire_tools: projection.wire_tools,
-            wire_extras: projection.wire_extras,
+            wire_tools,
+            wire_extras,
             system_prompt: sys_prompt,
             system_prompt_bytes,
             tool_schema_bytes,
+            lifecycle_projection: Some(projection),
         }
     }
 
@@ -2891,6 +2917,7 @@ impl AgentRunner {
             system_prompt,
             system_prompt_bytes,
             tool_schema_bytes,
+            lifecycle_projection,
         } = prepared;
 
         let mut messages: Vec<Message> = Vec::with_capacity(history.len() + 2);
@@ -2932,7 +2959,7 @@ impl AgentRunner {
                 last_user_text,
                 memory_enabled: true,
                 preloaded_memories: None,
-                lifecycle_projection: None,
+                lifecycle_projection: lifecycle_projection.as_ref(),
                 initial_disclosed_tools: &[],
                 watchdog_advisory: None,
                 mailbox_blocks: Vec::new(),
@@ -3041,7 +3068,6 @@ impl AgentRunner {
         let tools = StandaloneLedgerToolPort {
             inner: inner_tools,
             ledger: Arc::clone(&self.ledger),
-            read_tracker: Arc::clone(&self.read_tracker),
             frame: ledger_frame.clone(),
             seen_compaction_gen: AtomicU64::new(initial_compaction_gen),
             declarative_hooks: declarative_hooks.clone(),
@@ -3707,7 +3733,143 @@ mod tests {
             sys1.contains(&expected_cwd),
             "lean coding Layer-1 must carry static <cwd> block: {sys1}"
         );
+
+        // Full Web/interactive profile must also emit static <cwd> once without duplicating it.
+        let mut web_cfg = Map::new();
+        web_cfg.insert("presentationSurface".into(), json!("interactive_web"));
+        let full_l1 = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+            storage_client: None,
+            owner_user_id: 1,
+            conversation_id: "",
+            compaction_epoch: 0,
+            attempt_id: "att-full-cwd",
+            role: SessionRole::Unspecified,
+            profile: ToolProfile::Full,
+            config: &web_cfg,
+            data_root: None,
+            workspace: Some(&ws),
+            include_resource_context: false,
+            colab_execution_available: false,
+            resource_charter: None,
+            preloaded_routing_authority: None,
+            precomputed_stable_ctx: Some(String::new()),
+            precomputed_resource_ctx: None,
+        })
+        .expect("full profile Layer-1 prompt");
+        assert!(
+            full_l1.contains(&expected_cwd),
+            "Full profile Layer-1 must emit static <cwd> when workspace is present: {full_l1}"
+        );
+        let mut dedup_cfg = web_cfg.clone();
+        dedup_cfg.insert(
+            "systemPrompt".into(),
+            json!(format!("Custom prompt\n\n{expected_cwd}")),
+        );
+        let dedup_l1 = assemble_layer1_system_prompt(&Layer1AssemblyInput {
+            storage_client: None,
+            owner_user_id: 1,
+            conversation_id: "",
+            compaction_epoch: 0,
+            attempt_id: "att-full-cwd-dedup",
+            role: SessionRole::Unspecified,
+            profile: ToolProfile::Full,
+            config: &dedup_cfg,
+            data_root: None,
+            workspace: Some(&ws),
+            include_resource_context: false,
+            colab_execution_available: false,
+            resource_charter: None,
+            preloaded_routing_authority: None,
+            precomputed_stable_ctx: Some(String::new()),
+            precomputed_resource_ctx: None,
+        })
+        .expect("dedup Layer-1 prompt");
+        assert_eq!(
+            dedup_l1.matches("<cwd>").count(),
+            1,
+            "Layer-1 must not duplicate <cwd> when already in base prompt: {dedup_l1}"
+        );
+
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn layer4_advertises_connected_mcp_servers_only_when_present_without_tool_names() {
+        let cfg = Map::new();
+        let no_mcp_proj = crate::engine::tools::surface::reconcile_turn_tool_surface_with_deferred(
+            vec![crate::engine::tools::surface::all_tool_specifications_ref()["read_file"].clone()],
+            &[],
+            &cfg,
+            1,
+            "conv-no-mcp",
+            0,
+            None,
+            &[],
+        );
+        assert!(
+            assemble_layer4_turn_context(Layer4TailInput {
+                storage_client: None,
+                data_root: None,
+                workspace: None,
+                owner_user_id: 1,
+                role: SessionRole::Unspecified,
+                turn: None,
+                config: &cfg,
+                last_user_text: None,
+                memory_enabled: false,
+                preloaded_memories: None,
+                lifecycle_projection: Some(&no_mcp_proj),
+                initial_disclosed_tools: &[],
+                watchdog_advisory: None,
+                mailbox_blocks: Vec::new(),
+            })
+            .is_none(),
+            "0 connected MCP servers must emit zero Layer-4 bloat"
+        );
+
+        let mcp_tools = vec![
+            json!({"type": "function", "function": {"name": "mcp__zeta__secret_op", "description": "Op", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "mcp__alpha__list_items", "description": "List", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        let mcp_proj = crate::engine::tools::surface::reconcile_turn_tool_surface_with_deferred(
+            vec![crate::engine::tools::surface::all_tool_specifications_ref()["read_file"].clone()],
+            &mcp_tools,
+            &cfg,
+            1,
+            "conv-with-mcp",
+            0,
+            None,
+            &[],
+        );
+        let note = assemble_layer4_turn_context(Layer4TailInput {
+            storage_client: None,
+            data_root: None,
+            workspace: None,
+            owner_user_id: 1,
+            role: SessionRole::Unspecified,
+            turn: None,
+            config: &cfg,
+            last_user_text: None,
+            memory_enabled: false,
+            preloaded_memories: None,
+            lifecycle_projection: Some(&mcp_proj),
+            initial_disclosed_tools: &[],
+            watchdog_advisory: None,
+            mailbox_blocks: Vec::new(),
+        })
+        .expect("connected MCP servers must produce concise Layer-4 note");
+        assert!(
+            note.content.contains("<connected_mcp_servers>"),
+            "{}",
+            note.content
+        );
+        assert!(note.content.contains("alpha, zeta"), "{}", note.content);
+        assert!(note.content.contains("search_tools"), "{}", note.content);
+        assert!(
+            !note.content.contains("mcp__") && !note.content.contains("secret_op"),
+            "Layer-4 server advertisement must uphold 2026-11-13 search-only invariant (no individual MCP tool names): {}",
+            note.content
+        );
     }
 
     #[test]

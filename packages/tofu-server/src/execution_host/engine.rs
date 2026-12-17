@@ -106,6 +106,14 @@ pub trait EnginePortsFactory: Send + Sync {
     ) -> Option<Arc<tofu_core_rs::engine::tools::checkpoint_git::TurnShadowCheckpointHook>> {
         None
     }
+
+    /// Optional workspace-scoped declarative `.tofu/hooks.json` lifecycle runner.
+    fn declarative_hooks(
+        &self,
+        _task: &StartRequest,
+    ) -> Option<Arc<tofu_core_rs::engine::hooks_declarative::DeclarativeHookRunner>> {
+        None
+    }
 }
 
 /// Opaque prepared launch payload built unlocked before admission locks are
@@ -263,8 +271,12 @@ impl CoreSessionLauncher {
             }
         };
         let shadow_checkpoint = self.factory.shadow_checkpoint_hook(task);
+        let declarative_hooks = self.factory.declarative_hooks(task);
         let mut hooks: Vec<Arc<dyn tofu_core_rs::engine::ports::HarnessHook>> = Vec::new();
         if let Some(ref hook) = shadow_checkpoint {
+            hooks.push(Arc::clone(hook) as Arc<dyn tofu_core_rs::engine::ports::HarnessHook>);
+        }
+        if let Some(ref hook) = declarative_hooks {
             hooks.push(Arc::clone(hook) as Arc<dyn tofu_core_rs::engine::ports::HarnessHook>);
         }
         let runtime = RuntimeOptions {
@@ -1556,5 +1568,126 @@ mod tests {
         assert!(std::fs::read_to_string(ws.path().join("app.rs"))
             .unwrap()
             .contains("v1"));
+    }
+
+    #[test]
+    fn core_session_launcher_enforces_declarative_pre_tool_use_hooks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tofu_core_rs::engine::hooks_declarative::{
+            DeclarativeHookConfig, DeclarativeHookRunner,
+        };
+        use tofu_core_rs::engine::memory_store::MemoryStore;
+        use tofu_core_rs::engine::ports::{NullEventSink, ProviderPort, ProviderRequest};
+        use tofu_core_rs::engine::redaction::ExactValueRedactor;
+        use tofu_core_rs::engine::types::{EffectClass, ProviderOutcome, ToolRun};
+
+        let ws = tempfile::tempdir().unwrap();
+        let hooks_cfg = DeclarativeHookConfig::parse_json(
+            &json!({
+                "PreToolUse": [{
+                    "matcher": "write_file",
+                    "paths": ["secrets/**"],
+                    "command": "printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"blocked secret write\"}'"
+                }]
+            })
+            .to_string(),
+            ws.path().join(".tofu/hooks.json"),
+        )
+        .unwrap();
+        let runner = Arc::new(DeclarativeHookRunner::new(
+            ws.path().to_path_buf(),
+            hooks_cfg,
+        ));
+        let executed = Arc::new(AtomicUsize::new(0));
+
+        struct HookTestProvider(AtomicUsize);
+        impl ProviderPort for HookTestProvider {
+            fn stream(
+                &self,
+                _req: &ProviderRequest,
+                _on_item: &mut dyn FnMut(tofu_core_rs::engine::ports::StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "call-deny".into(),
+                            name: "write_file".into(),
+                            arguments: json!({"path": "secrets/token.txt", "content": "x"})
+                                .to_string(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "Refused safely.".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        struct CountingTool(Arc<AtomicUsize>);
+        impl ToolPort for CountingTool {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::Mutating
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ToolRun::Finished {
+                    output: "should not run".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct HookFactory {
+            runner: Arc<DeclarativeHookRunner>,
+            executed: Arc<AtomicUsize>,
+        }
+        impl EnginePortsFactory for HookFactory {
+            fn ports(&self, _task: &StartRequest) -> Result<EnginePorts, HostError> {
+                Ok(EnginePorts {
+                    provider: Arc::new(HookTestProvider(AtomicUsize::new(0))),
+                    tools: Arc::new(CountingTool(Arc::clone(&self.executed))),
+                    store: Arc::new(MemoryStore::new()),
+                    redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                    ledger: None,
+                    compaction: None,
+                    context_budget: None,
+                    artifact_offloader: None,
+                    tool_schemas: None,
+                })
+            }
+
+            fn declarative_hooks(
+                &self,
+                _task: &StartRequest,
+            ) -> Option<Arc<DeclarativeHookRunner>> {
+                Some(Arc::clone(&self.runner))
+            }
+        }
+
+        let launcher = CoreSessionLauncher::new(Arc::new(HookFactory {
+            runner,
+            executed: Arc::clone(&executed),
+        }));
+        let req = sample_request();
+        let control = TaskControl::new(req.identity.clone());
+        let report = launcher
+            .launch(&req, control, CancelToken::new(), Arc::new(NullEventSink))
+            .expect("launch succeeds");
+        assert_eq!(report.terminal, "done");
+        assert_eq!(
+            executed.load(Ordering::SeqCst),
+            0,
+            "PreToolUse deny hook must prevent write_file from executing"
+        );
     }
 }

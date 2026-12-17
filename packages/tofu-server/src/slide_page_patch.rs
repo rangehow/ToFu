@@ -67,7 +67,7 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
 
-    let transaction = tempfile::tempdir_in(workdir)?;
+    let transaction = create_transaction_dir(workdir)?;
     let staged = transaction.path().join("deck");
     clone_deck(&deck, &staged)?;
     let snapshot = DeckSnapshot::open(staged.clone())?;
@@ -425,6 +425,13 @@ fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> 
         }
     }
     write_synced(&index, &serde_json::to_vec(&entries)?)
+}
+
+fn create_transaction_dir(workdir: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(Permissions::from_mode(0o700));
+    builder.tempdir_in(workdir)
 }
 
 #[cfg(all(test, unix))]
@@ -821,7 +828,7 @@ mod tests {
         let outside_index = root.path().join("versions-target.json");
         fs::write(&outside_index, "[]").unwrap();
         symlink(&outside_index, versions_dir.join("versions.json")).unwrap();
-        let err = snapshot_deck(&real_dir, &[real_file.clone()], 1)
+        let err = snapshot_deck(&real_dir, std::slice::from_ref(&real_file), 1)
             .expect_err("symlinked versions.json refused");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
@@ -856,5 +863,17 @@ mod tests {
             err.to_string().contains("byte limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn transaction_dir_is_private_0700() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let transaction = create_transaction_dir(root.path()).expect("transaction dir");
+        let mode = fs::symlink_metadata(transaction.path())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "transaction dir must be 0o700");
     }
 }

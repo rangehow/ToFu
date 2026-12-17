@@ -14,13 +14,11 @@
 //!   present, exact-value redaction otherwise.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tofu_core_rs::engine::context::{
     estimate_tool_schemas_tokens, ArtifactOffloadPort, ContextBudgetConfig,
     DEFAULT_MAX_INLINE_TOOL_CHARS,
@@ -46,6 +44,7 @@ use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort, Sessio
 use tofu_core_rs::wire::Protocol;
 use tofu_storage_client::StorageV2Client;
 
+use crate::dispatch_effects::content_addressed_command_id;
 use crate::execution_host::compaction_worker::{
     push_compaction_event_hook, ClientCompactionStorage, CompactionSummarizer, LedgerStorageConfig,
     ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
@@ -347,9 +346,8 @@ impl LazyCompactionSpec {
                         },
                     });
                     let nonce = next_command_nonce();
-                    let payload_hash = payload_hash_prefix(&put_payload);
-                    let cmd_id =
-                        format!("compaction-usage:{task_id}:{ts_ms}:{nonce}:{payload_hash}");
+                    let (put_payload, cmd_id) =
+                        compaction_usage_command_id(owner, &task_id, ts_ms, nonce, put_payload);
                     let _ = usage_client.command(
                         "record.put",
                         put_payload.as_object(),
@@ -1114,10 +1112,11 @@ impl NativeEnginePortsFactory {
                                 "value": projection.next_baseline,
                                 "expected_version": expected_ver,
                             });
-                            let cmd_id = tool_baseline_command_id(
+                            let (put_p, cmd_id) = tool_baseline_command_id(
+                                task.identity.owner_user_id,
                                 &task.identity.attempt_id,
                                 expected_ver,
-                                &projection.next_baseline,
+                                put_p,
                             );
                             let _ = client.command(
                                 "record.put",
@@ -1832,9 +1831,12 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     },
                 });
                 let nonce = next_command_nonce();
-                let cmd_id = format!(
-                    "channel-outbox-wake:{owner}:{now}:{}:{nonce}",
-                    std::process::id()
+                let (wake_payload, cmd_id) = channel_outbox_wake_command_id(
+                    owner,
+                    now,
+                    std::process::id(),
+                    nonce,
+                    wake_payload,
                 );
                 let _ =
                     client_ref.command("record.put", wake_payload.as_object(), Some(&cmd_id), None);
@@ -2128,22 +2130,59 @@ fn next_command_nonce() -> u64 {
     COMMAND_ID_NONCE.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
-fn payload_hash_prefix(value: &Value) -> String {
-    let mut hasher = Sha256::new();
-    if let Ok(bytes) = serde_json::to_vec(value) {
-        hasher.update(&bytes);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+fn compaction_usage_command_id(
+    owner_user_id: u64,
+    task_id: &str,
+    ts_ms: u64,
+    nonce: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("compaction-usage:{task_id}:{ts_ms}:{nonce}");
+    let fallback_prefix = format!("compaction-usage:{owner_user_id}:{ts_ms}:{nonce}");
+    content_addressed_command_id(
+        "record.put",
+        owner_user_id as i64,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
 }
 
-fn tool_baseline_command_id(attempt_id: &str, expected_ver: u64, next_baseline: &Value) -> String {
-    let payload_hash = payload_hash_prefix(next_baseline);
-    format!("tool-baseline:{attempt_id}:{expected_ver}:{payload_hash}")
+fn channel_outbox_wake_command_id(
+    owner_user_id: u64,
+    now_ms: i64,
+    pid: u32,
+    nonce: u64,
+    payload: Value,
+) -> (Value, String) {
+    let prefix = format!("channel-outbox-wake:{owner_user_id}:{now_ms}:{pid}:{nonce}");
+    content_addressed_command_id(
+        "record.put",
+        owner_user_id as i64,
+        &prefix,
+        &prefix,
+        payload,
+    )
+}
+
+fn tool_baseline_command_id(
+    owner_user_id: u64,
+    attempt_id: &str,
+    expected_ver: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("tool-baseline:{attempt_id}:{expected_ver}");
+    let fallback_prefix = format!(
+        "tool-baseline:{owner_user_id}:{expected_ver}:{}",
+        tofu_bytes_util::sha256_hex(attempt_id.as_bytes())
+    );
+    content_addressed_command_id(
+        "record.put",
+        owner_user_id as i64,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
 }
 
 fn now_unix_ms() -> u64 {
@@ -2352,18 +2391,191 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     #[test]
     fn tool_baseline_command_id_changes_with_payload_or_version_and_is_idempotent() {
-        let b1 = json!({"tools": ["read_file"]});
-        let b2 = json!({"tools": ["read_file", "write_file"]});
-        let id_a = tool_baseline_command_id("att-1", 0, &b1);
-        let id_a_repeat = tool_baseline_command_id("att-1", 0, &b1);
-        let id_b = tool_baseline_command_id("att-1", 0, &b2);
-        let id_v1 = tool_baseline_command_id("att-1", 1, &b1);
-        assert_eq!(id_a, id_a_repeat);
+        let p1 = json!({
+            "namespace": "tool_wire_baseline_v1",
+            "key": "u7:conv-1",
+            "value": {"tools": ["read_file"], "epoch": 1},
+            "expected_version": 0,
+        });
+        let p1_reordered = json!({
+            "expected_version": 0,
+            "value": {"epoch": 1, "tools": ["read_file"]},
+            "key": "u7:conv-1",
+            "namespace": "tool_wire_baseline_v1",
+        });
+        let p2 = json!({
+            "namespace": "tool_wire_baseline_v1",
+            "key": "u7:conv-1",
+            "value": {"tools": ["read_file", "write_file"], "epoch": 1},
+            "expected_version": 0,
+        });
+        let (_, id_a) = tool_baseline_command_id(7, "att-1", 0, p1.clone());
+        let (_, id_a_repeat) = tool_baseline_command_id(7, "att-1", 0, p1_reordered);
+        let (_, id_b) = tool_baseline_command_id(7, "att-1", 0, p2);
+        let (_, id_v1) = tool_baseline_command_id(7, "att-1", 1, p1.clone());
+        let (_, id_owner) = tool_baseline_command_id(8, "att-1", 0, p1.clone());
+        let (_, id_other_key) = tool_baseline_command_id(
+            7,
+            "att-1",
+            0,
+            json!({
+                "namespace": "tool_wire_baseline_v1",
+                "key": "u7:conv-2",
+                "value": {"tools": ["read_file"], "epoch": 1},
+                "expected_version": 0,
+            }),
+        );
+        assert_eq!(id_a, id_a_repeat, "key insertion order must not change id");
+        assert!(is_lower_hex_of_len(
+            id_a.strip_prefix("tool-baseline:att-1:0:").expect("prefix"),
+            16
+        ));
         assert_ne!(id_a, id_b);
         assert_ne!(id_a, id_v1);
+        assert_ne!(id_a, id_owner);
+        assert_ne!(id_a, id_other_key);
         assert_ne!(next_command_nonce(), next_command_nonce());
+
+        // Exact 200 vs 201 byte boundary: "tool-baseline:" (14) + attempt + ":0:" (3) + 16 = 33 + attempt.
+        let limit = crate::dispatch_effects::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let exact_attempt = "a".repeat(limit - 33);
+        let (_, at_200) = tool_baseline_command_id(7, &exact_attempt, 0, p1.clone());
+        assert_eq!(at_200.len(), limit);
+        assert!(at_200.starts_with(&format!("tool-baseline:{exact_attempt}:0:")));
+
+        let over_attempt = "a".repeat(limit + 1 - 33);
+        for bad in [
+            over_attempt.clone(),
+            "b".repeat(limit + 1 - 33),
+            "会".repeat(80),
+            "att\rbad".to_owned(),
+            "att\nbad".to_owned(),
+            "att\0bad".to_owned(),
+        ] {
+            let (_, fb) = tool_baseline_command_id(7, &bad, 0, p1.clone());
+            assert!(fb.len() <= limit, "fallback exceeds {limit} bytes: {fb}");
+            assert!(
+                !fb.bytes().any(|b| b.is_ascii_control()),
+                "control byte: {fb:?}"
+            );
+            let expected_prefix = format!(
+                "tool-baseline:7:0:{}:",
+                tofu_bytes_util::sha256_hex(bad.as_bytes())
+            );
+            let digest = fb
+                .strip_prefix(&expected_prefix)
+                .unwrap_or_else(|| panic!("unexpected tool-baseline fallback {fb}"));
+            assert!(is_lower_hex_of_len(digest, 64));
+        }
+        let (_, fb_a) = tool_baseline_command_id(7, &over_attempt, 0, p1.clone());
+        let (_, fb_b) = tool_baseline_command_id(7, &"b".repeat(limit + 1 - 33), 0, p1.clone());
+        assert_ne!(fb_a, fb_b, "distinct oversized attempts must not collide");
+
+        let (_, extreme) = tool_baseline_command_id(u64::MAX, &"x".repeat(250), u64::MAX, p1);
+        assert!(extreme.len() <= limit);
+    }
+
+    #[test]
+    fn compaction_usage_and_channel_outbox_wake_command_ids_are_canonical_and_bounded() {
+        let limit = crate::dispatch_effects::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let usage_a = json!({
+            "namespace": "compaction_usage_v1",
+            "key": "u7:conv-1:1700000000000",
+            "value": {"taskId": "task-1", "promptTokens": 10, "completionTokens": 2},
+        });
+        let usage_b = json!({
+            "value": {"completionTokens": 2, "promptTokens": 10, "taskId": "task-1"},
+            "key": "u7:conv-1:1700000000000",
+            "namespace": "compaction_usage_v1",
+        });
+        let (_, u1) =
+            compaction_usage_command_id(7, "task-1", 1_700_000_000_000, 3, usage_a.clone());
+        let (_, u2) = compaction_usage_command_id(7, "task-1", 1_700_000_000_000, 3, usage_b);
+        let (_, u_owner) =
+            compaction_usage_command_id(8, "task-1", 1_700_000_000_000, 3, usage_a.clone());
+        let (_, u_nonce) =
+            compaction_usage_command_id(7, "task-1", 1_700_000_000_000, 4, usage_a.clone());
+        assert_eq!(
+            u1, u2,
+            "key insertion order must not change compaction-usage id"
+        );
+        assert!(is_lower_hex_of_len(
+            u1.strip_prefix("compaction-usage:task-1:1700000000000:3:")
+                .expect("prefix"),
+            16
+        ));
+        assert_ne!(u1, u_owner);
+        assert_ne!(u1, u_nonce);
+
+        // Exact 200 vs 201 byte boundary: "compaction-usage:" (17) + task + ":1700000000000:3:" (17) + 16 = 50 + task.
+        let exact_task = "t".repeat(limit - 50);
+        let (_, u_at_200) =
+            compaction_usage_command_id(7, &exact_task, 1_700_000_000_000, 3, usage_a.clone());
+        assert_eq!(u_at_200.len(), limit);
+        assert!(u_at_200.starts_with(&format!("compaction-usage:{exact_task}:1700000000000:3:")));
+
+        for bad in [
+            "t".repeat(limit + 1 - 50),
+            "会".repeat(80),
+            "task\rbad".to_owned(),
+            "task\nbad".to_owned(),
+            "task\0bad".to_owned(),
+        ] {
+            let mut p = usage_a.clone();
+            p["value"]["taskId"] = json!(bad);
+            let (_, fb) = compaction_usage_command_id(7, &bad, 1_700_000_000_000, 3, p);
+            assert!(fb.len() <= limit, "fallback exceeds {limit} bytes: {fb}");
+            assert!(!fb.bytes().any(|b| b.is_ascii_control()));
+            let digest = fb
+                .strip_prefix("compaction-usage:7:1700000000000:3:")
+                .unwrap_or_else(|| panic!("unexpected compaction-usage fallback {fb}"));
+            assert!(is_lower_hex_of_len(digest, 64));
+        }
+        let (_, u_extreme) =
+            compaction_usage_command_id(u64::MAX, &"t".repeat(250), u64::MAX, u64::MAX, usage_a);
+        assert!(u_extreme.len() <= limit);
+
+        let wake_a = json!({
+            "namespace": "channels.v1",
+            "user_id": 7,
+            "key": "u7/outbox-wake",
+            "value": {"owner": 7, "updatedAtMs": 1_700_000_000_000_i64},
+        });
+        let wake_b = json!({
+            "value": {"updatedAtMs": 1_700_000_000_000_i64, "owner": 7},
+            "key": "u7/outbox-wake",
+            "user_id": 7,
+            "namespace": "channels.v1",
+        });
+        let mut wake_diff = wake_a.clone();
+        wake_diff["value"]["updatedAtMs"] = json!(1_700_000_000_001_i64);
+        let (_, w1) = channel_outbox_wake_command_id(7, 1_700_000_000_000, 42, 9, wake_a.clone());
+        let (_, w2) = channel_outbox_wake_command_id(7, 1_700_000_000_000, 42, 9, wake_b);
+        let (_, w_diff) = channel_outbox_wake_command_id(7, 1_700_000_000_000, 42, 9, wake_diff);
+        let (_, w_nonce) =
+            channel_outbox_wake_command_id(7, 1_700_000_000_000, 42, 10, wake_a.clone());
+        assert_eq!(w1, w2, "key insertion order must not change wake id");
+        assert!(is_lower_hex_of_len(
+            w1.strip_prefix("channel-outbox-wake:7:1700000000000:42:9:")
+                .expect("prefix"),
+            16
+        ));
+        assert_ne!(
+            w1, w_diff,
+            "different payload must produce different wake id"
+        );
+        assert_ne!(w1, w_nonce);
+
+        let (_, w_extreme) =
+            channel_outbox_wake_command_id(u64::MAX, i64::MIN, u32::MAX, u64::MAX, wake_a);
+        assert!(w_extreme.len() <= limit);
+        assert!(!w_extreme.bytes().any(|b| b.is_ascii_control()));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::direct_model_price::DirectModelPrice;
+use crate::dispatch_effects::content_addressed_command_id;
 use crate::execution_host::compaction_worker::{
     deliver_summary_delta, deliver_summary_done, deliver_summary_failed, deliver_summary_start,
 };
@@ -457,6 +458,23 @@ fn read_paid_record(
     Ok(Some((version, record)))
 }
 
+fn paid_record_command_id(
+    owner_user_id: u64,
+    request_id: &str,
+    version: u64,
+    payload: Value,
+) -> (Value, String) {
+    let candidate_prefix = format!("manual-compact-paid:{request_id}:{version}");
+    let fallback_prefix = format!("manual-compact-paid:{owner_user_id}:{version}");
+    content_addressed_command_id(
+        "record.put",
+        owner_user_id as i64,
+        &candidate_prefix,
+        &fallback_prefix,
+        payload,
+    )
+}
+
 fn save_paid_record(
     client: &StorageV2Client,
     request_id: &str,
@@ -467,8 +485,10 @@ fn save_paid_record(
         "namespace": PAID_RESPONSE_NAMESPACE, "key": request_id,
         "expected_version": version, "value": record,
     });
+    let (payload, command_id) =
+        paid_record_command_id(client.owner_id(), request_id, version, payload);
     let receipt = client
-        .command("record.put", payload.as_object(), None, None)
+        .command("record.put", payload.as_object(), Some(&command_id), None)
         .map_err(storage_failure)?;
     receipt["version"]
         .as_u64()
@@ -1499,5 +1519,217 @@ mod tests {
             assert_eq!(resume_transport.calls(), 0);
             assert_eq!(wallet_balance(&client, "paid-wallet"), balance_after_first);
         }
+    }
+
+    #[test]
+    fn save_paid_record_uses_canonical_command_id_and_deduplicates_retries() {
+        use crate::test_support::TEST_TOKEN;
+        use std::io::BufReader;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Mutex;
+        use std::thread;
+        use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        let is_lower_hex_of_len = |s: &str, len: usize| {
+            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+
+        let sample_record = |held_micro: i64, swapped: bool| PaidCompactionRecord {
+            wallet: "wallet-1".into(),
+            held_micro,
+            source_digest: "d".repeat(64),
+            response: Some(CompactionResponse {
+                summary: Some("summary".into()),
+                quote: if swapped {
+                    json!({"currency": "USD", "cost_micro": 42})
+                } else {
+                    json!({"cost_micro": 42, "currency": "USD"})
+                },
+                route: if swapped {
+                    json!({"providerId": "p1", "modelId": "m1"})
+                } else {
+                    json!({"modelId": "m1", "providerId": "p1"})
+                },
+                observed_at_ms: 1_700_000_000_000,
+                duration_ms: 120,
+                retained_prefix: vec![0],
+                boundary: 2,
+                source_count: 1,
+                tokens_before: 5_000,
+            }),
+        };
+
+        // 1. Capture exact wire `command_id` values sent by `save_paid_record`.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind capture server");
+        let port = listener.local_addr().expect("addr").port();
+        let captured: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cap_ref = Arc::clone(&captured);
+        let stop_ref = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_ref.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut writer) = stream else {
+                    break;
+                };
+                let Ok(cloned) = writer.try_clone() else {
+                    continue;
+                };
+                let cap_conn = Arc::clone(&cap_ref);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(cloned);
+                    let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
+                        return;
+                    };
+                    let ack = Message::Response(Response {
+                        correlation_id: hello.correlation_id,
+                        schema_id: hello.schema_ids[0],
+                        payload: Vec::new(),
+                        status: 0,
+                        error_code: None,
+                        error_message: None,
+                        retryable: false,
+                    });
+                    if write_frame(&mut writer, &ack).is_err() {
+                        return;
+                    }
+                    while let Ok(Message::Request(req)) = read_frame(&mut reader) {
+                        let body: Value =
+                            serde_json::from_slice(&req.payload).unwrap_or(Value::Null);
+                        let next_ver = body["expected_version"].as_u64().unwrap_or(0) + 1;
+                        cap_conn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((req.operation, req.command_id));
+                        let resp = Message::Response(Response {
+                            correlation_id: req.correlation_id,
+                            schema_id: req.schema_id,
+                            payload: serde_json::to_vec(&json!({"version": next_ver}))
+                                .expect("encode response"),
+                            status: 0,
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                        });
+                        if write_frame(&mut writer, &resp).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let make_client = |owner: u64| {
+            let client = StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                TEST_TOKEN.as_bytes(),
+                owner,
+                Some(1),
+            ))
+            .expect("client");
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        };
+        let client = make_client(OWNER);
+        let other_client = make_client(OWNER + 1);
+        let rec_a = sample_record(100, false);
+        let rec_a_swapped = sample_record(100, true);
+        let rec_b = sample_record(200, false);
+
+        assert_eq!(save_paid_record(&client, "req-1", 0, &rec_a).unwrap(), 1);
+        assert_eq!(save_paid_record(&client, "req-1", 0, &rec_a).unwrap(), 1);
+        assert_eq!(
+            save_paid_record(&client, "req-1", 0, &rec_a_swapped).unwrap(),
+            1
+        );
+        assert_eq!(save_paid_record(&client, "req-1", 1, &rec_a).unwrap(), 2);
+        assert_eq!(save_paid_record(&client, "req-1", 0, &rec_b).unwrap(), 1);
+        assert_eq!(
+            save_paid_record(&other_client, "req-1", 0, &rec_a).unwrap(),
+            1
+        );
+        let bad_ids = [
+            "r".repeat(250),
+            "s".repeat(250),
+            "req\rbad".to_owned(),
+            "req\nbad".to_owned(),
+            "req\0bad".to_owned(),
+        ];
+        for bad in &bad_ids {
+            assert_eq!(save_paid_record(&client, bad, 0, &rec_a).unwrap(), 1);
+        }
+        drop(client);
+        drop(other_client);
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+
+        let seen = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen.len(), 6 + bad_ids.len());
+        let cmd = |idx: usize| -> String {
+            assert_eq!(seen[idx].0, "record.put");
+            seen[idx]
+                .1
+                .clone()
+                .expect("save_paid_record must supply non-None command_id")
+        };
+        let cmd_a = cmd(0);
+        assert!(is_lower_hex_of_len(
+            cmd_a
+                .strip_prefix("manual-compact-paid:req-1:0:")
+                .expect("readable prefix"),
+            16
+        ));
+        assert_eq!(cmd(1), cmd_a, "identical retry must match command_id");
+        assert_eq!(cmd(2), cmd_a, "JSON key order must not change command_id");
+        assert_ne!(cmd(3), cmd_a, "different version must differ");
+        assert_ne!(cmd(4), cmd_a, "different payload must differ");
+        assert_ne!(cmd(5), cmd_a, "different owner must differ");
+        let limit = crate::dispatch_effects::MAX_RECEIPT_COMMAND_ID_BYTES;
+        for i in 0..bad_ids.len() {
+            let fb = cmd(6 + i);
+            assert!(fb.len() <= limit, "fallback exceeds {limit} bytes: {fb}");
+            assert!(!fb.bytes().any(|b| b.is_ascii_control()));
+            let digest = fb
+                .strip_prefix(&format!("manual-compact-paid:{OWNER}:0:"))
+                .unwrap_or_else(|| panic!("unexpected fallback {fb}"));
+            assert!(is_lower_hex_of_len(digest, 64));
+        }
+        assert_ne!(
+            cmd(6),
+            cmd(7),
+            "distinct oversized request_ids must not collide"
+        );
+        let (_, extreme) = paid_record_command_id(
+            u64::MAX,
+            &"r".repeat(250),
+            u64::MAX,
+            json!({"namespace": PAID_RESPONSE_NAMESPACE, "key": "r".repeat(250), "expected_version": u64::MAX}),
+        );
+        assert!(extreme.len() <= limit);
+
+        // 2. Real AuthorityDatabase deduplicates an identical retry and rejects a conflicting write.
+        let authority = TestAuthority::start(OWNER);
+        let auth_client = authority.client();
+        assert_eq!(
+            save_paid_record(&auth_client, "replay-req-1", 0, &rec_a).unwrap(),
+            1
+        );
+        assert_eq!(
+            save_paid_record(&auth_client, "replay-req-1", 0, &rec_a).unwrap(),
+            1,
+            "identical retry must replay receipt version instead of conflicting"
+        );
+        let conflict = save_paid_record(&auth_client, "replay-req-1", 0, &rec_b)
+            .expect_err("different payload at same version must not collide");
+        assert_eq!(conflict.code, "compaction_source_changed");
+        assert_eq!(
+            save_paid_record(&auth_client, "replay-req-1", 1, &rec_b).unwrap(),
+            2
+        );
     }
 }

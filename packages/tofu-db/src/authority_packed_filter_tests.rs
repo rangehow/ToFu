@@ -260,3 +260,55 @@ fn a_crash_during_the_off_mutex_filter_build_loses_no_acknowledged_commit() {
     spill(&mut reopened, "after-the-crash").unwrap();
     assert_spilled(&reopened, "after-the-crash");
 }
+
+#[test]
+fn rebuilding_a_saturated_packed_filter_reclaims_allocator_memory() {
+    let (_vfs, database, catalogued) = reopened_catalogued_authority();
+    let blocks = database.block_store_shared();
+    assert!(
+        blocks.build_packed_filter(|| Ok(())).unwrap(),
+        "initial build must install the packed filter"
+    );
+    assert_eq!(blocks.packed_filter_state_for_test(), (true, true));
+    assert!(
+        !blocks.build_packed_filter(|| Ok(())).unwrap(),
+        "unsaturated filter must not rebuild"
+    );
+
+    let mut state = 0x243f_6a88_85a3_08d3_u64;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut rebuilt = false;
+    for _ in 0..64 {
+        let mut batch = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let mut bytes = [0_u8; 32];
+            bytes[..8].copy_from_slice(&next_u64().to_le_bytes());
+            bytes[8..16].copy_from_slice(&next_u64().to_le_bytes());
+            batch.push(BlockId(bytes));
+        }
+        blocks.note_packed(&batch).unwrap();
+        let before = crate::allocator_reclaim_generation_for_test();
+        if blocks.build_packed_filter(|| Ok(())).unwrap() {
+            let after = crate::allocator_reclaim_generation_for_test();
+            assert!(
+                after > before,
+                "rebuilding a non-empty packed filter must bump allocator reclaim generation \
+                 (before={before}, after={after})"
+            );
+            rebuilt = true;
+            break;
+        }
+    }
+    assert!(
+        rebuilt,
+        "filter must saturate and rebuild within 64 batches"
+    );
+    assert_eq!(blocks.packed_filter_state_for_test(), (true, true));
+    assert_catalogued(&blocks, &catalogued);
+}

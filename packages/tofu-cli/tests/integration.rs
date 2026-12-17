@@ -970,6 +970,21 @@ fn init_fake_project(dir: &Path) {
     fs::write(dir.join("data/.keep"), b"").unwrap();
 }
 
+#[path = "../../tofu-manager/src/source_identity.rs"]
+mod manager_source_identity;
+
+fn init_fake_manager_source_checkout(dir: &Path) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let paths = manager_source_identity::inputs(&root).unwrap();
+    for path in &paths {
+        let target = dir.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(root.join(path), target).unwrap();
+    }
+    assert!(manager_source_identity::has_checkout(dir));
+    manager_source_identity::fingerprint(dir, &paths).unwrap()
+}
+
 #[test]
 fn ctl_lifecycle_actions_match_supervisor_protocol() {
     let project_dir = TempDir::new("ctl-proto");
@@ -2144,36 +2159,9 @@ fn ctl_ensure_skips_reload_without_matching_candidate_and_reloads_once_built() {
 
     let project_dir = TempDir::new("ctl-ensure-unbuilt");
     init_fake_project(project_dir.path());
-    // Populate the minimal `tofu-manager` source-checkout inputs so
-    // `checkout_source_fingerprint` computes a disk fingerprint.
-    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
-    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
-    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
-        "[package]\nname = \"tofu-manager\"\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/build.rs"),
-        "fn main() {}\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
-        "// unbuilt edit\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("contracts/resource_policy_v1.json"),
-        "{}\n",
-    )
-    .unwrap();
-    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
-
+    let expected_fp = init_fake_manager_source_checkout(project_dir.path());
     let canonical = fs::canonicalize(project_dir.path()).unwrap();
     let project_str = canonical.to_string_lossy().into_owned();
-    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
     let old_fp = "2".repeat(64);
     assert_ne!(expected_fp, old_fp);
 
@@ -2303,34 +2291,9 @@ fn ctl_ensure_names_itself_as_the_reload_requester() {
 
     let project_dir = TempDir::new("ctl-ensure-requester");
     init_fake_project(project_dir.path());
-    fs::create_dir_all(project_dir.path().join("packages/tofu-manager/src")).unwrap();
-    fs::create_dir_all(project_dir.path().join("contracts")).unwrap();
-    fs::write(project_dir.path().join("Cargo.lock"), "# lock\n").unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/Cargo.toml"),
-        "[package]\nname = \"tofu-manager\"\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/build.rs"),
-        "fn main() {}\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("packages/tofu-manager/src/lib.rs"),
-        "// unbuilt edit\n",
-    )
-    .unwrap();
-    fs::write(
-        project_dir.path().join("contracts/resource_policy_v1.json"),
-        "{}\n",
-    )
-    .unwrap();
-    fs::write(project_dir.path().join("contracts/storage_v2.json"), "{}\n").unwrap();
-
+    let expected_fp = init_fake_manager_source_checkout(project_dir.path());
     let canonical = fs::canonicalize(project_dir.path()).unwrap();
     let project_str = canonical.to_string_lossy().into_owned();
-    let expected_fp = tofu_manager::fingerprint::supervisor_source_fingerprint(&canonical);
     let old_fp = "3".repeat(64);
     assert_ne!(expected_fp, old_fp);
 

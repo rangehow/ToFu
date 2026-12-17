@@ -10,7 +10,10 @@ import type {
   ConversationSurfaceOptions,
 } from './surface-contracts';
 import { conversationWindowOptions } from './surface-windowing';
-import { createConversationViewportPort } from './conversation-viewport';
+import {
+  createConversationViewportPort,
+  isHiddenByWorldWorkspace,
+} from './conversation-viewport';
 import {
   createSurfaceLaneReconciler,
   type SurfaceEngineState,
@@ -183,10 +186,11 @@ export function createConversationSurfaceEngine(
         residency.resetForConversation();
       }
       const cachedViewportHeight = scrollAnchor?.cachedClientHeight?.();
+      const viewport = options.scrollViewport;
       const viewportHeight = typeof cachedViewportHeight === 'number'
         && Number.isFinite(cachedViewportHeight) && cachedViewportHeight > 0
         ? cachedViewportHeight
-        : (options.scrollViewport?.clientHeight ?? 0);
+        : (viewport && !isHiddenByWorldWorkspace(viewport) ? viewport.clientHeight : 0);
       const prepared = prepareSurfaceWindows(
         viewModel, state.laneWindows, windowOptions, {
           reset, viewportHeight,
@@ -207,7 +211,7 @@ export function createConversationSurfaceEngine(
       if (prepared.retainedTails.length > 0) {
         residency.queueRetainedTails(prepared.retainedTails);
       }
-      if (reset && previous) scrollAnchor?.followLatest?.(root);
+      if (reset && previous) scrollAnchor?.followLatest?.(root, { force: true, defer: true });
       if (prepared.retainedTails.length > 0 || !residency.shouldSkipResidency(previous, viewModel, reset, false)) {
         residency.scheduleResidency(null, false);
       }

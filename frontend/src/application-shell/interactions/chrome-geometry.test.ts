@@ -196,3 +196,101 @@ it('reports ResizeObserver observe failure and falls back synchronously when vis
   f.scope.destroy();
   expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('40px');
 });
+
+it('scopes --input-area-h writes and teardown cleanup to #scrollToBottomBtn without touching wrapper.style', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const f = setupDom(96);
+  const button = document.createElement('button');
+  button.id = 'scrollToBottomBtn';
+  button.className = 'scroll-to-bottom-btn';
+  f.wrapper.append(button);
+  const wrapperSet = vi.spyOn(f.wrapper.style, 'setProperty');
+  const wrapperRemove = vi.spyOn(f.wrapper.style, 'removeProperty');
+  const origBtnSet = button.style.setProperty.bind(button.style);
+  button.style.setProperty = (...args: Parameters<CSSStyleDeclaration['setProperty']>) => {
+    f.events.push(`btn:${args[0]}=${args[1]}`);
+    return origBtnSet(...args);
+  };
+
+  installChromeGeometry(f.scope, document, f.ports);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 124.6 }] }]);
+
+  expect(button.style.getPropertyValue('--input-area-h')).toBe('125px');
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(wrapperSet).not.toHaveBeenCalled();
+  expect(wrapperRemove).not.toHaveBeenCalled();
+  expect(f.events).toEqual(['updateScrollButton', 'btn:--input-area-h=125px']);
+
+  // Duplicate rounded height stays a no-op on the leaf button.
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 125.1 }] }]);
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
+
+  f.scope.destroy();
+  expect(button.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(wrapperSet).not.toHaveBeenCalled();
+  expect(wrapperRemove).not.toHaveBeenCalled();
+
+  // Re-installing over a prior inline value restores the button property and forwards its priority.
+  button.style.setProperty('--input-area-h', '48px');
+  const getPriority = vi.spyOn(button.style, 'getPropertyPriority').mockReturnValue('important');
+  const setCalls: Array<Parameters<CSSStyleDeclaration['setProperty']>> = [];
+  button.style.setProperty = (...args: Parameters<CSSStyleDeclaration['setProperty']>) => {
+    setCalls.push(args);
+    return origBtnSet(...args);
+  };
+  const secondScope = createLifecycleScope(window);
+  cleanups.push(() => { getPriority.mockRestore(); secondScope.destroy(); });
+  installChromeGeometry(secondScope, document, f.ports);
+  FakeResizeObserver.deliver([{ borderBoxSize: [{ blockSize: 132 }] }]);
+  expect(button.style.getPropertyValue('--input-area-h')).toBe('132px');
+  secondScope.destroy();
+  getPriority.mockRestore();
+  expect(button.style.getPropertyValue('--input-area-h')).toBe('48px');
+  expect(setCalls.at(-1)).toEqual(['--input-area-h', '48px', 'important']);
+  expect(wrapperSet).not.toHaveBeenCalled();
+  expect(wrapperRemove).not.toHaveBeenCalled();
+});
+
+it('falls back to .scroll-to-bottom-btn and resolves #scrollToBottomBtn via wrapper.ownerDocument', () => {
+  delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  const f = setupDom(84);
+  const classButton = document.createElement('button');
+  classButton.className = 'scroll-to-bottom-btn';
+  f.wrapper.append(classButton);
+  const wrapperSet = vi.spyOn(f.wrapper.style, 'setProperty');
+
+  installChromeGeometry(f.scope, document, f.ports);
+  expect(classButton.style.getPropertyValue('--input-area-h')).toBe('84px');
+  expect(f.wrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(wrapperSet).not.toHaveBeenCalled();
+  f.scope.destroy();
+  expect(classButton.style.getPropertyValue('--input-area-h')).toBe('');
+
+  // A detached document resolves its own #scrollToBottomBtn rather than the global document's.
+  const globalButton = document.createElement('button');
+  globalButton.id = 'scrollToBottomBtn';
+  document.body.append(globalButton);
+  cleanups.push(() => globalButton.remove());
+
+  const detachedDoc = document.implementation.createHTMLDocument('detached');
+  const detachedWrapper = detachedDoc.createElement('div');
+  detachedWrapper.className = 'chat-wrapper';
+  const detachedArea = detachedDoc.createElement('div');
+  detachedArea.className = 'input-area';
+  Object.defineProperty(detachedArea, 'offsetHeight', { configurable: true, get: () => 92 });
+  const detachedButton = detachedDoc.createElement('button');
+  detachedButton.id = 'scrollToBottomBtn';
+  detachedWrapper.append(detachedArea, detachedButton);
+  detachedDoc.body.append(detachedWrapper);
+  const detachedScope = createLifecycleScope(window);
+  cleanups.push(() => detachedScope.destroy());
+
+  installChromeGeometry(detachedScope, detachedDoc, f.ports);
+  expect(detachedButton.style.getPropertyValue('--input-area-h')).toBe('92px');
+  expect(detachedWrapper.style.getPropertyValue('--input-area-h')).toBe('');
+  expect(globalButton.style.getPropertyValue('--input-area-h')).toBe('');
+  detachedScope.destroy();
+  expect(detachedButton.style.getPropertyValue('--input-area-h')).toBe('');
+});

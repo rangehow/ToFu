@@ -816,7 +816,9 @@ impl Engine {
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);
         profile.advance(Phase::PackedLookup);
         check_cancelled()?;
-        let mut carried_recovery = if !has_payload_references {
+        let mut carried_recovery = if !has_catalog && !recovery.records.is_empty() {
+            crate::block::CarriedRecoveryLookup::without_catalog()
+        } else if !has_payload_references {
             // Inline-only WAL deltas need the same verified root point reads
             // as an empty window. Unrelated packed history must not tax open.
             Default::default()
@@ -884,6 +886,13 @@ impl Engine {
                     &record.payload,
                     &mut carried_ranges,
                 )?;
+            // Only a catalogued, unconfirmed record can need a rollback in
+            // the shared pending set. Loose replay owns its own undo list.
+            let stage_before = if has_catalog && record.sequence > state.durable_sequence {
+                Some(blocks.recovery_stage_sequence()?)
+            } else {
+                None
+            };
             let mut truncate_here = false;
             for (slot, block_id) in envelope.block_ids.iter().enumerate() {
                 check_cancelled()?;
@@ -903,15 +912,19 @@ impl Engine {
                             ));
                         }
                     }
-                    None if carried_recovery.witnessed_present(*block_id) => {
+                    None if record.sequence <= state.durable_sequence
+                        && carried_recovery.witnessed_present(*block_id) =>
+                    {
                         // The recovery witness matched CONTROL's manifest:
                         // this reference's presence was proven when its
                         // transaction committed against that catalog, and
                         // later byte reads still verify through the
-                        // ordinary paths (recovery_witness.rs).
+                        // ordinary paths (recovery_witness.rs). A valid
+                        // frame beyond CONTROL still needs a real lookup
+                        // before recovery can publish it as durable.
                     }
-                    None => match blocks.get_for_recovery(*block_id, &carried_recovery) {
-                        Ok(_) => {}
+                    None => match blocks.verify_wal_reference(*block_id, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
@@ -939,6 +952,9 @@ impl Engine {
                 }
             }
             if truncate_here {
+                if let Some(before) = stage_before {
+                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                }
                 break;
             }
             if let Some(Some(root)) = envelope.authority_state_update {
@@ -956,14 +972,17 @@ impl Engine {
                             ));
                         }
                     }
-                    None => match blocks.get_for_recovery(root, &carried_recovery) {
-                        Ok(_) => {}
+                    None => match blocks.verify_wal_reference(root, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
                         {
                             if record.sequence > state.durable_sequence {
                                 keep_records = index;
+                                if let Some(before) = stage_before {
+                                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                                }
                                 break;
                             }
                             return Err(io::Error::new(
@@ -977,14 +996,15 @@ impl Engine {
                         Err(error) => return Err(error),
                     },
                 }
-                blocks.stage_pending_sync_for_recovery(root, &carried_recovery)?;
             }
             // Every replayed loose file may predate the last power event, so
             // the next checkpoint re-fsyncs all of them before its CONTROL
             // publication can retire these WAL records.
-            for block_id in &envelope.block_ids {
-                blocks.stage_pending_sync_for_recovery(*block_id, &carried_recovery)?;
-            }
+            blocks.admit_recovery_references(
+                &envelope.block_ids,
+                envelope.authority_state_update.flatten(),
+                &mut carried_recovery,
+            )?;
             committed.push(CommittedTransaction {
                 sequence: record.sequence,
                 record_hash: record.record_hash,
@@ -995,7 +1015,7 @@ impl Engine {
                 encoded_envelope: std::mem::take(&mut record.payload),
             });
         }
-        drop(carried_recovery);
+        blocks.finish_carried_recovery(carried_recovery)?;
         profile.set_work(Work::ReplayedTransactions, committed.len() as u64);
         profile.advance(Phase::WitnessPublish);
         check_cancelled()?;
@@ -5747,25 +5767,18 @@ fn encode_rotation_segments_with(
     }
     let remaining = &snapshot.covered[snapshot.staged_history_transactions..];
     if !remaining.is_empty() {
-        visit_segments(remaining, snapshot.parent_hash, |segment| {
-            let block_id = BlockId::for_payload(&segment.encoded);
-            let reference = HistorySegmentReference {
-                block_id,
-                payload_index_block_id: None,
-                first_sequence: segment.first_sequence,
-                last_sequence: segment.last_sequence,
-                parent_hash: segment.parent_hash,
-                terminal_hash: segment.terminal_hash,
-            };
-            let (reference, index) =
-                writes.persist_segment(&snapshot.blocks, segment.encoded, reference)?;
-            locations.extend(index.locations());
-            indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
-            indexed_payload_ids.insert(reference.block_id);
-            indexed_payload_ids.extend(reference.payload_index_block_id);
-            new_references.push(reference);
-            Ok(())
-        })?;
+        writes.visit_fresh(
+            &snapshot.blocks,
+            remaining,
+            snapshot.parent_hash,
+            |reference, index| {
+                locations.extend(index.locations());
+                indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
+                indexed_payload_ids.insert(reference.block_id);
+                indexed_payload_ids.extend(reference.payload_index_block_id);
+                new_references.push(reference);
+            },
+        )?;
     }
     let previous = snapshot
         .history_payload_index_root_id
@@ -5853,31 +5866,22 @@ fn append_rotation_suffix(
         .last()
         .map_or(parent_fallback, |reference| reference.terminal_hash);
     let mut locations = BTreeMap::new();
-    visit_segments(window, parent, |segment| {
-        let reference = HistorySegmentReference {
-            block_id: BlockId::for_payload(&segment.encoded),
-            payload_index_block_id: None,
-            first_sequence: segment.first_sequence,
-            last_sequence: segment.last_sequence,
-            parent_hash: segment.parent_hash,
-            terminal_hash: segment.terminal_hash,
-        };
-        let (reference, index) = crate::history_payload::HistoryWrites::default().persist_segment(
-            blocks,
-            segment.encoded,
-            reference,
-        )?;
-        locations.extend(index.locations());
-        outcome
-            .indexed_payload_ids
-            .extend(index.entries.iter().map(|entry| entry.0));
-        outcome.indexed_payload_ids.insert(reference.block_id);
-        outcome
-            .indexed_payload_ids
-            .extend(reference.payload_index_block_id);
-        outcome.new_references.push(reference);
-        Ok(())
-    })?;
+    crate::history_payload::HistoryWrites::default().visit_fresh(
+        blocks,
+        window,
+        parent,
+        |reference, index| {
+            locations.extend(index.locations());
+            outcome
+                .indexed_payload_ids
+                .extend(index.entries.iter().map(|entry| entry.0));
+            outcome.indexed_payload_ids.insert(reference.block_id);
+            outcome
+                .indexed_payload_ids
+                .extend(reference.payload_index_block_id);
+            outcome.new_references.push(reference);
+        },
+    )?;
     if !locations.is_empty() {
         let retained: BTreeSet<BlockId> = retained_history
             .iter()

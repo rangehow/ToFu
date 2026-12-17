@@ -269,3 +269,70 @@ fn appended_root_waits_for_acknowledgement() {
     verify(&view.try_build().unwrap().unwrap(), 2 * ROWS);
     verify(&old, ROWS);
 }
+
+#[test]
+fn disjoint_literal_heavy_appends_skip_overlay_compression_but_overlaps_keep_it() {
+    use crate::entity_overlay::take_compressor_for_test;
+    let (_, mut db) = fixture();
+    take_compressor_for_test();
+    let mut tx = batch(&db, 0);
+    db.delete(&mut tx, key(1)).unwrap();
+    db.put(&mut tx, key(1), value(1)).unwrap();
+    db.commit(tx).unwrap();
+    assert!(!take_compressor_for_test());
+    assert!(!db.overlay_has_entries().unwrap());
+    db.commit(batch(&db, ROWS - 1)).unwrap();
+    assert!(take_compressor_for_test());
+    assert!(db.overlay_has_entries().unwrap());
+    verify(&db, 2 * ROWS - 1);
+}
+
+#[test]
+fn repeated_overwrites_preserve_admission_shape_and_pin_bytes() {
+    let (_, db) = fixture();
+    let mut tx = db.begin(7, 11).unwrap();
+    let base = db
+        .snapshot_pin_metrics()
+        .unwrap()
+        .retained_transaction_bytes;
+    for i in 0..(ROWS * 3) {
+        let k = key((i * 73) % ROWS);
+        match i % 5 {
+            0 | 1 => db.delete(&mut tx, k).unwrap(),
+            2 => db.put(&mut tx, k, Vec::new()).unwrap(),
+            3 => db
+                .put(&mut tx, k, vec![0; MAX_ENTITY_INLINE_VALUE_BYTES])
+                .unwrap(),
+            _ => db.put(&mut tx, k, value(i)).unwrap(),
+        }
+        let delta = 4 + tx
+            .writes
+            .iter()
+            .map(|(k, v)| overlay_write_bytes(k.len(), v.as_ref().map(Vec::len)))
+            .sum::<usize>();
+        let reserved = tx
+            .writes
+            .iter()
+            .map(|(k, v)| write_reservation_bytes(k, v.as_deref()))
+            .sum::<usize>();
+        let shape = tx.commit_shape();
+        assert_eq!(shape.delta_bytes, delta);
+        assert_eq!(
+            shape.fits_overlay_envelope,
+            delta_fits_overlay_envelope(delta)
+        );
+        assert_eq!(
+            db.snapshot_pin_metrics()
+                .unwrap()
+                .retained_transaction_bytes,
+            base + reserved
+        );
+    }
+    drop(tx);
+    assert_eq!(
+        db.snapshot_pin_metrics()
+            .unwrap()
+            .retained_transaction_bytes,
+        0
+    );
+}

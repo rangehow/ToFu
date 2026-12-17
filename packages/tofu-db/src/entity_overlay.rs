@@ -117,6 +117,13 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
             .iter()
             .map(|(key, value)| 8 + key.len() + value.as_ref().map_or(0, Vec::len))
             .sum::<usize>();
+    finish_overlay_delta(raw_overlay_delta(writes, total_bytes))
+}
+
+pub(crate) fn raw_overlay_delta(
+    writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    total_bytes: usize,
+) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(total_bytes);
     encoded.extend_from_slice(&(writes.len() as u32).to_le_bytes());
     for (key, value) in writes {
@@ -130,7 +137,60 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
             None => encoded.extend_from_slice(&u32::MAX.to_le_bytes()),
         }
     }
-    compress_overlay_delta(&encoded).unwrap_or(encoded)
+    debug_assert_eq!(encoded.len(), total_bytes);
+    encoded
+}
+
+pub(crate) fn finish_overlay_delta(raw: Vec<u8>) -> Vec<u8> {
+    compress_overlay_delta(&raw).unwrap_or(raw)
+}
+
+/// Prove that even the compressed delta is too large. False means that
+/// we must run the ordinary encoder. This relies on dictionary-free Zstd
+/// (RFC 8878 sections 3.1.1 and 4.2), as used by DELTA_COMPRESSOR.
+///
+/// Every match has length >= 3. If both adjacent byte pairs are new, the
+/// middle byte must be a literal, even with overlapping match copies.
+/// Collect distinct required literals in input order. A group of n distinct
+/// Huffman symbols costs >= n log2(n) bits by the prefix-code inequality.
+/// Raw blocks cost more and RLE can only supply one distinct symbol.
+///
+/// Splitting that group across two codebooks can save at most n bits
+/// (one bit per symbol could select the codebook). Each boundary splits
+/// at most one group and has a three-byte header, so a group no larger
+/// than the header in bits preserves the bound across arbitrary blocks.
+pub(crate) fn compressed_delta_exceeds(raw: &[u8], limit: usize) -> bool {
+    const BLOCK_HEADER_BYTES: usize = 3;
+    const GROUP: usize = BLOCK_HEADER_BYTES * u8::BITS as usize;
+    const GROUP_BYTES: usize = GROUP * GROUP.ilog2() as usize / u8::BITS as usize;
+    let mut needed = limit / GROUP_BYTES + 1;
+    if raw.len() / GROUP < needed {
+        return false;
+    }
+    let mut seen = vec![0u8; usize::from(u16::MAX) + 1];
+    let mut previous_new = 0u8;
+    let mut symbols = 0u64;
+    let mut count = 0usize;
+    for pair in raw.windows(2) {
+        let index = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+        let fresh = 1 - std::mem::replace(&mut seen[index], 1);
+        let literal = previous_new & fresh;
+        previous_new = fresh;
+        // Bit collisions only discard evidence. Keep the per-byte work
+        // branchless except for completing a group.
+        let mask = 1u64.wrapping_shl(u32::from(pair[0]));
+        count += usize::from(literal & u8::from(symbols & mask == 0));
+        symbols |= mask * u64::from(literal);
+        if count == GROUP {
+            needed -= 1;
+            if needed == 0 {
+                return true;
+            }
+            count = 0;
+            symbols = 0;
+        }
+    }
+    false
 }
 
 pub(crate) fn visit_overlay_delta(
@@ -803,8 +863,34 @@ impl EntityOverlaySoftTrigger {
 }
 
 #[cfg(test)]
+pub(crate) fn take_compressor_for_test() -> bool {
+    DELTA_COMPRESSOR.with(|cell| cell.take().is_some())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_bound_cannot_bypass_a_delta_that_fits() {
+        let page = crate::generated_tofudb_ir::ENTITY_PAGE_TARGET_BYTES;
+        let mut noise = vec![0; crate::transaction::MAX_INLINE_BYTES];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        assert!(compressed_delta_exceeds(&noise, page));
+        assert!(!compressed_delta_exceeds(&vec![0; noise.len()], page));
+        // Include multiple Zstd blocks, short overlapping matches, RLE
+        // runs, repeated prefixes, and the delta's exact encoded length.
+        for len in [page - 1, page, page + 1, page * 4, noise.len()] {
+            for period in [1, 2, 3, 255, page, page * 2, len] {
+                let raw: Vec<u8> = (0..len).map(|i| noise[i % period]).collect();
+                let encoded = finish_overlay_delta(raw.clone());
+                assert!(!compressed_delta_exceeds(&raw, encoded.len()));
+                if compressed_delta_exceeds(&raw, page) {
+                    assert!(encoded.len() > page);
+                }
+            }
+        }
+    }
 
     #[test]
     fn merge_batches_coalesce_repeated_keys_without_skipping_prefix_positions() {

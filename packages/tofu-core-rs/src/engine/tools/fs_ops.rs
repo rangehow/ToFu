@@ -454,12 +454,49 @@ fn atomic_write_inner(
     explicit_mode: Option<u32>,
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    #[cfg(not(unix))]
-    let _ = explicit_mode;
-    let parent = target
+    let staged = stage_write(target, data, explicit_mode)?;
+    before_publish()?;
+    staged.publish(target)?;
+    sync_parent(write_parent(target));
+    Ok(())
+}
+
+fn write_parent(target: &Path) -> &Path {
+    target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_parent(parent: &Path) {
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+// Own the name until rename succeeds. Never unlink a reused name after publish.
+struct StagedWrite(Option<PathBuf>);
+
+impl StagedWrite {
+    fn publish(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(self.0.as_ref().expect("unpublished write"), target)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn stage_write(target: &Path, data: &[u8], explicit_mode: Option<u32>) -> io::Result<StagedWrite> {
+    #[cfg(not(unix))]
+    let _ = explicit_mode;
+    let parent = write_parent(target);
     fs::create_dir_all(parent)?;
 
     #[cfg(unix)]
@@ -514,21 +551,9 @@ fn atomic_write_inner(
     // Sole descriptor closes unconditionally here, before rename or cleanup.
     drop(file);
 
-    if let Err(err) = write_outcome.and_then(|()| before_publish()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    // Best-effort directory sync so rename durability is flushed when supported.
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    let staged = StagedWrite(Some(tmp_path));
+    write_outcome?;
+    Ok(staged)
 }
 
 // ── Binary detection & bounded read ──────────────────────────────────────────
@@ -2451,6 +2476,52 @@ fn finalize_diff_outcome(
     })
 }
 
+// Stage independent files under the caller's existing per-path locks. Join
+// all writers before the first rename, retaining sorted failures for atomic=false.
+fn stage_edits(
+    paths: &BTreeSet<PathBuf>,
+    buffers: &HashMap<PathBuf, String>,
+) -> Vec<io::Result<StagedWrite>> {
+    thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(paths.len());
+        for path in paths.iter().skip(1) {
+            let stage = || stage_write(path, buffers[path].as_bytes(), None);
+            workers.push(thread::Builder::new().spawn_scoped(scope, stage).ok());
+        }
+        std::iter::once(None)
+            .chain(workers)
+            .zip(paths)
+            .map(|(worker, path)| match worker {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("edit staging panicked"))),
+                None => stage_write(path, buffers[path].as_bytes(), None),
+            })
+            .collect()
+    })
+}
+
+fn publish_edits(
+    paths: &BTreeSet<PathBuf>,
+    pending: Vec<io::Result<StagedWrite>>,
+    published: &mut Vec<PathBuf>,
+) -> Result<(), (PathBuf, io::Error)> {
+    let mut parents = BTreeSet::new();
+    let result = paths.iter().zip(pending).try_for_each(|(path, stage)| {
+        stage
+            .and_then(|file| file.publish(path))
+            .map_err(|err| (path.clone(), err))?;
+        parents.insert(write_parent(path));
+        published.push(path.clone());
+        Ok(())
+    });
+    // Also fence the successful prefix on a later failure, before rollback.
+    for parent in parents {
+        sync_parent(parent);
+    }
+    result
+}
+
 /// Apply single- or multi-file edits under sorted per-path mutexes using the
 /// 6-rung drift-tolerant matching ladder (`tofu_project::edit_text::compute_diff`),
 /// optional `start_line`/`end_line` scoping, fail-closed AST `symbol` targeting,
@@ -2544,29 +2615,37 @@ fn edit_local_files(
     // On partial IO failure when `atomic=true`, roll back previously written files.
     let ordered_paths: BTreeSet<PathBuf> = buffers.keys().cloned().collect();
     let mut published: Vec<PathBuf> = Vec::with_capacity(ordered_paths.len());
+    let result = if let Some(path) = ordered_paths.first().filter(|_| ordered_paths.len() == 1) {
+        atomic_write_file(path, buffers[path].as_bytes()).map_err(|err| (path.clone(), err))
+    } else {
+        publish_edits(
+            &ordered_paths,
+            stage_edits(&ordered_paths, &buffers),
+            &mut published,
+        )
+    };
+    if let Err((path, err)) = result {
+        let rel = workspace_relative_display(workspace, &path);
+        if atomic && !published.is_empty() {
+            for prev in published.iter().rev() {
+                if let Some(orig) = originals.get(prev) {
+                    let _ = atomic_write_file(prev, orig.as_bytes());
+                }
+            }
+            return (
+                format!(
+                    "Error writing edited {rel}: {err} (rolled back {} previously written file(s))",
+                    published.len()
+                ),
+                true,
+            );
+        }
+        return (format!("Error writing edited {rel}: {err}"), true);
+    }
     let mut hunk_receipts: Vec<String> = Vec::new();
     let mut post_notes: Vec<String> = Vec::new();
     for path in &ordered_paths {
         let updated = &buffers[path];
-        if let Err(err) = atomic_write_file(path, updated.as_bytes()) {
-            let rel = workspace_relative_display(workspace, path);
-            if atomic && !published.is_empty() {
-                for prev in published.iter().rev() {
-                    if let Some(orig) = originals.get(prev) {
-                        let _ = atomic_write_file(prev, orig.as_bytes());
-                    }
-                }
-                return (
-                    format!(
-                        "Error writing edited {rel}: {err} (rolled back {} previously written file(s))",
-                        published.len()
-                    ),
-                    true,
-                );
-            }
-            return (format!("Error writing edited {rel}: {err}"), true);
-        }
-        published.push(path.clone());
         let rel = workspace_relative_display(workspace, path);
         if let Some(orig) = originals.get(path) {
             let snippet =
@@ -4450,6 +4529,34 @@ mod behavioral_tests {
         );
         assert_eq!(collected.len(), 1);
         assert!(collected[0].ends_with("doc.txt"));
+    }
+
+    #[test]
+    fn staged_edits_stay_private_and_discard_unpublished_siblings_on_failure() {
+        let ws = tempfile::tempdir().unwrap();
+        let paths = ["a", "b", "c"].map(|name| ws.path().join(name));
+        for path in &paths {
+            fs::write(path, "old").unwrap();
+        }
+        let buffers = paths
+            .iter()
+            .map(|p| (p.clone(), "new".to_owned()))
+            .collect();
+        let ordered = paths.iter().cloned().collect();
+        let pending = stage_edits(&ordered, &buffers);
+        assert!(pending.iter().all(Result::is_ok));
+        for path in &paths {
+            assert_eq!(fs::read(path).unwrap(), b"old");
+        }
+        fs::remove_file(&paths[1]).unwrap();
+        fs::create_dir(&paths[1]).unwrap();
+        let mut published = Vec::new();
+        let (failed, _) = publish_edits(&ordered, pending, &mut published).unwrap_err();
+        assert_eq!(failed, paths[1]);
+        assert_eq!(published, paths[..1]);
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"new");
+        assert_eq!(fs::read(&paths[2]).unwrap(), b"old");
+        assert_eq!(fs::read_dir(ws.path()).unwrap().count(), 3);
     }
 
     #[test]

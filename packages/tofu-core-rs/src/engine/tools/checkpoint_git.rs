@@ -179,7 +179,7 @@ fn diff_repository(canonical_ws: &Path, store_dir: &Path, live: bool) -> Result<
 
 fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, String> {
     let repo = prepare_shadow_repo(canonical_ws, store_dir)?;
-    repo.publish(store_dir, None)?;
+    repo.publish(store_dir, || Ok(((), None)))?;
     Ok(repo.git_dir)
 }
 
@@ -190,17 +190,22 @@ struct PreparedShadowRepo {
 }
 
 impl PreparedShadowRepo {
-    // The manifest is the only publication point. Its private temp file can
-    // sync concurrently with the owner sidecar and the regenerated rules.
-    // Always join before rename, including when a capture deduplicates.
-    fn publish(&self, store: &Path, manifest: Option<&[u8]>) -> Result<(), String> {
+    // The rules are already visible and the owner sidecar depends only on
+    // the workspace. Flush them during Git staging rather than after update-ref.
+    // The manifest remains the only publication point.
+    fn publish<T>(
+        &self,
+        store: &Path,
+        capture: impl FnOnce() -> Result<(T, Option<Vec<u8>>), String>,
+    ) -> Result<T, String> {
         let path = store.join("checkpoints.json");
         if self.metadata.is_none() && self.exclude.is_none() {
-            return match manifest {
-                Some(bytes) => atomic_write_file(&path, bytes)
-                    .map_err(|e| format!("failed saving checkpoint manifest: {e}")),
-                None => Ok(()),
-            };
+            let (value, manifest) = capture()?;
+            if let Some(bytes) = manifest {
+                atomic_write_file(&path, &bytes)
+                    .map_err(|e| format!("failed saving checkpoint manifest: {e}"))?;
+            }
+            return Ok(value);
         }
         let save_metadata = || {
             if let Some(bytes) = &self.metadata {
@@ -238,12 +243,20 @@ impl PreparedShadowRepo {
                 let excludes = rules.map_or_else(sync_rules, join);
                 owner.and(excludes)
             };
+            let (value, manifest) = match capture() {
+                Ok(result) => result,
+                Err(e) => {
+                    let _ = ready();
+                    return Err(e);
+                }
+            };
             match manifest {
-                Some(bytes) => atomic_write_file_before_publish(&path, bytes, ready),
+                Some(bytes) => atomic_write_file_before_publish(&path, &bytes, ready),
                 None => ready(),
             }
+            .map_err(|e| format!("failed publishing shadow checkpoint: {e}"))?;
+            Ok(value)
         })
-        .map_err(|e| format!("failed publishing shadow checkpoint: {e}"))
     }
 }
 
@@ -1930,15 +1943,35 @@ fn capture_checkpoint_locked(
     summary: Option<&str>,
     deduplicate: bool,
 ) -> Result<CheckpointRecord, String> {
-    let mut records = read_manifest(store_dir)?;
+    let records = read_manifest(store_dir)?;
     let repo = prepare_shadow_repo(canonical_ws, store_dir)?;
-    let git_dir = &repo.git_dir;
+    repo.publish(store_dir, || {
+        build_checkpoint(
+            canonical_ws,
+            &repo.git_dir,
+            records,
+            label,
+            turn_id,
+            summary,
+            deduplicate,
+        )
+    })
+}
+
+fn build_checkpoint(
+    canonical_ws: &Path,
+    git_dir: &Path,
+    mut records: Vec<CheckpointRecord>,
+    label: &str,
+    turn_id: Option<&str>,
+    summary: Option<&str>,
+    deduplicate: bool,
+) -> Result<(CheckpointRecord, Option<Vec<u8>>), String> {
     let tree_oid = capture_workspace_tree(git_dir, canonical_ws)?;
     if deduplicate {
         if let Some(last) = records.last() {
             if last.tree_oid == tree_oid {
-                repo.publish(store_dir, None)?;
-                return Ok(last.clone());
+                return Ok((last.clone(), None));
             }
         }
     }
@@ -1990,8 +2023,7 @@ fn capture_checkpoint_locked(
     records.push(record.clone());
     let bytes = serde_json::to_vec_pretty(&records)
         .map_err(|err| format!("failed serializing checkpoint manifest: {err}"))?;
-    repo.publish(store_dir, Some(&bytes))?;
-    Ok(record)
+    Ok((record, Some(bytes)))
 }
 
 fn run_diff_tree_output(
@@ -2560,6 +2592,23 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "metadata sync failed");
         assert_eq!(fs::read(&manifest).unwrap(), b"[]");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_capture_joins_setup_without_publishing_a_checkpoint() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let repo = prepare_shadow_repo(ws.path(), store).unwrap();
+        let result = repo.publish::<()>(store, || Err("tree failed".into()));
+        assert_eq!(result.unwrap_err(), "tree failed");
+        assert!(!store.join("checkpoints.json").exists());
+        assert!(workspace_metadata_update(ws.path(), store)
+            .unwrap()
+            .is_none());
+        assert!(prepare_shadow_excludes(ws.path(), store, &repo.git_dir)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

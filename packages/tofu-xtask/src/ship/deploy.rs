@@ -16,9 +16,10 @@ use super::inspect::{
 use super::planner::{compute_ship_plan, ProbeOutcome, ShipMode, ShipPlan, VerifyCmdOutcome};
 use super::probe::{parse_probe_spec, run_probes, run_verify_cmds};
 use super::publish::{
-    build_and_activate_release, create_ship_scratch, measure_live_manifest_sha, poll_live_digest,
-    prune_old_releases, prune_stale_frontend_assets, run_script_checked, ship_usage,
-    ActivatedRelease,
+    archive_release_frontend, build_and_activate_release, create_ship_scratch,
+    frontend_snapshot_path, measure_live_manifest_sha, poll_live_digest, prune_old_releases,
+    prune_stale_frontend_assets, restore_frontend_snapshot, run_script_checked, ship_usage,
+    ActivatedRelease, FrontendSnapshotGuard, FRONTEND_REL_PATH, RELEASE_FRONTEND_DIR_NAME,
 };
 
 pub(super) const SHIP_LOCK_REL_PATH: &str = "data/.ship.lock";
@@ -380,7 +381,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let manager_script = root.join("scripts/manager_activation.sh");
 
     let rust_build_ms = 0u64;
-    let mut fe_build_ms = 0u64;
+    let fe_build_ms = 0u64;
 
     match plan.mode {
         ShipMode::NoOp => {
@@ -416,53 +417,15 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         }
 
         ShipMode::FrontendOnly => {
-            if plan.build.frontend {
-                fe_build_ms = build_frontend_bundle(root, &scratch, json_output)?;
-            }
-            let fe_info = measure_frontend_bundle(root)?;
-            let manifest_sha = fe_info
-                .get("manifestSha256")
-                .and_then(Value::as_str)
-                .ok_or("missing manifestSha256")?
-                .to_owned();
-            let live_manifest_sha = measure_live_manifest_sha(&server_url)?;
-            if live_manifest_sha != manifest_sha {
-                return Err(format!(
-                    "frontend-bundle-mismatch: live manifest {} != built {}",
-                    short_hash(&live_manifest_sha),
-                    short_hash(&manifest_sha)
-                ));
-            }
-            let (smoke_ok, _smoke_rc, _smoke_ms, smoke_tail) =
-                run_smoke_gate(root, &server_url, Some(&manifest_sha), &scratch);
-            if !smoke_ok {
-                return Err(format!(
-                    "smoke_server.sh failed after frontend refresh:\n{smoke_tail}"
-                ));
-            }
-            if let Ok(slot_dir) = fs::canonicalize(root.join("data/releases/current")) {
-                if slot_dir.join("deploy-receipt.json").is_file() {
-                    let fe_json = fe_info.to_string();
-                    let _ = run_script_checked(
-                        root,
-                        &receipt_script,
-                        &[
-                            "frontend".to_owned(),
-                            "--release-dir".to_owned(),
-                            slot_dir.to_string_lossy().into_owned(),
-                            "--live-frontend-manifest-sha".to_owned(),
-                            manifest_sha.clone(),
-                            "--detail".to_owned(),
-                            format!(
-                                "tofu-xtask ship zero-downtime frontend refresh ({}); smoke passed",
-                                short_hash(&manifest_sha)
-                            ),
-                        ],
-                        &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
-                        &scratch,
-                    )?;
-                }
-            }
+            let fe_refresh = run_frontend_only_refresh(
+                root,
+                plan.build.frontend,
+                &server_url,
+                &scratch,
+                &receipt_script,
+                json_output,
+                FrontendRefreshHooks::default(),
+            )?;
             let _ = prune_stale_frontend_assets(root);
             let probe_results = run_probes(&server_url, &probes);
             let cmd_results =
@@ -477,7 +440,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                 &server_url,
                 live.running_binary_sha.as_deref().unwrap_or(""),
                 live.running_tofu_db_sha.as_deref().unwrap_or(""),
-                &manifest_sha,
+                &fe_refresh.manifest_sha,
                 0,
                 "",
                 true,
@@ -485,7 +448,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
                 &probe_results,
                 &cmd_results,
                 rust_build_ms,
-                fe_build_ms,
+                fe_refresh.fe_build_ms,
                 total_started.elapsed().as_millis() as u64,
                 None,
             );
@@ -607,10 +570,15 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     )?;
 
     // Post-restart live verification: manifest digest + smoke + probes + verify-cmds.
-    let live_manifest_sha = measure_live_manifest_sha(&server_url)?;
-    let manifest_ok = live_manifest_sha == expected_manifest_sha;
+    let (live_manifest_sha, manifest_err) = match measure_live_manifest_sha(&server_url) {
+        Ok(sha) => (sha, None),
+        Err(err) => (String::new(), Some(err)),
+    };
+    let manifest_ok = manifest_err.is_none() && live_manifest_sha == expected_manifest_sha;
     let (smoke_ok, smoke_rc, _smoke_ms, smoke_tail) = if manifest_ok {
         run_smoke_gate(root, &server_url, Some(&expected_manifest_sha), &scratch)
+    } else if let Some(err) = manifest_err {
+        (false, 31, 0, err)
     } else {
         (
             false,
@@ -707,79 +675,37 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     }
 
     // Post-restart verification failed -> auto-rollback if enabled and a prior slot exists.
-    let mut final_status = "unverified";
-    if !no_rollback {
-        if let Some(ref prev) = prev_slot {
-            if prev != &release_dir && prev.join("tofu-server").is_file() {
-                if !json_output {
-                    eprintln!(
-                        "[ship] post-restart verification failed; rolling back to {}...",
-                        prev.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("previous")
-                    );
-                }
-                let prev_sha = sha256_file(&prev.join("tofu-server")).unwrap_or_default();
-                let _ = Command::new(&receipt_script)
-                    .args([
-                        "fail",
-                        "--release-dir",
-                        &release_dir_s,
-                        "--state",
-                        "rolled-back",
-                        "--published-live",
-                        "false",
-                        "--reason",
-                        "post-restart verification failed; rolled back automatically",
-                    ])
-                    .current_dir(root)
-                    .env("TMPDIR", &scratch)
-                    .output();
-                let current_link = root.join("data/releases/current");
-                let tmp_link = root
-                    .join("data/releases")
-                    .join(format!(".current.rollback.{}", std::process::id()));
-                let _ = fs::remove_file(&tmp_link);
-                #[cfg(unix)]
-                if std::os::unix::fs::symlink(prev, &tmp_link).is_ok() {
-                    let _ = fs::rename(&tmp_link, &current_link);
-                }
-                if !prev_sha.is_empty() {
-                    let _ = run_script_checked(
-                        root,
-                        &restart_script,
-                        &[
-                            "--supervisor".to_owned(),
-                            supervisor_url.clone(),
-                            "--server".to_owned(),
-                            server_url.clone(),
-                            "--expected-sha".to_owned(),
-                            prev_sha.clone(),
-                            "--project".to_owned(),
-                            root.to_string_lossy().into_owned(),
-                        ],
-                        &[],
-                        &scratch,
-                    );
-                    let _ = poll_live_digest(&server_url, &prev_sha, None);
-                }
-                final_status = "rolled_back";
-            }
-        }
-    }
+    let rollback = attempt_release_rollback(&RollbackContext {
+        root,
+        release_dir: &release_dir,
+        release_dir_s: &release_dir_s,
+        prev_slot: prev_slot.as_deref(),
+        no_rollback,
+        frontend_rebuilt: plan.build.frontend,
+        server_url: &server_url,
+        supervisor_url: &supervisor_url,
+        scratch: &scratch,
+        receipt_script: &receipt_script,
+        restart_script: &restart_script,
+        json_output,
+        failed_server_sha: &expected_server_sha,
+        failed_manifest_sha: &live_manifest_sha,
+        failed_pid: live_pid,
+        failed_boot_id: &live_boot_id,
+    });
 
     emit_ship_verdict(
         json_output,
         false,
-        final_status,
+        rollback.status,
         &plan,
         &head_at_start,
         &server_url,
-        &expected_server_sha,
+        &rollback.binary_sha,
         &tofu_db_sha,
-        &live_manifest_sha,
-        live_pid,
-        &live_boot_id,
+        &rollback.manifest_sha,
+        rollback.pid,
+        &rollback.boot_id,
         smoke_ok,
         &smoke_tail,
         &probe_results,
@@ -792,9 +718,392 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     Ok(ExitCode::FAILURE)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_ship_verdict(
+type RefreshBuildFn = Box<dyn FnOnce(&Path, &Path, bool) -> Result<u64, String>>;
+type RefreshMeasureFn = Box<dyn FnOnce(&Path) -> Result<Value, String>>;
+type RefreshLiveManifestFn = Box<dyn FnOnce(&str) -> Result<String, String>>;
+type RefreshSmokeFn = Box<dyn FnOnce(&Path, &str, Option<&str>, &Path) -> (bool, i32, u64, String)>;
+
+pub(super) struct FrontendRefreshHooks {
+    pub(super) build_frontend: RefreshBuildFn,
+    pub(super) measure_frontend: RefreshMeasureFn,
+    pub(super) measure_live_manifest: RefreshLiveManifestFn,
+    pub(super) run_smoke: RefreshSmokeFn,
+}
+
+impl Default for FrontendRefreshHooks {
+    fn default() -> Self {
+        Self {
+            build_frontend: Box::new(build_frontend_bundle),
+            measure_frontend: Box::new(measure_frontend_bundle),
+            measure_live_manifest: Box::new(measure_live_manifest_sha),
+            run_smoke: Box::new(run_smoke_gate),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FrontendRefreshOutcome {
+    pub(super) fe_build_ms: u64,
+    pub(super) manifest_sha: String,
+}
+
+pub(super) fn run_frontend_only_refresh(
+    root: &Path,
+    build_frontend: bool,
+    server_url: &str,
+    scratch: &Path,
+    receipt_script: &Path,
     json_output: bool,
+    hooks: FrontendRefreshHooks,
+) -> Result<FrontendRefreshOutcome, String> {
+    let FrontendRefreshHooks {
+        build_frontend: run_build,
+        measure_frontend,
+        measure_live_manifest,
+        run_smoke,
+    } = hooks;
+    let mut fe_snapshot = if build_frontend {
+        Some(FrontendSnapshotGuard::capture(root, scratch)?)
+    } else {
+        None
+    };
+    let fe_build_ms = if build_frontend {
+        run_build(root, scratch, json_output)?
+    } else {
+        0
+    };
+    let fe_info = measure_frontend(root)?;
+    let manifest_sha = fe_info
+        .get("manifestSha256")
+        .and_then(Value::as_str)
+        .ok_or("missing manifestSha256")?
+        .to_owned();
+    let live_manifest_sha = measure_live_manifest(server_url)?;
+    if live_manifest_sha != manifest_sha {
+        return Err(format!(
+            "frontend-bundle-mismatch: live manifest {} != built {}",
+            short_hash(&live_manifest_sha),
+            short_hash(&manifest_sha)
+        ));
+    }
+    let (smoke_ok, _smoke_rc, _smoke_ms, smoke_tail) =
+        run_smoke(root, server_url, Some(&manifest_sha), scratch);
+    if !smoke_ok {
+        return Err(format!(
+            "smoke_server.sh failed after frontend refresh:\n{smoke_tail}"
+        ));
+    }
+    if let Ok(slot_dir) = fs::canonicalize(root.join("data/releases/current")) {
+        if slot_dir.join("deploy-receipt.json").is_file() {
+            let fe_json = fe_info.to_string();
+            let _ = run_script_checked(
+                root,
+                receipt_script,
+                &[
+                    "frontend".to_owned(),
+                    "--release-dir".to_owned(),
+                    slot_dir.to_string_lossy().into_owned(),
+                    "--live-frontend-manifest-sha".to_owned(),
+                    manifest_sha.clone(),
+                    "--detail".to_owned(),
+                    format!(
+                        "tofu-xtask ship zero-downtime frontend refresh ({}); smoke passed",
+                        short_hash(&manifest_sha)
+                    ),
+                ],
+                &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
+                scratch,
+            )?;
+        }
+        if let Err(err) = archive_release_frontend(root, &slot_dir) {
+            eprintln!(
+                "[ship] warning: failed to archive refreshed frontend into {}: {err}",
+                slot_dir.display()
+            );
+        }
+    }
+    if let Some(guard) = fe_snapshot.as_mut() {
+        guard.commit_and_cleanup();
+    }
+    Ok(FrontendRefreshOutcome {
+        fe_build_ms,
+        manifest_sha,
+    })
+}
+
+pub(super) struct RollbackContext<'a> {
+    pub(super) root: &'a Path,
+    pub(super) release_dir: &'a Path,
+    pub(super) release_dir_s: &'a str,
+    pub(super) prev_slot: Option<&'a Path>,
+    pub(super) no_rollback: bool,
+    pub(super) frontend_rebuilt: bool,
+    pub(super) server_url: &'a str,
+    pub(super) supervisor_url: &'a str,
+    pub(super) scratch: &'a Path,
+    pub(super) receipt_script: &'a Path,
+    pub(super) restart_script: &'a Path,
+    pub(super) json_output: bool,
+    pub(super) failed_server_sha: &'a str,
+    pub(super) failed_manifest_sha: &'a str,
+    pub(super) failed_pid: u32,
+    pub(super) failed_boot_id: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RollbackOutcome {
+    pub(super) status: &'static str,
+    pub(super) binary_sha: String,
+    pub(super) manifest_sha: String,
+    pub(super) pid: u32,
+    pub(super) boot_id: String,
+    pub(super) detail: String,
+}
+
+fn normalize_sha256_hex(value: &str) -> Option<String> {
+    let digest = value.trim().to_ascii_lowercase();
+    if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(digest)
+    } else {
+        None
+    }
+}
+
+/// Read the expected frontend manifest SHA-256 recorded in a slot's
+/// `deploy-receipt.json`, matching `tofu-front-rs`'s `frontend_bundle.rs`
+/// lookup plus `build.frontend.manifestSha256` written by `provenance`.
+pub(super) fn read_receipt_frontend_manifest_sha(receipt_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(receipt_path).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    for value in [
+        doc.pointer("/frontend/manifestSha256"),
+        doc.pointer("/build/frontend/manifestSha256"),
+        doc.get("liveFrontendManifestSha256"),
+    ] {
+        if let Some(digest) = value.and_then(Value::as_str).and_then(normalize_sha256_hex) {
+            return Some(digest);
+        }
+    }
+    for artifact in doc
+        .pointer("/build/artifacts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if artifact.get("role").and_then(Value::as_str) != Some("frontend") {
+            continue;
+        }
+        if let Some(digest) = artifact
+            .get("manifestSha256")
+            .and_then(Value::as_str)
+            .and_then(normalize_sha256_hex)
+        {
+            return Some(digest);
+        }
+    }
+    None
+}
+
+fn attempt_release_rollback(ctx: &RollbackContext<'_>) -> RollbackOutcome {
+    attempt_release_rollback_with(ctx, poll_live_digest, measure_live_manifest_sha)
+}
+
+pub(super) fn attempt_release_rollback_with<FPoll, FManifest>(
+    ctx: &RollbackContext<'_>,
+    poll_digest: FPoll,
+    measure_live_manifest: FManifest,
+) -> RollbackOutcome
+where
+    FPoll: FnOnce(&str, &str, Option<&str>) -> Result<(u32, String), String>,
+    FManifest: FnOnce(&str) -> Result<String, String>,
+{
+    let mut outcome = RollbackOutcome {
+        status: "unverified",
+        binary_sha: ctx.failed_server_sha.to_owned(),
+        manifest_sha: ctx.failed_manifest_sha.to_owned(),
+        pid: ctx.failed_pid,
+        boot_id: ctx.failed_boot_id.to_owned(),
+        detail: String::new(),
+    };
+    let Some(prev) = ctx.prev_slot.filter(|_| !ctx.no_rollback) else {
+        return outcome;
+    };
+    if prev == ctx.release_dir || !prev.join("tofu-server").is_file() {
+        return outcome;
+    }
+    if !ctx.json_output {
+        eprintln!(
+            "[ship] post-restart verification failed; rolling back to {}...",
+            prev.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("previous")
+        );
+    }
+
+    match execute_rollback_steps(ctx, prev, &mut outcome, poll_digest, measure_live_manifest) {
+        Ok(()) => {
+            outcome.status = "rolled_back";
+            let _ = Command::new(ctx.receipt_script)
+                .args([
+                    "fail",
+                    "--release-dir",
+                    ctx.release_dir_s,
+                    "--state",
+                    "rolled-back",
+                    "--published-live",
+                    "false",
+                    "--reason",
+                    "post-restart verification failed; rolled back automatically",
+                ])
+                .current_dir(ctx.root)
+                .env("TMPDIR", ctx.scratch)
+                .output();
+        }
+        Err(err) => {
+            outcome.status = "rollback_failed";
+            eprintln!("[ship] error: rollback to {} failed: {err}", prev.display());
+            let reason =
+                format!("post-restart verification failed; automatic rollback failed: {err}");
+            outcome.detail = err;
+            let _ = Command::new(ctx.receipt_script)
+                .args([
+                    "fail",
+                    "--release-dir",
+                    ctx.release_dir_s,
+                    "--state",
+                    "unverified",
+                    "--published-live",
+                    "unknown",
+                    "--reason",
+                    &reason,
+                ])
+                .current_dir(ctx.root)
+                .env("TMPDIR", ctx.scratch)
+                .output();
+        }
+    }
+    outcome
+}
+
+fn execute_rollback_steps<FPoll, FManifest>(
+    ctx: &RollbackContext<'_>,
+    prev: &Path,
+    outcome: &mut RollbackOutcome,
+    poll_digest: FPoll,
+    measure_live_manifest: FManifest,
+) -> Result<(), String>
+where
+    FPoll: FnOnce(&str, &str, Option<&str>) -> Result<(u32, String), String>,
+    FManifest: FnOnce(&str) -> Result<String, String>,
+{
+    let prev_sha = sha256_file(&prev.join("tofu-server"))
+        .map_err(|e| format!("hash previous tofu-server in {}: {e}", prev.display()))?;
+    if prev_sha.is_empty() {
+        return Err(format!(
+            "previous tofu-server in {} hashed empty",
+            prev.display()
+        ));
+    }
+    let expected_prev_manifest =
+        read_receipt_frontend_manifest_sha(&prev.join("deploy-receipt.json"));
+
+    let current_link = ctx.root.join("data/releases/current");
+    let tmp_link = ctx
+        .root
+        .join("data/releases")
+        .join(format!(".current.rollback.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_link);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(prev, &tmp_link).map_err(|e| {
+            format!(
+                "create rollback symlink {} -> {}: {e}",
+                tmp_link.display(),
+                prev.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(&tmp_link, &current_link) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(format!(
+                "rename rollback symlink {} -> {}: {err}",
+                tmp_link.display(),
+                current_link.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (&current_link, &tmp_link);
+        return Err("atomic release symlink rollback is only supported on unix".to_owned());
+    }
+
+    // Restore `static/vite` from the previous slot's archived `frontend/` dir,
+    // falling back to `scratch/prev-frontend` for pre-fix releases.
+    let prev_frontend = prev.join(RELEASE_FRONTEND_DIR_NAME);
+    let scratch_frontend = frontend_snapshot_path(ctx.scratch);
+    if fs::symlink_metadata(&prev_frontend).is_ok() {
+        restore_frontend_snapshot(ctx.root, &prev_frontend)?;
+    } else if fs::symlink_metadata(&scratch_frontend).is_ok() {
+        restore_frontend_snapshot(ctx.root, &scratch_frontend)?;
+    } else if ctx.frontend_rebuilt && expected_prev_manifest.is_none() {
+        return Err(
+            "no previous frontend snapshot available to restore after frontend rebuild".to_owned(),
+        );
+    } else if expected_prev_manifest.is_some() {
+        eprintln!(
+            "[ship] warning: neither {} nor {} exists; verifying live frontend manifest against previous receipt",
+            prev_frontend.display(),
+            scratch_frontend.display()
+        );
+    }
+
+    run_script_checked(
+        ctx.root,
+        ctx.restart_script,
+        &[
+            "--supervisor".to_owned(),
+            ctx.supervisor_url.to_owned(),
+            "--server".to_owned(),
+            ctx.server_url.to_owned(),
+            "--expected-sha".to_owned(),
+            prev_sha.clone(),
+            "--project".to_owned(),
+            ctx.root.to_string_lossy().into_owned(),
+        ],
+        &[],
+        ctx.scratch,
+    )?;
+
+    let (restored_pid, restored_boot_id) = poll_digest(ctx.server_url, &prev_sha, None)?;
+    outcome.binary_sha = prev_sha;
+    outcome.pid = restored_pid;
+    outcome.boot_id = restored_boot_id;
+
+    if let Some(expected_manifest) = expected_prev_manifest {
+        let observed_manifest = match measure_live_manifest(ctx.server_url) {
+            Ok(sha) => sha,
+            Err(err) => {
+                outcome.manifest_sha.clear();
+                return Err(err);
+            }
+        };
+        outcome.manifest_sha = observed_manifest.clone();
+        if observed_manifest != expected_manifest {
+            return Err(format!(
+                "rollback live frontend manifest {} != expected previous {}",
+                short_hash(&observed_manifest),
+                short_hash(&expected_manifest)
+            ));
+        }
+    } else {
+        outcome.manifest_sha = sha256_file(&ctx.root.join(FRONTEND_REL_PATH).join("manifest.json"))
+            .unwrap_or_default();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ship_verdict_json(
     ok: bool,
     status: &str,
     plan: &ShipPlan,
@@ -813,8 +1122,8 @@ pub(super) fn emit_ship_verdict(
     fe_build_ms: u64,
     total_ms: u64,
     receipt_path: Option<PathBuf>,
-) {
-    let doc = json!({
+) -> Value {
+    json!({
         "status": status,
         "ok": ok,
         "mode": plan.mode.as_str(),
@@ -845,7 +1154,51 @@ pub(super) fn emit_ship_verdict(
             })).collect::<Vec<_>>(),
         },
         "receiptPath": receipt_path.map(|p| p.to_string_lossy().into_owned()),
-    });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_ship_verdict(
+    json_output: bool,
+    ok: bool,
+    status: &str,
+    plan: &ShipPlan,
+    revision: &str,
+    server_url: &str,
+    binary_sha: &str,
+    tofu_db_sha: &str,
+    manifest_sha: &str,
+    pid: u32,
+    boot_id: &str,
+    smoke_ok: bool,
+    smoke_tail: &str,
+    probes: &[ProbeOutcome],
+    cmds: &[VerifyCmdOutcome],
+    rust_build_ms: u64,
+    fe_build_ms: u64,
+    total_ms: u64,
+    receipt_path: Option<PathBuf>,
+) {
+    let doc = build_ship_verdict_json(
+        ok,
+        status,
+        plan,
+        revision,
+        server_url,
+        binary_sha,
+        tofu_db_sha,
+        manifest_sha,
+        pid,
+        boot_id,
+        smoke_ok,
+        smoke_tail,
+        probes,
+        cmds,
+        rust_build_ms,
+        fe_build_ms,
+        total_ms,
+        receipt_path,
+    );
 
     if json_output {
         println!(

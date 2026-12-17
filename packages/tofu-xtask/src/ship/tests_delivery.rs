@@ -7,7 +7,9 @@ use std::thread;
 use serde_json::json;
 
 use super::deploy::{
-    acquire_ship_lock_if_needed, emit_ship_verdict, ShipLockGuard, SHIP_LOCK_REL_PATH,
+    acquire_ship_lock_if_needed, attempt_release_rollback_with, build_ship_verdict_json,
+    emit_ship_verdict, read_receipt_frontend_manifest_sha, run_frontend_only_refresh,
+    FrontendRefreshHooks, RollbackContext, ShipLockGuard, SHIP_LOCK_REL_PATH,
 };
 use super::inspect::*;
 use super::planner::*;
@@ -1257,4 +1259,1188 @@ fn ship_lock_serializes_callers_preserves_inode_and_skips_plan_only() {
     let meta3 = read_meta(&lock_path);
     assert_eq!(meta3["head"], head3);
     drop(guard3);
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let tmp = path.with_extension("tmp-write");
+    fs::write(&tmp, bytes).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn unused_loopback_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}")
+}
+
+fn list_stray_vite_entries(root: &Path) -> Vec<String> {
+    let static_dir = root.join("static");
+    let Ok(entries) = fs::read_dir(&static_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(".vite-").then_some(name)
+        })
+        .collect()
+}
+
+fn sample_bundle_info(manifest_bytes: &[u8], entry: &str) -> serde_json::Value {
+    json!({
+        "manifestSha256": sha256_bytes(manifest_bytes),
+        "treeSha256": "e".repeat(64),
+        "files": 2,
+        "entries": 1,
+        "bytes": manifest_bytes.len() as u64 + 16,
+        "entryChunk": entry,
+    })
+}
+
+#[test]
+fn frontend_snapshot_and_atomic_restore_preserve_bytes_handle_edge_cases_and_leave_no_temp_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let scratch = root.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    // Missing static/vite -> snapshot returns Ok(None) without creating prev-frontend.
+    assert_eq!(snapshot_frontend_bundle(root, &scratch).unwrap(), None);
+    assert!(!frontend_snapshot_path(&scratch).exists());
+
+    // Populate nested static/vite tree and snapshot it.
+    let vite_dir = root.join("static/vite");
+    let orig_manifest = br#"{"main":{"file":"assets/app-v1.js"}}"#;
+    let orig_js = b"console.log('v1');";
+    let orig_nested = b"\x00\x01\xffbinary-font-v1";
+    write_file_atomically(&vite_dir.join("manifest.json"), orig_manifest);
+    write_file_atomically(&vite_dir.join("assets/app-v1.js"), orig_js);
+    write_file_atomically(&vite_dir.join("assets/fonts/mono.woff2"), orig_nested);
+
+    let snap = snapshot_frontend_bundle(root, &scratch)
+        .unwrap()
+        .expect("snapshot path when static/vite exists");
+    assert_eq!(snap, frontend_snapshot_path(&scratch));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let src_meta = fs::metadata(vite_dir.join("assets/app-v1.js")).unwrap();
+        let snap_meta = fs::metadata(snap.join("assets/app-v1.js")).unwrap();
+        assert_eq!(
+            (src_meta.dev(), src_meta.ino()),
+            (snap_meta.dev(), snap_meta.ino()),
+            "same-filesystem snapshot must hardlink files"
+        );
+    }
+
+    // Overwrite static/vite atomically (matching publishViteGeneration) + add extra v2 file.
+    write_file_atomically(
+        &vite_dir.join("manifest.json"),
+        br#"{"main":{"file":"assets/app-v2.js"}}"#,
+    );
+    fs::remove_file(vite_dir.join("assets/app-v1.js")).unwrap();
+    write_file_atomically(&vite_dir.join("assets/app-v2.js"), b"v2");
+    fs::remove_dir_all(vite_dir.join("assets/fonts")).unwrap();
+
+    // Atomic restore puts v1 back, drops v2-only files, and leaves zero stray static/.vite-* dirs.
+    restore_frontend_snapshot(root, &snap).unwrap();
+    assert_eq!(
+        fs::read(vite_dir.join("manifest.json")).unwrap(),
+        orig_manifest
+    );
+    assert_eq!(
+        fs::read(vite_dir.join("assets/app-v1.js")).unwrap(),
+        orig_js
+    );
+    assert_eq!(
+        fs::read(vite_dir.join("assets/fonts/mono.woff2")).unwrap(),
+        orig_nested
+    );
+    assert!(!vite_dir.join("assets/app-v2.js").exists());
+    assert!(list_stray_vite_entries(root).is_empty());
+
+    // Restore when both static/ parent and static/vite target are completely absent.
+    fs::remove_dir_all(root.join("static")).unwrap();
+    restore_frontend_snapshot(root, &snap).unwrap();
+    assert_eq!(
+        fs::read(vite_dir.join("manifest.json")).unwrap(),
+        orig_manifest
+    );
+    assert!(list_stray_vite_entries(root).is_empty());
+
+    // Restore empty snapshot directory replaces existing contents cleanly with zero stray dirs.
+    let empty_snap = root.join("empty-snap");
+    fs::create_dir_all(&empty_snap).unwrap();
+    restore_frontend_snapshot(root, &empty_snap).unwrap();
+    assert!(vite_dir.is_dir());
+    assert_eq!(fs::read_dir(&vite_dir).unwrap().count(), 0);
+    assert!(list_stray_vite_entries(root).is_empty());
+
+    // Restore from v1 again for cross-device fallback and swap-rollback checks.
+    restore_frontend_snapshot(root, &snap).unwrap();
+
+    // Cross-device (EXDEV) fallback copies exact bytes with distinct inodes.
+    let xdev_dst = root.join("xdev-copy");
+    let mut link_calls = 0usize;
+    copy_tree_hardlink_or_copy_with(&snap, &xdev_dst, |_, _| {
+        link_calls += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+    })
+    .unwrap();
+    assert_eq!(
+        link_calls, 1,
+        "after CrossesDevices, remaining files should fall back directly to copy"
+    );
+    assert_eq!(
+        fs::read(xdev_dst.join("assets/fonts/mono.woff2")).unwrap(),
+        orig_nested
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let a = fs::metadata(snap.join("manifest.json")).unwrap();
+        let b = fs::metadata(xdev_dst.join("manifest.json")).unwrap();
+        assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    }
+
+    // Non-EXDEV hardlink error (PermissionDenied) fails closed without silent copy.
+    let perm_dst = root.join("perm-copy");
+    let perm_err = copy_tree_hardlink_or_copy_with(&snap, &perm_dst, |_, _| {
+        Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+    })
+    .unwrap_err();
+    assert!(perm_err.contains("hardlink"), "{perm_err}");
+
+    // Symlink inside source is refused cleanly and leaves zero stray static/.vite-* dirs.
+    #[cfg(unix)]
+    {
+        let sym_snap = root.join("sym-snap");
+        fs::create_dir_all(&sym_snap).unwrap();
+        let outside = root.join("secret.txt");
+        fs::write(&outside, b"nope").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_snap.join("leak.txt")).unwrap();
+        let sym_err = restore_frontend_snapshot(root, &sym_snap).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+        assert!(list_stray_vite_entries(root).is_empty());
+        assert_eq!(
+            fs::read(vite_dir.join("manifest.json")).unwrap(),
+            orig_manifest
+        );
+    }
+
+    // Swap failure on second rename (staging -> target) rolls back original target and drops staging.
+    let v3_snap = root.join("v3-snap");
+    write_file_atomically(&v3_snap.join("manifest.json"), b"v3");
+    let mut rename_calls = 0usize;
+    let swap_err = replace_dir_atomically_with_rename(&v3_snap, &vite_dir, |from, to| {
+        rename_calls += 1;
+        if rename_calls == 2 {
+            return Err(std::io::Error::other("injected install rename failure"));
+        }
+        fs::rename(from, to)
+    })
+    .unwrap_err();
+    assert!(
+        swap_err.contains("injected install rename failure"),
+        "{swap_err}"
+    );
+    assert_eq!(rename_calls, 3, "expected backup -> target rollback rename");
+    assert_eq!(
+        fs::read(vite_dir.join("manifest.json")).unwrap(),
+        orig_manifest
+    );
+    assert!(list_stray_vite_entries(root).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_drift() {
+    let head1 = "1".repeat(40);
+    let head2 = "2".repeat(40);
+    let v1_manifest = br#"{"main":{"file":"assets/v1.js"}}"#;
+    let v2_manifest = br#"{"main":{"file":"assets/v2.js"}}"#;
+
+    let make_plan = |frontend: bool, server: bool| ShipPlan {
+        mode: ShipMode::Incremental,
+        build: BuildSelection {
+            frontend,
+            server,
+            engine: false,
+            sql_authority: false,
+            tofu_db: false,
+            manager: false,
+        },
+        changed_files: Vec::new(),
+        reasons: vec!["test".into()],
+        activate_manager: false,
+    };
+
+    // 1. Concurrent frontend + cargo build where cargo fails -> static/vite restored & snapshot removed.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+        write_file_atomically(&vite.join("assets/v1.js"), b"v1");
+
+        let plan = make_plan(true, true);
+        let noop_script = root.join("noop.sh");
+        write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
+        let hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+                Ok(5)
+            }),
+            build_rust: Box::new(|_, _, _| Err("cargo build failed: synthetic error".into())),
+            ..PublishHooks::default()
+        };
+        let err = match build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            &scratch,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            true,
+            hooks,
+        ) {
+            Ok(_) => panic!("expected cargo build failure"),
+            Err(e) => e,
+        };
+        assert!(err.contains("synthetic error"), "{err}");
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+        assert!(!vite.join("assets/v2.js").exists());
+        assert!(
+            !frontend_snapshot_path(&scratch).exists(),
+            "snapshot must be removed after restore"
+        );
+        assert!(list_stray_vite_entries(root).is_empty());
+    }
+
+    // 2. HEAD drift after frontend build succeeds -> static/vite restored & snapshot removed.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+
+        let plan = make_plan(true, false);
+        let noop_script = root.join("noop.sh");
+        write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
+        let head_moved = head2.clone();
+        let hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                Ok(4)
+            }),
+            read_head: Box::new(move |_| Ok(head_moved)),
+            ..PublishHooks::default()
+        };
+        let err = match build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            &scratch,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            true,
+            hooks,
+        ) {
+            Ok(_) => panic!("expected HEAD drift failure"),
+            Err(e) => e,
+        };
+        assert!(err.contains("HEAD moved during build"), "{err}");
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+        assert!(
+            !frontend_snapshot_path(&scratch).exists(),
+            "HEAD drift must remove scratch/prev-frontend after restoring"
+        );
+    }
+
+    // 3. Successful publish archives hardlinked copy into data/releases/<sha>/frontend,
+    //    keeps scratch/prev-frontend for downstream rollback fallback, and verify_release_bytes
+    //    failure restores static/vite.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+        write_file_atomically(&vite.join("assets/v1.js"), b"v1");
+
+        let slot_sha = "c".repeat(64);
+        let prev_slot = root.join("data/releases").join(&slot_sha);
+        fs::create_dir_all(&prev_slot).unwrap();
+        fs::write(prev_slot.join("tofu-server"), b"server-bytes").unwrap();
+        fs::write(prev_slot.join("tofu-engine"), b"server-bytes").unwrap();
+        fs::write(prev_slot.join("tofu-sql-authority"), b"sql-bytes").unwrap();
+        std::os::unix::fs::symlink(&prev_slot, root.join("data/releases/current")).unwrap();
+
+        let noop_script = root.join("noop.sh");
+        write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
+
+        // 3a. verify_release_bytes fails -> restores v1.
+        let plan = make_plan(true, false);
+        let head_same = head1.clone();
+        let verify_fail_hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                Ok(3)
+            }),
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| Err("build-literals-unverified: test".into())),
+            ..PublishHooks::default()
+        };
+        let err = match build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            &scratch,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            &noop_script,
+            true,
+            verify_fail_hooks,
+        ) {
+            Ok(_) => panic!("expected verify_release_bytes failure"),
+            Err(e) => e,
+        };
+        assert!(err.contains("build-literals-unverified"), "{err}");
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+        assert!(!frontend_snapshot_path(&scratch).exists());
+
+        // 3b. Release script fails -> restores v1.
+        let fail_script = root.join("fail.sh");
+        write_executable_script(&fail_script, "#!/bin/sh\necho release boom >&2\nexit 9\n");
+        let head_same = head1.clone();
+        let release_fail_hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                Ok(3)
+            }),
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| {
+                Ok(ByteBindingProof {
+                    verified: true,
+                    literals_checked: 1,
+                    verification_scope: "own".into(),
+                })
+            }),
+            ..PublishHooks::default()
+        };
+        let err = match build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            &scratch,
+            &noop_script,
+            &fail_script,
+            &noop_script,
+            &noop_script,
+            true,
+            release_fail_hooks,
+        ) {
+            Ok(_) => panic!("expected release script failure"),
+            Err(e) => e,
+        };
+        assert!(err.contains("release boom"), "{err}");
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+        assert!(!frontend_snapshot_path(&scratch).exists());
+
+        // 3c. Restart script fails after release slot flip -> restores v1.
+        let head_same = head1.clone();
+        let restart_fail_hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                Ok(3)
+            }),
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| {
+                Ok(ByteBindingProof {
+                    verified: true,
+                    literals_checked: 1,
+                    verification_scope: "own".into(),
+                })
+            }),
+            ..PublishHooks::default()
+        };
+        let err = match build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            &scratch,
+            &noop_script,
+            &noop_script,
+            &fail_script,
+            &noop_script,
+            true,
+            restart_fail_hooks,
+        ) {
+            Ok(_) => panic!("expected restart script failure"),
+            Err(e) => e,
+        };
+        assert!(err.contains("release boom"), "{err}");
+        assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+        assert!(!frontend_snapshot_path(&scratch).exists());
+
+        // 3d. Full publish into a new slot archives hardlinked frontend under data/releases/<new>/frontend.
+        let new_slot = root.join("data/releases").join("d".repeat(64));
+        fs::create_dir_all(&new_slot).unwrap();
+        let release_flip_script = root.join("release_flip.sh");
+        write_executable_script(
+            &release_flip_script,
+            &format!(
+                "#!/bin/sh\nln -sfn '{}' '{}'\n",
+                new_slot.display(),
+                root.join("data/releases/current").display()
+            ),
+        );
+        let head_same = head1.clone();
+        let ok_hooks = PublishHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2-payload");
+                Ok(7)
+            }),
+            read_head: Box::new(move |_| Ok(head_same)),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(|_, _, _, _, _| {
+                Ok(ByteBindingProof {
+                    verified: true,
+                    literals_checked: 2,
+                    verification_scope: "own".into(),
+                })
+            }),
+            poll_digest: Box::new(|_, _, _| Ok((5050, "boot-new".into()))),
+            ..PublishHooks::default()
+        };
+        let closed_url = unused_loopback_url();
+        let activated = build_and_activate_release_with(
+            root,
+            &plan,
+            &head1,
+            &closed_url,
+            &closed_url,
+            &scratch,
+            &noop_script,
+            &release_flip_script,
+            &noop_script,
+            &noop_script,
+            true,
+            ok_hooks,
+        )
+        .unwrap();
+        assert_eq!(activated.release_dir, fs::canonicalize(&new_slot).unwrap());
+        assert_eq!(activated.live_pid, 5050);
+        assert_eq!(activated.live_boot_id, "boot-new");
+        let archived = new_slot.join("frontend");
+        assert_eq!(
+            fs::read(archived.join("manifest.json")).unwrap(),
+            v2_manifest
+        );
+        assert_eq!(
+            fs::read(archived.join("assets/v2.js")).unwrap(),
+            b"v2-payload"
+        );
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let live_m = fs::metadata(vite.join("assets/v2.js")).unwrap();
+            let arch_m = fs::metadata(archived.join("assets/v2.js")).unwrap();
+            assert_eq!(
+                (live_m.dev(), live_m.ino()),
+                (arch_m.dev(), arch_m.ino()),
+                "archived slot frontend must share inode via hardlink"
+            );
+        }
+        assert!(
+            frontend_snapshot_path(&scratch).is_dir(),
+            "scratch/prev-frontend stays on disk for downstream post-restart rollback fallback"
+        );
+
+        // 3e. prune_old_releases removes older slots including their nested frontend/ dir
+        //     without disturbing the current slot or live hardlinked static/vite files.
+        let mut extra_slots = Vec::new();
+        for ch in ['0', '1', '2', '3'] {
+            let old_slot = root.join("data/releases").join(ch.to_string().repeat(64));
+            fs::create_dir_all(&old_slot).unwrap();
+            archive_release_frontend(root, &old_slot).unwrap();
+            extra_slots.push(old_slot);
+        }
+        prune_old_releases(root);
+        let pruned_count = extra_slots.iter().filter(|d| !d.exists()).count();
+        assert!(
+            pruned_count >= 1,
+            "expected at least one old slot with frontend/ to be pruned"
+        );
+        assert!(archived.join("assets/v2.js").is_file());
+        assert_eq!(fs::read(vite.join("assets/v2.js")).unwrap(), b"v2-payload");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_slot_on_success() {
+    let v1_manifest = br#"{"main":{"file":"assets/v1.js"}}"#;
+    let v2_manifest = br#"{"main":{"file":"assets/v2.js"}}"#;
+    let v2_sha = sha256_bytes(v2_manifest);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let scratch = root.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let vite = root.join("static/vite");
+    write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+    write_file_atomically(&vite.join("assets/v1.js"), b"v1");
+
+    let slot = root.join("data/releases").join("a".repeat(64));
+    fs::create_dir_all(&slot).unwrap();
+    fs::write(slot.join("deploy-receipt.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&slot, root.join("data/releases/current")).unwrap();
+    let receipt_script = root.join("receipt.sh");
+    write_executable_script(&receipt_script, "#!/bin/sh\nexit 0\n");
+
+    // 1. Live manifest mismatch restores v1 and removes scratch/prev-frontend.
+    let mismatch_err = run_frontend_only_refresh(
+        root,
+        true,
+        "http://127.0.0.1:1",
+        &scratch,
+        &receipt_script,
+        true,
+        FrontendRefreshHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+                Ok(2)
+            }),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_live_manifest: Box::new(|_| Ok(sha256_bytes(b"stale-live"))),
+            run_smoke: Box::new(|_, _, _, _| unreachable!("smoke must not run on mismatch")),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        mismatch_err.contains("frontend-bundle-mismatch"),
+        "{mismatch_err}"
+    );
+    assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+    assert!(!vite.join("assets/v2.js").exists());
+    assert!(!frontend_snapshot_path(&scratch).exists());
+
+    // 2. Smoke failure restores v1 and removes scratch/prev-frontend.
+    let v2_sha_for_smoke = v2_sha.clone();
+    let smoke_err = run_frontend_only_refresh(
+        root,
+        true,
+        "http://127.0.0.1:1",
+        &scratch,
+        &receipt_script,
+        true,
+        FrontendRefreshHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+                Ok(2)
+            }),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_live_manifest: Box::new(move |_| Ok(v2_sha_for_smoke)),
+            run_smoke: Box::new(|_, _, _, _| (false, 1, 10, "smoke boom".into())),
+        },
+    )
+    .unwrap_err();
+    assert!(smoke_err.contains("smoke_server.sh failed"), "{smoke_err}");
+    assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+    assert!(!vite.join("assets/v2.js").exists());
+    assert!(!frontend_snapshot_path(&scratch).exists());
+
+    // 3. Receipt attestation failure restores v1.
+    let fail_receipt = root.join("receipt_fail.sh");
+    write_executable_script(&fail_receipt, "#!/bin/sh\necho receipt err >&2\nexit 1\n");
+    let v2_sha_for_receipt = v2_sha.clone();
+    let receipt_err = run_frontend_only_refresh(
+        root,
+        true,
+        "http://127.0.0.1:1",
+        &scratch,
+        &fail_receipt,
+        true,
+        FrontendRefreshHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                Ok(2)
+            }),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_live_manifest: Box::new(move |_| Ok(v2_sha_for_receipt)),
+            run_smoke: Box::new(|_, _, _, _| (true, 0, 5, String::new())),
+        },
+    )
+    .unwrap_err();
+    assert!(receipt_err.contains("receipt err"), "{receipt_err}");
+    assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v1_manifest);
+    assert!(!frontend_snapshot_path(&scratch).exists());
+
+    // 4. Success keeps v2, archives into current slot's frontend/, and removes scratch/prev-frontend.
+    let v2_sha_ok = v2_sha.clone();
+    let outcome = run_frontend_only_refresh(
+        root,
+        true,
+        "http://127.0.0.1:1",
+        &scratch,
+        &receipt_script,
+        true,
+        FrontendRefreshHooks {
+            build_frontend: Box::new(|r, _, _| {
+                write_file_atomically(
+                    &r.join("static/vite/manifest.json"),
+                    br#"{"main":{"file":"assets/v2.js"}}"#,
+                );
+                write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+                Ok(9)
+            }),
+            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_live_manifest: Box::new(move |_| Ok(v2_sha_ok)),
+            run_smoke: Box::new(|_, _, _, _| (true, 0, 5, String::new())),
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.fe_build_ms, 9);
+    assert_eq!(outcome.manifest_sha, v2_sha);
+    assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v2_manifest);
+    assert_eq!(
+        fs::read(slot.join("frontend/manifest.json")).unwrap(),
+        v2_manifest
+    );
+    assert!(!frontend_snapshot_path(&scratch).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_verifies_every_step_restores_frontend_and_reports_restored_live_fields() {
+    let prev_manifest = br#"{"main":{"file":"assets/prev.js"}}"#;
+    let prev_manifest_sha = sha256_bytes(prev_manifest);
+    let scratch_manifest = br#"{"main":{"file":"assets/scratch.js"}}"#;
+    let scratch_manifest_sha = sha256_bytes(scratch_manifest);
+    let new_manifest = br#"{"main":{"file":"assets/new.js"}}"#;
+    let new_manifest_sha = sha256_bytes(new_manifest);
+    let failed_server_sha = "f".repeat(64);
+
+    let setup =
+        |with_prev_frontend: bool, with_scratch_frontend: bool, receipt_body: Option<String>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let scratch = root.join("scratch");
+            fs::create_dir_all(&scratch).unwrap();
+            let prev = root.join("data/releases").join("1".repeat(64));
+            let new_slot = root.join("data/releases").join("2".repeat(64));
+            fs::create_dir_all(&prev).unwrap();
+            fs::create_dir_all(&new_slot).unwrap();
+            fs::write(prev.join("tofu-server"), b"prev-server-bin").unwrap();
+            fs::write(new_slot.join("tofu-server"), b"new-server-bin").unwrap();
+            if let Some(body) = receipt_body {
+                fs::write(prev.join("deploy-receipt.json"), body).unwrap();
+            }
+            if with_prev_frontend {
+                write_file_atomically(&prev.join("frontend/manifest.json"), prev_manifest);
+                write_file_atomically(&prev.join("frontend/assets/prev.js"), b"prev-js");
+            }
+            if with_scratch_frontend {
+                let s = frontend_snapshot_path(&scratch);
+                write_file_atomically(&s.join("manifest.json"), scratch_manifest);
+            }
+            write_file_atomically(&root.join("static/vite/manifest.json"), new_manifest);
+            std::os::unix::fs::symlink(&new_slot, root.join("data/releases/current")).unwrap();
+            let ok_restart = root.join("restart_ok.sh");
+            write_executable_script(&ok_restart, "#!/bin/sh\nexit 0\n");
+            let fail_restart = root.join("restart_fail.sh");
+            write_executable_script(&fail_restart, "#!/bin/sh\necho restart boom >&2\nexit 3\n");
+            let receipt_log = root.join("receipt.log");
+            let receipt_script = root.join("receipt.sh");
+            write_executable_script(
+                &receipt_script,
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                    receipt_log.display()
+                ),
+            );
+            let prev_sha = sha256_file(&prev.join("tofu-server")).unwrap();
+            (
+                tmp,
+                prev,
+                new_slot,
+                scratch,
+                ok_restart,
+                fail_restart,
+                receipt_script,
+                receipt_log,
+                prev_sha,
+            )
+        };
+
+    // Receipt parser covers frontend.manifestSha256, build.frontend.manifestSha256,
+    // liveFrontendManifestSha256, and build.artifacts[role=frontend].manifestSha256.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("r.json");
+        let upper = prev_manifest_sha.to_ascii_uppercase();
+        fs::write(
+            &p,
+            json!({"frontend": {"manifestSha256": upper}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_receipt_frontend_manifest_sha(&p).as_deref(),
+            Some(prev_manifest_sha.as_str())
+        );
+        fs::write(
+            &p,
+            json!({"build": {"frontend": {"manifestSha256": prev_manifest_sha}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_receipt_frontend_manifest_sha(&p).as_deref(),
+            Some(prev_manifest_sha.as_str())
+        );
+        fs::write(
+            &p,
+            json!({"liveFrontendManifestSha256": prev_manifest_sha}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_receipt_frontend_manifest_sha(&p).as_deref(),
+            Some(prev_manifest_sha.as_str())
+        );
+        fs::write(
+            &p,
+            json!({"build": {"artifacts": [{"role": "frontend", "manifestSha256": prev_manifest_sha}]}})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_receipt_frontend_manifest_sha(&p).as_deref(),
+            Some(prev_manifest_sha.as_str())
+        );
+    }
+
+    // 1. Success: prefers prev/frontend over scratch/prev-frontend and emits restored live fields.
+    {
+        let receipt = json!({"frontend": {"manifestSha256": prev_manifest_sha}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, receipt_log, prev_sha) =
+            setup(true, true, Some(receipt));
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: true,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let expected_sha_check = prev_sha.clone();
+        let root_buf = root.to_path_buf();
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            move |_, expected, boot| {
+                assert_eq!(expected, expected_sha_check);
+                assert_eq!(boot, None);
+                Ok((1234, "boot-restored".into()))
+            },
+            move |_| sha256_file(&root_buf.join("static/vite/manifest.json")),
+        );
+        assert_eq!(outcome.status, "rolled_back");
+        assert_eq!(outcome.binary_sha, prev_sha);
+        assert_eq!(outcome.manifest_sha, prev_manifest_sha);
+        assert_eq!(outcome.pid, 1234);
+        assert_eq!(outcome.boot_id, "boot-restored");
+        assert_eq!(
+            fs::read(root.join("static/vite/manifest.json")).unwrap(),
+            prev_manifest
+        );
+        assert_eq!(
+            fs::canonicalize(root.join("data/releases/current")).unwrap(),
+            fs::canonicalize(&prev).unwrap()
+        );
+        assert!(list_stray_vite_entries(root).is_empty());
+        let logged = fs::read_to_string(&receipt_log).unwrap();
+        assert!(logged.contains("--state rolled-back"), "{logged}");
+
+        let plan = compute_ship_plan(&sample_graph(), &[], &healthy_live(), false, false, false);
+        let verdict = build_ship_verdict_json(
+            false,
+            outcome.status,
+            &plan,
+            &"a".repeat(40),
+            "http://127.0.0.1:1",
+            &outcome.binary_sha,
+            "",
+            &outcome.manifest_sha,
+            outcome.pid,
+            &outcome.boot_id,
+            false,
+            "smoke failed",
+            &[],
+            &[],
+            0,
+            0,
+            10,
+            None,
+        );
+        assert_eq!(verdict["status"], "rolled_back");
+        assert_eq!(verdict["live"]["binarySha256"], prev_sha);
+        assert_eq!(verdict["live"]["frontendManifestSha256"], prev_manifest_sha);
+        assert_eq!(verdict["live"]["pid"], 1234);
+        assert_eq!(verdict["live"]["bootId"], "boot-restored");
+    }
+
+    // 2. Pre-fix release fallback: when prev/frontend is absent, restores scratch/prev-frontend.
+    {
+        let receipt = json!({"frontend": {"manifestSha256": scratch_manifest_sha}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, prev_sha) =
+            setup(false, true, Some(receipt));
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: true,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let root_buf = root.to_path_buf();
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| Ok((2222, "boot-fallback".into())),
+            move |_| sha256_file(&root_buf.join("static/vite/manifest.json")),
+        );
+        assert_eq!(outcome.status, "rolled_back");
+        assert_eq!(outcome.binary_sha, prev_sha);
+        assert_eq!(outcome.manifest_sha, scratch_manifest_sha);
+        assert_eq!(
+            fs::read(root.join("static/vite/manifest.json")).unwrap(),
+            scratch_manifest
+        );
+    }
+
+    // 3. Failure: fs::rename of data/releases/current fails -> rollback_failed, tmp link cleaned.
+    {
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, receipt_log, _) =
+            setup(true, false, None);
+        let root = tmp.path();
+        let current = root.join("data/releases/current");
+        fs::remove_file(&current).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("blocker"), b"dir-blocks-symlink-rename").unwrap();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: false,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| unreachable!("poll must not run after rename failure"),
+            |_| unreachable!("manifest check must not run after rename failure"),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert!(!root
+            .join("data/releases")
+            .join(format!(".current.rollback.{}", std::process::id()))
+            .exists());
+        let logged = fs::read_to_string(&receipt_log).unwrap();
+        assert!(logged.contains("--state unverified"), "{logged}");
+    }
+
+    // 4. Failure: restart script fails -> rollback_failed.
+    {
+        let (tmp, prev, new_slot, scratch, _, fail_restart, receipt_script, _, _) =
+            setup(true, false, None);
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: false,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &fail_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| unreachable!("poll must not run after restart failure"),
+            |_| unreachable!("manifest check must not run after restart failure"),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert!(
+            outcome.detail.contains("restart boom"),
+            "{}",
+            outcome.detail
+        );
+    }
+
+    // 5. Failure: poll_live_digest fails -> rollback_failed.
+    {
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, _) =
+            setup(true, false, None);
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: false,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| Err("digest poll timeout".into()),
+            |_| unreachable!("manifest check must not run after digest poll failure"),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert!(
+            outcome.detail.contains("digest poll timeout"),
+            "{}",
+            outcome.detail
+        );
+    }
+
+    // 6. Failure: live manifest does not match prev/deploy-receipt.json -> rollback_failed.
+    {
+        let receipt = json!({"frontend": {"manifestSha256": prev_manifest_sha}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, prev_sha) =
+            setup(true, false, Some(receipt));
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: false,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| Ok((3333, "boot-mismatch".into())),
+            |_| Ok(new_manifest_sha.clone()),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert_eq!(outcome.binary_sha, prev_sha);
+        assert_eq!(outcome.pid, 3333);
+        assert_eq!(outcome.boot_id, "boot-mismatch");
+        assert_eq!(outcome.manifest_sha, new_manifest_sha);
+        assert!(
+            outcome.detail.contains("rollback live frontend manifest"),
+            "{}",
+            outcome.detail
+        );
+    }
+
+    // 7. Failure: live manifest measurement error -> rollback_failed with empty manifest_sha.
+    {
+        let receipt =
+            json!({"build": {"frontend": {"manifestSha256": prev_manifest_sha}}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, prev_sha) =
+            setup(true, false, Some(receipt));
+        let root = tmp.path();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: false,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| Ok((4444, "boot-unmeasured".into())),
+            |_| Err("manifest fetch 503".into()),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert_eq!(outcome.binary_sha, prev_sha);
+        assert_eq!(outcome.manifest_sha, "");
+        assert!(
+            outcome.detail.contains("manifest fetch 503"),
+            "{}",
+            outcome.detail
+        );
+    }
+
+    // 8. Failure: symlinked prev/frontend is refused instead of falling back to scratch.
+    {
+        let receipt = json!({"frontend": {"manifestSha256": scratch_manifest_sha}}).to_string();
+        let (tmp, prev, new_slot, scratch, ok_restart, _, receipt_script, _, _) =
+            setup(false, true, Some(receipt));
+        let root = tmp.path();
+        std::os::unix::fs::symlink(root.join("nonexistent"), prev.join("frontend")).unwrap();
+        let new_slot_s = new_slot.to_string_lossy().into_owned();
+        let ctx = RollbackContext {
+            root,
+            release_dir: &new_slot,
+            release_dir_s: &new_slot_s,
+            prev_slot: Some(&prev),
+            no_rollback: false,
+            frontend_rebuilt: true,
+            server_url: "http://127.0.0.1:1",
+            supervisor_url: "http://127.0.0.1:2",
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            restart_script: &ok_restart,
+            json_output: true,
+            failed_server_sha: &failed_server_sha,
+            failed_manifest_sha: &new_manifest_sha,
+            failed_pid: 9999,
+            failed_boot_id: "boot-failed",
+        };
+        let outcome = attempt_release_rollback_with(
+            &ctx,
+            |_, _, _| unreachable!("restart/poll must not run after symlink refusal"),
+            |_| unreachable!("manifest check must not run after symlink refusal"),
+        );
+        assert_eq!(outcome.status, "rollback_failed");
+        assert!(outcome.detail.contains("symlink"), "{}", outcome.detail);
+    }
 }

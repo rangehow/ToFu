@@ -366,13 +366,28 @@ fn file_mutex_table() -> &'static Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<(
     LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct FileMutexLease {
-    key: PathBuf,
-    lock: Option<Arc<Mutex<()>>>,
+struct FileMutexEntryKey(PathBuf);
+
+impl Drop for FileMutexEntryKey {
+    fn drop(&mut self) {
+        let mut guard = file_mutex_table().lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(&self.0)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            guard.remove(&self.0);
+        }
+    }
+}
+
+pub(in crate::routes) struct FileMutexLease {
+    // Declared before `_key` so the strong `Arc` drops before the table entry is pruned.
+    lock: Arc<Mutex<()>>,
+    _key: FileMutexEntryKey,
 }
 
 impl FileMutexLease {
-    fn acquire(path: &Path) -> Self {
+    pub(in crate::routes) fn acquire(path: &Path) -> Self {
         let key = resolve_realpath_lexical(path);
         let mut guard = file_mutex_table().lock().unwrap_or_else(|p| p.into_inner());
         let lock = if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
@@ -384,31 +399,23 @@ impl FileMutexLease {
             created
         };
         Self {
-            key,
-            lock: Some(lock),
+            lock,
+            _key: FileMutexEntryKey(key),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
-            .as_ref()
-            .expect("lease lock alive until drop")
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    pub(in crate::routes) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
-impl Drop for FileMutexLease {
-    fn drop(&mut self) {
-        self.lock.take();
-        let mut guard = file_mutex_table().lock().unwrap_or_else(|p| p.into_inner());
-        if guard
-            .get(&self.key)
-            .is_some_and(|weak| weak.strong_count() == 0)
-        {
-            guard.remove(&self.key);
-        }
-    }
+#[cfg(test)]
+pub(in crate::routes) fn has_file_mutex_entry(path: &Path) -> bool {
+    let key = resolve_realpath_lexical(path);
+    file_mutex_table()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(&key)
 }
 
 #[derive(Debug)]
@@ -418,7 +425,7 @@ pub(crate) enum JsonFileError<E> {
     Mutator(E),
 }
 
-fn read_json_file_bounded(path: &Path) -> std::io::Result<String> {
+pub(in crate::routes) fn read_json_file_bounded(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
 
     let max_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES;

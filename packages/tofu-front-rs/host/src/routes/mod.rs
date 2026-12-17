@@ -181,6 +181,7 @@ pub(crate) use wire_helpers::{
     resolve_realpath_lexical, serve_conditional_file, sha1_hex, sha256_hex, unix_secs_from_civil,
     update_json_file_atomic, CivilDateTime, JsonFileError,
 };
+pub(in crate::routes) use wire_helpers::{read_json_file_bounded, FileMutexLease};
 
 use crate::auth::AuthContext;
 use crate::auth_mode::{AuthMode, AuthModeState};

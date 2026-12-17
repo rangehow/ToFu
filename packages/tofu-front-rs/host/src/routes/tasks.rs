@@ -70,8 +70,8 @@ pub(super) use stream_and_replay::{
     MAX_DURABLE_EVENT_READ,
 };
 
-fn task_stream_notifiers() -> &'static Mutex<HashMap<String, Weak<Notify>>> {
-    static MAP: OnceLock<Mutex<HashMap<String, Weak<Notify>>>> = OnceLock::new();
+fn task_stream_notifiers() -> &'static Mutex<HashMap<(i64, String), Weak<Notify>>> {
+    static MAP: OnceLock<Mutex<HashMap<(i64, String), Weak<Notify>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -80,43 +80,43 @@ fn task_abort_flags() -> &'static Mutex<HashSet<(i64, String)>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-pub(crate) fn task_notifier(task_id: &str) -> Arc<Notify> {
+pub(crate) fn task_notifier(owner: i64, task_id: &str) -> Arc<Notify> {
+    let key = (owner, task_id.to_owned());
     let mut guard = task_stream_notifiers()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = guard.get(task_id).and_then(Weak::upgrade) {
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
     if guard.len() > 64 {
         guard.retain(|_, weak| weak.strong_count() > 0);
     }
     let notify = Arc::new(Notify::new());
-    guard.insert(task_id.to_owned(), Arc::downgrade(&notify));
+    guard.insert(key, Arc::downgrade(&notify));
     notify
 }
 
-pub(super) fn prune_dead_task_notifier(task_id: &str) {
+pub(super) fn prune_dead_task_notifier(owner: i64, task_id: &str) {
+    let key = (owner, task_id.to_owned());
     let mut guard = task_stream_notifiers()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if guard
-        .get(task_id)
-        .is_some_and(|weak| weak.strong_count() == 0)
-    {
-        guard.remove(task_id);
+    if guard.get(&key).is_some_and(|weak| weak.strong_count() == 0) {
+        guard.remove(&key);
     }
 }
 
-pub(crate) fn wake_task_stream(task_id: &str) {
+pub(crate) fn wake_task_stream(owner: i64, task_id: &str) {
+    let key = (owner, task_id.to_owned());
     let notifier = {
         let mut guard = task_stream_notifiers()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        match guard.get(task_id) {
+        match guard.get(&key) {
             Some(weak) => match weak.upgrade() {
                 Some(notify) => Some(notify),
                 None => {
-                    guard.remove(task_id);
+                    guard.remove(&key);
                     None
                 }
             },
@@ -158,7 +158,7 @@ pub(crate) fn mark_task_abort_requested(owner: i64, task_id: &str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert((owner, task_id.to_owned()));
-    wake_task_stream(task_id);
+    wake_task_stream(owner, task_id);
 }
 
 pub(crate) fn is_task_abort_requested(owner: i64, task_id: &str) -> bool {
@@ -1078,65 +1078,119 @@ mod execution_port_tests {
 
     #[test]
     fn task_stream_notifiers_reclaim_dropped_entries() {
+        let owner = 42_i64;
         let shared_id = "weak-notifier-test-reuse";
-        let first = task_notifier(shared_id);
-        let second = task_notifier(shared_id);
+        let shared_key = (owner, shared_id.to_owned());
+        let first = task_notifier(owner, shared_id);
+        let second = task_notifier(owner, shared_id);
         assert!(Arc::ptr_eq(&first, &second));
 
         // Active entry must survive pruning.
-        prune_dead_task_notifier(shared_id);
+        prune_dead_task_notifier(owner, shared_id);
         assert!(task_stream_notifiers()
             .lock()
             .unwrap()
-            .contains_key(shared_id));
+            .contains_key(&shared_key));
 
         drop(first);
-        prune_dead_task_notifier(shared_id);
+        prune_dead_task_notifier(owner, shared_id);
         assert!(task_stream_notifiers()
             .lock()
             .unwrap()
-            .contains_key(shared_id));
+            .contains_key(&shared_key));
 
         drop(second);
         // `wake_task_stream` removes dead entries when upgrade returns None.
-        wake_task_stream(shared_id);
+        wake_task_stream(owner, shared_id);
         assert!(!task_stream_notifiers()
             .lock()
             .unwrap()
-            .contains_key(shared_id));
+            .contains_key(&shared_key));
 
         // `prune_dead_task_notifier` removes dead entries directly on stream drop.
         let prune_id = "weak-notifier-test-prune";
-        let live = task_notifier(prune_id);
+        let prune_key = (owner, prune_id.to_owned());
+        let live = task_notifier(owner, prune_id);
         drop(live);
-        prune_dead_task_notifier(prune_id);
+        prune_dead_task_notifier(owner, prune_id);
         assert!(!task_stream_notifiers()
             .lock()
             .unwrap()
-            .contains_key(prune_id));
+            .contains_key(&prune_key));
 
         // Exceeding 64 entries opportunistically sweeps dead Weak entries so the
         // map cannot grow unbounded even without explicit per-stream pruning.
         let mut stale_ids = Vec::with_capacity(100);
         for idx in 0..100 {
             let id = format!("weak-notifier-test-bulk-{idx}");
-            let _ = task_notifier(&id);
+            let _ = task_notifier(owner, &id);
             stale_ids.push(id);
         }
         {
             let map = task_stream_notifiers().lock().unwrap();
             assert!(
-                !map.contains_key(&stale_ids[0]),
+                !map.contains_key(&(owner, stale_ids[0].clone())),
                 "oldest dead notifier should have been swept once map exceeded 64 entries"
             );
-            let remaining = stale_ids.iter().filter(|id| map.contains_key(*id)).count();
+            let remaining = stale_ids
+                .iter()
+                .filter(|id| map.contains_key(&(owner, (*id).clone())))
+                .count();
             assert!(
                 remaining <= 64,
                 "expected dead notifiers to stay bounded (<= 64), found {remaining}"
             );
         }
         for id in &stale_ids {
-            prune_dead_task_notifier(id);
+            prune_dead_task_notifier(owner, id);
         }
+    }
+
+    #[tokio::test]
+    async fn task_stream_notifiers_isolate_distinct_owners() {
+        use futures_util::FutureExt;
+
+        let task_id = "cross-owner-notifier-isolation-t1";
+        let owner_a = 1_i64;
+        let owner_b = 2_i64;
+        let notify_a = task_notifier(owner_a, task_id);
+        let notify_b = task_notifier(owner_b, task_id);
+        assert!(
+            !Arc::ptr_eq(&notify_a, &notify_b),
+            "distinct owners sharing a task_id must not share a Notify handle"
+        );
+
+        let mut wait_a = Box::pin(notify_a.notified());
+        wait_a.as_mut().enable();
+        let mut wait_b = Box::pin(notify_b.notified());
+        wait_b.as_mut().enable();
+
+        wake_task_stream(owner_a, task_id);
+        assert!(
+            wait_a.now_or_never().is_some(),
+            "waking owner {owner_a} must wake its own task stream"
+        );
+        assert!(
+            wait_b.as_mut().now_or_never().is_none(),
+            "waking owner {owner_a} must not wake owner {owner_b}"
+        );
+
+        // `mark_task_abort_requested` for owner_a must also stay isolated from owner_b.
+        mark_task_abort_requested(owner_a, task_id);
+        assert!(
+            wait_b.as_mut().now_or_never().is_none(),
+            "aborting owner {owner_a} must not wake owner {owner_b}"
+        );
+        clear_task_abort_requested(owner_a, task_id);
+
+        wake_task_stream(owner_b, task_id);
+        assert!(
+            wait_b.now_or_never().is_some(),
+            "waking owner {owner_b} must wake owner {owner_b}'s task stream"
+        );
+
+        drop((notify_a, notify_b));
+        prune_dead_task_notifier(owner_a, task_id);
+        prune_dead_task_notifier(owner_b, task_id);
     }
 }

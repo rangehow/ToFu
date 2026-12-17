@@ -28,7 +28,6 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -37,12 +36,13 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::{
     optional_bool, optional_list_str, optional_str, parse_json_body, parse_query_pairs,
-    percent_decode_segment, query_param, require_owner_id, require_principal, sha256_hex,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes,
+    percent_decode_segment, query_param, read_json_file_bounded, require_owner_id,
+    require_principal, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, FileMutexLease, NativeRoutes,
 };
 use crate::BoxBody;
 
@@ -246,18 +246,8 @@ enum CheckpointOpError {
 
 // ── Per-store locking & shadow-git implementation ────────────────────────────
 
-fn store_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn lock_store(store_dir: &Path) -> Arc<Mutex<()>> {
-    let mut table = store_locks().lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        table
-            .entry(store_dir.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+fn lock_store(store_dir: &Path) -> FileMutexLease {
+    FileMutexLease::acquire(store_dir)
 }
 
 struct StoreFileLock {
@@ -270,15 +260,36 @@ impl StoreFileLock {
             CheckpointOpError::Internal(format!("failed creating shadow store dir: {err}"))
         })?;
         let lock_path = store_dir.join(".lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|err| {
-                CheckpointOpError::Internal(format!("failed opening shadow store lock: {err}"))
-            })?;
+        #[cfg(not(unix))]
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CheckpointOpError::Internal(
+                    "shadow store lock must not be a symlink".to_owned(),
+                ));
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            options.mode(0o600).custom_flags(
+                (OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32,
+            );
+        }
+        let file = options.open(&lock_path).map_err(|err| {
+            CheckpointOpError::Internal(format!("failed opening shadow store lock: {err}"))
+        })?;
+        let meta = file.metadata().map_err(|err| {
+            CheckpointOpError::Internal(format!("failed inspecting shadow store lock: {err}"))
+        })?;
+        if !meta.is_file() {
+            return Err(CheckpointOpError::Internal(
+                "shadow store lock is not a regular file".to_owned(),
+            ));
+        }
         fs2::FileExt::lock_exclusive(&file).map_err(|err| {
             CheckpointOpError::Internal(format!("failed locking shadow store: {err}"))
         })?;
@@ -413,23 +424,42 @@ fn resolve_confined_relative_path(
     let rel = clean_parts.join("/");
     let joined = canonical_ws.join(&rel);
 
-    // Walk up to the deepest existing ancestor and canonicalize it so symlinks
-    // inside the workspace cannot escape the workspace root.
+    // Walk up to the deepest existing ancestor (via `symlink_metadata`, so dangling
+    // symlinks are never skipped as missing) and canonicalize it to block symlink escapes.
     let mut probe = joined.as_path();
     let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-    while !probe.exists() {
-        if let Some(name) = probe.file_name() {
-            trailing.push(name.to_owned());
+    let mut resolved = loop {
+        match fs::symlink_metadata(probe) {
+            Ok(meta) => {
+                let canon = fs::canonicalize(probe).map_err(|err| {
+                    if meta.file_type().is_symlink() {
+                        CheckpointOpError::BadRequest(format!(
+                            "path {trimmed:?} traverses an unresolvable symlink: {err}"
+                        ))
+                    } else {
+                        CheckpointOpError::BadRequest(format!("invalid path {trimmed:?}: {err}"))
+                    }
+                })?;
+                break canon;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = probe.file_name() {
+                    trailing.push(name.to_owned());
+                }
+                let Some(parent) = probe.parent() else {
+                    return Err(CheckpointOpError::BadRequest(format!(
+                        "path {trimmed:?} cannot be resolved inside workspace"
+                    )));
+                };
+                probe = parent;
+            }
+            Err(err) => {
+                return Err(CheckpointOpError::BadRequest(format!(
+                    "invalid path {trimmed:?}: {err}"
+                )));
+            }
         }
-        let Some(parent) = probe.parent() else {
-            return Err(CheckpointOpError::BadRequest(format!(
-                "path {trimmed:?} cannot be resolved inside workspace"
-            )));
-        };
-        probe = parent;
-    }
-    let mut resolved = fs::canonicalize(probe)
-        .map_err(|err| CheckpointOpError::BadRequest(format!("invalid path {trimmed:?}: {err}")))?;
+    };
     for part in trailing.into_iter().rev() {
         resolved.push(part);
     }
@@ -535,14 +565,29 @@ fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, 
         }
     }
     let ws_exclude = canonical_ws.join(".git").join("info").join("exclude");
-    if ws_exclude.is_file() {
-        if let Ok(extra) = fs::read_to_string(&ws_exclude) {
+    match read_regular_nofollow_to_string_bounded(&ws_exclude, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+        Ok(extra) => {
             rules.push('\n');
             rules.push_str(&extra);
         }
+        Err(BoundedReadError::NotFound) => {}
+        Err(BoundedReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotADirectory => {}
+        Err(err) => {
+            return Err(format!("failed reading workspace exclude file: {err}"));
+        }
     }
     let exclude_path = info_dir.join("exclude");
-    if fs::read_to_string(&exclude_path).unwrap_or_default() != rules {
+    let existing_exclude = match read_regular_nofollow_to_string_bounded(
+        &exclude_path,
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    ) {
+        Ok(text) => Some(text),
+        Err(BoundedReadError::NotFound) => None,
+        Err(err) => {
+            return Err(format!("failed reading shadow exclude file: {err}"));
+        }
+    };
+    if existing_exclude.as_deref() != Some(rules.as_str()) {
         atomic_write_bytes(&exclude_path, rules.as_bytes(), None)?;
     }
     Ok(git_dir)
@@ -747,12 +792,18 @@ fn compute_tree_diff_stats(
     (files, total_insertions, total_deletions)
 }
 
-fn load_manifest(store_dir: &Path) -> Vec<CheckpointRecord> {
+fn load_manifest(store_dir: &Path) -> Result<Vec<CheckpointRecord>, CheckpointOpError> {
     let manifest_path = store_dir.join("checkpoints.json");
-    let Ok(raw) = fs::read_to_string(&manifest_path) else {
-        return Vec::new();
+    let raw = match read_json_file_bounded(&manifest_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CheckpointOpError::Internal(format!(
+                "failed reading checkpoint manifest: {err}"
+            )));
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    Ok(serde_json::from_str(&raw).unwrap_or_default())
 }
 
 fn save_manifest(store_dir: &Path, records: &[CheckpointRecord]) -> Result<(), String> {
@@ -930,12 +981,14 @@ fn list_checkpoints_blocking(
 ) -> Result<Vec<CheckpointRecord>, CheckpointOpError> {
     let store_dir = shadow_store_dir(canonical_ws, data_dir);
     let mem_lock = lock_store(&store_dir);
-    let _mem_guard = mem_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !store_dir.join("checkpoints.json").is_file() {
+    let _mem_guard = mem_lock.lock();
+    if fs::symlink_metadata(store_dir.join("checkpoints.json"))
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(Vec::new());
     }
     let _file_lock = StoreFileLock::acquire(&store_dir)?;
-    Ok(load_manifest(&store_dir))
+    load_manifest(&store_dir)
 }
 
 fn diff_checkpoint_blocking(
@@ -954,10 +1007,10 @@ fn diff_checkpoint_blocking(
 
     let store_dir = shadow_store_dir(canonical_ws, data_dir);
     let mem_lock = lock_store(&store_dir);
-    let _mem_guard = mem_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _mem_guard = mem_lock.lock();
     let _file_lock = StoreFileLock::acquire(&store_dir)?;
 
-    let records = load_manifest(&store_dir);
+    let records = load_manifest(&store_dir)?;
     let target = resolve_checkpoint(&records, checkpoint_id)?;
     let git_dir =
         ensure_shadow_repo(canonical_ws, &store_dir).map_err(CheckpointOpError::Internal)?;
@@ -1192,10 +1245,10 @@ fn rewind_checkpoint_blocking(
 
     let store_dir = shadow_store_dir(canonical_ws, data_dir);
     let mem_lock = lock_store(&store_dir);
-    let _mem_guard = mem_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _mem_guard = mem_lock.lock();
     let _file_lock = StoreFileLock::acquire(&store_dir)?;
 
-    let mut records = load_manifest(&store_dir);
+    let mut records = load_manifest(&store_dir)?;
     let target = resolve_checkpoint(&records, checkpoint_id)?.clone();
     let git_dir =
         ensure_shadow_repo(canonical_ws, &store_dir).map_err(CheckpointOpError::Internal)?;
@@ -2021,6 +2074,7 @@ mod tests {
     use crate::routes::{ApiStoragePort, RouteStorageError};
     use bytes::Bytes;
     use http_body_util::BodyExt;
+    use std::sync::Arc;
 
     struct FakeConvStorage {
         owner: i64,
@@ -2372,5 +2426,169 @@ mod tests {
         assert_eq!(body["data"]["hasWorkspace"], false);
         assert_eq!(body["data"]["count"], 0);
         assert_eq!(body["data"]["checkpoints"], json!([]));
+    }
+
+    #[test]
+    fn lock_store_reclaims_dropped_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("shadow-store-reclaim");
+        let lease = lock_store(&store_dir);
+        let _guard = lease.lock();
+        assert!(crate::routes::wire_helpers::has_file_mutex_entry(
+            &store_dir
+        ));
+        drop(_guard);
+        drop(lease);
+        assert!(
+            !crate::routes::wire_helpers::has_file_mutex_entry(&store_dir),
+            "dropped store lock entry must be reclaimed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_confined_relative_path_rejects_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+
+        symlink(outside.join("missing-file.txt"), ws.join("escape-file")).unwrap();
+        symlink(outside.join("missing-dir"), ws.join("escape-dir")).unwrap();
+
+        assert!(
+            resolve_confined_relative_path(&canon_ws, "escape-file").is_err(),
+            "dangling file symlink escaping workspace must be rejected"
+        );
+        assert!(
+            resolve_confined_relative_path(&canon_ws, "escape-dir/nested.txt").is_err(),
+            "dangling directory symlink escaping workspace must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_file_lock_rejects_symlink_and_sets_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let victim = tmp.path().join("victim.lock");
+        fs::write(&victim, "").unwrap();
+        let lock_path = store_dir.join(".lock");
+        symlink(&victim, &lock_path).unwrap();
+
+        assert!(
+            StoreFileLock::acquire(&store_dir).is_err(),
+            "StoreFileLock must reject symlinked .lock"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        fs::create_dir(&lock_path).unwrap();
+        assert!(
+            StoreFileLock::acquire(&store_dir).is_err(),
+            "StoreFileLock must reject directory .lock"
+        );
+        fs::remove_dir(&lock_path).unwrap();
+
+        let lock = StoreFileLock::acquire(&store_dir).unwrap();
+        let mode = fs::symlink_metadata(&lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "StoreFileLock must create .lock with 0o600");
+        drop(lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_and_exclude_reads_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&store_dir).unwrap();
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+
+        let victim_manifest = tmp.path().join("victim-checkpoints.json");
+        let sample = vec![CheckpointRecord {
+            id: "cp-1".into(),
+            seq: 1,
+            label: "seed".into(),
+            turn_id: None,
+            timestamp_ms: 1,
+            tree_oid: EMPTY_TREE_OID.into(),
+            commit_oid: EMPTY_TREE_OID.into(),
+            file_count: 0,
+            changed_files: 0,
+            parent_id: None,
+            summary: None,
+            insertions: 0,
+            deletions: 0,
+            files: Vec::new(),
+        }];
+        fs::write(&victim_manifest, serde_json::to_vec(&sample).unwrap()).unwrap();
+        // Missing manifest preserves empty Ok semantics.
+        assert!(load_manifest(&store_dir).unwrap().is_empty());
+
+        symlink(&victim_manifest, store_dir.join("checkpoints.json")).unwrap();
+        assert!(
+            load_manifest(&store_dir).is_err(),
+            "load_manifest must reject symlinked checkpoints.json"
+        );
+        fs::remove_file(store_dir.join("checkpoints.json")).unwrap();
+
+        // Dangling manifest symlink is also rejected (not treated as NotFound).
+        symlink(
+            tmp.path().join("missing-manifest.json"),
+            store_dir.join("checkpoints.json"),
+        )
+        .unwrap();
+        assert!(
+            load_manifest(&store_dir).is_err(),
+            "load_manifest must reject dangling symlink checkpoints.json"
+        );
+        fs::remove_file(store_dir.join("checkpoints.json")).unwrap();
+
+        // Oversized manifest is rejected by the bounded reader.
+        let oversized = fs::File::create(store_dir.join("checkpoints.json")).unwrap();
+        oversized
+            .set_len(crate::MAX_NATIVE_JSON_BODY_BYTES as u64 + 1)
+            .unwrap();
+        drop(oversized);
+        assert!(
+            load_manifest(&store_dir).is_err(),
+            "load_manifest must reject oversized checkpoints.json"
+        );
+        fs::remove_file(store_dir.join("checkpoints.json")).unwrap();
+
+        let victim_exclude = tmp.path().join("victim-exclude");
+        fs::write(&victim_exclude, "secret-pattern/\n").unwrap();
+        let ws_info = ws.join(".git").join("info");
+        fs::create_dir_all(&ws_info).unwrap();
+        let ws_exclude = ws_info.join("exclude");
+        symlink(&victim_exclude, &ws_exclude).unwrap();
+        assert!(
+            ensure_shadow_repo(&canon_ws, &store_dir).is_err(),
+            "ensure_shadow_repo must reject symlinked workspace exclude file"
+        );
+        fs::remove_file(&ws_exclude).unwrap();
+
+        let git_dir = ensure_shadow_repo(&canon_ws, &store_dir).unwrap();
+        let shadow_exclude = git_dir.join("info").join("exclude");
+        fs::remove_file(&shadow_exclude).unwrap();
+        symlink(&victim_exclude, &shadow_exclude).unwrap();
+        assert!(
+            ensure_shadow_repo(&canon_ws, &store_dir).is_err(),
+            "ensure_shadow_repo must reject symlinked shadow exclude file"
+        );
     }
 }

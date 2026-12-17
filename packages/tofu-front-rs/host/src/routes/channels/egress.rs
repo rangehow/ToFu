@@ -169,8 +169,71 @@ impl std::fmt::Display for EgressError {
 struct HealCache {
     /// Origin -> healed proxy listener URL (e.g. `http://127.0.0.1:17895`).
     healed_proxy: HashMap<String, String>,
+    /// LRU order for `healed_proxy`, bounded by `HTTP_CLIENT_CACHE_CAPACITY`.
+    healed_order: VecDeque<String>,
     /// Origin -> last heal attempt timestamp to avoid controller storms.
     last_attempt: HashMap<String, Instant>,
+}
+
+impl HealCache {
+    fn get_healed_proxy(&mut self, origin: &str) -> Option<String> {
+        let hit = self.healed_proxy.get(origin).cloned()?;
+        if let Some(pos) = self.healed_order.iter().position(|k| k == origin) {
+            self.healed_order.remove(pos);
+        }
+        self.healed_order.push_back(origin.to_owned());
+        Some(hit)
+    }
+
+    fn record_healed_proxy(&mut self, origin: &str, proxy_url: String) {
+        if let Some(existing) = self.healed_proxy.get_mut(origin) {
+            *existing = proxy_url;
+            if let Some(pos) = self.healed_order.iter().position(|k| k == origin) {
+                self.healed_order.remove(pos);
+            }
+            self.healed_order.push_back(origin.to_owned());
+            return;
+        }
+        let cap = HTTP_CLIENT_CACHE_CAPACITY.max(1);
+        while self.healed_proxy.len() >= cap {
+            if let Some(evicted) = self.healed_order.pop_front() {
+                self.healed_proxy.remove(&evicted);
+            } else {
+                self.healed_proxy.clear();
+                break;
+            }
+        }
+        self.healed_proxy.insert(origin.to_owned(), proxy_url);
+        self.healed_order.push_back(origin.to_owned());
+    }
+
+    fn clear_healed_proxy(&mut self, origin: &str) {
+        if self.healed_proxy.remove(origin).is_some() {
+            if let Some(pos) = self.healed_order.iter().position(|k| k == origin) {
+                self.healed_order.remove(pos);
+            }
+        }
+    }
+
+    fn record_attempt(&mut self, origin: String, now: Instant) {
+        self.last_attempt
+            .retain(|_, prev| now.saturating_duration_since(*prev) < HEAL_COOLDOWN);
+        if !self.last_attempt.contains_key(&origin) {
+            let cap = HTTP_CLIENT_CACHE_CAPACITY.max(1);
+            while self.last_attempt.len() >= cap {
+                let Some(oldest) = self
+                    .last_attempt
+                    .iter()
+                    .min_by_key(|(k, ts)| (**ts, k.as_str()))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.last_attempt.remove(&oldest);
+            }
+        }
+        self.last_attempt.insert(origin, now);
+    }
 }
 
 fn heal_cache() -> &'static Mutex<HealCache> {
@@ -182,25 +245,21 @@ pub fn cached_healed_proxy(origin: &str) -> Option<String> {
     heal_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .healed_proxy
-        .get(origin)
-        .cloned()
+        .get_healed_proxy(origin)
 }
 
 pub fn record_healed_proxy(origin: &str, proxy_url: String) {
     heal_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .healed_proxy
-        .insert(origin.to_owned(), proxy_url);
+        .record_healed_proxy(origin, proxy_url);
 }
 
 pub fn clear_healed_proxy(origin: &str) {
     heal_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .healed_proxy
-        .remove(origin);
+        .clear_healed_proxy(origin);
 }
 
 pub fn is_loopback_url(parsed: &Url) -> bool {
@@ -651,7 +710,7 @@ where
             .get(&origin)
             .is_some_and(|prev| now.saturating_duration_since(*prev) < HEAL_COOLDOWN)
         {
-            if let Some(existing) = cache.healed_proxy.get(&origin).cloned() {
+            if let Some(existing) = cache.get_healed_proxy(&origin) {
                 return HealOutcome::EgressBypassInjected {
                     group: "cached".to_owned(),
                     listener_url: existing,
@@ -661,7 +720,7 @@ where
                 reason: "heal cooldown active".to_owned(),
             };
         }
-        cache.last_attempt.insert(origin.clone(), now);
+        cache.record_attempt(origin.clone(), now);
     }
 
     // Forward only the `scheme://host:port` origin so userinfo, query strings,
@@ -2075,5 +2134,101 @@ pub(super) mod tests {
             let parsed = Url::parse(raw).unwrap();
             assert!(!is_loopback_url(&parsed), "expected non-loopback: {raw}");
         }
+    }
+
+    #[test]
+    fn heal_cache_bounds_entries_and_prunes_expired_attempts() {
+        let prefix = "https://heal-bound-test-";
+        let total = HTTP_CLIENT_CACHE_CAPACITY + 16;
+        let expired_origin = format!("{prefix}expired.example:443");
+        let expired_at = Instant::now()
+            .checked_sub(HEAL_COOLDOWN + Duration::from_secs(5))
+            .expect("monotonic clock past HEAL_COOLDOWN");
+        {
+            let mut guard = heal_cache().lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .last_attempt
+                .insert(expired_origin.clone(), expired_at);
+        }
+
+        for idx in 0..total {
+            let origin = format!("{prefix}{idx}.example:443");
+            record_healed_proxy(&origin, format!("http://127.0.0.1:{}", 30000 + idx));
+            let _ = heal_origin_with(&origin, |_| HealOutcome::NoAction {
+                reason: "test".to_owned(),
+            });
+        }
+
+        let mut guard = heal_cache().lock().unwrap_or_else(|p| p.into_inner());
+        let healed_len = guard.healed_proxy.len();
+        let healed_order_len = guard.healed_order.len();
+        let attempt_len = guard.last_attempt.len();
+        let expired_present = guard.last_attempt.contains_key(&expired_origin);
+        guard.healed_proxy.retain(|k, _| !k.starts_with(prefix));
+        guard.healed_order.retain(|k| !k.starts_with(prefix));
+        guard.last_attempt.retain(|k, _| !k.starts_with(prefix));
+        drop(guard);
+
+        assert!(
+            healed_len <= HTTP_CLIENT_CACHE_CAPACITY,
+            "healed_proxy exceeded cap: {healed_len} > {HTTP_CLIENT_CACHE_CAPACITY}"
+        );
+        assert_eq!(healed_len, healed_order_len);
+        assert!(
+            attempt_len <= HTTP_CLIENT_CACHE_CAPACITY,
+            "last_attempt exceeded cap: {attempt_len} > {HTTP_CLIENT_CACHE_CAPACITY}"
+        );
+        assert!(
+            !expired_present,
+            "expired last_attempt entry must be pruned on insert"
+        );
+
+        // Deterministic LRU + cooldown pruning + oldest eviction on an isolated HealCache.
+        let mut local = HealCache::default();
+        let hot = "https://hot.example:443";
+        local.record_healed_proxy(hot, "http://127.0.0.1:40000".into());
+        for idx in 1..=HTTP_CLIENT_CACHE_CAPACITY {
+            let origin = format!("https://peer-{idx}.example:443");
+            local.record_healed_proxy(&origin, format!("http://127.0.0.1:{}", 40000 + idx));
+            assert_eq!(
+                local.get_healed_proxy(hot).as_deref(),
+                Some("http://127.0.0.1:40000"),
+                "recently accessed origin must stay retained"
+            );
+        }
+        assert_eq!(local.healed_proxy.len(), HTTP_CLIENT_CACHE_CAPACITY);
+        assert_eq!(local.healed_order.len(), HTTP_CLIENT_CACHE_CAPACITY);
+        local.record_healed_proxy(hot, "http://127.0.0.1:49999".into());
+        assert_eq!(local.healed_proxy.len(), HTTP_CLIENT_CACHE_CAPACITY);
+        assert_eq!(local.healed_order.len(), HTTP_CLIENT_CACHE_CAPACITY);
+        local.clear_healed_proxy(hot);
+        assert_eq!(local.healed_proxy.len(), HTTP_CLIENT_CACHE_CAPACITY - 1);
+        assert_eq!(local.healed_order.len(), HTTP_CLIENT_CACHE_CAPACITY - 1);
+
+        let t0 = Instant::now();
+        local.record_attempt("https://stale.example:443".into(), t0);
+        local.record_attempt(
+            "https://fresh.example:443".into(),
+            t0 + Duration::from_secs(10),
+        );
+        local.record_attempt("https://trigger.example:443".into(), t0 + HEAL_COOLDOWN);
+        assert!(!local.last_attempt.contains_key("https://stale.example:443"));
+        assert!(local.last_attempt.contains_key("https://fresh.example:443"));
+
+        let base = t0 + HEAL_COOLDOWN + Duration::from_secs(1);
+        for idx in 0..(HTTP_CLIENT_CACHE_CAPACITY + 4) {
+            local.record_attempt(
+                format!("https://burst-{idx}.example:443"),
+                base + Duration::from_millis(idx as u64),
+            );
+        }
+        assert_eq!(local.last_attempt.len(), HTTP_CLIENT_CACHE_CAPACITY);
+        assert!(!local
+            .last_attempt
+            .contains_key("https://burst-0.example:443"));
+        assert!(local.last_attempt.contains_key(&format!(
+            "https://burst-{}.example:443",
+            HTTP_CLIENT_CACHE_CAPACITY + 3
+        )));
     }
 }

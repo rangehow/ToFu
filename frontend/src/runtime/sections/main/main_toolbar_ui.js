@@ -218,7 +218,7 @@ let _extRuntimes = [];
 const _extWarmedSubs = new Set();
 function _getModelPickerUi(list = document.getElementById('presetDropdownList') || document.getElementById('presetDropdown')) {
   if (_modelPickerUi) return _modelPickerUi;
-  _modelPickerUi = createModelPicker({
+  _modelPickerUi = createLazyModelPicker({
     window, document, list,
     selection: () => ({
       modelId: config.model || serverModel,

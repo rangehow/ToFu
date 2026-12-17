@@ -601,13 +601,7 @@ pub fn prepare_native_engine_artifact(
     uncertified_override: Option<&Value>,
 ) -> Result<(), String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let source_root = environment
-        .get(tofu_manager::native_engine::ENGINE_SOURCE_ROOT_ENV)
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .map(|path| fs::canonicalize(&path).unwrap_or(path))
-        .unwrap_or_else(|| root.clone());
+    let source_root = tofu_manager::native_engine::engine_source_root(&root, environment);
     let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
         .map_err(|error| format!("{error}\nStorage engine preparation failed; the running service has not been stopped."))?;
     if backend != "tofudb" {

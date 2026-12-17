@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 impl LifecycleManager {
     // ── resident services ──────────────────────────────────────────────
 
-    pub(super) fn storage_retention_active(&self, s: &mut Inner) -> bool {
+    pub(super) fn storage_retention_active(&self, s: &mut Inner, environment: &Env) -> bool {
         if !s.state.truthy("storageRetention") {
             return false;
         }
@@ -20,7 +20,7 @@ impl LifecycleManager {
             s.state.insert("storageRetention".into(), json!({}));
             return false;
         };
-        let refusal = self.retained_engine_refusal(&plan);
+        let refusal = self.retained_engine_refusal(&plan, environment);
         if !refusal.is_empty() {
             mlog!(Warning, "retained storage host can no longer serve this source; the next launch prepares the current storage generation: {refusal}");
             s.state.insert("storageRetention".into(), json!({}));
@@ -29,8 +29,9 @@ impl LifecycleManager {
         true
     }
 
-    pub(super) fn retained_engine_refusal(&self, plan: &Value) -> String {
-        native_engine::retention_refusal(&self.project, plan)
+    fn retained_engine_refusal(&self, plan: &Value, environment: &Env) -> String {
+        let source = native_engine::engine_source_root(&self.project, environment);
+        native_engine::retention_refusal_for_source(&self.project, &source, plan)
     }
 
     /// Prepare every generation before replacing any serving process.
@@ -55,6 +56,10 @@ impl LifecycleManager {
                 .storage
                 .retained_plan()
                 .ok_or("no ready storage host of this manager can be retained")?;
+            let refusal = self.retained_engine_refusal(&plan, &env);
+            if !refusal.is_empty() {
+                return Err(refusal);
+            }
             if let Some(sha) = plan
                 .get("binarySha256")
                 .and_then(Value::as_str)
@@ -249,14 +254,14 @@ mod tests {
         let mut s = fx.mgr.lock();
 
         // Empty retention is inactive.
-        assert!(!fx.mgr.storage_retention_active(&mut s));
+        assert!(!fx.mgr.storage_retention_active(&mut s, &Env::new()));
 
         // Stale retention with no live storage host clears itself and returns false.
         s.state.insert(
             "storageRetention".into(),
             json!({"reason": "previous prep failed", "engineSha256": "deadbeef"}),
         );
-        assert!(!fx.mgr.storage_retention_active(&mut s));
+        assert!(!fx.mgr.storage_retention_active(&mut s, &Env::new()));
         assert!(s.state.obj_of("storageRetention").is_empty());
     }
 
@@ -288,6 +293,89 @@ mod tests {
             exec_err,
             "Independent execution requires a shared storage endpoint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_storage_requires_the_selected_runtime_snapshot_contract() {
+        use std::fs;
+
+        let fx = ScratchManager::new("retained-contract");
+        let source = fx.dir.join("snapshot");
+        fs::create_dir_all(source.join("packages/tofu-db")).unwrap();
+        fs::write(
+            source.join("packages/tofu-db/Cargo.toml"),
+            "[package]\nname = \"tofu-db\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(source.join("contracts")).unwrap();
+        for contract in native_engine::APPLICATION_STORAGE_CONTRACTS {
+            fs::write(source.join(contract), "{}").unwrap();
+        }
+        let mut runtime = dummy_runtime(&fx.dir);
+        runtime.source_root = Some(source.clone());
+
+        let engine = fx.dir.join("target/release/tofu-db");
+        crate::write_executable(
+            &engine,
+            r#"#!/bin/bash
+exec -a "$0" /bin/bash -c '
+  echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
+  while read -r line; do :; done
+' "$@"
+"#,
+        );
+        let digest = crate::certification::sha256_file(&engine).unwrap();
+        let plan = json!({
+            "implementation": "rust",
+            "backend": "tofudb",
+            "binary": engine,
+            "binarySha256": digest,
+            "dataDirectory": fx.dir.join("authority"),
+        });
+        let environment = Env::new();
+        fx.mgr.storage.ensure(&plan, &environment).unwrap();
+        let prepare = || {
+            fx.mgr
+                .prepare_resident_services(&environment, false, true, Some(&runtime), None)
+        };
+        let missing = prepare();
+        fs::write(
+            engine.with_file_name("build.json"),
+            json!({
+                "binary_sha256": digest,
+                "storage_contract_sha256": native_engine::storage_contract_sha256(&source).unwrap(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let compatible = prepare();
+        let effective_environment = runtime.apply(&environment);
+        let mut state = fx.mgr.lock();
+        state
+            .state
+            .insert("storageRetention".into(), json!({"reason": "retained"}));
+        let active_before_drift = fx
+            .mgr
+            .storage_retention_active(&mut state, &effective_environment);
+        fs::write(source.join("contracts/tofudb_ir_v1.json"), "{\"v\":2}").unwrap();
+        let mismatch = prepare();
+        let active_after_drift = fx
+            .mgr
+            .storage_retention_active(&mut state, &effective_environment);
+        assert!(fx.mgr.storage.retained_plan().is_some());
+        fx.mgr.storage.stop(2.0, false).unwrap();
+
+        assert!(missing
+            .unwrap_err()
+            .contains("whose storage contract is not recorded"));
+        assert_eq!(compatible.unwrap().storage_plan, Some(plan));
+        assert!(active_before_drift);
+        assert!(!active_after_drift);
+        assert!(state.state.obj_of("storageRetention").is_empty());
+        assert!(mismatch
+            .unwrap_err()
+            .contains("this source needs storage contract"));
     }
 
     #[test]

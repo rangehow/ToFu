@@ -25,13 +25,14 @@ use tofu_project::modifications_cmd_core::md5_hex;
 use tofu_project::undo_intents_core::{
     blake2b_256_hex, wi_validate_record, wi_validate_relative_path,
 };
-use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
+use tofu_resource_fabric::migration::{FileAccess, FileCreationConflict, ScopedFilesystem};
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+#[cfg_attr(test, derive(Debug))]
 pub(in crate::routes) enum UndoError {
     Stale,
     Changed,
@@ -77,6 +78,12 @@ impl UndoError {
     }
 }
 
+// Keep existing replacement receipts in their original journal. Creations
+// need the batch journal even for one file because one side has no image.
+fn uses_single_replacement_journal(files: &[Value]) -> bool {
+    matches!(files, [file] if file["action"] != "created")
+}
+
 pub(in crate::routes) async fn apply(
     routes: &NativeRoutes,
     principal: &AuthContext,
@@ -100,9 +107,9 @@ pub(in crate::routes) async fn apply(
     let Some(files) = block["files"].as_array() else {
         return Ok(None);
     };
-    match files.len() {
-        0 => Ok(None),
-        1 => {
+    match files.as_slice() {
+        [] => Ok(None),
+        files if uses_single_replacement_journal(files) => {
             apply_single(
                 routes,
                 principal,
@@ -664,8 +671,10 @@ pub(in crate::routes) async fn attach_legacy_file_history_resume(
     ) else {
         return;
     };
-    let file_count = block["files"].as_array().map(Vec::len).unwrap_or(0);
-    if file_count == 1 {
+    let Some(files) = block["files"].as_array() else {
+        return;
+    };
+    if uses_single_replacement_journal(files) {
         let Ok(Some((quote, reference))) = prove_quote(
             routes,
             principal,
@@ -695,7 +704,7 @@ pub(in crate::routes) async fn attach_legacy_file_history_resume(
         }
         turn["projection"]["fileChanges"]["effect"]["resumeRequest"] =
             json!({"commandId":quote.command,"expectedProjectionRevision":quote.revision});
-    } else if file_count > 1 {
+    } else if !files.is_empty() {
         let Ok(Some((quote, references))) = prove_multi_quote(
             routes,
             principal,
@@ -833,7 +842,10 @@ async fn prove_multi_quote(
     redo_of: Option<&str>,
 ) -> Result<Option<(BatchUndoQuote, HashMap<String, Value>)>, UndoError> {
     let block = &turn["projection"]["fileChanges"];
-    let Some(files) = block["files"].as_array().filter(|files| files.len() > 1) else {
+    let Some(files) = block["files"]
+        .as_array()
+        .filter(|files| !files.is_empty() && !uses_single_replacement_journal(files))
+    else {
         return Ok(None);
     };
     let (Some(attempt), Some(task)) = (turn["currentAttemptId"].as_str(), block["taskId"].as_str())
@@ -1007,7 +1019,7 @@ impl BatchUndoQuote {
     }
 
     fn matches_writes(&self, references: &HashMap<String, Value>) -> bool {
-        if self.files.len() <= 1 || references.len() != self.files.len() {
+        if self.files.is_empty() || references.len() != self.files.len() {
             return false;
         }
         self.files.iter().all(|entry| {
@@ -1232,6 +1244,8 @@ impl MultiUndoJournal {
             };
             if originals.contains_key(write_id)
                 || record["type"] != "write_file"
+                || (quote.files.len() == 1
+                    && (record["action"] != "created" || record["existed"] != false))
                 || record["path"] != expected_entry.path
                 || record["basePath"] != quote.workspace
                 || record["postImage"]["kind"] != "content"
@@ -1436,6 +1450,27 @@ impl MultiUndoJournal {
             })?;
         }
         Ok(())
+    }
+
+    fn finish_create(
+        &self,
+        file: &MultiUndoFile,
+        result: io::Result<String>,
+    ) -> Result<(), UndoError> {
+        match result {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<FileCreationConflict>()) =>
+            {
+                // The kernel refused publication and the stage was discarded.
+                // Keep the pending command and allow it to stage again.
+                self.clear_file_intent(file).map_err(UndoError::Journal)?;
+                Err(UndoError::Changed)
+            }
+            Err(error) => Err(UndoError::Journal(error)),
+        }
     }
 
     fn file_intent(&self, file: &MultiUndoFile) -> io::Result<Option<Value>> {
@@ -1749,7 +1784,7 @@ impl MultiUndoJournal {
                             if existing.is_some() {
                                 return Err(UndoError::Changed);
                             }
-                            fs.create_journaled_file(
+                            let result = fs.create_journaled_file(
                                 &file.path,
                                 replacement,
                                 root_identity,
@@ -1757,9 +1792,8 @@ impl MultiUndoJournal {
                                 &mut |identity| {
                                     self.prepare_file_intent(file, None, &stage, identity)
                                 },
-                            )
-                            .map_err(UndoError::Journal)?;
-                            Ok(())
+                            );
+                            self.finish_create(file, result)
                         })?;
                     }
                     self.mark_step_done(file).map_err(UndoError::Journal)?;
@@ -2572,6 +2606,7 @@ mod tests {
         attempt: Mutex<Value>,
         events: Mutex<Vec<Value>>,
         turn: Mutex<Value>,
+        refuse_settlement: std::sync::atomic::AtomicBool,
     }
 
     impl ApiStoragePort for MultiUndoStore {
@@ -2622,6 +2657,20 @@ mod tests {
             _command_id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
             assert_eq!(operation, "turn.projection.update");
+            let state = &payload["projection"]["fileChanges"]["state"];
+            if matches!(state.as_str(), Some("undone" | "applied"))
+                && self
+                    .refuse_settlement
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    "Injected settlement failure",
+                    false,
+                    None,
+                    None,
+                ));
+            }
             let expected = payload["expected_projection_revision"]
                 .as_u64()
                 .expect("expected_projection_revision");
@@ -2678,6 +2727,7 @@ mod tests {
             attempt: Mutex::new(Value::Null),
             events: Mutex::new(Vec::new()),
             turn: Mutex::new(Value::Null),
+            refuse_settlement: false.into(),
         });
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir.clone());
         let base_cfg = fields(json!({ "model": "fixture" }));
@@ -2785,6 +2835,218 @@ mod tests {
                 }
             }),
         ]
+    }
+
+    #[tokio::test]
+    async fn single_created_file_refuses_conflicts_and_resumes_unsettled_undo() {
+        let conversation = "conv-single-create";
+        let attempt_id = "att-single-create";
+        let turn_id = "turn-single-create";
+        let task_id = format!("conversation-attempt:{attempt_id}");
+        let (_temp, data_dir, workspace, root_identity, store, routes, principal) =
+            setup_workspace_fixture(conversation, attempt_id, turn_id);
+        let path = "nested/new.txt";
+        let target = workspace.join(path);
+        let write_id = "11111111111111111111111111111111";
+        let content = b"created bytes\n";
+        let reference = commit_journal_write(
+            &data_dir,
+            &workspace,
+            root_identity,
+            conversation,
+            &task_id,
+            write_id,
+            path,
+            None,
+            content,
+        );
+        *store.events.lock().unwrap() = tool_effect_pair(1, write_id, &reference).into();
+        let initial = json!({
+            "turnId": turn_id,
+            "conversationId": conversation,
+            "currentAttemptId": attempt_id,
+            "actor": "assistant",
+            "status": "completed",
+            "projectionRevision": 10,
+            "projection": {"fileChanges": {
+                "blockId": "file-changes",
+                "taskId": task_id,
+                "count": 1,
+                "state": "applied",
+                "undoAvailable": true,
+                "truncated": false,
+                "files": [{"path":path, "rootPath":workspace, "action":"created", "changeId":write_id}],
+            }},
+        });
+        *store.turn.lock().unwrap() = initial.clone();
+        let command = |turn, operation, id, revision| {
+            apply(
+                &routes,
+                &principal,
+                1,
+                conversation,
+                turn_id,
+                turn,
+                operation,
+                id,
+                revision,
+            )
+        };
+
+        std::fs::write(&target, b"changed since creation").unwrap();
+        assert!(matches!(
+            command(&initial, "undo", "undo-create", 10).await,
+            Err(UndoError::Changed)
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"changed since creation");
+        assert_eq!(*store.turn.lock().unwrap(), initial);
+
+        std::fs::write(&target, content).unwrap();
+        let alias = workspace.join("alias.txt");
+        std::fs::hard_link(&target, &alias).unwrap();
+        assert!(matches!(
+            command(&initial, "undo", "undo-create", 10).await,
+            Err(UndoError::Changed)
+        ));
+        assert_eq!(std::fs::read(&alias).unwrap(), content);
+        assert_eq!(*store.turn.lock().unwrap(), initial);
+        std::fs::remove_file(&alias).unwrap();
+
+        store
+            .refuse_settlement
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            command(&initial, "undo", "undo-create", 10).await,
+            Err(UndoError::Storage(_))
+        ));
+        assert!(!target.exists());
+        let pending = store.turn.lock().unwrap().clone();
+        assert_eq!(pending["projectionRevision"], 11);
+        assert_eq!(pending["projection"]["fileChanges"]["state"], "undoing");
+        let resume = &pending["projection"]["fileChanges"]["effect"]["resumeRequest"];
+        assert_eq!(
+            *resume,
+            json!({"commandId":"undo-create","expectedProjectionRevision":10})
+        );
+        assert!(matches!(
+            command(&pending, "undo", "another-command", 11).await,
+            Err(UndoError::Changed)
+        ));
+        assert_eq!(*store.turn.lock().unwrap(), pending);
+
+        let reply = command(
+            &pending,
+            "undo",
+            resume["commandId"].as_str().unwrap(),
+            resume["expectedProjectionRevision"].as_u64().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply["effect"]["undone"], 1);
+        assert!(!target.exists());
+        let undone = store.turn.lock().unwrap().clone();
+        assert!(undone["projection"]["fileChanges"]["effect"]["resumeRequest"].is_null());
+        let replay = command(&undone, "undo", "undo-create", 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay["idempotentReplay"], true);
+
+        std::fs::write(&target, b"unrelated occupant").unwrap();
+        assert!(matches!(
+            command(&undone, "redo", "redo-create", 12).await,
+            Err(UndoError::Changed)
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"unrelated occupant");
+        assert_eq!(*store.turn.lock().unwrap(), undone);
+
+        std::fs::remove_file(&target).unwrap();
+        let redo_of = undone["projection"]["fileChanges"]["effect"]["undoReceipt"]
+            .as_str()
+            .unwrap();
+        let mut pending = undone.clone();
+        pending["projection"] =
+            plan_file_changes_transition("redo", "redo-create", undone.as_object().unwrap(), true)
+                .unwrap()["pendingProjection"]
+                .clone();
+        pending["projectionRevision"] = json!(13);
+        let block = &mut pending["projection"]["fileChanges"];
+        block["undoAvailable"] = json!(false);
+        block["effect"] = json!({
+            "undoReceipt": redo_of,
+            "resumeRequest": {"commandId":"redo-create","expectedProjectionRevision":12},
+        });
+        let (quote, references) = prove_multi_quote(
+            &routes,
+            &principal,
+            1,
+            conversation,
+            turn_id,
+            &pending,
+            "redo-create",
+            12,
+            Some(redo_of),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        {
+            let journal = MultiUndoJournal::open(&data_dir, quote, &references)
+                .unwrap()
+                .unwrap();
+            journal
+                .reserve(&pending["projection"]["fileChanges"])
+                .unwrap();
+            let file = &journal.files[0];
+            let stage = format!(".tofu_atomic_{}", file.file_op_id);
+            let result = with_scope(&workspace, path, root_identity, |fs| {
+                Ok(fs.create_journaled_file(
+                    path,
+                    content,
+                    root_identity,
+                    &stage,
+                    &mut |identity| {
+                        journal.prepare_file_intent(file, None, &stage, identity)?;
+                        std::fs::write(&target, b"late occupant")
+                    },
+                ))
+            })
+            .unwrap();
+            assert!(matches!(
+                journal.finish_create(file, result),
+                Err(UndoError::Changed)
+            ));
+            assert!(journal.file_intent(file).unwrap().is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), b"late occupant");
+        }
+        *store.turn.lock().unwrap() = pending.clone();
+        std::fs::remove_file(&target).unwrap();
+
+        store
+            .refuse_settlement
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            command(&pending, "redo", "redo-create", 12).await,
+            Err(UndoError::Storage(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), content);
+        let pending = store.turn.lock().unwrap().clone();
+        assert_eq!(pending["projection"]["fileChanges"]["state"], "redoing");
+        assert_eq!(
+            pending["projection"]["fileChanges"]["effect"]["resumeRequest"],
+            json!({"commandId":"redo-create","expectedProjectionRevision":12})
+        );
+
+        // The applied journal is authoritative. A retry settles the projection
+        // without publishing another file over a subsequent external edit.
+        std::fs::write(&target, b"edited after redo").unwrap();
+        let reply = command(&pending, "redo", "redo-create", 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["effect"]["redone"], 1);
+        assert_eq!(std::fs::read(&target).unwrap(), b"edited after redo");
     }
 
     #[tokio::test]
@@ -3140,5 +3402,136 @@ mod tests {
             store.turn.lock().unwrap()["projectionRevision"],
             json!(undone_rev)
         );
+    }
+
+    #[tokio::test]
+    async fn project_file_actions_resume_exact_legacy_pending_commands() {
+        let conversation = "conv-project-legacy-resume";
+        let attempt_id = "att-project-legacy-resume";
+        let turn_id = "turn-project-legacy-resume";
+        let task_id = format!("conversation-attempt:{attempt_id}");
+        let write_id = "44444444444444444444444444444444";
+        let file = "notes.txt";
+        let (_temp, data_dir, workspace, root_identity, store, routes, principal) =
+            setup_workspace_fixture(conversation, attempt_id, turn_id);
+        let reference = commit_journal_write(
+            &data_dir,
+            &workspace,
+            root_identity,
+            conversation,
+            &task_id,
+            write_id,
+            file,
+            Some(b"before"),
+            b"after",
+        );
+        *store.events.lock().unwrap() = tool_effect_pair(1, write_id, &reference).into();
+        let mut turn = json!({
+            "turnId": turn_id,
+            "conversationId": conversation,
+            "currentAttemptId": attempt_id,
+            "actor": "assistant",
+            "status": "completed",
+            "projection": {"fileChanges": {
+                "blockId": "file-changes",
+                "taskId": task_id,
+                "count": 1,
+                "undoAvailable": false,
+                "files": [{
+                    "path": file,
+                    "rootPath": workspace,
+                    "action": "written",
+                    "changeId": write_id,
+                }],
+            }},
+        });
+        let mut undo_receipt: Option<String> = None;
+        let headers = HeaderMap::from_iter([(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        )]);
+        let body = json!({"taskId": task_id}).to_string();
+        for (operation, revision, pending_state, target_state, expected, current) in [
+            (
+                "undo",
+                10,
+                "undoing",
+                "undone",
+                b"before".as_slice(),
+                b"after".as_slice(),
+            ),
+            (
+                "redo",
+                12,
+                "redoing",
+                "applied",
+                b"after".as_slice(),
+                b"before".as_slice(),
+            ),
+        ] {
+            turn["projectionRevision"] = json!(revision + 1);
+            let command = format!("project-file-{operation}:{revision}");
+            let block = turn["projection"]["fileChanges"].as_object_mut().unwrap();
+            block.insert("state".into(), json!(pending_state));
+            block.insert("commandId".into(), json!(command));
+            if let Some(receipt) = &undo_receipt {
+                block.insert("effect".into(), json!({"undoReceipt": receipt}));
+            }
+            let Ok(Some((quote, reference))) = prove_quote(
+                &routes,
+                &principal,
+                1,
+                conversation,
+                turn_id,
+                &turn,
+                &command,
+                revision,
+                undo_receipt.as_deref(),
+            )
+            .await
+            else {
+                panic!("managed fixture must prove the pending {operation} quote");
+            };
+            let journal = UndoJournal::open(&data_dir, quote, &reference)
+                .unwrap()
+                .unwrap();
+            journal.reserve(&turn["projection"]["fileChanges"]).unwrap();
+            drop(journal);
+
+            let endpoint = format!("/api/v4/project/{operation}");
+            let request = || {
+                crate::routes::project_workspace::handle(
+                    &routes,
+                    &Method::POST,
+                    &endpoint,
+                    None,
+                    &headers,
+                    body.as_bytes(),
+                    Some(&principal),
+                    "fixture",
+                )
+            };
+            let mut mismatched = turn.clone();
+            mismatched["projection"]["fileChanges"]["count"] = json!(2);
+            *store.turn.lock().unwrap() = mismatched;
+            assert_eq!(request().await.unwrap().status(), StatusCode::CONFLICT);
+            assert_eq!(std::fs::read(workspace.join(file)).unwrap(), current);
+
+            *store.turn.lock().unwrap() = turn.clone();
+            let response = request().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "legacy {operation}");
+            assert_eq!(std::fs::read(workspace.join(file)).unwrap(), expected);
+            let settled = store.turn.lock().unwrap();
+            let settled_block = &settled["projection"]["fileChanges"];
+            assert_eq!(settled_block["state"], target_state);
+            assert_eq!(settled_block["commandId"], command);
+            assert!(settled_block["effect"]["resumeRequest"].is_null());
+            undo_receipt = Some(
+                settled_block["effect"]["undoReceipt"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
     }
 }

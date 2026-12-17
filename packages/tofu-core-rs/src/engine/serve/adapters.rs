@@ -1950,7 +1950,7 @@ impl LiveProjection {
                                         reference, result,
                                     )
                                 });
-                            if creation.is_some() {
+                            if creation == Some(false) {
                                 guard.file_undo_exclusive = false;
                             }
                             if creation != Some(false) {
@@ -5569,6 +5569,46 @@ mod checkpoint_projection_tests {
             prep.projection["toolRounds"][0]["toolContent"],
             json!("Wrote notes/new.txt")
         );
+        assert_eq!(prep.projection["fileChanges"]["undoAvailable"], false);
+
+        let finish = |projection: &LiveProjection| {
+            projection
+                .prepare(
+                    &identity,
+                    &json!({"type": "done", "finishReason": "stop"}),
+                    Some(&json!({"status": "completed"})),
+                )
+                .unwrap()
+                .projection
+        };
+        assert_eq!(finish(&projection)["fileChanges"]["undoAvailable"], true);
+
+        let mixed = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        mixed.prepare(&identity, &ev, None).unwrap();
+        let mutating_effect = json!({
+            "type": "tool_effect",
+            "roundNum": 1,
+            "toolCallId": "c2",
+            "toolName": "run_command",
+            "executionEffect": {
+                "state": "entered",
+                "scope": "attempt",
+                "recovery": "reconcile",
+                "operationId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            },
+        });
+        mixed.prepare(&identity, &mutating_effect, None).unwrap();
+        assert_eq!(finish(&mixed)["fileChanges"]["undoAvailable"], false);
+
+        let unpublished = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let mut unpublished_effect = ev;
+        unpublished_effect["creationReceipt"] = json!(r#"{"file_receipts_version":1}"#);
+        unpublished
+            .prepare(&identity, &unpublished_effect, None)
+            .unwrap();
+        let unpublished_view = finish(&unpublished);
+        assert_eq!(unpublished_view["fileChanges"]["files"], json!([]));
+        assert_eq!(unpublished_view["fileChanges"]["undoAvailable"], false);
     }
 
     #[test]

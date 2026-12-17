@@ -8,6 +8,8 @@
 //!    ToFu's production `ResilientStreamingProvider` +
 //!    `ProductionToolPort` with vision PNG attachment and the exact baseline `experiment_results.md`
 //!    + `refs.bib` benchmark.
+//! 3. The separate OpenCode ACP smoke requests a text-only opening for a
+//!    constructed example in a fresh workspace, then renders it with ToFu.
 
 #![cfg(unix)]
 
@@ -269,6 +271,107 @@ fn paper_studio_compile_and_vision_staging_local_smoke() {
     assert_eq!(audit["ready_for_submission"], true, "{audit}");
 
     let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+#[ignore = "Explicit OpenCode ACP text call with TOFU_LIVE_MODEL=provider/model and local TeX"]
+fn live_opencode_acp_paper_opening() {
+    use tofu_agent_runtime::{
+        acp::{AcpRuntime, OPENCODE_DRIVER},
+        RuntimeBinding, TurnRequest, TurnStatus,
+    };
+    use tofu_research::research::{document, figures, venue};
+    assert!(has_pdflatex(), "local TeX required for this test");
+    let model = std::env::var("TOFU_LIVE_MODEL").expect("specify the OpenCode provider/model");
+    assert!(model
+        .split_once('/')
+        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty()));
+    let ws = unique_dir("opencode-opening");
+    let workspace = ws.to_string_lossy().into_owned();
+    let mut runtime = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "paper-opening".into(),
+        driver: OPENCODE_DRIVER.into(),
+        environment_id: "local".into(),
+        executable: String::new(),
+        cwd: workspace.clone(),
+        model_provider: "opencode".into(),
+        options: Default::default(),
+    })
+    .unwrap();
+    let session = runtime
+        .open_session("", &workspace, &Default::default())
+        .unwrap();
+    let source = "Constructed example. A gets 2 of 2 and 0 of 8 correct. B gets 0 of 2 and 4 of 8. Averaging test sets equally gives A 50% and B 25%. Pooling examples gives A 20% and B 40%.";
+    let schema = r#"{"title":"","abstract":"","introduction":"","figure1_caption":"","figure1_spec":{"kind":"paradigm_contrast","prior_title":"","prior_steps":[{"title":"","role":"input"},{"title":"","role":"failure"}],"failure_callout":"","ours_title":"","ours_steps":[{"title":"","role":"input"},{"title":"","role":"novel"}],"invariant_callout":""}}"#;
+    let request = TurnRequest {
+        model,
+        text: format!("No tools or file access. Return only one JSON object with plain text, no TeX or markdown. Write an English methods note opening on why rankings reverse, and when to use each average. Use the same short input label on both paths. Include each pair of percentages and its winner on its path. No caption prefix. Use only these observations.\n{source}\nSchema\n{schema}"),
+        workspace,
+        approval_policy: "never".into(),
+        metadata: Default::default(),
+    };
+    let result = runtime.run_turn(&session, &request, &mut |_| {});
+    let _ = runtime.close_session(&session);
+    runtime.close();
+    let result = result.unwrap();
+    assert_eq!(result.status, TurnStatus::Completed);
+    let draft: Value = serde_json::from_str(&result.text).expect("a raw JSON draft");
+    let plain = |key: &str| {
+        let text = draft[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .expect(key);
+        assert!(!text.contains(['\\', '$']), "plain text expected");
+        figures::tex_escape(text)
+    };
+    let spec = draft["figure1_spec"].to_string();
+    assert!(!spec.contains(['\\', '$']));
+    for accuracy in ["50%", "25%", "20%", "40%"] {
+        assert!(spec.contains(accuracy), "opening omitted {accuracy}");
+    }
+    assert!(!draft["figure1_caption"]
+        .as_str()
+        .unwrap()
+        .contains(['\\', '$']));
+    let opening = document::opening_figure(&draft, &json!({"sources_text":source}))
+        .unwrap()
+        .unwrap();
+    let float = figures::wrap_figure_float(
+        "overview.tex",
+        &opening.caption,
+        "fig:overview",
+        opening.wide,
+    );
+    let paper = ws.join("paper");
+    fs::create_dir(&paper).unwrap();
+    fs::write(ws.join("draft.json"), result.text).unwrap();
+    fs::write(paper.join("overview.tex"), opening.tex).unwrap();
+    let main = venue::frame_fallback_ccfa_tex(
+        "ACL",
+        &plain("title"),
+        "Constructed example",
+        &plain("abstract"),
+        &format!(
+            "{float}\n\\section{{Introduction}}\n{}",
+            plain("introduction")
+        ),
+        "",
+        &figures::figure_preamble_packages(figures::PalettePreset::Editorial),
+        true,
+    );
+    fs::write(paper.join("main.tex"), main).unwrap();
+    let (output, _) = tofu_core_rs::engine::tools::paper_studio::run_paper_studio_tool(
+        &ws,
+        1,
+        "paper_compile",
+        &json!({"project_dir":"paper","attach_sheet":false}),
+    )
+    .unwrap();
+    let qa: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(qa["ok"], true, "{qa}");
+    assert_eq!(qa["compile_qa"]["overfull_count"], 0, "{qa}");
+    assert!(paper.join("main.pdf").is_file());
+    eprintln!("OpenCode opening compiled in {}", paper.display());
 }
 
 #[test]

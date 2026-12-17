@@ -152,8 +152,14 @@ fn prepare_at(
     }
     let scratch_root = data_dir.join("subscription-install");
     fs::create_dir_all(&scratch_root).map_err(|_| "install_failed")?;
-    let scratch = tempfile::Builder::new()
-        .prefix("antigravity-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("antigravity-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder
         .tempdir_in(scratch_root)
         .map_err(|_| "install_failed")?;
     Ok(Preparation::Ready(Staging {
@@ -348,3 +354,26 @@ fn copy_executable(_input: File, _staged: &mut NamedTempFile) -> InstallResult<(
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod security_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn prepare_at_creates_private_0700_scratch_dir() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        let Preparation::Ready(staging) =
+            prepare_at(root.path(), &bin, || None).expect("prepare_at")
+        else {
+            panic!("expected ready staging");
+        };
+        let mode = fs::symlink_metadata(staging.scratch.path())
+            .expect("scratch metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "antigravity scratch dir must be 0o700");
+    }
+}

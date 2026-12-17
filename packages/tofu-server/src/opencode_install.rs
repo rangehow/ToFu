@@ -178,8 +178,14 @@ fn prepare_at(
     }
     let scratch_root = data_dir.join("subscription-install");
     fs::create_dir_all(&scratch_root).map_err(|_| "install_failed")?;
-    let scratch = tempfile::Builder::new()
-        .prefix("opencode-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("opencode-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let scratch = builder
         .tempdir_in(scratch_root)
         .map_err(|_| "install_failed")?;
     Ok(Preparation::Ready(Staging {
@@ -771,5 +777,25 @@ mod tests {
         );
         copy_executable_zip_with_limits(&payload, &mut staged, 2, 1024, 128)
             .expect("zip within bounds must succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_at_creates_private_0700_scratch_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        let Preparation::Ready(staging) =
+            prepare_at(root.path(), &bin, || None).expect("prepare_at")
+        else {
+            panic!("expected ready staging");
+        };
+        let mode = fs::symlink_metadata(staging.scratch.path())
+            .expect("scratch metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "opencode scratch dir must be 0o700");
     }
 }

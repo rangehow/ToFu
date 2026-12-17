@@ -871,6 +871,50 @@ where
     Ok(payload)
 }
 
+fn open_install_lock(path: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        open(
+            path,
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map(File::from)
+        .map_err(io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "install lock path is not a regular file",
+                ));
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
+fn create_staging_dir(bin_dir: &Path, prefix: &str) -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(bin_dir)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install_tgz_binaries_from_url<F>(
     data_dir: PathBuf,
@@ -894,21 +938,14 @@ where
         move || -> Result<Option<(File, TempDir)>, String> {
             fs::create_dir_all(&bin_dir)
                 .map_err(|e| format!("Failed to create bin directory: {e}"))?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(bin_dir.join(format!(".{label}-install.lock")))
+            let lock = open_install_lock(&bin_dir.join(format!(".{label}-install.lock")))
                 .map_err(|e| format!("Failed to open install lock: {e}"))?;
             fs2::FileExt::lock_exclusive(&lock)
                 .map_err(|e| format!("Another installation is in progress: {e}"))?;
             if binary_names.iter().all(|name| bin_dir.join(name).is_file()) {
                 return Ok(None);
             }
-            let scratch = tempfile::Builder::new()
-                .prefix(&format!("{label}-"))
-                .tempdir_in(&bin_dir)
+            let scratch = create_staging_dir(&bin_dir, &format!("{label}-"))
                 .map_err(|e| format!("Failed to create staging dir: {e}"))?;
             Ok(Some((lock, scratch)))
         }
@@ -1299,12 +1336,7 @@ where
         move || -> Result<Option<(File, TempDir)>, String> {
             fs::create_dir_all(&bin_dir)
                 .map_err(|e| format!("Failed to create bin directory: {e}"))?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(bin_dir.join(".cloudflared-install.lock"))
+            let lock = open_install_lock(&bin_dir.join(".cloudflared-install.lock"))
                 .map_err(|e| format!("Failed to open install lock: {e}"))?;
             fs2::FileExt::lock_exclusive(&lock)
                 .map_err(|e| format!("Another installation is in progress: {e}"))?;
@@ -1312,9 +1344,7 @@ where
             if target.is_file() {
                 return Ok(None);
             }
-            let scratch = tempfile::Builder::new()
-                .prefix("cloudflared-")
-                .tempdir_in(&bin_dir)
+            let scratch = create_staging_dir(&bin_dir, "cloudflared-")
                 .map_err(|e| format!("Failed to create staging dir: {e}"))?;
             Ok(Some((lock, scratch)))
         }
@@ -2888,5 +2918,157 @@ mod tests {
             server.join().expect("server"),
             vec!["/releases/latest", "/dl/frp_sha256_checksums.txt"]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_paths_reject_symlink_locks_and_use_private_modes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Mutex;
+
+        let dummy_sha = "0".repeat(64);
+        let abort_fetch =
+            |_, _| -> FetchHopFuture { Box::pin(async { Err("stop-after-prepare".to_owned()) }) };
+
+        // 1. Pre-planted dangling and existing symlinks at both lock paths are rejected.
+        for (is_tgz, label, lock_name) in [
+            (false, "cloudflared", ".cloudflared-install.lock"),
+            (true, "frpc", ".frpc-install.lock"),
+        ] {
+            for existing_target in [false, true] {
+                let data_dir = tempfile::tempdir().expect("tempdir");
+                let bin_dir = data_dir.path().join("bin");
+                fs::create_dir_all(&bin_dir).expect("mkdir bin");
+                let target = data_dir.path().join("victim.lock");
+                if existing_target {
+                    fs::write(&target, b"keep").expect("write target");
+                }
+                symlink(&target, bin_dir.join(lock_name)).expect("symlink lock");
+                let res = if is_tgz {
+                    install_tgz_binaries_from_url(
+                        data_dir.path().to_path_buf(),
+                        label,
+                        &["frpc"],
+                        "http://127.0.0.1:1/asset.tar.gz",
+                        &dummy_sha,
+                        None,
+                        16,
+                        1024,
+                        Duration::from_secs(5),
+                        true,
+                        abort_fetch,
+                    )
+                    .await
+                } else {
+                    install_from_url(
+                        data_dir.path().to_path_buf(),
+                        "http://127.0.0.1:1/cloudflared",
+                        false,
+                        &dummy_sha,
+                        16,
+                        1024,
+                        Duration::from_secs(5),
+                        true,
+                        abort_fetch,
+                    )
+                    .await
+                };
+                assert_eq!(res["status"], "failed", "symlink lock must fail: {res}");
+                assert!(
+                    res["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.contains("install lock")),
+                    "expected install lock failure for {lock_name} (existing={existing_target}): {res}"
+                );
+                if existing_target {
+                    assert_eq!(fs::read(&target).expect("read victim"), b"keep");
+                } else {
+                    assert!(
+                        !target.exists(),
+                        "dangling symlink target must not be created for {lock_name}"
+                    );
+                }
+            }
+        }
+
+        // 2. Fresh installs create 0o600 lock files and 0o700 staging directories.
+        for (is_tgz, label, lock_name, prefix) in [
+            (
+                false,
+                "cloudflared",
+                ".cloudflared-install.lock",
+                "cloudflared-",
+            ),
+            (true, "frpc", ".frpc-install.lock", "frpc-"),
+        ] {
+            let data_dir = tempfile::tempdir().expect("tempdir");
+            let bin_dir = data_dir.path().join("bin");
+            let observed = Arc::new(Mutex::new(None::<(u32, u32)>));
+            let inspect_bin = bin_dir.clone();
+            let inspect_out = Arc::clone(&observed);
+            let inspect_fetch = move |_, _| -> FetchHopFuture {
+                let lock_mode = fs::symlink_metadata(inspect_bin.join(lock_name))
+                    .expect("lock metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                let stage_mode = fs::read_dir(&inspect_bin)
+                    .expect("read bin_dir")
+                    .filter_map(Result::ok)
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with(prefix))
+                    })
+                    .map(|entry| {
+                        fs::symlink_metadata(entry.path())
+                            .expect("stage metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777
+                    })
+                    .expect("live staging directory must exist during fetch");
+                *inspect_out.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((lock_mode, stage_mode));
+                Box::pin(async { Err("stop-after-prepare".to_owned()) })
+            };
+            let res = if is_tgz {
+                install_tgz_binaries_from_url(
+                    data_dir.path().to_path_buf(),
+                    label,
+                    &["frpc"],
+                    "http://127.0.0.1:1/asset.tar.gz",
+                    &dummy_sha,
+                    None,
+                    16,
+                    1024,
+                    Duration::from_secs(5),
+                    true,
+                    inspect_fetch,
+                )
+                .await
+            } else {
+                install_from_url(
+                    data_dir.path().to_path_buf(),
+                    "http://127.0.0.1:1/cloudflared",
+                    false,
+                    &dummy_sha,
+                    16,
+                    1024,
+                    Duration::from_secs(5),
+                    true,
+                    inspect_fetch,
+                )
+                .await
+            };
+            assert_eq!(res["status"], "failed", "expected aborted fetch: {res}");
+            let (lock_mode, stage_mode) = observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("fetch hook observed staging dir");
+            assert_eq!(lock_mode, 0o600, "{lock_name} must be 0o600");
+            assert_eq!(stage_mode, 0o700, "{prefix}* staging dir must be 0o700");
+        }
     }
 }

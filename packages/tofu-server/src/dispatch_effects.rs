@@ -32,11 +32,11 @@ use tofu_storage_client::StorageV2Client;
 const WORKER_CHECKPOINT_NAMESPACE: &str = "dag.worker_checkpoint.v1";
 /// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
 /// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
-const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+pub(crate) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
 
 use tofu_bytes_util::sha256_hex;
 
-fn content_addressed_command_id(
+pub(crate) fn content_addressed_command_id(
     operation: &str,
     owner_user_id: i64,
     candidate_prefix: &str,

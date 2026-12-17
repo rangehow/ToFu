@@ -7,10 +7,10 @@ use std::{collections::HashMap, fs, io, path::Path};
 use tofu_media_studio::slides::{import_pptx::import_pptx_preview, pptd, render_html};
 
 pub(crate) fn page_html(bytes: &[u8], index: usize) -> io::Result<(String, u32, u32)> {
-    let work = tempfile::tempdir()?;
+    let work = create_private_workdir()?;
     let input = work.path().join("source.pptx");
     let deck = work.path().join("deck");
-    fs::write(&input, bytes)?;
+    write_private_new(&input, bytes)?;
     let deck_root = deck.to_str().ok_or(io::ErrorKind::InvalidData)?;
     let mut report = import_pptx_preview(
         input.to_str().ok_or(io::ErrorKind::InvalidData)?,
@@ -103,11 +103,66 @@ pub(crate) fn embedded_image(deck_root: &str, source: &Value) -> io::Result<Stri
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
+fn create_private_workdir() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use tofu_media_studio::slides::pptx_qa::MAX_PART_BYTES;
+
+    #[test]
+    fn preview_workdir_and_source_pptx_are_private_and_exclusive() {
+        let work = create_private_workdir().expect("workdir");
+        let dir_mode = fs::symlink_metadata(work.path())
+            .expect("workdir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "preview workdir must be 0o700");
+
+        let input = work.path().join("source.pptx");
+        write_private_new(&input, b"pptx-bytes").expect("write source.pptx");
+        let file_mode = fs::symlink_metadata(&input)
+            .expect("source metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "source.pptx must be 0o600");
+        assert_eq!(fs::read(&input).expect("read source"), b"pptx-bytes");
+
+        let err = write_private_new(&input, b"overwrite").expect_err("must reject existing file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let target = work.path().join("outside");
+        let link = work.path().join("link.pptx");
+        symlink(&target, &link).expect("symlink");
+        let err = write_private_new(&link, b"through-link").expect_err("must reject symlink");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!target.exists());
+    }
 
     #[test]
     fn embedded_image_rejects_in_deck_symlink_directory_and_oversized_sparse_file() {

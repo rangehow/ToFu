@@ -15,7 +15,7 @@ use tofu_media_studio::slides::import_pptx::pptx_template_metadata;
 pub(crate) fn import(data_dir: &Path, upload: TemplateUpload) -> io::Result<Value> {
     let root = data_dir.join("slides").join("templates");
     fs::create_dir_all(&root)?;
-    let work = tempfile::tempdir_in(&root)?;
+    let work = create_staging_dir(&root)?;
     let source = work.path().join("source.pptx");
     write_synced(&source, &upload.pptx)?;
     let mut template = pptx_template_metadata(source.to_str().ok_or(io::ErrorKind::InvalidInput)?)
@@ -41,6 +41,16 @@ pub(crate) fn import(data_dir: &Path, upload: TemplateUpload) -> io::Result<Valu
     )?;
     fs::rename(work.path(), root.join(id))?;
     Ok(template)
+}
+
+fn create_staging_dir(root: &Path) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -76,4 +86,22 @@ fn normalize_fonts(theme: &mut Value) -> Map<String, Value> {
         }
     }
     substitutions
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn template_staging_dir_is_private_0700() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let work = create_staging_dir(root.path()).expect("staging dir");
+        let mode = fs::symlink_metadata(work.path())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "template staging dir must be 0o700");
+    }
 }

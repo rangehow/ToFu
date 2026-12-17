@@ -136,19 +136,25 @@ export function renderBackgroundActivityAgent(document: Document, input: Row, tt
     id.textContent = logId;
     id.title = tt('bgActivity.copyLogId', 'Copy log ID: {id}', { id: logId });
     id.setAttribute('aria-label', id.title);
+    const markCopyFailed = () => {
+      if (!id.isConnected) return;
+      id.title = tt('convLifecycle.copyFailed', 'Copy failed');
+      id.setAttribute('aria-label', id.title);
+    };
     id.addEventListener('click', async event => {
       event.stopPropagation();
+      const clipboard = document.defaultView?.navigator?.clipboard;
+      if (!clipboard?.writeText) {
+        markCopyFailed();
+        return;
+      }
       try {
-        const clipboard = document.defaultView?.navigator.clipboard;
-        if (!clipboard) throw new Error('Clipboard unavailable');
         await clipboard.writeText(logId);
         if (!id.isConnected) return;
         id.title = tt('timerBlock.idCopied', 'Copied!');
         id.setAttribute('aria-label', id.title);
       } catch {
-        if (!id.isConnected) return;
-        id.title = tt('convLifecycle.copyFailed', 'Copy failed');
-        id.setAttribute('aria-label', id.title);
+        markCopyFailed();
       }
     });
     row.appendChild(id);

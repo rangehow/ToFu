@@ -213,6 +213,42 @@ impl RouteProbe for AlwaysDead {
 }
 
 #[test]
+fn warmed_direct_route_cannot_escape_a_failed_subscription_proxy() {
+    struct DirectOnly;
+    impl RouteProbe for DirectOnly {
+        fn probe(&self, request: ProbeRequest) -> Option<u16> {
+            request.proxy_url.is_none().then_some(200)
+        }
+    }
+    let config = Settings::new();
+    config.save(&json!({"proxy_pool":[{"id":"models","scope":"subscription",
+        "enabled":true,"url":"http://proxy.test:3128"}]}));
+    let svc = service(&config, Arc::new(DirectOnly));
+    let global = json!({"url":URL,"scope":"global"});
+    let model = json!({"url":URL,"scope":"subscription"});
+    let direct = svc
+        .dispatch(OWNER, "network.route_candidates", &global)
+        .unwrap();
+    assert_eq!(direct[0]["mode"], "direct");
+    assert_eq!(
+        svc.dispatch(OWNER, "network.report", &report(URL, &direct[0], true))
+            .unwrap(),
+        json!({"accepted":true})
+    );
+    assert_eq!(
+        svc.dispatch(OWNER, "network.route_candidates", &model)
+            .unwrap(),
+        json!([])
+    );
+    config.save(&json!({"proxy_bypass_domains":["destination.test"]}));
+    assert_eq!(
+        svc.dispatch(OWNER, "network.route_candidates", &model)
+            .unwrap()[0]["mode"],
+        "direct"
+    );
+}
+
+#[test]
 fn settings_failure_override_and_changed_topology_fail_closed() {
     let config = Settings::new();
     let service = service(&config, Arc::new(AlwaysDead));

@@ -67,7 +67,7 @@ impl LicenseStore {
             .into());
         }
         let normalized_tenant = normalize_tenant(tenant);
-        let eligible: HashSet<_> = catalog
+        let mut eligible: HashSet<_> = catalog
             .grants
             .iter()
             .filter(|grant| {
@@ -86,10 +86,30 @@ impl LicenseStore {
         let revoked = self.read_revocations()?;
         let keys = self.trusted_public_keys_snapshot();
         let refs: Vec<_> = keys.iter().map(String::as_str).collect();
-        for item in records {
+        // The issuer appends each renewal after its predecessor. An explicit
+        // binding takes precedence. Never inherit across tenants or a refund.
+        for item in &records {
+            if item.refunded_at.is_some() || item.revoked || revoked.contains(&item.license_id) {
+                eligible.remove(item.license_id.as_str());
+                continue;
+            }
+            if !seen.contains(&item.license_id)
+                && item
+                    .renewed_from
+                    .as_deref()
+                    .is_some_and(|id| eligible.contains(id))
+                && normalize_tenant(item.tenant_id.as_deref()) == normalized_tenant
+            {
+                eligible.insert(item.license_id.as_str());
+            }
+        }
+        for item in &records {
             if !eligible.contains(item.license_id.as_str())
                 || item.revoked
-                || item.payment.is_none_or(|payment| payment.amount_minor == 0)
+                || item
+                    .payment
+                    .as_ref()
+                    .is_none_or(|payment| payment.amount_minor == 0)
                 || item.payment_source.is_none()
                 || item
                     .order_ref

@@ -259,7 +259,7 @@ pub fn tool_search_memories_with_roots(
     let query_emb = if query.is_empty() {
         None
     } else {
-        fetch_embedding_if_configured(data_root, query)
+        fetch_embedding_if_configured(ctx.owner_user_id, data_root, query)
     };
     let hits = match search_owner_memories_via_authority(
         ctx.client,
@@ -447,7 +447,7 @@ pub fn tool_create_memory_with_roots(
         load_and_sync_owner_memories(ctx.client, data_root, workspace, ctx.owner_user_id)
             .unwrap_or_default();
     let embed_text = format!("{effective_name}\n{description}\n{body}");
-    let embedding = fetch_embedding_if_configured(data_root, &embed_text);
+    let embedding = fetch_embedding_if_configured(ctx.owner_user_id, data_root, &embed_text);
 
     let plan = consolidate_memory_write(
         &existing,
@@ -577,7 +577,7 @@ pub fn tool_search_knowledge_with_roots(
             }
         }
     }
-    let query_embedding = fetch_embedding_if_configured(data_root, query);
+    let query_embedding = fetch_embedding_if_configured(ctx.owner_user_id, data_root, query);
     if tokens.is_empty() && query_embedding.is_none() {
         return ToolRun::Finished {
             output: json!({ "query": query, "count": 0, "results": [] }).to_string(),

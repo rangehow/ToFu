@@ -236,7 +236,7 @@ const PROBE_INIT_SCRIPT = `
     domNodesHistogram(limit = 12) {
       const candidates = new Set();
       for (const el of document.querySelectorAll(
-        'body > *, .main > *, .chat-wrapper > *, #sidebar > *, #worldPageContainer > *, #worldPageContainer .evo-stage-targets, #convDock > *, #messages, #conversationList, .input-area > *',
+        'body > *, .main > *, .chat-wrapper > *, #sidebar > *, #worldPageContainer > *, #worldPageContainer .evo-stage-targets, #convDock > *, #messages, #conversationList, .input-area > *, .input-inner > *, #presetDropdown > *',
       )) {
         candidates.add(el);
       }

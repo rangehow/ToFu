@@ -8,6 +8,7 @@
  * revoke/restore keys, and walk through the zero-code launch checklist.
  */
 
+import { filters, subscriptionLedger, type Fulfillment, type OrderFilter } from './subscriptions';
 import { apiTransport, ApiError } from '../api/transport';
 
 import { createButton, createField } from '../ui';
@@ -35,10 +36,13 @@ function money(currency: Payment['currency'], minor: bigint): string {
 function receipts(issued: readonly IssuedLicenseRecord[], currency: Payment['currency']): [string, string, string] {
   const payments = issued.flatMap(r => r.payment?.currency === currency ? [r.payment] : []);
   const gross = payments.reduce((sum, p) => sum + BigInt(p.amount_minor), 0n);
+  const refunded = issued.reduce((sum, r) => r.refunded_at && r.payment?.currency === currency
+    ? sum + BigInt(r.payment.amount_minor) : sum, 0n);
   const missing = payments.filter(p => p.cost_minor == null).length;
   const cost = payments.reduce((sum, p) => sum + BigInt(p.cost_minor ?? 0), 0n);
-  return [`${currency} 累计收款 · ${payments.length} 单`, money(currency, gross),
-    missing ? `${missing} 单未录入成本` : `扣除已录成本后 ${money(currency, gross - cost)}`];
+  return [`${currency} 净收款 · ${payments.length} 单`, money(currency, gross - refunded),
+    (refunded ? `已退款 ${money(currency, refunded)} · ` : '') +
+    (missing ? `${missing} 单未录入成本` : `扣除已录成本后 ${money(currency, gross - refunded - cost)}`)];
 }
 
 export interface IssuerPublicSummary {
@@ -52,6 +56,10 @@ export interface IssuedLicenseRecord {
   key_id: string;
   tier: 'pro' | 'lab' | 'enterprise';
   owner_user_id: string;
+  tenant_id?: string | null;
+  renewed_from?: string | null;
+  delivered_at?: number | null;
+  refunded_at?: number | null;
   display_name?: string | null;
   billing_email?: string | null;
   seats: number;
@@ -78,6 +86,8 @@ export interface AdminStats {
 }
 
 export interface AdminOverview {
+  as_of?: number;
+  afdian_configured?: boolean;
   issuer: IssuerPublicSummary | null;
   trusted_public_keys: string[];
   revoked_ids: string[];
@@ -86,6 +96,8 @@ export interface AdminOverview {
 }
 
 export interface AdminMintPayload {
+  renew_license_id?: string;
+  tenant_id?: string;
   tier: 'pro' | 'lab' | 'enterprise';
   owner_prefix: string;
   display_name?: string;
@@ -109,7 +121,8 @@ export interface AdminMintResult {
 export interface StudioConsolePorts {
   overview(): Promise<AdminOverview>;
   initKey(rotate?: boolean): Promise<IssuerPublicSummary>;
-  mint(payload: AdminMintPayload | { afdian_order: string }): Promise<AdminMintResult>;
+  fulfill(licenseId: string, action: Fulfillment): Promise<AdminOverview>;
+  mint(payload: AdminMintPayload | { afdian_order: string; renew_license_id?: string }): Promise<AdminMintResult>;
   revoke(licenseId: string): Promise<AdminOverview>;
   unrevoke(licenseId: string): Promise<AdminOverview>;
 }
@@ -238,6 +251,9 @@ function defaultPorts(): StudioConsolePorts {
       json: payload,
       onError: 'throw',
     }),
+    fulfill: (licenseId, action) => apiTransport.request<AdminOverview>('/api/v4/licensing/admin/fulfillment', {
+      method: 'POST', json: { license_id: licenseId, action }, onError: 'throw',
+    }),
     revoke: licenseId => apiTransport.request<AdminOverview>('/api/v4/licensing/admin/revoke', {
       method: 'POST',
       json: { license_id: licenseId },
@@ -254,7 +270,7 @@ function defaultPorts(): StudioConsolePorts {
 function fmtDate(ts?: number | null): string {
   if (!ts) return '永久';
   try {
-    return new Date(ts * 1000).toLocaleDateString('zh-CN');
+    return new Date(ts * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC');
   } catch {
     return String(ts);
   }
@@ -317,11 +333,12 @@ const csvCell = (v: unknown) => {
 
 /** Reconcile gross receipts against provider statements without exporting a code pool. */
 export function buildSalesCsv(records: readonly IssuedLicenseRecord[]): string {
-  const lines = ['order_ref,source,issued_at_unix,tier,seats,currency,amount_minor,cost_minor,revoked'];
+  const lines = ['order_ref,source,issued_at_unix,tier,seats,currency,amount_minor,cost_minor,revoked,expires_at_unix,delivered_at_unix,refunded_at_unix,renewed_from'];
   for (const r of records) {
     if (!r.payment) continue;
     lines.push([r.order_ref, r.payment_source, r.issued_at, r.tier, r.seats,
-      r.payment.currency, r.payment.amount_minor, r.payment.cost_minor, r.revoked].map(csvCell).join(','));
+      r.payment.currency, r.payment.amount_minor, r.payment.cost_minor, r.revoked, r.expires_at,
+      r.delivered_at, r.refunded_at, r.renewed_from].map(csvCell).join(','));
   }
   return lines.join('\n');
 }
@@ -367,7 +384,10 @@ export function mountStudioAdminConsole(
 ) {
   let overview: AdminOverview | null = null;
   let lastMinted: IssuedLicenseRecord[] = [];
-  let activeSubTab: 'issuer' | 'deploy' = 'issuer';
+  let activeSubTab: 'issuer' | 'orders' | 'deploy' = 'issuer';
+  let renewal: IssuedLicenseRecord | null = null;
+  let filter: OrderFilter = 'all';
+  let confirmation: {record: IssuedLicenseRecord; action: Fulfillment} | null = null;
   let activePreset: MintPreset = MINT_PRESETS[0];
   let searchQuery = '';
   let notice: { tone: 'ok' | 'error'; text: string } | null = null;
@@ -460,7 +480,7 @@ export function mountStudioAdminConsole(
     const note = String(fd.get('note') || '').trim();
     const seats = Number(fd.get('seats'));
     const days = Number(fd.get('days'));
-    const count = Number(fd.get('count'));
+    const count = renewal ? 1 : Number(fd.get('count'));
     try {
       const currency = fd.get('currency');
       const amount = String(fd.get('amount') || '').trim();
@@ -473,15 +493,19 @@ export function mountStudioAdminConsole(
         payment = { currency, amount_minor: minorUnits(amount), cost_minor: cost ? minorUnits(cost) : undefined };
         if (!payment.amount_minor) throw new Error('实收须大于 0，试用与未售授权请留空。');
       }
+      if (payment && days <= 0) throw new Error('已核款订单需要正整数有效天数。');
+      if (renewal && (!payment || days <= 0)) throw new Error('续期需要新的已核款订单和有效天数。');
       await issue({
         payment,
-        tier,
+        tier: renewal?.tier ?? tier,
+        renew_license_id: renewal?.license_id,
+        tenant_id: renewal?.tenant_id ?? undefined,
         owner_prefix: ownerPrefix,
         display_name: displayName || undefined,
         billing_email: billingEmail || undefined,
-        seats,
+        seats: renewal?.seats ?? seats,
         days: days > 0 ? days : undefined,
-        grace_days: activePreset.id === 'lab_pilot' ? 0 : 7,
+        grace_days: Number(fd.get('grace_days')),
         order_ref: orderRef || undefined,
         note: note || undefined,
         count,
@@ -500,6 +524,9 @@ export function mountStudioAdminConsole(
     try {
       const result = await ports.mint(payload);
       lastMinted = result.minted;
+      renewal = null;
+      filter = 'all';
+      searchQuery = '';
       draft = null;
       orderNumber = '';
       notice = { tone: 'ok', text: `已签发 ${result.minted.length} 份授权。请通过已核实的原订单渠道交付。` };
@@ -519,9 +546,11 @@ export function mountStudioAdminConsole(
     busy = true;
     render();
     try {
+      const responseConfig = overview?.afdian_configured;
       overview = currentlyRevoked
         ? await ports.unrevoke(licenseId)
         : await ports.revoke(licenseId);
+      if (responseConfig !== undefined) overview.afdian_configured = responseConfig;
       lastMinted = [];
       notice = {
         tone: 'ok',
@@ -532,6 +561,29 @@ export function mountStudioAdminConsole(
         tone: 'error',
         text: error instanceof Error ? error.message : '操作失败',
       };
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function fulfill(record: IssuedLicenseRecord, action: Fulfillment): Promise<void> {
+    if (busy) return;
+    busy = true;
+    confirmation = null;
+    notice = null;
+    lastMinted = [];
+    render();
+    try {
+      const responseConfig = overview?.afdian_configured;
+      overview = await ports.fulfill(record.license_id, action);
+      if (renewal?.license_id === record.license_id) renewal = null;
+      if (responseConfig !== undefined) overview.afdian_configured = responseConfig;
+      notice = {tone:'ok', text: action === 'delivered'
+        ? '已记录交付时间。买家可在设置中粘贴激活码。'
+        : '已记录全额退款并吊销授权。请同步吊销列表和会员服务台账。'};
+    } catch (error) {
+      notice = {tone:'error', text:error instanceof Error ? error.message : '记录失败。请刷新台账后核对。'};
     } finally {
       busy = false;
       render();
@@ -555,7 +607,7 @@ export function mountStudioAdminConsole(
       box.append(el('span', 'sc-kpi-label', label), el('strong', 'sc-kpi-value', val), el('small', 'sc-kpi-sub', sub));
       kpiRow.append(box);
     }
-    parent.append(kpiRow, el('p', 'sc-card-desc', '收款仅统计签发时经核实的订单。金额按原币累计，未扣退款和税费。授权吊销与退款分别处理。'));
+    parent.append(kpiRow, el('p', 'sc-card-desc', '收款仅统计签发时经核实的订单。净收款已减确认的全额退款，不含税费。授权吊销与退款分别处理。'));
 
     // 2. Signing Key Vault Card
     const keyCard = el('section', 'sc-card sc-card--brass');
@@ -600,6 +652,16 @@ export function mountStudioAdminConsole(
     }
     parent.append(keyCard);
 
+    if (renewal) {
+      const banner = el('section', 'sc-card sc-card--brass');
+      const cancel = el('button', 'btn btn-secondary btn-sm', '取消续期');
+      cancel.type = 'button';
+      cancel.disabled = busy;
+      cancel.onclick = () => { renewal = null; draft = null; orderNumber = ''; render(); };
+      banner.append(el('h3','sc-card-title','续期 · ' + (renewal.display_name || renewal.owner_user_id)),
+        el('p','sc-card-desc',`原证书 ${renewal.license_id} · 原到期 ${fmtDate(renewal.expires_at)}。请先核实新订单是同一买家。续期从原到期时间和现在中较晚者起算，需交付新码。`), cancel);
+      parent.append(banner);
+    }
     const verify = el('form', 'sc-card');
     const order = createField({ label: '爱发电订单号', value: orderNumber, required: true }, doc);
     const number = order.control as HTMLInputElement;
@@ -608,7 +670,7 @@ export function mountStudioAdminConsole(
     number.pattern = '[0-9]+';
     number.required = true;
     number.classList.add('settings-input');
-    const check = createButton({ label: busy ? '处理中…' : '查单并签发 Pro 年卡', type: 'submit',
+    const check = createButton({ label: busy ? '处理中…' : renewal ? '查单并续期 365 天' : '查单并签发 Pro 年卡', type: 'submit',
       variant: 'primary', disabled: busy || !data.issuer }, doc);
     check.classList.add('btn', 'btn-primary');
     check.dataset.verifyAfdian = 'true';
@@ -619,15 +681,19 @@ export function mountStudioAdminConsole(
     verify.addEventListener('submit', event => {
       event.preventDefault();
       orderNumber = number.value.trim();
-      void issue({ afdian_order: orderNumber });
+      void issue({ afdian_order: orderNumber, ...(renewal && {renew_license_id: renewal.license_id}) });
     });
-    parent.append(verify);
+    if (data.afdian_configured === false) {
+      check.disabled = true;
+      verify.append(el('p','sc-card-desc','尚未配置爱发电查单。请在签发机私有 payments.json 设置商户、凭据和商品 SKU，完成后刷新。'));
+    }
+    if (!renewal || (renewal.tier === 'pro' && renewal.seats === 1 && !renewal.tenant_id)) parent.append(verify);
 
     // Manual orders and unpaid inventory.
     const mintCard = el('section', 'sc-card');
     mintCard.append(
       el('h3', 'sc-card-title', '手动核款与试用'),
-      el('p', 'sc-card-desc', '先在原渠道核实到账。试用或库存请留空币种、实收与成本。有效期从签发日计算。'),
+      el('p', 'sc-card-desc', '先在原渠道核实到账。试用或库存请留空币种、实收与成本，未记收款时填 0 天代表永久。新购从签发日计算。'),
     );
 
     const presetRow = el('div', 'sc-preset-grid');
@@ -644,7 +710,7 @@ export function mountStudioAdminConsole(
       });
       presetRow.append(btn);
     }
-    mintCard.append(presetRow);
+    if (!renewal) mintCard.append(presetRow);
 
     const form = el('form', 'sc-mint-form');
     form.addEventListener('submit', e => {
@@ -661,7 +727,8 @@ export function mountStudioAdminConsole(
       input.value = value;
       if (type === 'number') {
         input.required = true;
-        input.min = name === 'days' ? '0' : '1';
+        input.min = name === 'days' || name === 'grace_days' ? '0' : '1';
+        if (name === 'grace_days') input.max = '90';
         if (name === 'count') input.max = '100';
       }
       if (placeholder) input.placeholder = placeholder;
@@ -689,7 +756,8 @@ export function mountStudioAdminConsole(
       addField('billing_email', '客户邮箱（选填）', '', 'email', 'buyer@university.edu'),
       addField('order_ref', '订单号（微信/爱发电/Paddle）', '', 'text', '如：AFD-20261202-01'),
       addField('seats', '席位数', String(activePreset.seats), 'number'),
-      addField('days', '有效天数（0=永久）', String(activePreset.days), 'number'),
+      addField('days', '有效天数（付费至少 1 天）', String(activePreset.days), 'number'),
+      addField('grace_days', '到期后离线宽限天数', '0', 'number'),
       addField('count', '批量数量（1~100）', '1', 'number'),
       addField('owner_prefix', '标识前缀', activePreset.ownerPrefix, 'text'),
     );
@@ -705,7 +773,7 @@ export function mountStudioAdminConsole(
     grid.append(noteInput);
 
     const submitRow = el('div', 'sc-btn-row');
-    const submitBtn = el('button', 'btn btn-primary', data.issuer ? '立即签发离线授权码' : '请先在上方初始化密钥');
+    const submitBtn = el('button', 'btn btn-primary', data.issuer ? renewal ? '人工核款并续期' : '立即签发离线授权码' : '请先在上方初始化密钥');
     submitBtn.type = 'submit';
     submitBtn.disabled = busy || !data.issuer;
     submitBtn.dataset.studioMintSubmit = 'true';
@@ -715,6 +783,15 @@ export function mountStudioAdminConsole(
     if (draft) for (const [name, value] of draft) {
       const field = form.elements.namedItem(name);
       if (field instanceof HTMLInputElement || field instanceof HTMLSelectElement) field.value = String(value);
+    }
+    if (renewal) {
+      for (const [key, value] of Object.entries({tier:renewal.tier, seats:renewal.seats, count:1,
+        owner_prefix:renewal.owner_user_id, display_name:renewal.display_name ?? '', billing_email:renewal.billing_email ?? ''})) {
+        const control = form.elements.namedItem(key) as HTMLInputElement | HTMLSelectElement;
+        control.value = String(value);
+        control.disabled = true;
+      }
+      (form.elements.namedItem('days') as HTMLInputElement).min = '1';
     }
     mintCard.append(form);
 
@@ -755,14 +832,18 @@ export function mountStudioAdminConsole(
     }
     parent.append(mintCard);
 
-    // 4. Issued Ledger Table
+    renderLedger(parent, data);
+  }
+
+  function renderLedger(parent: HTMLElement, data: AdminOverview): void {
+    const ledger = subscriptionLedger(data);
     const ledgerCard = el('section', 'sc-card');
     const ledgerHead = el('div', 'sc-card-head');
     ledgerHead.append(el('h3', 'sc-card-title', `已签发客户台账 (${data.issued.length})`));
     const ledgerTools = el('div', 'sc-btn-row');
     const search = el('input', 'settings-input');
     search.type = 'search';
-    search.placeholder = '按客户名 / 邮箱 / 订单号 / 证书号搜索…';
+    search.placeholder = '搜订单号、客户、邮箱、证书';
     search.value = searchQuery;
 
     const exportAllBtn = el('button', 'btn btn-secondary btn-sm', '导出全部授权码');
@@ -778,11 +859,56 @@ export function mountStudioAdminConsole(
     ledgerHead.append(ledgerTools);
     ledgerCard.append(ledgerHead);
 
+    const choices = el('div', 'sc-btn-row');
+    for (const [key, label] of Object.entries(filters) as [OrderFilter,string][]) {
+      const button = el('button', 'btn btn-sm ' + (filter === key ? 'btn-primary' : 'btn-secondary'),
+        label + ' ' + ledger.counts[key]);
+      button.type = 'button';
+      button.dataset.orderFilter = key;
+      button.setAttribute('aria-pressed', String(filter === key));
+      button.onclick = () => { filter = key; confirmation = null; render(); };
+      choices.append(button);
+    }
+    const reload = el('button','btn btn-secondary btn-sm','刷新台账');
+    reload.type = 'button';
+    reload.disabled = busy;
+    reload.onclick = async () => {
+      if (busy) return;
+      busy = true;
+      confirmation = null;
+      lastMinted = [];
+      render();
+      const ok = await refresh();
+      busy = false;
+      setNotice(ok ? null : 'error', ok ? '' : '刷新失败，当前显示上次查询结果。');
+    };
+    choices.append(reload);
+    ledgerCard.append(choices,el('p','sc-card-desc',
+      '按签发机时间 ' + fmtDate(ledger.now) + ' 计算。先核实买家，再复制发货信息，通过原订单渠道交付。交付记录由商家确认，不能证明买家已激活。'));
+    if (confirmation) {
+      const {record, action} = confirmation;
+      const panel = el('section','sc-card sc-card--brass');
+      const confirm = el('button','btn btn-primary btn-sm',action === 'delivered' ? '确认已交付' : '确认已全额退款并吊销');
+      confirm.type = 'button';
+      confirm.dataset.confirmOrder = record.license_id;
+      confirm.disabled = busy;
+      confirm.onclick = () => { void fulfill(record, action); };
+      const cancel = el('button','btn btn-secondary btn-sm','取消');
+      cancel.type = 'button';
+      cancel.onclick = () => {confirmation = null; render();};
+      const actions = el('div', 'sc-btn-row');
+      actions.append(confirm, cancel);
+      panel.append(el('strong','',`订单 ${record.order_ref} · ${record.license_id}`), el('p','sc-card-desc',
+        action === 'delivered' ? '请确认已通过原订单渠道把这份授权交给正确买家。此操作不会发送消息。'
+          : '仅在支付平台已完成全额退款后确认。此操作不会划款，将永久吊销该授权。离线设备需同步吊销列表。'),actions);
+      ledgerCard.append(panel);
+    }
     const matches = el('div', '');
     ledgerCard.append(matches);
     const renderMatches = () => {
       matches.replaceChildren();
-      const filtered = data.issued.filter(item => {
+      const filtered = ledger.rows.filter(({record:item, state}) => {
+        if (!state.matches[filter]) return false;
         if (!searchQuery) return true;
         return [item.license_id, item.display_name, item.billing_email, item.order_ref, item.note, item.tier]
           .filter(Boolean)
@@ -790,27 +916,43 @@ export function mountStudioAdminConsole(
       });
 
       if (!filtered.length) {
-        matches.append(el('p', 'sc-card-desc', '暂无匹配记录 — 在上方点一次「立即签发离线授权码」即可看到第一笔客户证书。'));
+        const empty = !data.issued.length
+          ? '还没有签发记录。请先在支付平台核实订单和买家，再到“发码”签发首份授权。'
+          : filter === 'pending' && !searchQuery ? '当前没有待交付的授权。请另行核对平台新订单。'
+          : '没有匹配记录，请调整筛选或搜索条件。';
+        matches.append(el('p', 'sc-card-desc', empty));
       } else {
         const table = el('table', 'settings-table');
         const thead = doc.createElement('thead');
-        thead.innerHTML = '<tr><th>证书 / 档位</th><th>客户与订单</th><th>席位与有效期</th><th>状态</th><th>操作</th></tr>';
+        thead.innerHTML = '<tr><th>订单与收款</th><th>客户与授权</th><th>有效期至</th><th>状态</th><th>操作</th></tr>';
         const tbody = doc.createElement('tbody');
-        for (const item of filtered.slice(0, 50)) {
+        for (const {record:item, state} of filtered) {
           const tr = doc.createElement('tr');
           const td1 = doc.createElement('td');
-          td1.append(el('strong', '', item.tier.toUpperCase()), doc.createElement('br'), el('code', '', item.license_id));
+          td1.append(el('strong', '', item.order_ref || '未关联订单'));
+          if (item.payment) {
+            const channel = item.payment_source === 'afdian' ? '爱发电' : '人工核款';
+            td1.append(el('p', 'sc-card-desc', channel + ' · ' + money(item.payment.currency, BigInt(item.payment.amount_minor))));
+          }
           const td2 = doc.createElement('td');
-          td2.textContent = [item.display_name || item.owner_user_id, item.billing_email, item.order_ref,
-            item.payment && `${item.payment_source === 'afdian' ? '爱发电' : '人工核款'} ${money(item.payment.currency, BigInt(item.payment.amount_minor))}`].filter(Boolean).join(' · ');
+          td2.append(el('strong', '', item.display_name || item.owner_user_id));
+          if (item.billing_email) td2.append(el('p', 'sc-card-desc', item.billing_email));
+          const details = el('details', 'sc-card-desc');
+          details.append(el('summary', '', item.tier.toUpperCase() + ' · ' + item.seats + ' 席'),
+            el('code', '', item.license_id), el('p', 'sc-card-desc', '签发 ' + fmtDate(item.issued_at)));
+          if (item.renewed_from) details.append(el('p', 'sc-card-desc', '续自 ' + item.renewed_from));
+          td2.append(details);
           const td3 = doc.createElement('td');
-          td3.textContent = `${item.seats} 席 · 至 ${fmtDate(item.expires_at)}`;
+          td3.append(el('span', '', fmtDate(item.expires_at)));
+          if (state.remaining != null) td3.append(el('p', 'sc-card-desc', '剩余 ' + state.remaining + ' 天'));
+          if (state.status === '宽限期') td3.append(el('p', 'sc-card-desc', '宽限至 ' + fmtDate(item.grace_until)));
           const td4 = doc.createElement('td');
-          const now = Date.now() / 1000;
-          const status = item.revoked ? '已吊销' : item.expires_at && now > item.expires_at
-            ? item.grace_until && now <= item.grace_until ? '宽限期' : '已过期' : '生效中';
-          const badge = el('span', item.revoked ? 'sc-badge sc-badge--revoked' : 'sc-badge sc-badge--ok', status);
+          const badge = el('span', 'sc-badge ' + (state.active ? 'sc-badge--ok' : 'sc-badge--revoked'), state.label);
           td4.append(badge);
+          for (const history of [item.delivered_at && '交付 ' + fmtDate(item.delivered_at),
+            item.refunded_at && '退款 ' + fmtDate(item.refunded_at)]) {
+            if (history) td4.append(el('p','sc-card-desc',history));
+          }
           const td5 = doc.createElement('td');
           const rowBtns = el('div', 'sc-btn-row');
           const cpBtn = el('button', 'btn btn-secondary btn-sm', '复制码');
@@ -828,8 +970,41 @@ export function mountStudioAdminConsole(
           revBtn.disabled = busy;
           revBtn.dataset.studioRevokeId = item.license_id;
           revBtn.addEventListener('click', () => { void handleToggleRevoke(item.license_id, item.revoked); });
-          cpBtn.disabled = msgBtn.disabled = status !== '生效中';
-          rowBtns.append(cpBtn, msgBtn, revBtn);
+          cpBtn.disabled = msgBtn.disabled = busy || !state.active;
+          if (state.active) {
+            if (state.pending) msgBtn.className = 'btn btn-primary btn-sm';
+            rowBtns.append(msgBtn, cpBtn);
+          }
+
+          const confirmAction = (action: Fulfillment, label: string) => {
+            const button = el('button','btn btn-secondary btn-sm',label);
+            button.dataset.orderAction = action;
+            button.type = 'button';
+            button.disabled = busy;
+            button.onclick = () => {
+              notice = null;
+              confirmation = {record:item, action};
+              render();
+              parent.ownerDocument.querySelector<HTMLElement>('[data-confirm-order]')?.focus();
+            };
+            rowBtns.append(button);
+          };
+          if (state.pending) confirmAction('delivered','记录交付');
+          if (state.canRenew) {
+            const renew = el('button','btn btn-secondary btn-sm','续期');
+            renew.type = 'button';
+            renew.dataset.orderRenew = item.license_id;
+            renew.disabled = busy;
+            renew.onclick = () => {
+              renewal = item; draft = null; orderNumber = ''; confirmation = null; notice = null;
+              lastMinted = []; activeSubTab = 'issuer'; activePreset = MINT_PRESETS[0]; render();
+              container.querySelector<HTMLElement>('[name=afdian_order], [name=order_ref]')?.focus();
+            };
+            rowBtns.append(renew);
+          }
+          if (!item.refunded_at) rowBtns.append(revBtn);
+          else rowBtns.append(el('span', 'sc-card-desc', '已永久吊销'));
+          if (state.canRefund) confirmAction('refunded','记录全额退款');
           td5.append(rowBtns);
           tr.append(td1, td2, td3, td4, td5);
           tbody.append(tr);
@@ -906,12 +1081,13 @@ export function mountStudioAdminConsole(
       el('h2', 'sc-title', 'ToFu Studio 授权与收款管理'),
     );
     const tabs = el('div', 'sc-subtabs');
-    for (const [id, label] of [['issuer', '发码与客户台'], ['deploy', '发布与部署']] as const) {
+    for (const [id, label] of [['issuer', '发码'], ['orders', '订阅与交付 · ' + subscriptionLedger(overview).counts.pending + ' 待发'], ['deploy', '部署']] as const) {
       const btn = el('button', 'btn btn-sm', label);
       btn.type = 'button';
       btn.dataset.active = String(activeSubTab === id);
       btn.dataset.studioSubtab = id;
       btn.addEventListener('click', () => {
+        confirmation = null;
         activeSubTab = id;
         render();
       });
@@ -928,11 +1104,19 @@ export function mountStudioAdminConsole(
 
     if (activeSubTab === 'issuer') {
       renderIssuerView(wrap);
+    } else if (activeSubTab === 'orders') {
+      renderLedger(wrap, overview);
     } else {
       renderDeployView(wrap);
     }
     container.append(wrap);
   }
 
-  return { refresh };
+  function openOrders(): void {
+    confirmation = null;
+    activeSubTab = 'orders';
+    render();
+  }
+
+  return { refresh, openOrders };
 }

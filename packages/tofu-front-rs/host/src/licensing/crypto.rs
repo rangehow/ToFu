@@ -243,10 +243,10 @@ fn verify_and_evaluate_inner(
 
     let status = match payload.expires_at {
         None => LicenseStatus::Active,
-        Some(exp) if now_unix <= exp => LicenseStatus::Active,
+        Some(exp) if now_unix < exp => LicenseStatus::Active,
         Some(exp) => {
             let grace = payload.grace_until.unwrap_or(exp);
-            if now_unix <= grace {
+            if now_unix < grace {
                 LicenseStatus::GracePeriod
             } else {
                 LicenseStatus::Expired

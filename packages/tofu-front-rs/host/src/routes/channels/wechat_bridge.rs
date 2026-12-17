@@ -23,10 +23,17 @@ use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
     InboundMessage, SendOutcome,
 };
-use super::wechat::{channel_version, configured_base, long_poll_secs, post_headers};
+use super::wechat::{channel_version, configured_base, long_poll_secs, try_post_headers};
 use super::{store_get_with, store_put_with};
 
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+fn header_prep_failed(detail: String) -> SendOutcome {
+    SendOutcome::Failed {
+        code: "not_delivered".to_owned(),
+        detail: format!("Failed preparing iLink request headers: {detail}"),
+    }
+}
 
 /// Legacy compatibility entry point (cited by `route_registry.rs`).
 /// Delegates to the unified multi-owner channel supervisor.
@@ -184,7 +191,21 @@ pub async fn run_session(
             Ok(b) => b,
             Err(_) => return,
         };
-        let headers = post_headers(&token);
+        let headers = match try_post_headers(&token) {
+            Ok(headers) => headers,
+            Err(detail) => {
+                set_account_status_if_matches(
+                    &routes.store,
+                    &account_key,
+                    Some(&binding),
+                    "disconnected",
+                    &format!("微信 getupdates failed: {detail}"),
+                    false,
+                )
+                .await;
+                return;
+            }
+        };
         let timeout = Duration::from_millis(hold_ms.max(1000));
 
         let reply = tokio::select! {
@@ -479,11 +500,15 @@ pub async fn send_outbox_text(
             detail: "Failed encoding iLink sendmessage payload".to_owned(),
         };
     };
+    let headers = match try_post_headers(&token) {
+        Ok(headers) => headers,
+        Err(detail) => return header_prep_failed(detail),
+    };
     let config_dir = routes.config_dir();
     let response = match egress_http_request(
         "POST",
         &url,
-        &post_headers(&token),
+        &headers,
         Some(&encoded),
         Duration::from_secs(long_poll_secs()),
         MAX_RESPONSE_BYTES,
@@ -640,11 +665,15 @@ pub async fn send_outbox_attachment(
             detail: "Failed encoding iLink getuploadurl payload".to_owned(),
         };
     };
+    let prep_headers = match try_post_headers(&token) {
+        Ok(headers) => headers,
+        Err(detail) => return header_prep_failed(detail),
+    };
     let config_dir = routes.config_dir();
     let prep_resp = match egress_http_request(
         "POST",
         &prep_url,
-        &post_headers(&token),
+        &prep_headers,
         Some(&prep_bytes),
         Duration::from_secs(long_poll_secs()),
         MAX_RESPONSE_BYTES,
@@ -789,10 +818,14 @@ pub async fn send_outbox_attachment(
             detail: "Failed encoding iLink attachment message".to_owned(),
         };
     };
+    let send_headers = match try_post_headers(&token) {
+        Ok(headers) => headers,
+        Err(detail) => return header_prep_failed(detail),
+    };
     let resp = match egress_http_request(
         "POST",
         &send_url,
-        &post_headers(&token),
+        &send_headers,
         Some(&encoded),
         Duration::from_secs(long_poll_secs()),
         MAX_RESPONSE_BYTES,

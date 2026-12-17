@@ -10360,7 +10360,7 @@ function loadConversation(id, options = {}) {
   // outside the loaded catalog without bypassing TurnStore transcript hydration.
   const missing = _projectConversationNavigation.resolveMissing(id, {
     contains: (key) => conversations.some((conversation) => conversation.id === key),
-    fetch: (key) => Api.conversations.get(key, { onError: 'throw' }),
+    fetch: (key) => Api.conversations.get(key, { query: { window: 1 }, onError: 'throw' }),
     merge: (row) => {
       _globalConvPageBoundary ||= _oldestGlobalConvBoundary(conversations);
       mergeConversationCatalogRows([row]);

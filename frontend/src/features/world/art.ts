@@ -7,7 +7,7 @@
  * scene does not draw that person.
  * `onLoad` asks for a frame whenever something new can be drawn.
  * Entry point: createWorldArt. Dependency: assets/manifest.generated.ts. */
-import { ATLAS, DOCS, EMBLEMS, LIVE, type WorldTheme } from './assets/manifest.generated';
+import { ATLAS, DOCS, EMBLEMS, LIVE, PEOPLE, type WorldTheme } from './assets/manifest.generated';
 
 /** Pixels per scene unit in the shipped art (the atlas is a 2x WebP; sheets and sprites follow it). */
 export const ART_SCALE = ATLAS.scale;
@@ -25,6 +25,35 @@ export type SpriteName = keyof typeof SPRITES;
 export const spriteArt = (name: SpriteName): SpriteArt => SPRITES[name];
 
 type Source = CanvasImageSource & { width: number; height: number };
+
+const SHEET_THEME = new Map<string, WorldTheme>();
+for (const variants of Object.values(PEOPLE)) {
+  for (const variant of variants) {
+    SHEET_THEME.set(variant.url.light, 'light');
+    SHEET_THEME.set(variant.url.dark, 'dark');
+  }
+}
+
+function sheetThemeOf(url: string): WorldTheme | null {
+  const known = SHEET_THEME.get(url);
+  if (known) return known;
+  if (url.includes('.dark.')) return 'dark';
+  if (url.includes('.light.')) return 'light';
+  return null;
+}
+
+function closeSource(source: Source | null | undefined): void {
+  if (!source) return;
+  if (typeof (source as ImageBitmap).close === 'function') {
+    (source as ImageBitmap).close();
+  } else if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
+    source.width = 0;
+    source.height = 0;
+  } else if (typeof OffscreenCanvas !== 'undefined' && source instanceof OffscreenCanvas) {
+    source.width = 0;
+    source.height = 0;
+  }
+}
 
 async function decodeBitmap(url: string): Promise<Source | null> {
   try {
@@ -54,30 +83,77 @@ async function rasterize(url: string, size: readonly number[]): Promise<Source |
 export function createWorldArt(onLoad: () => void) {
   const decoded = new Map<string, Source>();
   const pending = new Map<string, Promise<Source | null>>();
+  const byTheme = new Map<WorldTheme, Set<string>>();
   let wanted: WorldTheme | null = null;
   let shown: WorldTheme | null = null;
   let disposed = false;
 
-  function load(url: string, decode: () => Promise<Source | null>): Promise<Source | null> {
+  function trackTheme(theme: WorldTheme | null, url: string): void {
+    if (!theme) return;
+    let urls = byTheme.get(theme);
+    if (!urls) {
+      urls = new Set();
+      byTheme.set(theme, urls);
+    }
+    urls.add(url);
+  }
+
+  function isActiveUrl(url: string): boolean {
+    return Boolean((wanted && byTheme.get(wanted)?.has(url)) || (shown && byTheme.get(shown)?.has(url)));
+  }
+
+  function evictTheme(oldTheme: WorldTheme, keepTheme: WorldTheme): void {
+    const urls = byTheme.get(oldTheme);
+    if (!urls) return;
+    byTheme.delete(oldTheme);
+    const keep = byTheme.get(keepTheme);
+    const stale: Source[] = [];
+    for (const url of urls) {
+      if (keep?.has(url)) continue;
+      const source = decoded.get(url);
+      if (source) {
+        decoded.delete(url);
+        stale.push(source);
+      }
+      pending.delete(url);
+    }
+    for (const source of stale) closeSource(source);
+  }
+
+  function load(url: string, decode: () => Promise<Source | null>, ownerTheme: WorldTheme | null): Promise<Source | null> {
+    trackTheme(ownerTheme, url);
     let job = pending.get(url);
     if (!job) {
-      job = decode().then(source => {
-        if (source && !disposed) decoded.set(url, source);
+      const created = decode().then(source => {
+        if (!source) return null;
+        const stale = disposed || (ownerTheme !== null && ownerTheme !== wanted && ownerTheme !== shown && !isActiveUrl(url));
+        if (stale) {
+          if (pending.get(url) === created) pending.delete(url);
+          closeSource(source);
+          return null;
+        }
+        const previous = decoded.get(url);
+        if (previous && previous !== source) closeSource(previous);
+        decoded.set(url, source);
         return source;
       });
-      pending.set(url, job);
+      pending.set(url, created);
+      job = created;
     }
     return job;
   }
 
   /** The theme's atlas, every sprite and `sheets`; the theme is shown once all of them are decoded. */
   function loadTheme(theme: WorldTheme, sheets: ReadonlyArray<string>) {
-    const jobs: Promise<unknown>[] = [load(ATLAS.url[theme], () => decodeBitmap(ATLAS.url[theme]))];
-    for (const art of Object.values(SPRITES)) jobs.push(load(art.url[theme], () => rasterize(art.url[theme], art.size)));
-    for (const url of sheets) jobs.push(load(url, () => decodeBitmap(url)));
+    const jobs: Promise<unknown>[] = [load(ATLAS.url[theme], () => decodeBitmap(ATLAS.url[theme]), theme)];
+    for (const art of Object.values(SPRITES)) jobs.push(load(art.url[theme], () => rasterize(art.url[theme], art.size), theme));
+    for (const url of sheets) jobs.push(load(url, () => decodeBitmap(url), theme));
     void Promise.all(jobs).then(() => {
       if (disposed || wanted !== theme) return;
       shown = theme;
+      for (const cachedTheme of [...byTheme.keys()]) {
+        if (cachedTheme !== theme) evictTheme(cachedTheme, theme);
+      }
       onLoad();
     });
   }
@@ -85,7 +161,7 @@ export function createWorldArt(onLoad: () => void) {
   return {
     /** Show `theme` once its art and `sheets` (the people on the floor, in that theme) are decoded. */
     setTheme(theme: WorldTheme, sheets: ReadonlyArray<string> = []) {
-      if (wanted === theme) return;
+      if (disposed || wanted === theme) return;
       wanted = theme;
       loadTheme(theme, sheets);
     },
@@ -95,11 +171,29 @@ export function createWorldArt(onLoad: () => void) {
     sprite(name: SpriteName): Source | null { return shown ? decoded.get(SPRITES[name].url[shown]) ?? null : null; },
     /** A person's sheet by URL, loading it on first request. */
     sheet(url: string): Source | null {
+      if (disposed) return null;
       const source = decoded.get(url);
-      if (!source && !pending.has(url)) void load(url, () => decodeBitmap(url)).then(result => { if (result && !disposed) onLoad(); });
-      return source ?? null;
+      if (source) return source;
+      const inferred = sheetThemeOf(url);
+      if (inferred && wanted !== null && inferred !== wanted && inferred !== shown) return null;
+      if (!pending.has(url)) {
+        void load(url, () => decodeBitmap(url), inferred ?? wanted ?? shown).then(result => {
+          if (result && !disposed) onLoad();
+        });
+      }
+      return null;
     },
-    dispose() { disposed = true; decoded.clear(); pending.clear(); },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      const stale = [...decoded.values()];
+      decoded.clear();
+      pending.clear();
+      byTheme.clear();
+      shown = null;
+      wanted = null;
+      for (const source of stale) closeSource(source);
+    },
   };
 }
 export type WorldArt = ReturnType<typeof createWorldArt>;

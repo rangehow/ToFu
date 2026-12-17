@@ -208,6 +208,7 @@ const PROBE_INIT_SCRIPT = `
     loafCount: 0,
     loafMaxDurationMs: 0,
     loafMaxBlockingMs: 0,
+    worstLoaf: null,
     longtaskCount: 0,
     longtaskMaxMs: 0,
     i18nWarnings: [],
@@ -250,7 +251,24 @@ const PROBE_INIT_SCRIPT = `
       new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
           state.loafCount += 1;
-          if (entry.duration > state.loafMaxDurationMs) state.loafMaxDurationMs = entry.duration;
+          if (entry.duration > state.loafMaxDurationMs) {
+            state.loafMaxDurationMs = entry.duration;
+            const scripts = Array.isArray(entry.scripts)
+              ? entry.scripts.map((s) => ({
+                  sourceURL: String(s.sourceURL || ''),
+                  sourceFunctionName: String(s.sourceFunctionName || ''),
+                  sourceCharPosition: Number.isFinite(Number(s.sourceCharPosition)) ? Number(s.sourceCharPosition) : -1,
+                  invokerType: String(s.invokerType || ''),
+                  duration: Math.round(Number(s.duration || 0) * 10) / 10,
+                }))
+              : [];
+            state.worstLoaf = {
+              durationMs: Math.round(entry.duration),
+              blockingMs: Math.round(Number(entry.blockingDuration || 0)),
+              startMs: Math.round(Number(entry.startTime || 0)),
+              scripts,
+            };
+          }
           const blocking = Number(entry.blockingDuration || 0);
           if (blocking > state.loafMaxBlockingMs) state.loafMaxBlockingMs = blocking;
         }
@@ -308,6 +326,7 @@ async function runGate(opts) {
     const wsHandshakes = [];
     const pageExceptions = [];
     const reqUrlById = new Map();
+    const reqRecordById = new Map();
 
     cdp.on((msg) => {
       if (msg.sessionId !== sessionId) return;
@@ -319,15 +338,36 @@ async function runGate(opts) {
           || 'Runtime.exceptionThrown';
         pageExceptions.push(String(desc));
       } else if (msg.method === 'Network.requestWillBeSent') {
+        const reqId = msg.params.requestId;
         const url = String(msg.params?.request?.url || '');
-        reqUrlById.set(msg.params.requestId, url);
+        const ts = Date.now();
+        reqUrlById.set(reqId, url);
         if (url.includes('/api/')) {
-          apiRequests.push({ url, method: msg.params?.request?.method || 'GET', ts: Date.now() });
+          const record = { url, method: msg.params?.request?.method || 'GET', ts, status: null, ms: null };
+          apiRequests.push(record);
+          reqRecordById.set(reqId, record);
         }
       } else if (msg.method === 'Network.responseReceived') {
-        const url = String(msg.params?.response?.url || reqUrlById.get(msg.params.requestId) || '');
+        const reqId = msg.params.requestId;
+        const url = String(msg.params?.response?.url || reqUrlById.get(reqId) || '');
+        const status = Number(msg.params?.response?.status || 0);
         if (url.includes('/api/')) {
-          apiResponses.push({ url, status: msg.params?.response?.status || 0, ts: Date.now() });
+          const ts = Date.now();
+          apiResponses.push({ url, status, ts });
+          const record = reqRecordById.get(reqId);
+          if (record) {
+            record.status = status;
+            record.ms = Math.max(0, ts - record.ts);
+          }
+        }
+      } else if (msg.method === 'Network.loadingFinished') {
+        const record = reqRecordById.get(msg.params.requestId);
+        if (record) record.ms = Math.max(0, Date.now() - record.ts);
+      } else if (msg.method === 'Network.loadingFailed') {
+        const record = reqRecordById.get(msg.params.requestId);
+        if (record) {
+          if (record.status === null) record.status = 0;
+          record.ms = Math.max(0, Date.now() - record.ts);
         }
       } else if (msg.method === 'Network.webSocketHandshakeResponseReceived') {
         const url = String(reqUrlById.get(msg.params.requestId) || '');
@@ -372,6 +412,7 @@ async function runGate(opts) {
         loafCount: g.loafCount,
         loafMaxDurationMs: Math.round(g.loafMaxDurationMs),
         loafMaxBlockingMs: Math.round(g.loafMaxBlockingMs),
+        worstLoaf: g.worstLoaf,
         longtaskCount: g.longtaskCount,
         longtaskMaxMs: Math.round(g.longtaskMaxMs),
         i18nWarnings: g.i18nWarnings.slice(),
@@ -380,15 +421,30 @@ async function runGate(opts) {
       };
     })()`);
 
+    const coldSnapAt = Date.now();
     const coldApiCount = apiRequests.length;
+    const coldApiRequests = apiRequests.map((r) => {
+      let reqPath = r.url;
+      try {
+        const parsed = new URL(r.url);
+        reqPath = `${parsed.pathname}${parsed.search}`;
+      } catch {}
+      return {
+        method: r.method,
+        path: reqPath,
+        status: r.status ?? 0,
+        ms: r.ms ?? Math.max(0, coldSnapAt - r.ts),
+      };
+    });
     const push403 = apiResponses.filter((r) => r.url.includes('/api/push') && r.status === 403).length
       + wsHandshakes.filter((w) => w.status === 403).length;
     const translate502 = apiResponses.filter((r) => r.url.includes('/api/v4/translate') && r.status === 502).length;
     const push101 = wsHandshakes.filter((w) => w.status === 101).length;
 
     metrics.coldStart = {
-      bootReadyMs: Date.now() - bootStart,
+      bootReadyMs: coldSnapAt - bootStart,
       apiRequestCount: coldApiCount,
+      apiRequests: coldApiRequests,
       pushWsHandshakes101: push101,
       push403Count: push403,
       translate502Count: translate502,
@@ -480,6 +536,14 @@ async function runGate(opts) {
       }
     }
 
+    const worldSessionLoaf = await evalJson(cdp, sessionId, `(() => {
+      const g = window.__tofuRespGate;
+      return g ? {
+        loafMaxDurationMs: Math.round(g.loafMaxDurationMs),
+        worstLoaf: g.worstLoaf,
+      } : { loafMaxDurationMs: 0, worstLoaf: null };
+    })()`).catch(() => ({ loafMaxDurationMs: 0, worstLoaf: null }));
+
     // ── Phase 4: Desktop 1920x1080 Classic Chat cold reload with tool-rounds lazy hydration ──
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false,
@@ -526,6 +590,7 @@ async function runGate(opts) {
         loafCount: g.loafCount,
         loafMaxDurationMs: Math.round(g.loafMaxDurationMs),
         loafMaxBlockingMs: Math.round(g.loafMaxBlockingMs),
+        worstLoaf: g.worstLoaf,
         longtaskCount: g.longtaskCount,
         longtaskMaxMs: Math.round(g.longtaskMaxMs),
         i18nWarnings: g.i18nWarnings.slice(),
@@ -543,6 +608,8 @@ async function runGate(opts) {
       totalTranslate502,
       pageExceptions: pageExceptions.length,
       targetCrashed,
+      worldLoafMaxDurationMs: worldSessionLoaf.loafMaxDurationMs,
+      worldWorstLoaf: worldSessionLoaf.worstLoaf,
       ...finalSnap,
     };
 
@@ -580,6 +647,26 @@ async function runGate(opts) {
       + `loafMaxMs=${metrics.totals.loafMaxDurationMs ?? 0} `
       + `domNodes=${metrics.totals.domNodes ?? 0}\n`,
     );
+    const coldUrls = metrics.coldStart.apiRequests || [];
+    if (coldUrls.length > 0) {
+      const formatted = coldUrls.map((r) => `${r.method} ${r.path} (${r.status}, ${r.ms}ms)`).join(', ');
+      process.stdout.write(`  coldApiUrls: ${formatted}\n`);
+    }
+    const formatLoafScripts = (loaf) => (loaf?.scripts || []).map((s) => {
+      let src = s.sourceURL || '<anonymous>';
+      try { src = path.basename(new URL(src).pathname) || src; } catch {}
+      const fn = s.sourceFunctionName || '<anon>';
+      const pos = s.sourceCharPosition >= 0 ? `:${s.sourceCharPosition}` : '';
+      return `${fn}@${src}${pos} (${s.invokerType || 'unknown'}, ${s.duration}ms)`;
+    }).join('; ');
+    if (metrics.totals.worldWorstLoaf?.durationMs) {
+      const scripts = formatLoafScripts(metrics.totals.worldWorstLoaf) || '<no attributed scripts>';
+      process.stdout.write(`  worstLoaf(world=${metrics.totals.worldWorstLoaf.durationMs}ms): ${scripts}\n`);
+    }
+    if (metrics.totals.worstLoaf?.durationMs) {
+      const scripts = formatLoafScripts(metrics.totals.worstLoaf) || '<no attributed scripts>';
+      process.stdout.write(`  worstLoaf(chat=${metrics.totals.worstLoaf.durationMs}ms): ${scripts}\n`);
+    }
     if (!verdict.ok) {
       for (const f of failures) process.stderr.write(`  FAIL: ${f}\n`);
     }

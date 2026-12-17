@@ -11,16 +11,17 @@
 //!   static HTML asset reference checks, CDN leak detection, frontend ESM
 //!   owner checks, lock/lease inspection, and disk/memory snapshots.
 
+use crate::bounded_exec;
 use crate::dispatch;
 use crate::doctor::{self, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS};
 use crate::http_client;
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
@@ -366,7 +367,6 @@ fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
             None,
         );
     }
-    let stderr_path = probe_dir.join("stderr.log");
     let mut command = Command::new(&bin);
     command
         .args([
@@ -376,19 +376,15 @@ fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
             "--disable-dev-shm-usage",
             "--dump-dom",
         ])
-        .arg(format!("file://{}", page.display()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
-    match fs::File::create(&stderr_path) {
-        Ok(file) => {
-            command.stderr(Stdio::from(file));
-        }
-        Err(_) => {
-            command.stderr(Stdio::null());
-        }
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+        .arg(format!("file://{}", page.display()));
+    let output = match bounded_exec::run_command_output(
+        command,
+        BROWSER_PROBE_TIMEOUT,
+        None,
+        MAX_FRAME_BODY_BYTES,
+        MAX_FRAME_BODY_BYTES,
+    ) {
+        Ok(output) => output,
         Err(error) => {
             cleanup();
             return (
@@ -398,29 +394,20 @@ fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
             );
         }
     };
-    let deadline = Instant::now() + BROWSER_PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
+    cleanup();
+    let Some(status) = (!output.timed_out).then_some(output.status).flatten() else {
+        return (
+            false,
+            format!(
+                "Chromium cannot launch — browser probe timed out after {}s",
+                BROWSER_PROBE_TIMEOUT.as_secs()
+            ),
+            None,
+        );
     };
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
-    let stderr_tail = fs::read_to_string(&stderr_path)
-        .unwrap_or_default()
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr_tail = stderr
         .lines()
         .filter(|line| !line.trim().is_empty())
         .rev()
@@ -430,14 +417,6 @@ fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
         .rev()
         .collect::<Vec<_>>()
         .join(" | ");
-    cleanup();
-    let Some(status) = status else {
-        return (
-            false,
-            "Chromium cannot launch — browser probe timed out after 30s".to_owned(),
-            None,
-        );
-    };
     let widths = stdout.split(BROWSER_PROBE_MARKER).skip(1).find_map(|tail| {
         let token: String = tail
             .chars()
@@ -1265,6 +1244,26 @@ mod tests {
         assert!(!ok);
         assert!(message.contains("not found"), "{message}");
         assert!(executable.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w28_browser_probe_drains_large_stdout_without_deadlock() {
+        let root = browser_probe_root("large-stdout");
+        fake_browser(
+            &root,
+            r#"dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\000' 'x'; dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\000' 'e' >&2; echo '<pre>tofu-probe:100.5,60,45</pre>'"#,
+        );
+        let started = Instant::now();
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&root);
+        assert!(ok, "probe failed after {elapsed:?}: {message}");
+        assert!(message.contains("glyph width 100px"), "{message}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "probe took too long ({elapsed:?})"
+        );
     }
 
     #[test]

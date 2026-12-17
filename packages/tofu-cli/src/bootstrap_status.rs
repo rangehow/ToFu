@@ -491,25 +491,32 @@ impl HttpRequestHead {
     }
 }
 
-fn read_request_head(reader: &mut BufReader<TcpStream>) -> Option<HttpRequestHead> {
+fn read_request_head<R: BufRead>(reader: &mut R) -> Option<HttpRequestHead> {
+    let mut remaining = crate::http_client::MAX_HEADER_OVERHEAD;
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).ok()? == 0 {
+    let req_len =
+        crate::http_client::read_line_bounded(reader, &mut request_line, remaining).ok()?;
+    if req_len == 0 {
         return None;
     }
+    remaining = remaining.saturating_sub(req_len);
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
 
     let mut headers = Vec::new();
-    let mut header_bytes = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
+        if remaining == 0 {
+            return None;
+        }
+        line.clear();
+        let n = crate::http_client::read_line_bounded(reader, &mut line, remaining).ok()?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        header_bytes += n;
-        if header_bytes > 32 * 1024 || headers.len() >= 128 {
+        remaining = remaining.saturating_sub(n);
+        if headers.len() >= 128 {
             return None;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -1184,5 +1191,118 @@ mod tests {
         srv.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct HeadCountingReader {
+        data: Vec<u8>,
+        pos: usize,
+        consumed: Arc<AtomicUsize>,
+    }
+
+    impl HeadCountingReader {
+        fn new(data: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+            let consumed = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    data,
+                    pos: 0,
+                    consumed: Arc::clone(&consumed),
+                },
+                consumed,
+            )
+        }
+    }
+
+    impl Read for HeadCountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for HeadCountingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let end = (self.pos + 512).min(self.data.len());
+            Ok(&self.data[self.pos..end])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+            self.consumed.fetch_add(amt, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn w28_read_request_head_bounds_request_line_and_cumulative_headers() {
+        let limit = crate::http_client::MAX_HEADER_OVERHEAD;
+
+        // 1. Oversized request line with no newline stops at limit + 1.
+        let mut raw = b"GET /".to_vec();
+        raw.resize(limit + 2048, b'a');
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 2. Oversized cumulative headers across multiple lines (< 128 headers).
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        let hdr = format!("X-Pad: {}\r\n", "b".repeat(1000));
+        for _ in 0..40 {
+            raw.extend_from_slice(hdr.as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 3. Request line + single header together exceed limit while header alone fits.
+        let req_line = format!("GET /{} HTTP/1.1\r\n", "p".repeat(2000));
+        let single_hdr = format!("X-One: {}\r\n\r\n", "q".repeat(31_000));
+        let mut raw = req_line.into_bytes();
+        raw.extend_from_slice(single_hdr.as_bytes());
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert!(
+            consumed.load(Ordering::Relaxed) <= limit + 1,
+            "consumed {} bytes",
+            consumed.load(Ordering::Relaxed)
+        );
+
+        // 4. Request head exhausting exact budget on the request line stops before reading more.
+        let prefix = "GET /";
+        let suffix = " HTTP/1.1\r\n";
+        let exact_req = format!(
+            "{prefix}{}{suffix}",
+            "r".repeat(limit - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact_req.len(), limit);
+        let mut raw = exact_req.into_bytes();
+        raw.extend_from_slice(b"\r\n");
+        let (mut reader, consumed) = HeadCountingReader::new(raw);
+        assert!(read_request_head(&mut reader).is_none());
+        assert_eq!(consumed.load(Ordering::Relaxed), limit);
+
+        // 5. Request head whose exact total byte count equals limit is accepted.
+        let req_line = "GET / HTTP/1.1\r\n";
+        let prefix = "X-Exact: ";
+        let suffix = "\r\n\r\n";
+        let pad_len = limit - req_line.len() - prefix.len() - suffix.len();
+        let exact = format!("{req_line}{prefix}{}{suffix}", "e".repeat(pad_len));
+        assert_eq!(exact.len(), limit);
+        let (mut reader, consumed) = HeadCountingReader::new(exact.into_bytes());
+        let head = read_request_head(&mut reader).expect("exact budget head should succeed");
+        assert_eq!(head.method, "GET");
+        assert_eq!(head.path, "/");
+        assert_eq!(consumed.load(Ordering::Relaxed), limit);
     }
 }

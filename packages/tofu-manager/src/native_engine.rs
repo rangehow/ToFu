@@ -1377,6 +1377,68 @@ pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Physical state of the selected authority before TofuDB opens it.
+pub enum TofuDbAuthorityState {
+    Missing,
+    Empty,
+    Initialized,
+}
+
+/// Inspect the existing authority without opening it or interpreting CONTROL.
+/// Stores created before the format watermark still have a CONTROL file.
+pub fn inspect_tofudb_authority(authority: &Path) -> Result<TofuDbAuthorityState, String> {
+    match fs::symlink_metadata(authority) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(format!(
+                "native storage authority must be a directory: {}",
+                authority.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TofuDbAuthorityState::Missing)
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect native storage authority {}: {error}",
+                authority.display()
+            ))
+        }
+    }
+    let control = authority.join("CONTROL");
+    match fs::metadata(&control) {
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+            Ok(TofuDbAuthorityState::Initialized)
+        }
+        Ok(_) => Err(format!(
+            "native storage CONTROL must be a nonempty regular file: {}",
+            control.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let entry = fs::read_dir(authority)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(|error| {
+                    format!(
+                        "cannot inspect native storage authority {}: {error}",
+                        authority.display()
+                    )
+                })?;
+            if entry.is_none() {
+                Ok(TofuDbAuthorityState::Empty)
+            } else {
+                Err(format!(
+                    "native storage CONTROL file is missing: {}",
+                    control.display()
+                ))
+            }
+        }
+        Err(error) => Err(format!(
+            "cannot inspect native storage CONTROL {}: {error}",
+            control.display()
+        )),
+    }
+}
+
 /// Resolve an explicit relative override against its deployment checkout.
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment

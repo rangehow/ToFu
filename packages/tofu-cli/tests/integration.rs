@@ -597,8 +597,36 @@ printf 'native' > "$3/store-format.v1"
         );
     }
     let authority = project.join("data/tofudb-authority");
-    assert_eq!(fs::read(authority.join("CONTROL")).unwrap(), b"owned store");
+    let control = authority.join("CONTROL");
+    let format = authority.join("store-format.v1");
+    assert_eq!(fs::read(&control).unwrap(), b"owned store");
     assert!(!project.join("data/native-storage-connection.json").exists());
+
+    // Authorities that predate the format watermark still have their own CONTROL.
+    fs::rename(&format, project.join("saved-format")).unwrap();
+    let legacy = source();
+    assert!(
+        legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy.stderr)
+    );
+    assert_eq!(fs::read(&control).unwrap(), b"owned store");
+    assert!(!format.exists());
+
+    // A populated directory without CONTROL requires recovery, not initialization.
+    let saved_control = project.join("saved-control");
+    fs::rename(&control, &saved_control).unwrap();
+    fs::write(authority.join("active.wal"), b"existing wal").unwrap();
+    let incomplete = source();
+    assert_eq!(incomplete.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("CONTROL file is missing"));
+    assert_eq!(fs::read(&saved_control).unwrap(), b"owned store");
+    assert_eq!(
+        fs::read(authority.join("active.wal")).unwrap(),
+        b"existing wal"
+    );
+    assert!(!control.exists());
+    assert!(!format.exists());
 }
 
 #[test]

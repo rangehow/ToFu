@@ -557,44 +557,19 @@ fn prepare_rust_execution_plan(
     }))
 }
 
-/// Check the shape of an existing authority without opening or recovering it.
 fn checked_tofudb_authority(data_root: &Path) -> Result<PathBuf, String> {
+    use crate::native_engine::{inspect_tofudb_authority, TofuDbAuthorityState};
+
     let authority = data_root.join("tofudb-authority");
-    match std::fs::symlink_metadata(&authority) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(format!(
-                "native storage authority must be a directory: {}",
-                authority.display()
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
-                "native storage authority is missing: {}; initialize it with `tofu-db init --data-dir <path>`",
-                authority.display()
-            ));
-        }
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect native storage authority {}: {error}",
-                authority.display()
-            ));
-        }
-    }
-    let control = authority.join("CONTROL");
-    match std::fs::metadata(&control) {
-        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => Ok(authority),
-        Ok(_) => Err(format!(
-            "native storage CONTROL must be a nonempty regular file: {}",
-            control.display()
+    match inspect_tofudb_authority(&authority)? {
+        TofuDbAuthorityState::Initialized => Ok(authority),
+        TofuDbAuthorityState::Missing => Err(format!(
+            "native storage authority is missing: {}; initialize it with `tofu-db init --data-dir <path>`",
+            authority.display()
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+        TofuDbAuthorityState::Empty => Err(format!(
             "native storage CONTROL file is missing: {}",
-            control.display()
-        )),
-        Err(error) => Err(format!(
-            "cannot inspect native storage CONTROL {}: {error}",
-            control.display()
+            authority.join("CONTROL").display()
         )),
     }
 }

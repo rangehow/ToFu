@@ -106,7 +106,10 @@ graph, so the same
 `tofu install source` step revalidates the frontend and prepares storage
 without a compiler, Node or npm. Source install and desktop first run use
 the selected TofuDB executable to initialize a fresh authority. They verify
-any configured or installed SHA-256 pin before launching `init`. Source install
+any configured or installed SHA-256 pin before launching `init` and check for
+`CONTROL` after it exits. An existing authority with a nonempty `CONTROL` is
+reused, including older stores without `store-format.v1`. A populated authority
+with missing or unusable `CONTROL` causes an installation error. Source install
 also verifies the executable against the digest approved by preparation and
 adopts an updated project pin after deployment. Source install uses the same
 storage settings as `tofu ctl start`. Project `.env` settings for the backend

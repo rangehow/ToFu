@@ -10,6 +10,7 @@ use super::qemu::{
     op_qemu_read_process_security, op_qemu_resolve_executable, qemu_unavailable,
 };
 use crate::error::{OpsError, OpsResult};
+use rustix::fs::OFlags;
 use rustix::process::{
     chroot, geteuid, getpid, getppid, getuid, kill_process_group, set_parent_process_death_signal,
     Pid, Signal,
@@ -17,15 +18,16 @@ use rustix::process::{
 use rustix::thread::set_no_new_privs;
 use serde_json::{json, Value};
 use std::env;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{SocketAddr, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 const CAPABILITY_DEADLINE: Duration = Duration::from_secs(5);
@@ -187,6 +189,32 @@ fn command(program: &Path, scratch: &Path) -> Command {
     cmd
 }
 
+fn create_private_capture_file(path: &Path) -> io::Result<(File, File)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32);
+    let writer = opts.open(path)?;
+    let reader = writer.try_clone()?;
+    Ok((writer, reader))
+}
+
+fn read_handle_bounded(handle: &mut File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    handle.seek(SeekFrom::Start(0))?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    handle.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("probe output exceeded {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
 fn capture(
     program: &Path,
     args: &[&str],
@@ -197,11 +225,14 @@ fn capture(
 ) -> OpsResult<Value> {
     let output = scratch.join(format!("{name}.stdout"));
     let errors = scratch.join(format!("{name}.stderr"));
-    let create = |path: &Path| File::create_new(path).map_err(|error| message(name, error));
+    let create =
+        |path: &Path| create_private_capture_file(path).map_err(|error| message(name, error));
+    let (stdout_file, mut stdout_reader) = create(&output)?;
+    let (stderr_file, mut stderr_reader) = create(&errors)?;
     let mut cmd = command(program, scratch);
     cmd.args(args)
-        .stdout(create(&output)?)
-        .stderr(create(&errors)?);
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -217,13 +248,14 @@ fn capture(
             .map_err(|error| message(name, error))?;
     }
     let status = child.wait(deadline)?;
-    let read = |path: &Path| -> OpsResult<String> {
-        let bytes = fs::read(path).map_err(|error| message(name, error))?;
+    let read = |handle: &mut File| -> OpsResult<String> {
+        let bytes = read_handle_bounded(handle, MAX_FRAME_BODY_BYTES)
+            .map_err(|error| message(name, error))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     };
     Ok(json!({
         "kind": name, "returncode": status.code().unwrap_or(-1),
-        "stdout": read(&output)?, "stderr": read(&errors)?,
+        "stdout": read(&mut stdout_reader)?, "stderr": read(&mut stderr_reader)?,
     }))
 }
 
@@ -458,15 +490,15 @@ fn check_diskless(qemu: &Path, cli: &Path, scratch: &Path) -> OpsResult<(Value, 
         .and_then(|duration| Instant::now().checked_add(duration))
         .ok_or_else(|| qemu_unavailable("Invalid QEMU probe timeout"))?;
     let errors = scratch.join("qmp.stderr");
-    let output =
-        File::create_new(&errors).map_err(|error| message("QMP diagnostic file", error))?;
+    let (stderr_file, mut error_reader) = create_private_capture_file(&errors)
+        .map_err(|error| message("QMP diagnostic file", error))?;
     let mut child = Probe(
         command(cli, scratch)
             .args(["rootless-vm", "--diskless-probe"])
             .arg(qemu)
             .arg(getpid().as_raw_pid().to_string())
             .stdout(Stdio::null())
-            .stderr(output)
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .map_err(|error| message("Launching diskless QEMU", error))?,
     );
@@ -476,7 +508,10 @@ fn check_diskless(qemu: &Path, cli: &Path, scratch: &Path) -> OpsResult<(Value, 
             .try_wait()
             .map_err(|error| message("QEMU probe wait", error))?
         {
-            let details = fs::read_to_string(&errors).unwrap_or_default();
+            let details = match read_handle_bounded(&mut error_reader, MAX_FRAME_BODY_BYTES) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => format!("QMP diagnostic file: {error}"),
+            };
             return Err(qemu_unavailable(format!(
                 "QEMU exited during preflight {status}: {}",
                 details.trim()
@@ -625,5 +660,120 @@ mod tests {
     fn helper_refuses_host_namespace_and_unknown_supervisor() {
         assert!(confinement_probe(Path::new("/"), &namespace_ids().unwrap().join(",")).is_err());
         assert!(exec_diskless_probe(Path::new("/nonexistent"), 1).is_err());
+    }
+
+    fn test_scratch(label: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = env::temp_dir().join(format!(
+            "tofu-np-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn capture_reads_original_fd_across_path_swap_and_sets_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = test_scratch("capture-swap");
+        let decoy = scratch.0.join("decoy");
+        fs::write(&decoy, b"decoy-secret").unwrap();
+
+        let observed = capture(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "printf 'original'; printf 'diag' >&2; rm -f swap.stdout; ln -s decoy swap.stdout",
+            ],
+            None,
+            &scratch.0,
+            "swap",
+            COMMAND_DEADLINE,
+        )
+        .unwrap();
+
+        assert_eq!(observed["stdout"], json!("original"));
+        assert_eq!(observed["stderr"], json!("diag"));
+        let stderr_mode = fs::symlink_metadata(scratch.0.join("swap.stderr"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(stderr_mode, 0o600);
+    }
+
+    #[test]
+    fn read_handle_bounded_survives_path_swap_unlink_and_enforces_limits() {
+        use rustix::io::{fcntl_getfd, FdFlags};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let scratch = test_scratch("bounded");
+        let path = scratch.0.join("probe.out");
+        let (mut writer, mut reader) = create_private_capture_file(&path).unwrap();
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(fcntl_getfd(&reader).unwrap().contains(FdFlags::CLOEXEC));
+        assert_eq!(
+            create_private_capture_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        let link = scratch.0.join("preplanted.out");
+        symlink(scratch.0.join("missing-target"), &link).unwrap();
+        assert_eq!(
+            create_private_capture_file(&link).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let preplanted_stdout = scratch.0.join("blocked.stdout");
+        symlink(scratch.0.join("missing-target"), &preplanted_stdout).unwrap();
+        assert!(capture(
+            Path::new("/bin/sh"),
+            &["-c", ":"],
+            None,
+            &scratch.0,
+            "blocked",
+            COMMAND_DEADLINE,
+        )
+        .is_err());
+
+        assert!(read_handle_bounded(&mut reader, 0).unwrap().is_empty());
+
+        writer.write_all(b"hello").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"swapped-payload").unwrap();
+
+        assert_eq!(read_handle_bounded(&mut reader, 10).unwrap(), b"hello");
+        assert_eq!(read_handle_bounded(&mut reader, 5).unwrap(), b"hello");
+
+        let too_big = read_handle_bounded(&mut reader, 4).unwrap_err();
+        assert_eq!(too_big.kind(), io::ErrorKind::InvalidData);
+        assert!(too_big.to_string().contains("exceeded 4 bytes"));
+        assert_eq!(
+            read_handle_bounded(&mut reader, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_handle_bounded(&mut reader, 5).unwrap(), b"hello");
+
+        writer.set_len(MAX_FRAME_BODY_BYTES as u64).unwrap();
+        assert_eq!(
+            read_handle_bounded(&mut reader, MAX_FRAME_BODY_BYTES)
+                .unwrap()
+                .len(),
+            MAX_FRAME_BODY_BYTES
+        );
+        writer
+            .set_len((MAX_FRAME_BODY_BYTES as u64).saturating_add(1))
+            .unwrap();
+        let over_frame = read_handle_bounded(&mut reader, MAX_FRAME_BODY_BYTES).unwrap_err();
+        assert_eq!(over_frame.kind(), io::ErrorKind::InvalidData);
+        assert!(over_frame
+            .to_string()
+            .contains(&format!("exceeded {MAX_FRAME_BODY_BYTES} bytes")));
     }
 }

@@ -14,6 +14,7 @@
 use super::*;
 use crate::engine::context::estimate_messages_tokens;
 use crate::engine::ports::ProviderRequest;
+use crate::engine::tools::paper_studio::run_paper_subprocess;
 use crate::engine::types::{ProviderOutcome, Role};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -21,6 +22,7 @@ use std::path::Path;
 use tofu_contracts::research_document as doc_contract;
 use tofu_paper::bib_citations;
 use tofu_paper::build_runner::sources::{manifest_digest, read_snapshot_member, SourceRow};
+use tofu_paper::build_runner::toolchain;
 use tofu_paper::document_engine;
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::document as gates;
@@ -1096,14 +1098,24 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                         fail(&record, "research_document_write_failed")
                                     })?;
                                     embedded_fonts_ok = check_embedded_fonts(&pdf_path);
-                                    let unverified_reason = match std::process::Command::new(
-                                        "pdftotext",
-                                    )
-                                    .args(["-bbox-layout"])
-                                    .arg(&pdf_path)
-                                    .arg("-")
-                                    .output()
-                                    {
+                                    let mut bbox_cmd = std::process::Command::new("pdftotext");
+                                    bbox_cmd
+                                        .args(["-bbox-layout", "--"])
+                                        .arg(&pdf_path)
+                                        .arg("-")
+                                        .stdin(std::process::Stdio::null());
+                                    let unverified_reason = match run_paper_subprocess(
+                                        &mut bbox_cmd,
+                                        toolchain::helper_subprocess_timeout(),
+                                        toolchain::bbox_xml_max_bytes(),
+                                        "research_document_pdftotext",
+                                    ) {
+                                        Ok(out) if out.status.success() && out.stdout_truncated => {
+                                            Some(
+                                                "pdftotext -bbox-layout output exceeded the byte limit"
+                                                    .to_string(),
+                                            )
+                                        }
                                         Ok(out) if out.status.success() => {
                                             let xml = String::from_utf8_lossy(&out.stdout);
                                             if xml.trim().is_empty() {
@@ -2031,25 +2043,37 @@ fn bib_fallback_neighbors(references_bib: &str) -> Vec<Value> {
 
 /// Quick standalone `pdflatex` smoke-check for a generated TikZ/pgfplots snippet so a
 /// weak model's broken figure JSON NEVER breaks the full paper build.
-fn standalone_figure_compiles(tex_body: &str, palette: PalettePreset) -> bool {
-    let tmp = std::env::temp_dir().join(format!(
-        "tofu-fig-check-{}-{}",
-        std::process::id(),
-        now_unix_ms()
-    ));
-    if std::fs::create_dir_all(&tmp).is_err() {
-        return true; // If temp cannot be created, fall back to structural check.
-    }
+fn standalone_figure_compiles_with(
+    program: &str,
+    tex_body: &str,
+    palette: PalettePreset,
+    timeout: std::time::Duration,
+) -> bool {
+    let Ok(tmp) = tempfile::Builder::new().prefix("tofu-fig-check-").tempdir() else {
+        return false;
+    };
     let standalone = figures::wrap_standalone_tex(tex_body, palette);
-    let _ = std::fs::write(tmp.join("fig.tex"), standalone);
-    let ok = std::process::Command::new("pdflatex")
-        .args(["-interaction=nonstopmode", "-halt-on-error", "fig.tex"])
-        .current_dir(&tmp)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(true);
-    let _ = std::fs::remove_dir_all(&tmp);
-    ok
+    if std::fs::write(tmp.path().join("fig.tex"), standalone).is_err() {
+        return false;
+    }
+    let mut cmd = toolchain::build_sandboxed_tex_command(program, tmp.path(), "fig.tex");
+    run_paper_subprocess(
+        &mut cmd,
+        timeout,
+        toolchain::subprocess_output_max_bytes(),
+        "research_document_pdflatex",
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
+fn standalone_figure_compiles(tex_body: &str, palette: PalettePreset) -> bool {
+    standalone_figure_compiles_with(
+        "pdflatex",
+        tex_body,
+        palette,
+        toolchain::tex_compile_timeout(),
+    )
 }
 
 /// Automatic CCF-A Visuals, Tables, and Algorithm Planner (stage `visuals`):
@@ -3383,43 +3407,24 @@ fn read_artifact_text(artifacts: &[(String, Vec<u8>)], ext: &str) -> Option<Stri
 }
 
 fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
-    let output = std::process::Command::new("pdffonts")
-        .arg(pdf_path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut saw_font = false;
-    for line in stdout.lines().skip(2) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 {
-            saw_font = true;
-            // Column layout: name type encoding emb sub uni ...
-            // Find the emb/sub pair (yes/no tokens).
-            if let Some(pos) = cols
-                .windows(2)
-                .position(|w| (w[0] == "yes" || w[0] == "no") && (w[1] == "yes" || w[1] == "no"))
-            {
-                if cols[pos] != "yes" {
-                    return Some(false);
-                }
-            }
-        }
-    }
-    Some(saw_font)
+    crate::engine::tools::paper_studio::check_embedded_fonts(pdf_path)
 }
 
 fn render_pdf_previews(pdf_path: &Path, out_dir: &Path) -> Vec<String> {
     let _ = std::fs::create_dir_all(out_dir);
     let prefix = out_dir.join("page");
-    let ok = std::process::Command::new("pdftoppm")
-        .args(["-png", "-r", "150"])
+    let mut cmd = std::process::Command::new("pdftoppm");
+    cmd.args(["-png", "-r", "150", "--"])
         .arg(pdf_path)
         .arg(&prefix)
-        .status()
-        .is_ok_and(|s| s.success());
+        .stdin(std::process::Stdio::null());
+    let ok = run_paper_subprocess(
+        &mut cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::subprocess_output_max_bytes(),
+        "research_document_pdftoppm",
+    )
+    .is_ok_and(|o| o.status.success());
     if !ok {
         return Vec::new();
     }
@@ -4322,5 +4327,85 @@ mod tests {
                 "blind_pair prompt must remain strictly style-blind (found {forbidden:?})"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_figure_compiles_sandboxes_tex_and_fails_closed_when_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("invoked.txt");
+        let fake = dir.path().join("fake-pdflatex");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\" > \"{}\"\nprintf 'ENV:openin=%s openout=%s shell=%s\\n' \"$openin_any\" \"$openout_any\" \"$shell_escape\" >> \"{}\"\nprintf 'CWD:%s\\n' \"$PWD\" >> \"{}\"\nprintf 'OUT:%s\\n' \"$TEXMFOUTPUT\" >> \"{}\"\n",
+                record.display(),
+                record.display(),
+                record.display(),
+                record.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(standalone_figure_compiles_with(
+            fake.to_str().unwrap(),
+            "\\begin{tikzpicture}\\end{tikzpicture}",
+            PalettePreset::from_name(None),
+            std::time::Duration::from_secs(5),
+        ));
+        let logged = std::fs::read_to_string(&record).unwrap();
+        assert!(logged.contains("-no-shell-escape"), "{logged}");
+        assert!(logged.contains("-- ./fig.tex"), "{logged}");
+        assert!(
+            logged.contains("ENV:openin=p openout=p shell=f"),
+            "{logged}"
+        );
+        let cwd_line = logged
+            .lines()
+            .find_map(|l| l.strip_prefix("CWD:"))
+            .expect("missing CWD line");
+        let out_line = logged
+            .lines()
+            .find_map(|l| l.strip_prefix("OUT:"))
+            .expect("missing OUT line");
+        assert_eq!(cwd_line, out_line);
+        assert!(
+            Path::new(cwd_line)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("tofu-fig-check-")),
+            "expected random tempdir prefix: {cwd_line}"
+        );
+        assert!(
+            !Path::new(cwd_line).exists(),
+            "standalone temp dir must be cleaned up on drop"
+        );
+
+        let missing = dir.path().join("definitely-missing-pdflatex");
+        assert!(
+            !standalone_figure_compiles_with(
+                missing.to_str().unwrap(),
+                "\\begin{tikzpicture}\\end{tikzpicture}",
+                PalettePreset::from_name(None),
+                std::time::Duration::from_secs(5),
+            ),
+            "missing pdflatex binary must fail closed"
+        );
+
+        let slow = dir.path().join("slow-pdflatex");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 1\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !standalone_figure_compiles_with(
+                slow.to_str().unwrap(),
+                "\\begin{tikzpicture}\\end{tikzpicture}",
+                PalettePreset::from_name(None),
+                std::time::Duration::from_millis(50),
+            ),
+            "hung pdflatex binary must fail closed on timeout"
+        );
     }
 }

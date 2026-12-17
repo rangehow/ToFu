@@ -18,11 +18,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tofu_paper::bib_citations;
+use tofu_paper::build_runner::toolchain;
 use tofu_paper::document_engine;
 use tofu_research::research::document as gates;
 use tofu_research::research::figures::{self, PalettePreset};
@@ -59,6 +62,23 @@ fn rel_display(workspace: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// Run a paper-pipeline helper/compiler subprocess through `tofu-paper`'s
+/// shared bounded runner while honoring the engine's `REAP_GRACE_MS`.
+pub(in crate::engine) fn run_paper_subprocess(
+    command: &mut Command,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    context: &str,
+) -> std::io::Result<toolchain::BoundedOutput> {
+    toolchain::run_command_bounded_with_grace(
+        command,
+        timeout,
+        max_stream_bytes,
+        Duration::from_millis(super::command::REAP_GRACE_MS),
+        context,
+    )
+}
+
 fn run_pdflatex_cmd(
     work_dir: &Path,
     tex_name: &str,
@@ -67,11 +87,13 @@ fn run_pdflatex_cmd(
 ) -> (bool, String) {
     let mut last_log = String::new();
     for _ in 0..passes {
-        let out = match Command::new(engine)
-            .args(["-interaction=nonstopmode", "-halt-on-error", tex_name])
-            .current_dir(work_dir)
-            .output()
-        {
+        let mut cmd = toolchain::build_sandboxed_tex_command(engine, work_dir, tex_name);
+        let out = match run_paper_subprocess(
+            &mut cmd,
+            toolchain::tex_compile_timeout(),
+            toolchain::subprocess_output_max_bytes(),
+            "paper_studio_tex",
+        ) {
             Ok(o) => o,
             Err(e) => return (false, format!("failed to launch {engine}: {e}")),
         };
@@ -102,12 +124,18 @@ fn finish_reference_layout(mut typeset: impl FnMut(usize) -> (bool, String)) -> 
 }
 
 fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
-    let ok = Command::new("pdftoppm")
-        .args(["-png", "-r", &dpi.to_string(), "-singlefile"])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-r", &dpi.to_string(), "-singlefile", "--"])
         .arg(pdf_path)
         .arg(png_stem)
-        .status()
-        .is_ok_and(|s| s.success());
+        .stdin(Stdio::null());
+    let ok = run_paper_subprocess(
+        &mut cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::subprocess_output_max_bytes(),
+        "paper_studio_pdftoppm",
+    )
+    .is_ok_and(|o| o.status.success());
     if !ok {
         return None;
     }
@@ -115,9 +143,17 @@ fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<P
     png.is_file().then_some(png)
 }
 
-fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
-    let output = Command::new("pdffonts").arg(pdf_path).output().ok()?;
-    if !output.status.success() {
+pub(in crate::engine) fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
+    let mut cmd = Command::new("pdffonts");
+    cmd.arg("--").arg(pdf_path).stdin(Stdio::null());
+    let output = run_paper_subprocess(
+        &mut cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::subprocess_output_max_bytes(),
+        "paper_studio_pdffonts",
+    )
+    .ok()?;
+    if !output.status.success() || output.stdout_truncated {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -140,13 +176,19 @@ fn check_embedded_fonts(pdf_path: &Path) -> Option<bool> {
 }
 
 fn run_pdftotext_bbox(pdf_path: &Path) -> Option<String> {
-    let output = Command::new("pdftotext")
-        .args(["-bbox-layout"])
+    let mut cmd = Command::new("pdftotext");
+    cmd.args(["-bbox-layout", "--"])
         .arg(pdf_path)
         .arg("-")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+        .stdin(Stdio::null());
+    let output = run_paper_subprocess(
+        &mut cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::bbox_xml_max_bytes(),
+        "paper_studio_pdftotext",
+    )
+    .ok()?;
+    if !output.status.success() || output.stdout_truncated {
         return None;
     }
     let xml = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -318,12 +360,18 @@ fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
         }
     }
     let prefix = out_dir.join("page");
-    let ok = Command::new("pdftoppm")
-        .args(["-png", "-r", &dpi.to_string()])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-r", &dpi.to_string(), "--"])
         .arg(pdf_path)
         .arg(&prefix)
-        .status()
-        .is_ok_and(|s| s.success());
+        .stdin(Stdio::null());
+    let ok = run_paper_subprocess(
+        &mut cmd,
+        toolchain::helper_subprocess_timeout(),
+        toolchain::subprocess_output_max_bytes(),
+        "paper_studio_pdftoppm_pages",
+    )
+    .is_ok_and(|o| o.status.success());
     if !ok {
         return Vec::new();
     }
@@ -863,54 +911,56 @@ fn run_paper_figure(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("fig");
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tofu-paper-fig-{}-{}-{}",
-            std::process::id(),
-            stem,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let target_w_cm = if wide { 16.0 } else { 7.7 };
-            let standalone = figures::wrap_standalone_tex_at_width(&tex_body, palette, target_w_cm);
-            let tex_name = format!("{stem}.tex");
-            let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
-            let (ok, log) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 2);
-            compiled_ok = Some(ok);
-            if ok {
-                let pdf = tmp_dir.join(format!("{stem}.pdf"));
-                if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                    visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                        &xml,
-                        document_engine::PdfVisualMode::StandaloneFigure {
-                            target_width_cm: target_w_cm,
-                        },
-                    );
-                }
-                let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
-                if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
-                    if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
-                        pixel_audit = pa;
-                    }
-                    let rel = rel_display(workspace, &png_path);
-                    if attach_preview {
-                        if let Some(img) = load_sheet_as_verified_image(&png_path) {
-                            staged = Some((format!("paper_figure preview ({rel})"), img));
+        match tempfile::Builder::new().prefix("tofu-paper-fig-").tempdir() {
+            Ok(tmp_dir) => {
+                let tmp_path = tmp_dir.path();
+                let target_w_cm = if wide { 16.0 } else { 7.7 };
+                let standalone =
+                    figures::wrap_standalone_tex_at_width(&tex_body, palette, target_w_cm);
+                let tex_name = format!("{stem}.tex");
+                if let Err(e) = std::fs::write(tmp_path.join(&tex_name), standalone) {
+                    compiled_ok = Some(false);
+                    compile_error = Some(format!("failed to write preview tex: {e}"));
+                } else {
+                    let (ok, log) = run_pdflatex_cmd(tmp_path, &tex_name, "pdflatex", 2);
+                    compiled_ok = Some(ok);
+                    if ok {
+                        let pdf = tmp_path.join(format!("{stem}.pdf"));
+                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
+                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                                &xml,
+                                document_engine::PdfVisualMode::StandaloneFigure {
+                                    target_width_cm: target_w_cm,
+                                },
+                            );
                         }
+                        let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+                        if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
+                            if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
+                                pixel_audit = pa;
+                            }
+                            let rel = rel_display(workspace, &png_path);
+                            if attach_preview {
+                                if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                                    staged = Some((format!("paper_figure preview ({rel})"), img));
+                                }
+                            }
+                            preview_rel = Some(rel);
+                        }
+                    } else {
+                        let err_lines: Vec<&str> = log
+                            .lines()
+                            .filter(|l| l.starts_with('!') || l.contains("Error"))
+                            .take(6)
+                            .collect();
+                        compile_error = Some(err_lines.join("\n"));
                     }
-                    preview_rel = Some(rel);
                 }
-            } else {
-                let err_lines: Vec<&str> = log
-                    .lines()
-                    .filter(|l| l.starts_with('!') || l.contains("Error"))
-                    .take(6)
-                    .collect();
-                compile_error = Some(err_lines.join("\n"));
             }
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            Err(e) => {
+                compiled_ok = Some(false);
+                compile_error = Some(format!("failed to create preview temp dir: {e}"));
+            }
         }
     }
 
@@ -1004,74 +1054,73 @@ fn run_paper_table(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("tab");
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tofu-paper-tab-{}-{}-{}",
-            std::process::id(),
-            stem,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let inner: String = tex
-                .lines()
-                .filter(|l| {
-                    let t = l.trim();
-                    !t.starts_with("\\begin{table")
-                        && !t.starts_with("\\end{table")
-                        && !t.starts_with("\\caption{")
-                        && !t.starts_with("\\label{")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let target_w_cm = if spec.wide { 15.8 } else { 7.7 };
-            let standalone = format!(
-                "\\documentclass[border=6pt]{{standalone}}\n\
-                 \\usepackage[T1]{{fontenc}}\n\
-                 \\usepackage[utf8]{{inputenc}}\n\
-                 \\usepackage{{amsmath,amssymb,times}}\n\
-                 \\providecommand{{\\citep}}[1]{{[#1]}}\n\
-                 {}\
-                 \\begin{{document}}\n\
-                 \\begin{{minipage}}{{{target_w_cm:.1}cm}}\n\
-                 \\centering\n\
-                 {{\\small\\textbf{{Table Preview:}} {}}}\\\\[5pt]\n\
-                 {inner}\n\
-                 \\end{{minipage}}\n\
-                 \\end{{document}}\n",
-                figures::figure_preamble_packages(palette),
-                figures::tex_escape_math_aware(spec.caption.trim())
-            );
-            let tex_name = format!("{stem}.tex");
-            let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
-            let (ok, _) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 1);
-            compiled_ok = Some(ok);
-            if ok {
-                let pdf = tmp_dir.join(format!("{stem}.pdf"));
-                if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                    visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                        &xml,
-                        document_engine::PdfVisualMode::StandaloneFigure {
-                            target_width_cm: target_w_cm,
-                        },
-                    );
-                }
-                let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
-                if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
-                    if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
-                        pixel_audit = pa;
-                    }
-                    let rel = rel_display(workspace, &png_path);
-                    if attach_preview {
-                        if let Some(img) = load_sheet_as_verified_image(&png_path) {
-                            staged = Some((format!("paper_table preview ({rel})"), img));
+        match tempfile::Builder::new().prefix("tofu-paper-tab-").tempdir() {
+            Ok(tmp_dir) => {
+                let tmp_path = tmp_dir.path();
+                let inner: String = tex
+                    .lines()
+                    .filter(|l| {
+                        let t = l.trim();
+                        !t.starts_with("\\begin{table")
+                            && !t.starts_with("\\end{table")
+                            && !t.starts_with("\\caption{")
+                            && !t.starts_with("\\label{")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let target_w_cm = if spec.wide { 15.8 } else { 7.7 };
+                let standalone = format!(
+                    "\\documentclass[border=6pt]{{standalone}}\n\
+                     \\usepackage[T1]{{fontenc}}\n\
+                     \\usepackage[utf8]{{inputenc}}\n\
+                     \\usepackage{{amsmath,amssymb,times}}\n\
+                     \\providecommand{{\\citep}}[1]{{[#1]}}\n\
+                     {}\
+                     \\begin{{document}}\n\
+                     \\begin{{minipage}}{{{target_w_cm:.1}cm}}\n\
+                     \\centering\n\
+                     {{\\small\\textbf{{Table Preview:}} {}}}\\\\[5pt]\n\
+                     {inner}\n\
+                     \\end{{minipage}}\n\
+                     \\end{{document}}\n",
+                    figures::figure_preamble_packages(palette),
+                    figures::tex_escape_math_aware(spec.caption.trim())
+                );
+                let tex_name = format!("{stem}.tex");
+                if std::fs::write(tmp_path.join(&tex_name), standalone).is_err() {
+                    compiled_ok = Some(false);
+                } else {
+                    let (ok, _) = run_pdflatex_cmd(tmp_path, &tex_name, "pdflatex", 1);
+                    compiled_ok = Some(ok);
+                    if ok {
+                        let pdf = tmp_path.join(format!("{stem}.pdf"));
+                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
+                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                                &xml,
+                                document_engine::PdfVisualMode::StandaloneFigure {
+                                    target_width_cm: target_w_cm,
+                                },
+                            );
+                        }
+                        let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+                        if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
+                            if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
+                                pixel_audit = pa;
+                            }
+                            let rel = rel_display(workspace, &png_path);
+                            if attach_preview {
+                                if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                                    staged = Some((format!("paper_table preview ({rel})"), img));
+                                }
+                            }
+                            preview_rel = Some(rel);
                         }
                     }
-                    preview_rel = Some(rel);
                 }
             }
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            Err(_) => {
+                compiled_ok = Some(false);
+            }
         }
     }
 
@@ -1169,66 +1218,67 @@ fn run_paper_algorithm(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("alg");
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tofu-paper-alg-{}-{}-{}",
-            std::process::id(),
-            stem,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let target_w_cm = if is_wide { 15.8 } else { 7.7 };
-            let body_tex = if kind == "takeaway_box" || kind == "callout" || kind == "insight_box" {
-                tex.clone()
-            } else {
-                tex.replace("\\begin{algorithm*}[t]", "\\begin{algorithm}[H]")
-                    .replace("\\begin{algorithm}[t]", "\\begin{algorithm}[H]")
-                    .replace("\\end{algorithm*}", "\\end{algorithm}")
-            };
-            let standalone = format!(
-                "\\documentclass[border=6pt]{{standalone}}\n\
-                 \\usepackage[T1]{{fontenc}}\n\
-                 \\usepackage[utf8]{{inputenc}}\n\
-                 \\usepackage{{amsmath,amssymb,times,algorithm,algorithmic}}\n\
-                 {}\
-                 \\begin{{document}}\n\
-                 \\begin{{minipage}}{{{target_w_cm:.1}cm}}\n\
-                 {body_tex}\n\
-                 \\end{{minipage}}\n\
-                 \\end{{document}}\n",
-                figures::figure_preamble_packages(palette),
-            );
-            let tex_name = format!("{stem}.tex");
-            let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
-            let (ok, _) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 1);
-            compiled_ok = Some(ok);
-            if ok {
-                let pdf = tmp_dir.join(format!("{stem}.pdf"));
-                if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                    visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
-                        &xml,
-                        document_engine::PdfVisualMode::StandaloneFigure {
-                            target_width_cm: target_w_cm,
-                        },
-                    );
-                }
-                let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
-                if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
-                    if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
-                        pixel_audit = pa;
-                    }
-                    let rel = rel_display(workspace, &png_path);
-                    if attach_preview {
-                        if let Some(img) = load_sheet_as_verified_image(&png_path) {
-                            staged = Some((format!("paper_algorithm preview ({rel})"), img));
+        match tempfile::Builder::new().prefix("tofu-paper-alg-").tempdir() {
+            Ok(tmp_dir) => {
+                let tmp_path = tmp_dir.path();
+                let target_w_cm = if is_wide { 15.8 } else { 7.7 };
+                let body_tex =
+                    if kind == "takeaway_box" || kind == "callout" || kind == "insight_box" {
+                        tex.clone()
+                    } else {
+                        tex.replace("\\begin{algorithm*}[t]", "\\begin{algorithm}[H]")
+                            .replace("\\begin{algorithm}[t]", "\\begin{algorithm}[H]")
+                            .replace("\\end{algorithm*}", "\\end{algorithm}")
+                    };
+                let standalone = format!(
+                    "\\documentclass[border=6pt]{{standalone}}\n\
+                     \\usepackage[T1]{{fontenc}}\n\
+                     \\usepackage[utf8]{{inputenc}}\n\
+                     \\usepackage{{amsmath,amssymb,times,algorithm,algorithmic}}\n\
+                     {}\
+                     \\begin{{document}}\n\
+                     \\begin{{minipage}}{{{target_w_cm:.1}cm}}\n\
+                     {body_tex}\n\
+                     \\end{{minipage}}\n\
+                     \\end{{document}}\n",
+                    figures::figure_preamble_packages(palette),
+                );
+                let tex_name = format!("{stem}.tex");
+                if std::fs::write(tmp_path.join(&tex_name), standalone).is_err() {
+                    compiled_ok = Some(false);
+                } else {
+                    let (ok, _) = run_pdflatex_cmd(tmp_path, &tex_name, "pdflatex", 1);
+                    compiled_ok = Some(ok);
+                    if ok {
+                        let pdf = tmp_path.join(format!("{stem}.pdf"));
+                        if let Some(xml) = run_pdftotext_bbox(&pdf) {
+                            visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
+                                &xml,
+                                document_engine::PdfVisualMode::StandaloneFigure {
+                                    target_width_cm: target_w_cm,
+                                },
+                            );
+                        }
+                        let preview_stem = out_path.with_file_name(format!("{stem}_preview"));
+                        if let Some(png_path) = render_single_pdf_png(&pdf, &preview_stem, 200) {
+                            if let Some(pa) = audit_figure_preview_png(&png_path, 200) {
+                                pixel_audit = pa;
+                            }
+                            let rel = rel_display(workspace, &png_path);
+                            if attach_preview {
+                                if let Some(img) = load_sheet_as_verified_image(&png_path) {
+                                    staged =
+                                        Some((format!("paper_algorithm preview ({rel})"), img));
+                                }
+                            }
+                            preview_rel = Some(rel);
                         }
                     }
-                    preview_rel = Some(rel);
                 }
             }
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            Err(_) => {
+                compiled_ok = Some(false);
+            }
         }
     }
 
@@ -1262,9 +1312,30 @@ fn run_paper_algorithm(
 // ── 5. `paper_compile` ───────────────────────────────────────────────────
 
 fn copy_project_for_build(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "build destination must be a non-symlink directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dst)?;
+        }
+        Err(err) => return Err(err),
+    }
+    copy_project_dir_entries(src, dst)
+}
+
+fn copy_project_dir_entries(src: &Path, dst: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         // Skip rendered previews/PDFs and stale aux build artifacts when staging clean build.
@@ -1273,19 +1344,137 @@ fn copy_project_for_build(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
         let path = entry.path();
         let target = dst.join(&name);
-        if path.is_dir() {
-            copy_project_for_build(&path, &target)?;
-        } else if path.is_file() {
+        if file_type.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_project_dir_entries(&path, &target)?;
+        } else if file_type.is_file() {
             if matches!(
                 path.extension().and_then(|e| e.to_str()),
                 Some("aux" | "bbl" | "blg" | "log" | "out" | "fls" | "fdb_latexmk" | "synctex")
             ) {
                 continue;
             }
-            std::fs::copy(&path, &target)?;
+            let mut src_opts = std::fs::OpenOptions::new();
+            src_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                src_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut src_file = match src_opts.open(&path) {
+                Ok(file) => file,
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => continue,
+                Err(err) => return Err(err),
+            };
+            if !src_file.metadata()?.file_type().is_file() {
+                continue;
+            }
+            let mut dst_opts = std::fs::OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut dst_file = dst_opts.open(&target)?;
+            std::io::copy(&mut src_file, &mut dst_file)?;
         }
     }
     Ok(())
+}
+
+fn validate_safe_tex_rel_path<'a>(raw: &'a str, label: &str) -> Result<Vec<&'a OsStr>, String> {
+    if raw.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err(format!("{label} must not contain NUL bytes"));
+    }
+    if raw.starts_with('-') || raw.starts_with('/') || raw.starts_with('\\') || raw.starts_with('&')
+    {
+        return Err(format!(
+            "{label} {raw:?} has a disallowed leading character"
+        ));
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(format!("{label} {raw:?} must name a file, not a directory"));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(part) => {
+                if part.to_string_lossy().starts_with('-') {
+                    return Err(format!(
+                        "{label} {raw:?} must not contain a component starting with '-'"
+                    ));
+                }
+                parts.push(part);
+            }
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_)
+            | Component::CurDir => {
+                return Err(format!(
+                    "{label} {raw:?} must be a normalized relative path inside project_dir"
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    Ok(parts)
+}
+
+fn validate_main_file<'a>(project_dir: &Path, raw: &'a str) -> Result<&'a str, String> {
+    let parts = validate_safe_tex_rel_path(raw, "main_file")?;
+    let canon_root =
+        std::fs::canonicalize(project_dir).map_err(|e| format!("project_dir unavailable: {e}"))?;
+    let mut cursor = canon_root.clone();
+    let last_idx = parts.len().saturating_sub(1);
+    for (idx, part) in parts.iter().enumerate() {
+        cursor.push(part);
+        let meta = std::fs::symlink_metadata(&cursor)
+            .map_err(|_| format!("main_file {raw:?} not found in {}", project_dir.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "main_file {raw:?} must not be or traverse a symlink"
+            ));
+        }
+        if idx < last_idx {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "main_file {raw:?} not found in {}",
+                    project_dir.display()
+                ));
+            }
+        } else if !meta.file_type().is_file() {
+            return Err(format!("main_file {raw:?} must be a regular file"));
+        }
+    }
+    let canon_file = std::fs::canonicalize(&cursor)
+        .map_err(|_| format!("main_file {raw:?} not found in {}", project_dir.display()))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(format!("main_file {raw:?} escapes project_dir"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(&cursor)
+        .map_err(|_| format!("main_file {raw:?} cannot be opened safely as a regular file"))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|_| format!("main_file {raw:?} metadata unavailable"))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(format!("main_file {raw:?} must be a regular file"));
+    }
+    Ok(raw)
 }
 
 fn run_paper_compile(
@@ -1306,18 +1495,12 @@ fn run_paper_compile(
             project_dir.display()
         ));
     }
-    let main_file = args
-        .get("main_file")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("main.tex");
-    if !project_dir.join(main_file).is_file() {
-        return Err(format!(
-            "main_file {main_file:?} not found in {}",
-            project_dir.display()
-        ));
-    }
+    let main_file = match args.get("main_file") {
+        None | Some(Value::Null) => "main.tex",
+        Some(Value::String(raw)) => raw.trim(),
+        Some(_) => return Err("main_file must be a string".to_owned()),
+    };
+    let main_file = validate_main_file(&project_dir, main_file)?;
     let engine = args
         .get("engine")
         .and_then(Value::as_str)
@@ -1360,26 +1543,25 @@ fn run_paper_compile(
 
     // Stage clean copy in temp dir and run multi-pass engine -> bibtex (if needed) -> 2x engine
     // so final `.log`, `.aux`, `.blg`, and `body_pages` (`\newlabel{tofu-pipeline-body-end}`) are exact!
-    let stem = main_file.strip_suffix(".tex").unwrap_or("main");
-    let build_dir = std::env::temp_dir().join(format!(
-        "tofu-paper-build-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    copy_project_for_build(&project_dir, &build_dir)
+    let stem = main_file
+        .strip_suffix(".tex")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let build_dir = tempfile::Builder::new()
+        .prefix("tofu-paper-build-")
+        .tempdir()
+        .map_err(|e| format!("failed to stage paper build dir: {e}"))?;
+    let build_path = build_dir.path();
+    copy_project_for_build(&project_dir, build_path)
         .map_err(|e| format!("failed to stage paper build dir: {e}"))?;
 
-    let (ok1, log1) = run_pdflatex_cmd(&build_dir, main_file, engine, 1);
+    let (ok1, log1) = run_pdflatex_cmd(build_path, main_file, engine, 1);
     if !ok1 {
         let err_lines: Vec<&str> = log1
             .lines()
             .filter(|l| l.starts_with('!') || l.contains("LaTeX Error:") || l.starts_with("l."))
             .take(16)
             .collect();
-        let _ = std::fs::remove_dir_all(&build_dir);
         return Ok((
             json!({
                 "ok": false,
@@ -1394,23 +1576,28 @@ fn run_paper_compile(
 
     // Run BibTeX whenever `.aux` declares `\bibdata` and `\citation`.
     let aux_after_1 =
-        std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).unwrap_or_default();
-    if aux_after_1.contains("\\bibdata{") && aux_after_1.contains("\\citation{") {
-        let _ = Command::new("bibtex")
-            .arg(stem)
-            .current_dir(&build_dir)
-            .output();
+        std::fs::read_to_string(build_path.join(format!("{stem}.aux"))).unwrap_or_default();
+    if aux_after_1.contains("\\bibdata{")
+        && aux_after_1.contains("\\citation{")
+        && validate_safe_tex_rel_path(stem, "bibtex_stem").is_ok()
+    {
+        let mut cmd = toolchain::build_sandboxed_bibtex_command(build_path, stem);
+        let _ = run_paper_subprocess(
+            &mut cmd,
+            toolchain::tex_compile_timeout(),
+            toolchain::subprocess_output_max_bytes(),
+            "paper_studio_bibtex",
+        );
     }
 
     let (ok_final, log_final) =
-        finish_reference_layout(|passes| run_pdflatex_cmd(&build_dir, main_file, engine, passes));
+        finish_reference_layout(|passes| run_pdflatex_cmd(build_path, main_file, engine, passes));
     if !ok_final {
         let err_lines: Vec<&str> = log_final
             .lines()
             .filter(|l| l.starts_with('!') || l.contains("LaTeX Error:") || l.starts_with("l."))
             .take(16)
             .collect();
-        let _ = std::fs::remove_dir_all(&build_dir);
         return Ok((
             json!({
                 "ok": false,
@@ -1423,15 +1610,15 @@ fn run_paper_compile(
         ));
     }
 
-    let built_pdf = build_dir.join(format!("{stem}.pdf"));
+    let built_pdf = build_path.join(format!("{stem}.pdf"));
     let pdf_out_path = project_dir.join(format!("{stem}.pdf"));
     if built_pdf.is_file() {
         std::fs::copy(&built_pdf, &pdf_out_path)
             .map_err(|e| format!("failed to copy compiled PDF: {e}"))?;
     }
-    let aux_text = std::fs::read_to_string(build_dir.join(format!("{stem}.aux"))).ok();
-    let blg_text = std::fs::read_to_string(build_dir.join(format!("{stem}.blg"))).ok();
-    let _ = std::fs::remove_dir_all(&build_dir);
+    let aux_text = std::fs::read_to_string(build_path.join(format!("{stem}.aux"))).ok();
+    let blg_text = std::fs::read_to_string(build_path.join(format!("{stem}.blg"))).ok();
+    drop(build_dir);
 
     let compile_qa =
         gates::parse_compile_logs(&log_final, aux_text.as_deref(), blg_text.as_deref());
@@ -2284,5 +2471,149 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_project_for_build_skips_outside_symlinks_and_directory_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET").unwrap();
+
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("main.tex"), "hello").unwrap();
+        symlink(&secret, src.path().join("leak.tex")).unwrap();
+
+        let dst1 = tempfile::tempdir().unwrap();
+        copy_project_for_build(src.path(), dst1.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dst1.path().join("main.tex")).unwrap(),
+            "hello"
+        );
+        assert!(
+            !dst1.path().join("leak.tex").exists(),
+            "symlink to outside file must not be copied"
+        );
+
+        // Now add a directory symlink cycle pointing back to `src`.
+        symlink(src.path(), src.path().join("loop_dir")).unwrap();
+        let dst2 = tempfile::tempdir().unwrap();
+        copy_project_for_build(src.path(), dst2.path()).unwrap();
+        assert!(!dst2.path().join("loop_dir").exists());
+
+        // Non-regular entries (FIFOs) are skipped without blocking.
+        let fifo = src.path().join("pipe.tex");
+        if Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let dst_fifo = tempfile::tempdir().unwrap();
+            copy_project_for_build(src.path(), dst_fifo.path()).unwrap();
+            assert!(!dst_fifo.path().join("pipe.tex").exists());
+        }
+
+        // Pre-existing symlink at destination file or root is refused instead of overwritten.
+        let dst_link_file = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.tex");
+        std::fs::write(&victim, "UNTOUCHED").unwrap();
+        symlink(&victim, dst_link_file.path().join("main.tex")).unwrap();
+        assert!(copy_project_for_build(src.path(), dst_link_file.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+
+        let dst_link_root = outside.path().join("dst_link");
+        let real_dst = tempfile::tempdir().unwrap();
+        symlink(real_dst.path(), &dst_link_root).unwrap();
+        assert!(copy_project_for_build(src.path(), &dst_link_root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_main_file_rejects_traversal_flags_empty_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside.tex");
+        std::fs::write(&outside, "outside").unwrap();
+
+        let project = root.path().join("paper");
+        std::fs::create_dir_all(project.join("sections")).unwrap();
+        std::fs::write(project.join("main.tex"), "ok").unwrap();
+        std::fs::write(project.join("sections/paper.tex"), "ok").unwrap();
+        std::fs::write(project.join("-shell-escape"), "flag").unwrap();
+        std::fs::write(project.join("--foo"), "flag").unwrap();
+        symlink(&outside, project.join("escape_link.tex")).unwrap();
+        symlink(project.join("main.tex"), project.join("local_link.tex")).unwrap();
+        symlink(project.join("sections"), project.join("dir_link")).unwrap();
+        std::fs::write(project.join("sections/-flag.tex"), "flag").unwrap();
+
+        for bad in [
+            "../outside.tex",
+            "/etc/passwd",
+            "-shell-escape",
+            "--foo",
+            "",
+            "escape_link.tex",
+            "local_link.tex",
+            "dir_link/paper.tex",
+            "sections/-flag.tex",
+            "./main.tex",
+            "main.tex/",
+            "\\input.tex",
+            "&fmt.tex",
+            "main.tex\0",
+        ] {
+            assert!(
+                validate_main_file(&project, bad).is_err(),
+                "expected main_file {bad:?} to be rejected"
+            );
+        }
+
+        assert!(validate_main_file(&project, "main.tex").is_ok());
+        assert!(validate_main_file(&project, "sections/paper.tex").is_ok());
+        assert!(
+            run_paper_compile(
+                root.path(),
+                1,
+                &json!({"project_dir": "paper", "main_file": ""})
+            )
+            .is_err(),
+            "explicit empty main_file must be rejected instead of falling back to main.tex"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_pdflatex_cmd_applies_tex_sandbox_env_and_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("invoked.txt");
+        let fake = dir.path().join("fake-pdflatex");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\" > \"{}\"\nprintf 'ENV:openin=%s openout=%s shell=%s out=%s\\n' \"$openin_any\" \"$openout_any\" \"$shell_escape\" \"$TEXMFOUTPUT\" >> \"{}\"\n",
+                record.display(),
+                record.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ok, _) = run_pdflatex_cmd(dir.path(), "main.tex", fake.to_str().unwrap(), 1);
+        assert!(ok);
+        let logged = std::fs::read_to_string(&record).unwrap();
+        assert!(logged.contains("-no-shell-escape"), "{logged}");
+        assert!(logged.contains("-- ./main.tex"), "{logged}");
+        assert!(
+            logged.contains(&format!(
+                "ENV:openin=p openout=p shell=f out={}",
+                dir.path().display()
+            )),
+            "{logged}"
+        );
     }
 }

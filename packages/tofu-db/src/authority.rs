@@ -2202,6 +2202,17 @@ impl AuthorityDatabase {
         self.entities.get(&mut transaction.entity, key)
     }
 
+    /// Project a borrowed point value while retaining the transaction's OCC witness.
+    pub fn entity_get_with<T>(
+        &self,
+        transaction: &mut AuthorityTransaction,
+        key: &EntityKey,
+        project: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> io::Result<T> {
+        self.entities
+            .get_with(&mut transaction.entity, key, project)
+    }
+
     pub(crate) fn authorize_entity_namespace_for_owner(
         &self,
         transaction: &mut AuthorityTransaction,

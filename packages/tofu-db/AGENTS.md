@@ -15,7 +15,8 @@
   - `src/block.rs`, `src/blob.rs`, `src/blob_codec.rs` (authority-lifetime Zstd leases).
 - **COW B+Tree entities & deferred write overlay**:
   - `src/entity.rs`, `src/entity_page_codec.rs` (v1/v2 prefix-coded pages, `docs/TOFUDB_ENTITY_PAGES.md`), `src/entity_pin_registry.rs` (GC topology & exact byte accounting), `src/entity_branch.rs`.
-  - `src/entity_overlay.rs`, `src/entity_overlay_index.rs` (deferred write overlay & persistent AVL indexes; drained off-mutex by `tofu-db-overlay-drain` in `src/maintenance.rs`; `docs/TOFUDB_WRITE_PATH_OVERLAY.md`).
+  - `src/entity_scan.rs` (shared tree walk, range witnesses and `EntityReadSnapshot`), `examples/embedded_kv.rs` (standalone Rust use). The SQLite comparison lives in `packages/tofu-engine-e2e/tests/embedded_kv.rs`.
+  - `src/entity_overlay.rs`, `src/entity_overlay_index.rs` (deferred write overlay & persistent B-tree indexes; drained off-mutex by `tofu-db-overlay-drain` in `src/maintenance.rs`; `docs/TOFUDB_WRITE_PATH_OVERLAY.md`).
 - **Transaction IR (`src/transaction_ir/`)** — sole bounded, owner-scoped OCC interpreter:
   - Core: `mod.rs`, `types.rs`, `helpers.rs`, `slots.rs`, `response.rs`, `tests.rs`.
   - 9 domain modules under `src/transaction_ir/prepare/` and `src/transaction_ir/validate/`:

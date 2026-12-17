@@ -342,12 +342,22 @@ search projection, backup closed store, restore and salvage targets).
   ever created inside the refusing directory.
 - An overflowed shard writes every new block to
   `blocks-overflow/<xx>/<yy>/<id>.blk` (`<yy>` is the second ID byte) with the
-  same temporary-file, sync, rename and directory-barrier protocol. A batch
-  barriers exactly the directories it renamed into; a graph copy records the
-  leaf after its rename and `sync_copy_shard` covers it, as `sync_block_shard`
-  covers leaves a deletion touched. Before a copy trusts presence in a closed
-  store, `backup::destination_policy` syncs every overflow leaf, as it does
-  every shard directory.
+  same temporary-file, sync, rename and directory-barrier protocol. A graph
+  copy records the leaf after its rename and `sync_copy_shard` covers it, as
+  `sync_block_shard` covers leaves a deletion touched. Before a copy trusts
+  presence in a closed store, `backup::destination_policy` syncs every
+  overflow leaf, as it does every shard directory.
+- A failed directory sync can leave a new name visible across a process
+  restart until power loss. When `put_loose` or a loose batch reuses a file,
+  it verifies the bytes, syncs the file if recovery marked it and syncs its
+  containing directory before retiring the staged copy. A batch shares one
+  barrier per directory across all its new and reused names.
+- After reopen, the first writer placing a file in a shard under `blocks`
+  or `blocks-overflow` syncs that root before using the shard. This covers
+  every shard name inherited under that root. Concurrent writers reuse the
+  successful barrier, and creating a new shard also satisfies it. Read-only
+  opens avoid both syncs. This handles an interrupted directory creation
+  without scanning all the shards or rewriting any verified files.
 - Reads, presence and dedupe probes try the shard directory, then, only for an
   overflowed shard and only after a miss, the overflow leaf. Listings (online
   GC scan, offline GC, backup prune, verify, salvage, temporary-file planning)

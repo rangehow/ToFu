@@ -64,26 +64,40 @@ pub(crate) fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> P
 }
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
+    let (root, common, _) = checkout_paths(path)?;
+    Ok((root, common))
+}
+
+fn checkout_paths(path: &Path) -> ProjectResult<(PathBuf, PathBuf, PathBuf)> {
     let env = HashMap::new();
     let canonical = fs::canonicalize(path)
         .map_err(|error| lane_err(format!("Cannot open project path: {error}")))?;
-    let locate = |flag| -> ProjectResult<PathBuf> {
-        let output = lanes_git(
-            &canonical,
-            &["rev-parse", "--path-format=absolute", flag],
-            &env,
-            &[],
-            "",
-            None,
-            true,
-        )?;
-        let response = std::str::from_utf8(&output.stdout)
+    let query = |flags: &[&str]| -> ProjectResult<String> {
+        let mut args = vec!["rev-parse", "--path-format=absolute"];
+        args.extend_from_slice(flags);
+        let output = lanes_git(&canonical, &args, &env, &[], "", None, true)?;
+        let mut response = String::from_utf8(output.stdout)
             .map_err(|_| lane_err("Project checkout path is not UTF-8"))?;
-        let path = Path::new(response.strip_suffix('\n').unwrap_or(response));
+        if response.ends_with('\n') {
+            response.pop();
+        }
+        Ok(response)
+    };
+    let resolve = |path: &str| {
         fs::canonicalize(path)
             .map_err(|error| lane_err(format!("Cannot resolve project Git path: {error}")))
     };
-    Ok((locate("--show-toplevel")?, locate("--git-common-dir")?))
+    let flags = ["--show-toplevel", "--git-common-dir", "--absolute-git-dir"];
+    let raw = query(&flags)?;
+    let mut fields = raw.split('\n');
+    if let (Some(root), Some(common), Some(admin), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        return Ok((resolve(root)?, resolve(common)?, PathBuf::from(admin)));
+    }
+    // rev-parse has no NUL framing. Preserve literal newlines inside paths.
+    let [root, common, admin] = flags.map(|flag| query(&[flag]));
+    Ok((resolve(&root?)?, resolve(&common?)?, PathBuf::from(admin?)))
 }
 
 pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
@@ -112,15 +126,48 @@ pub struct IntegrationWriter {
 }
 
 pub fn integration_writer(project: &Path, checkout: &Path) -> ProjectResult<IntegrationWriter> {
+    registered_writer(project, checkout).map(|(writer, _)| writer)
+}
+
+fn registered_writer(
+    project: &Path,
+    checkout: &Path,
+) -> ProjectResult<(IntegrationWriter, PathBuf)> {
     let (project, common) = project_identity(project)?;
-    let (checkout, writer_common) = project_identity(checkout)?;
+    let (checkout, writer_common, admin) = checkout_paths(checkout)?;
     if project == checkout || common != writer_common {
         return Err(lane_err(
             "A writer must be a separate checkout of the same Git repository",
         ));
     }
+    // Git resolved the forward pointer. Require the registration in the
+    // common worktrees directory to point back to this exact checkout too.
+    // A copied .git file alone must never grant writer access.
+    let registered = admin.parent() == Some(common.join("worktrees").as_path())
+        && fs::canonicalize(&admin).is_ok_and(|path| path == admin)
+        && fs::read_to_string(admin.join("gitdir")).is_ok_and(|raw| {
+            let path = raw.strip_suffix('\n').unwrap_or(&raw);
+            Path::new(path) == checkout.join(".git")
+        });
+    if !registered && !listed_checkout(&project, &checkout)? {
+        return Err(lane_err("The writer checkout is not registered with Git"));
+    }
+    let head = lanes_head_commit(&checkout)?;
+    Ok((
+        IntegrationWriter {
+            project,
+            checkout,
+            head,
+        },
+        common,
+    ))
+}
+
+// Git is authoritative for other layouts, e.g. relative worktree links
+// or the primary checkout when the project itself is a linked checkout.
+fn listed_checkout(project: &Path, checkout: &Path) -> ProjectResult<bool> {
     let inventory = lanes_git(
-        &project,
+        project,
         &["worktree", "list", "--porcelain", "-z"],
         &HashMap::new(),
         &[],
@@ -132,18 +179,9 @@ pub fn integration_writer(project: &Path, checkout: &Path) -> ProjectResult<Inte
     let path = checkout
         .to_str()
         .ok_or_else(|| lane_err("Writer path is not UTF-8"))?;
-    if !inventory
+    Ok(inventory
         .split('\0')
-        .any(|entry| entry.strip_prefix("worktree ") == Some(path))
-    {
-        return Err(lane_err("The writer checkout is not registered with Git"));
-    }
-    let head = lanes_head_commit(&checkout)?;
-    Ok(IntegrationWriter {
-        project,
-        checkout,
-        head,
-    })
+        .any(|entry| entry.strip_prefix("worktree ") == Some(path)))
 }
 
 /// Read the Git evidence for the integration dashboard without refreshing

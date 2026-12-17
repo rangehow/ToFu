@@ -63,6 +63,13 @@ is tool input, so keep sensitive windows closed and enter secrets yourself.
 There is no continuous screen stream. Ordinary speech input still follows
 the conversation transcription path.
 
+UI Lab exercises both the enabled state and an unconfirmed revocation with
+the production consent controller and an in-memory settings port. The
+`desktop-enabled` and `desktop-uncertain` scenes mount the mobile sheet,
+check both toggle states, then click the visible revoke control in Chromium.
+The check requires the notice to disappear and both toggles to read off.
+No device is paired and no input is delivered to an owner's desktop.
+
 ## Trust and identity
 
 The Home poll registers a negotiated v3 node in the command engine after

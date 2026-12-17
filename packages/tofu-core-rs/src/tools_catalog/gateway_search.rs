@@ -788,6 +788,22 @@ pub struct SearchRequest<'a> {
     pub pre_resolved_alias: Option<(&'a str, &'a str)>, // (resolved_name, legacy_name)
 }
 
+fn insert_full_schema(item: &mut Map<String, Value>, description: &str, arguments: Value) {
+    // Signatures and summaries are previews. Usage rules can live anywhere in
+    // the task-authorized description, including after the docstring's first line.
+    item.insert("description".into(), Value::String(description.to_owned()));
+    item.insert("arguments_schema".into(), arguments);
+}
+
+fn projected_search_tool(name: &str, tool: &Value, catalog: &[Value]) -> Option<Value> {
+    if name != "run_command" {
+        return None;
+    }
+    project_background_tool_guidance(std::slice::from_ref(tool), catalog)
+        .into_iter()
+        .next()
+}
+
 pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
     let describe_text = req.describe.trim();
     let describe_mode = !describe_text.is_empty();
@@ -1014,6 +1030,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             let mut missing_names: Vec<String> = Vec::new();
             let mut ambiguous_names: Vec<Value> = Vec::new();
             let mut seen_resolved: HashSet<String> = HashSet::new();
+            let mut total = 0usize;
 
             for token in &requested_tokens {
                 let tok_low = token.to_lowercase();
@@ -1051,6 +1068,16 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                     missing_names.push(token.clone());
                     continue;
                 };
+                total += 1;
+                if emit_full_schema && total <= offset {
+                    continue;
+                }
+                let projected = if emit_full_schema {
+                    projected_search_tool(&exact_name, tool_ref, req.catalog)
+                } else {
+                    None
+                };
+                let tool_ref = projected.as_ref().unwrap_or(tool_ref);
                 let fn_obj = tool_ref
                     .get("function")
                     .and_then(Value::as_object)
@@ -1075,7 +1102,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                     item.insert("notes".into(), Value::String(notes));
                 }
                 if emit_full_schema {
-                    item.insert("arguments_schema".into(), arguments_schema);
+                    insert_full_schema(&mut item, desc, arguments_schema);
                     item.insert("detail_level".into(), Value::String("full".into()));
                 }
                 items.push(Value::Object(item));
@@ -1096,7 +1123,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 "detail_level".into(),
                 Value::String((if emit_full_schema { "full" } else { "describe" }).into()),
             );
-            out.insert("total".into(), Value::Number((items.len() as u64).into()));
+            out.insert("total".into(), Value::Number(total.into()));
             out.insert("items".into(), Value::Array(items));
             if !missing_names.is_empty() {
                 out.insert(
@@ -1125,6 +1152,9 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
                 )
             };
             out.insert("notice".into(), Value::String(notice));
+            if emit_full_schema {
+                return bounded_search_page(out, offset);
+            }
             return Value::Object(out);
         }
     }
@@ -1504,15 +1534,8 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         if !seen_item_names.insert(row.name.clone()) {
             continue;
         }
-        let owned_tool;
-        let tool_ref: &Value = if row.name == "run_command" {
-            let proj =
-                project_background_tool_guidance(std::slice::from_ref(row.tool), req.catalog);
-            owned_tool = proj.into_iter().next().unwrap_or_else(|| row.tool.clone());
-            &owned_tool
-        } else {
-            row.tool
-        };
+        let projected = projected_search_tool(&row.name, row.tool, req.catalog);
+        let tool_ref = projected.as_ref().unwrap_or(row.tool);
         let fn_obj = tool_ref
             .get("function")
             .and_then(Value::as_object)
@@ -1564,7 +1587,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             if let Some(notes) = extract_docstring_arg_notes(desc) {
                 item.insert("notes".into(), Value::String(notes));
             }
-            item.insert("arguments_schema".into(), arguments_schema);
+            insert_full_schema(&mut item, desc, arguments_schema);
             item.insert("score".into(), json!(score_rounded));
             item.insert(
                 "detail_level".into(),
@@ -1619,7 +1642,7 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         items.push(Value::Object(item));
     }
 
-    let mut next_offset = offset + items.len();
+    let next_offset = offset + items.len();
     let mut notice = search_notice(
         &missing_name,
         &hint_ns,
@@ -1743,71 +1766,44 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
             ambiguous_suffix_notice(query_text, &ambiguous_suffix_names, req.execution_gateway);
     }
 
-    let original_notice = notice.clone();
     out.insert("notice".into(), Value::String(notice));
-    let init_len = out
-        .get("items")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    out.insert("items_returned".into(), Value::Number(init_len.into()));
+    bounded_search_page(out, offset)
+}
 
-    loop {
-        let current_len = out
-            .get("items")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if current_len == 0 {
-            break;
-        }
-        let serialized_chars = dump_python_json(&Value::Object(out.clone()), false, false)
-            .chars()
-            .count();
-        if serialized_chars <= LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS {
-            break;
-        }
-        let Some(removed) = out
-            .get_mut("items")
-            .and_then(Value::as_array_mut)
-            .and_then(Vec::pop)
-        else {
+fn bounded_search_page(out: Map<String, Value>, offset: usize) -> Value {
+    let mut page = Value::Object(out);
+    let original_notice = page["notice"].as_str().unwrap_or_default().to_owned();
+    let mut returned = page["items"].as_array().map_or(0, Vec::len);
+    page["items_returned"] = json!(returned);
+    while returned > 0
+        && dump_python_json(&page, false, false).chars().count()
+            > LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS
+    {
+        let Some(removed) = page["items"].as_array_mut().and_then(Vec::pop) else {
             break;
         };
-        let removed_name = removed.get("name").and_then(Value::as_str).unwrap_or("");
-        if exact_lookup_name.as_deref() == Some(removed_name) {
+        returned -= 1;
+        // A full item is atomic. An empty page with the same cursor would
+        // otherwise rediscover this oversized item forever.
+        if returned == 0 && removed.get("arguments_schema").is_some() {
             return json!({
                 "status": "error",
                 "error": {
                     "code": "arguments_schema_too_large",
-                    "message": "The complete argument schema exceeds the discovery page budget; no partial schema was returned.",
-                    "tool": removed_name,
+                    "message": "The complete tool description and schema exceed the discovery page budget. No partial schema was returned.",
+                    "tool": removed["name"],
                     "max_chars": LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS,
                 },
             });
         }
-        let returned = out
-            .get("items")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        next_offset = offset + returned;
-        out.insert("items_returned".into(), Value::Number(returned.into()));
-        out.insert(
-            "next_cursor".into(),
-            if next_offset < scored.len() {
-                Value::String(cursor_encode(next_offset))
-            } else {
-                Value::Null
-            },
-        );
-        out.insert("truncated_for_budget".into(), Value::Bool(true));
-        out.insert(
-            "notice".into(),
-            Value::String(format!(
-                "{original_notice} The result page hit its bounded output budget; continue with next_cursor if another candidate is needed."
-            )),
-        );
+        page["items_returned"] = json!(returned);
+        page["next_cursor"] = Value::String(cursor_encode(offset + returned));
+        page["truncated_for_budget"] = Value::Bool(true);
+        page["notice"] = Value::String(format!(
+            "{original_notice} The result page hit its bounded output budget; continue with next_cursor if another candidate is needed."
+        ));
     }
-
-    Value::Object(out)
+    page
 }
 
 // ── Call Resolution & Normalization ──────────────────────────────────────
@@ -2609,6 +2605,102 @@ pub fn finalize_gateway_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovery_page(
+        description: &str,
+        query: &str,
+        describe: &str,
+        detail: &str,
+        include_schema: bool,
+        cursor: &str,
+    ) -> Value {
+        let catalog = ["paper_figure", "research_document"].map(|name| {
+            json!({"type":"function", "function": {
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object", "properties": {"spec": {"type":"object"}}}
+            }})
+        });
+        let empty_map = Map::new();
+        let empty_set = HashSet::new();
+        search_executable_catalog(&SearchRequest {
+            catalog: &catalog,
+            query,
+            describe,
+            detail,
+            include_schema,
+            cursor,
+            namespace: "",
+            limit: None,
+            namespace_by_name: &empty_map,
+            search_text_by_name: &empty_map,
+            contract_documents_by_name: &empty_map,
+            visible_names: &empty_set,
+            disclosed_names: &empty_set,
+            execution_gateway: EXECUTE_NAME,
+            pre_resolved_alias: None,
+        })
+    }
+
+    #[test]
+    fn full_discovery_preserves_description_without_expanding_compact_results() {
+        let desc = format!(
+            "Render diagrams. {}\n  模板: kind=forest_plot\n",
+            "detail ".repeat(48)
+        );
+        let batch = "paper_figure, research_document";
+        for (query, describe, detail, include_schema, count, full) in [
+            ("paper_figure", "", "", false, 1, true),
+            ("", "paper_figure", "", false, 1, true),
+            ("render diagrams", "", "full", false, 2, true),
+            ("", batch, "", true, 2, true),
+            ("", batch, "full", false, 2, true),
+            ("render diagrams", "", "", false, 2, false),
+            ("", batch, "", false, 2, false),
+        ] {
+            let result = discovery_page(&desc, query, describe, detail, include_schema, "");
+            let items = result["items"].as_array().unwrap();
+            assert_eq!(items.len(), count, "{result}");
+            for item in items {
+                assert_eq!(item["arguments_schema"].is_object(), full);
+                assert_eq!(
+                    item.get("description").and_then(Value::as_str),
+                    full.then_some(desc.as_str())
+                );
+                assert!(!item["signature"].as_str().unwrap().contains("forest_plot"));
+            }
+        }
+    }
+
+    #[test]
+    fn full_discovery_pages_whole_descriptions_or_reports_an_oversized_item() {
+        let desc = "x".repeat(LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS / 2);
+        let batch = "paper_figure, research_document";
+        let page = discovery_page(&desc, "", batch, "full", false, "");
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["description"], desc);
+        let cursor = page["next_cursor"].as_str().unwrap();
+        let next = discovery_page(&desc, "", batch, "full", false, cursor);
+        assert_eq!(next["items"][0]["name"], "research_document");
+        assert_eq!(next["items"][0]["description"], desc);
+        assert!(next["next_cursor"].is_null());
+        for page in [page, next] {
+            assert!(
+                dump_python_json(&page, false, false).chars().count()
+                    <= LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS
+            );
+        }
+
+        let too_large = format!(
+            "Render diagrams. {}",
+            "x".repeat(LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS)
+        );
+        for (query, describe) in [("paper_figure", ""), ("render diagrams", ""), ("", batch)] {
+            let result = discovery_page(&too_large, query, describe, "full", false, "");
+            assert_eq!(result["error"]["code"], "arguments_schema_too_large");
+            assert!(result.get("items").is_none() && result.get("next_cursor").is_none());
+        }
+    }
 
     #[test]
     fn bm25_search_ranks_exact_and_concept_matches() {

@@ -7,6 +7,8 @@ use std::path::Path;
 use std::time::Instant;
 use tofu_db::entity::{EntityDatabase, EntityKey, ScanDirection};
 
+#[path = "embedded_kv/checkpoint.rs"]
+mod checkpoint;
 #[path = "embedded_kv/measurements.rs"]
 mod measurements;
 #[path = "embedded_kv/mixed.rs"]
@@ -17,6 +19,7 @@ use measurements::Samples;
 enum Workload {
     Read,
     Mixed,
+    Checkpoint,
 }
 
 const BATCH: usize = 128;
@@ -76,19 +79,50 @@ impl Fixture {
                 db.commit(tx).unwrap();
             },
         );
-        samples.timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
+        let checkpoint = if matches!(workload, Workload::Checkpoint) {
+            let sequence = samples.timed("native.checkpoint", || db.checkpoint().unwrap());
+            assert!(sequence > 0);
+            assert_eq!(db.writer_engine_mut().unwrap().wal_len(), 0);
+            Some(sequence)
+        } else {
+            samples.timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
+            None
+        };
         samples.timed("native.close", || drop(db));
-        let reopen = Instant::now();
-        let db = samples.timed("native.open", || EntityDatabase::open(path).unwrap());
-        samples.timed("native.first", || {
+        let open = || EntityDatabase::open(path).unwrap();
+        let first = |db: &EntityDatabase| {
             let read = db.begin_read(1, 1).unwrap();
             assert_eq!(
-                read.get(&db, &self.keys[0]).unwrap().unwrap(),
+                read.get(db, &self.keys[0]).unwrap().unwrap(),
                 self.values[0]
             );
-        });
+        };
+        let reopen = Instant::now();
+        let mut db = samples.timed("native.open", open);
+        samples.timed("native.first", || first(&db));
         samples.elapsed("native.open_to_first", reopen);
         samples.elapsed("native.end_to_end", lifecycle);
+        if let Some(sequence) = checkpoint {
+            let state = db.writer_engine_mut().unwrap().state();
+            assert_eq!(state.checkpoint_sequence, sequence);
+            assert_eq!(state.durable_sequence, sequence);
+            samples.timed("native.first_scan", || self.scan_native_checkpoint(&db));
+            drop(db);
+            samples.elapsed("native.total", lifecycle);
+            samples.warm_reopens(
+                (
+                    "native.warm_open",
+                    "native.warm_open_to_first",
+                    "native.warm_reopen",
+                ),
+                open,
+                first,
+                drop,
+            );
+            samples.elapsed("native.repeated_total", lifecycle);
+            samples.bytes("native.footprint", checkpoint::directory_bytes(path));
+            return;
+        }
         if matches!(workload, Workload::Mixed) {
             return self.native_mixed(db, path, samples);
         }
@@ -173,26 +207,51 @@ impl Fixture {
             },
         );
         samples.timed("sqlite.checkpoint", || {
-            let busy: i64 = db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            let result: (i64, i64, i64) = db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .unwrap();
-            assert_eq!(busy, 0);
+            assert_eq!(result, (0, 0, 0), "SQLite WAL was not truncated");
         });
         samples.timed("sqlite.close", || db.close().unwrap());
-        let reopen = Instant::now();
-        let mut db = samples.timed("sqlite.open", || {
+        let open = || {
             let db = Connection::open(path).unwrap();
             db.execute_batch("PRAGMA synchronous=FULL").unwrap();
             db
-        });
-        samples.timed("sqlite.first", || {
+        };
+        let first = |db: &Connection| {
             let value: Vec<u8> = db
                 .query_row(SELECT, [self.keys[0].encoded()], |r| r.get(0))
                 .unwrap();
             assert_eq!(value, self.values[0]);
-        });
+        };
+        let reopen = Instant::now();
+        let mut db = samples.timed("sqlite.open", open);
+        samples.timed("sqlite.first", || first(&db));
         samples.elapsed("sqlite.open_to_first", reopen);
         samples.elapsed("sqlite.end_to_end", lifecycle);
+        if matches!(workload, Workload::Checkpoint) {
+            samples.timed("sqlite.first_scan", || self.scan_sqlite_checkpoint(&db));
+            db.close().unwrap();
+            samples.elapsed("sqlite.total", lifecycle);
+            samples.warm_reopens(
+                (
+                    "sqlite.warm_open",
+                    "sqlite.warm_open_to_first",
+                    "sqlite.warm_reopen",
+                ),
+                open,
+                first,
+                |db| db.close().unwrap(),
+            );
+            samples.elapsed("sqlite.repeated_total", lifecycle);
+            samples.bytes(
+                "sqlite.footprint",
+                checkpoint::directory_bytes(path.parent().unwrap()),
+            );
+            return;
+        }
         if matches!(workload, Workload::Mixed) {
             return self.sqlite_mixed(db, path, samples);
         }
@@ -240,7 +299,15 @@ impl Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let mut samples = Samples::default();
         let native = |s: &mut Samples| self.native(&tmp.path().join("native"), workload, s);
-        let sql = |s: &mut Samples| self.sqlite(&tmp.path().join("sqlite.db"), workload, s);
+        let sql_path = if matches!(workload, Workload::Checkpoint) {
+            // Include SQLite sidecars in its own footprint, regardless of leg order.
+            let directory = tmp.path().join("sqlite");
+            std::fs::create_dir(&directory).unwrap();
+            directory.join("sqlite.db")
+        } else {
+            tmp.path().join("sqlite.db")
+        };
+        let sql = |s: &mut Samples| self.sqlite(&sql_path, workload, s);
         if native_first {
             native(&mut samples);
             sql(&mut samples);
@@ -268,6 +335,36 @@ fn embedded_binary_key_parity() {
 }
 
 #[test]
+fn full_checkpoints_survive_repeated_reopens() {
+    let samples = Fixture::new(2 * BATCH).compare(true, Workload::Checkpoint);
+    let stats = samples.summary();
+    for engine in ["native", "sqlite"] {
+        let reading = |phase: &str| stats[format!("{engine}.{phase}").as_str()];
+        for phase in [
+            "checkpoint",
+            "open_to_first",
+            "end_to_end",
+            "first_scan",
+            "total",
+            "repeated_total",
+        ] {
+            assert_eq!(reading(phase).count, 1);
+        }
+        for phase in ["warm_open", "warm_open_to_first", "warm_reopen"] {
+            assert_eq!(reading(phase).count, 10);
+        }
+        assert!(
+            reading("total").median >= reading("end_to_end").median + reading("first_scan").median
+        );
+        assert!(reading("repeated_total").median >= reading("total").median);
+        assert_eq!(reading("footprint").unit, "bytes");
+        assert_eq!(reading("footprint").count, 1);
+        assert!(reading("footprint").median > 0.0);
+    }
+    assert!(!stats.contains_key("native.merge_overlay"));
+}
+
+#[test]
 fn mixed_changes_survive_reopen() {
     let samples = Fixture::new(2 * BATCH).compare(false, Workload::Mixed);
     let stats = samples.summary();
@@ -278,7 +375,7 @@ fn mixed_changes_survive_reopen() {
         for phase in ["insert_batch", "mixed_batch"] {
             assert_eq!(stats[format!("{engine}.{phase}").as_str()].count, 2);
         }
-        assert!(total.median_ns >= mixed.median_ns);
+        assert!(total.median >= mixed.median);
     }
 }
 
@@ -298,8 +395,8 @@ fn measure(rows: usize, workload: Workload) {
     }
     for (label, stats) in samples.summary() {
         println!(
-            "summary rows={rows} workload={workload:?} metric={label} count={} median_ns={} p95_ns={}",
-            stats.count, stats.median_ns, stats.p95_ns
+            "summary rows={rows} workload={workload:?} metric={label} count={} median_{unit}={} p95_{unit}={}",
+            stats.count, stats.median, stats.p95, unit = stats.unit
         );
     }
     println!("verified rows={rows} workload={workload:?} legs={LEGS}");
@@ -321,4 +418,16 @@ fn measure_large_embedded_binary_keys() {
 #[ignore = "manual read-modify-write and reopen timing"]
 fn measure_mixed_embedded_binary_keys() {
     measure(8_192, Workload::Mixed);
+}
+
+#[test]
+#[ignore = "manual full checkpoint, first scan and repeated reopens"]
+fn measure_checkpointed_embedded_binary_keys() {
+    measure(8_192, Workload::Checkpoint);
+}
+
+#[test]
+#[ignore = "manual full checkpoint after 512 strict insert batches"]
+fn measure_large_checkpointed_embedded_binary_keys() {
+    measure(65_536, Workload::Checkpoint);
 }

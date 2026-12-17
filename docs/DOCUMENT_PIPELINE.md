@@ -70,11 +70,45 @@ numeric sources on demand and computes derived statistics only after a direct
 match fails. This identifies candidate sources, while reviewers must still
 check which model, dataset and experimental condition each value describes.
 
+The conversation card shows linked findings alongside untested hypotheses.
+An expanded finding displays the original result text as a single quotation.
+The count comes from distinct fact IDs, even for multiline quotes. Strength
+is the author's assessment. Debug details retain the IDs for tracing.
+
+### Experimental charts
+
+The number of points per method once decided what the columns meant. One
+point per method made the budget appear as the score and the score as an
+error bar. Paper Studio and the resident document job now use the same
+`render_results_csv` reader. Use plain-text labels and a header. A
+`method,score[,err]` table gives category bars. A `series,x,y[,err]`
+table gives ordered curves, or category bars titled with the shared x
+when every method was evaluated at that single setting. A lone point
+alongside other x values gets an explicit error bar. Numeric `x,y` pairs
+form one series. CSV quotes can protect commas in names.
+
+Unlabelled triples have two possible interpretations and require a header.
+Each chart needs at least two data records, finite coordinates, equal
+widths and nonnegative uncertainties. Duplicate categories or series/x
+pairs need distinct labels or an explicit aggregation by the researcher.
+A bad row stops the chart. Dropping it or falling back to another parser
+would silently change the sample.
+
+The selected render records the input SHA-256, resolved columns, plot type,
+fixed x when applicable and row count under `results_chart`. Delivery
+reconstructs the chart from the brief, compares the receipt and TeX digest,
+and requires the compiled `fig:results` label in `compile_qa.results_page`.
+An older CSV render without that evidence needs re-rendering. The manifest
+does not copy the raw CSV. Source identity establishes which data were
+plotted. An independent review must still establish that the measurements
+were collected under the declared protocol.
+
 ### Revision identity
 
 A review rollback used to replace only the section list, leaving the later PDF
 and reports in place. Each draft now renders under its section digest within
-the same task. The retained review snapshot groups the draft, render, blind
+the same task. Each successful compilation has its own directory under that
+revision. The retained review snapshot groups the draft, render, blind
 result and PC decision. Delivery rechecks the source links, selected revision,
 TeX and PDF hashes and bibliography bytes before writing the selected edition
 and its manifest. A resumed run without matching evidence or build identity
@@ -91,6 +125,21 @@ receipt binds each generated TeX figure to its SHA-256 digest. Delivery reads
 only the named sources, checks their bytes and derives the manifest inventory
 from the files being published. Older renders with figures need a fresh render
 to supply these digests. An explicitly empty figure list needs no new proof.
+
+Copying the intake directory on resume allowed extra dependencies and
+changed style files into a build. A missing official kit could also switch
+the document to the fallback template. Rendering now selects only the
+edition's pinned dependencies from the task's own kit, checks every digest
+and refuses aliases. It never uses a saved directory string as authority.
+Missing pins or framing errors stop an official build. The fallback remains
+available for documents that have no pinned kit.
+
+The compiler and the delivery gate use the same ordered source manifest
+over relative paths, SHA-256 digests and byte lengths. The expected digest
+must match the compiler's frozen snapshot. The exported source set includes
+the verified template dependencies alongside TeX, bibliography and figures.
+Recovery recomputes the digest from the exact bytes selected for export.
+Older snapshots containing unrelated example files need to be rebuilt.
 
 The engine stages the manuscript, figures, bibliography, simulated review and
 manifest in a temporary directory under the same task. One directory rename

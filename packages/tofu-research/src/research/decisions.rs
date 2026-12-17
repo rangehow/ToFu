@@ -2,7 +2,7 @@
 //! (ports `packages/tofu-research/src/research`).
 
 use crate::json_util::truncate_chars;
-use crate::research::observation_audit::CHECKS as AUDIT_CHECKS;
+use crate::research::observation_audit::{AUDIT_VERSION, CHECKS as AUDIT_CHECKS};
 use crate::research::science_reduction::{bound_receipt_evidence, reduce_scientific_receipts};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -164,7 +164,10 @@ pub fn receipt_outcome_consistent(run: &Value, protocol: Option<&Value>) -> bool
         .unwrap_or(false);
     if has_head {
         if let Some(ev) = bound_receipt_evidence(run, protocol) {
-            return ev.get("outcome_consistent").and_then(Value::as_bool) == Some(true)
+            // Keep legacy summaries visible as observations, but only a replay
+            // of every page can certify the outcome under a newer verifier.
+            return ev.get("audit_version").and_then(Value::as_i64) == Some(AUDIT_VERSION)
+                && ev.get("outcome_consistent").and_then(Value::as_bool) == Some(true)
                 && ev.get("scientific_outcome").and_then(Value::as_str) == Some(expected);
         }
         return false;

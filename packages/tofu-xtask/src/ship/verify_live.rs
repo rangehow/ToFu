@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,47 +18,173 @@ use super::probe::{http_get_json, parse_probe_spec, run_probes, run_verify_cmds,
 
 // ── Ephemeral Live Verification (`tofu-xtask verify-live`) ──────────────────
 
-pub(super) struct EphemeralStorage {
-    pub(super) child: Child,
-    pub(super) connection_file: PathBuf,
-    pub(super) port: u16,
-    pub(super) stderr_buf: Arc<Mutex<String>>,
+struct EphemeralProcess {
+    child: Child,
+    // A separate file description lets us read the tail after reaping, even when
+    // a descendant inherited stderr or the final write had no trailing newline.
+    stderr: tempfile::NamedTempFile,
+    name: &'static str,
 }
 
-impl EphemeralStorage {
-    pub(super) fn stderr_tail(&self) -> String {
-        self.stderr_buf
-            .lock()
-            .map(|s| tail_lines(&s, 20))
-            .unwrap_or_default()
+impl EphemeralProcess {
+    fn spawn(cmd: &mut Command, sandbox_root: &Path, name: &'static str) -> Result<Self, String> {
+        let stderr = tempfile::NamedTempFile::new_in(sandbox_root)
+            .map_err(|e| format!("create {name} stderr log: {e}"))?;
+        let writer = stderr
+            .reopen()
+            .map_err(|e| format!("open {name} stderr log: {e}"))?;
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(writer)
+            .spawn()
+            .map_err(|e| format!("spawn {}: {e}", Path::new(cmd.get_program()).display()))?;
+        Ok(Self {
+            child,
+            stderr,
+            name,
+        })
     }
 
-    pub(super) fn stop_gracefully(mut self) {
+    fn stderr_tail(&self, lines: usize) -> String {
+        match fs::read(self.stderr.path()) {
+            Ok(bytes) => tail_lines(&String::from_utf8_lossy(&bytes), lines),
+            Err(e) => format!("read stderr log: {e}"),
+        }
+    }
+
+    fn terminate(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        // The child can exit between try_wait and kill. Always reap it.
+        let _ = self.child.kill();
+        self.child.wait()
+    }
+
+    fn startup_failure(&mut self, reason: &str) -> String {
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            _ => match self.terminate() {
+                Ok(status) => format!("verifier requested termination, {status}"),
+                Err(e) => format!("cleanup failed: {e}"),
+            },
+        };
+        let tail = self.stderr_tail(25);
+        format!(
+            "ephemeral {} {reason}; final status: {status}; stderr:\n{tail}",
+            self.name
+        )
+    }
+
+    fn require_running(&mut self, milestone: &str) -> Result<(), String> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(self.startup_failure(&format!("exited before {milestone}"))),
+            Err(e) => Err(self.startup_failure(&format!("check child before {milestone}: {e}"))),
+        }
+    }
+
+    fn announcement<T: Send + 'static>(
+        &mut self,
+        milestone: &str,
+        parse: fn(&str) -> Result<Option<T>, String>,
+        timeout: Duration,
+    ) -> Result<T, String> {
+        let stdout = self
+            .child
+            .stdout
+            .take()
+            .ok_or_else(|| self.startup_failure("missing stdout"))?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            for line in reader.by_ref().lines() {
+                let result = match line {
+                    Ok(line) => parse(&line),
+                    Err(e) => Err(format!("read stdout: {e}")),
+                };
+                match result {
+                    Ok(None) => continue,
+                    Ok(Some(value)) => {
+                        let _ = tx.send(Ok(value));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+                break;
+            }
+            drop(tx);
+            // Once the marker arrives, keep draining without queuing later logs.
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Err(reason)) => Err(self.startup_failure(&reason)),
+            Ok(Ok(value)) => {
+                self.require_running(milestone)?;
+                Ok(value)
+            }
+            Err(error) => {
+                self.require_running(milestone)?;
+                let cause = match error {
+                    mpsc::RecvTimeoutError::Timeout => "timed out waiting for",
+                    mpsc::RecvTimeoutError::Disconnected => "stdout EOF before",
+                };
+                Err(self.startup_failure(&format!("{cause} {milestone}")))
+            }
+        }
+    }
+
+    fn stop_gracefully(&mut self, timeout: Duration, interval: Duration) {
         let pid = self.child.id();
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
-                }
-            }
+        let deadline = Instant::now() + timeout;
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(interval);
+        }
+        // Drop handles forced termination and reaping.
+    }
+}
+
+impl Drop for EphemeralProcess {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.terminate();
         }
     }
 }
 
-impl Drop for EphemeralStorage {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+pub(super) struct EphemeralStorage {
+    process: EphemeralProcess,
+    pub(super) connection_file: PathBuf,
+    pub(super) port: u16,
+}
+
+impl EphemeralStorage {
+    pub(super) fn stderr_tail(&self) -> String {
+        self.process.stderr_tail(20)
+    }
+
+    pub(super) fn stop_gracefully(mut self) {
+        self.process
+            .stop_gracefully(Duration::from_secs(5), Duration::from_millis(50));
+    }
+}
+
+fn storage_announcement(line: &str) -> Result<Option<u16>, String> {
+    let Ok(doc) = serde_json::from_str::<Value>(line) else {
+        return Ok(None);
+    };
+    match doc.get("type").and_then(Value::as_str) {
+        Some("storage.ready") => doc
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .map(Some)
+            .ok_or_else(|| "invalid storage.ready port".to_owned()),
+        Some("storage.error") => Err(format!("startup error: {line}")),
+        _ => Ok(None),
     }
 }
 
@@ -84,97 +210,26 @@ pub(super) fn spawn_ephemeral_storage(
         .env("TOFU_STORAGE_CONNECTION_FILE", &connection_file)
         .env("TOFUDB_OWNER_ID", "1")
         .env("HOME", sandbox_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", sql_bin.display()))?;
-    let stdout = child.stdout.take().ok_or("missing storage stdout")?;
-    let stderr = child.stderr.take().ok_or("missing storage stderr")?;
-
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    {
-        let sink = Arc::clone(&stderr_buf);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Ok(mut guard) = sink.lock() {
-                    guard.push_str(&line);
-                }
-                line.clear();
-            }
-        });
-    }
-
-    let (tx, rx) = mpsc::channel::<String>();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let deadline = Instant::now() + EPHEMERAL_STARTUP_TIMEOUT;
-    let port = loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = stderr_buf
-                .lock()
-                .map(|s| tail_lines(&s, 25))
-                .unwrap_or_default();
-            return Err(format!(
-                "ephemeral tofu-sql-authority timed out waiting for storage.ready; stderr:\n{tail}"
-            ));
-        }
-        match rx.recv_timeout(rem) {
-            Ok(line) => {
-                if let Ok(doc) = serde_json::from_str::<Value>(line.trim()) {
-                    if doc.get("type").and_then(Value::as_str) == Some("storage.ready") {
-                        let port = doc.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
-                        break port;
-                    }
-                    if doc.get("type").and_then(Value::as_str) == Some("storage.error") {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("ephemeral storage startup error: {line}"));
-                    }
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let tail = stderr_buf
-                    .lock()
-                    .map(|s| tail_lines(&s, 25))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "ephemeral tofu-sql-authority exited before storage.ready; stderr:\n{tail}"
-                ));
-            }
-        }
-    };
-
+        .stdin(Stdio::null());
+    let mut process = EphemeralProcess::spawn(&mut cmd, sandbox_root, "tofu-sql-authority")?;
+    let port = process.announcement(
+        "storage.ready",
+        storage_announcement,
+        EPHEMERAL_STARTUP_TIMEOUT,
+    )?;
     Ok(EphemeralStorage {
-        child,
+        process,
         connection_file,
         port,
-        stderr_buf,
     })
 }
 
 pub(super) struct EphemeralServer {
-    pub(super) child: Child,
+    process: EphemeralProcess,
     pub(super) addr: SocketAddr,
     pub(super) pid: u32,
     pub(super) boot_id: String,
     pub(super) binary_sha: String,
-    pub(super) stderr_buf: Arc<Mutex<String>>,
 }
 
 impl EphemeralServer {
@@ -183,38 +238,60 @@ impl EphemeralServer {
     }
 
     pub(super) fn stop_gracefully(mut self) -> Result<(), String> {
-        let pid = self.pid;
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-                _ => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return Ok(());
-                }
-            }
-        }
+        self.process
+            .stop_gracefully(Duration::from_secs(10), Duration::from_millis(100));
+        Ok(())
     }
 
     pub(super) fn stderr_tail(&self) -> String {
-        self.stderr_buf
-            .lock()
-            .map(|s| tail_lines(&s, 25))
-            .unwrap_or_default()
+        self.process.stderr_tail(25)
     }
 }
 
-impl Drop for EphemeralServer {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+fn server_announcement(line: &str) -> Result<Option<SocketAddr>, String> {
+    let Some(raw) = line.strip_prefix("tofu-server listening on http://") else {
+        return Ok(None);
+    };
+    let addr = raw
+        .trim()
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("parse listener '{raw}': {e}"))?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(format!("invalid ephemeral listener '{addr}'"));
+    }
+    Ok(Some(addr))
+}
+
+fn wait_for_http(
+    process: &mut EphemeralProcess,
+    base_url: &str,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let milestone = format!("HTTP readiness at {base_url}");
+    loop {
+        process.require_running(&milestone)?;
+        if Instant::now() >= deadline {
+            return Err(process.startup_failure(&format!("timed out waiting for {milestone}")));
         }
+        if let Ok((200, health)) = http_get_json(base_url, "/api/health") {
+            if health.get("ok").and_then(Value::as_bool) == Some(true) {
+                let expected = process.child.id();
+                let observed = health.get("pid").and_then(Value::as_u64);
+                if observed != Some(u64::from(expected)) {
+                    process.require_running(&milestone)?;
+                    return Err(process.startup_failure(&format!(
+                        "health pid mismatch at {base_url}: expected {expected}, got {observed:?}"
+                    )));
+                }
+                if let Ok((200, ready)) = http_get_json(base_url, "/api/ready") {
+                    if ready.get("ready").and_then(Value::as_bool) == Some(true) {
+                        process.require_running(&milestone)?;
+                        return Ok(health);
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
     }
 }
 
@@ -247,119 +324,31 @@ pub(super) fn spawn_ephemeral_server(
         .env("TOFU_AUTH_MODE", "open")
         .env("TOFUDB_OWNER_ID", "1")
         .env("TOFU_NATIVE_PROVIDER_BASE_URL", "http://127.0.0.1:9/v1")
-        .env("HOME", sandbox_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("HOME", sandbox_root);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {}: {e}", server_bin.display()))?;
-    let pid = child.id();
-    let stdout = child.stdout.take().ok_or("missing piped stdout")?;
-    let stderr = child.stderr.take().ok_or("missing piped stderr")?;
-
-    let stderr_buf = Arc::new(Mutex::new(String::new()));
-    {
-        let sink = Arc::clone(&stderr_buf);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                if let Ok(mut guard) = sink.lock() {
-                    guard.push_str(&line);
-                }
-                line.clear();
-            }
-        });
-    }
-
-    let (tx, rx) = mpsc::channel::<String>();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let deadline = Instant::now() + EPHEMERAL_STARTUP_TIMEOUT;
-    let addr = loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = stderr_buf
-                .lock()
-                .map(|s| tail_lines(&s, 25))
-                .unwrap_or_default();
-            return Err(format!(
-                "ephemeral tofu-server timed out waiting for listener; stderr:\n{tail}"
-            ));
-        }
-        match rx.recv_timeout(rem) {
-            Ok(line) => {
-                if let Some(raw) = line.strip_prefix("tofu-server listening on http://") {
-                    break raw
-                        .trim()
-                        .parse::<SocketAddr>()
-                        .map_err(|e| format!("parse listener '{raw}': {e}"))?;
-                }
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let tail = stderr_buf
-                    .lock()
-                    .map(|s| tail_lines(&s, 25))
-                    .unwrap_or_default();
-                return Err(format!(
-                    "ephemeral tofu-server exited before listening; stderr:\n{tail}"
-                ));
-            }
-        }
-    };
-
-    let base_url = format!("http://{addr}");
-    let ready_deadline = Instant::now() + EPHEMERAL_STARTUP_TIMEOUT;
-    while Instant::now() < ready_deadline {
-        if let Ok((200, health)) = http_get_json(&base_url, "/api/health") {
-            if health.get("ok").and_then(Value::as_bool) == Some(true) {
-                let boot_id = health
-                    .get("bootId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let binary_sha = health
-                    .pointer("/codeFingerprint/digest")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                if let Ok((200, ready)) = http_get_json(&base_url, "/api/ready") {
-                    if ready.get("ready").and_then(Value::as_bool) == Some(true) {
-                        return Ok(EphemeralServer {
-                            child,
-                            addr,
-                            pid,
-                            boot_id,
-                            binary_sha,
-                            stderr_buf,
-                        });
-                    }
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let tail = stderr_buf
-        .lock()
-        .map(|s| tail_lines(&s, 25))
-        .unwrap_or_default();
-    Err(format!(
-        "ephemeral tofu-server at {base_url} did not become ready in time; stderr:\n{tail}"
-    ))
+    let mut process = EphemeralProcess::spawn(&mut cmd, sandbox_root, "tofu-server")?;
+    let pid = process.child.id();
+    let addr = process.announcement("listener", server_announcement, EPHEMERAL_STARTUP_TIMEOUT)?;
+    let health = wait_for_http(
+        &mut process,
+        &format!("http://{addr}"),
+        Instant::now() + EPHEMERAL_STARTUP_TIMEOUT,
+    )?;
+    Ok(EphemeralServer {
+        process,
+        addr,
+        pid,
+        boot_id: health
+            .get("bootId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        binary_sha: health
+            .pointer("/codeFingerprint/digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    })
 }
 
 pub(super) fn verify_live_usage() -> &'static str {
@@ -718,4 +707,202 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::tests_delivery::spawn_loopback_http;
+    use super::*;
+
+    fn fixture(root: &Path, body: &str) -> EphemeralProcess {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("printf 'final diagnostic' >&2\n{body}"));
+        EphemeralProcess::spawn(&mut cmd, root, "fixture").unwrap()
+    }
+
+    fn idle_process(root: &Path) -> EphemeralProcess {
+        // An open stdin pipe keeps the child alive without timing assumptions.
+        EphemeralProcess::spawn(Command::new("cat").stdin(Stdio::piped()), root, "fixture").unwrap()
+    }
+
+    #[test]
+    fn silent_child_hits_announcement_deadline_and_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = idle_process(dir.path());
+        let error = process
+            .announcement("storage.ready", storage_announcement, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error.contains("timed out waiting for storage.ready"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("exited") && !error.contains("EOF"),
+            "{error}"
+        );
+        assert!(error.contains("verifier requested termination"), "{error}");
+        assert!(process.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn live_storage_closing_stdout_is_not_an_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(dir.path(), "exec 1>&-\nkill -STOP $$");
+        let error = process
+            .announcement(
+                "storage.ready",
+                storage_announcement,
+                EPHEMERAL_STARTUP_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(error.contains("stdout EOF before storage.ready"), "{error}");
+        assert!(!error.contains("exited"), "{error}");
+        assert!(error.ends_with("final diagnostic"), "{error}");
+        assert!(process.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn storage_error_preserves_event_and_unterminated_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(
+            dir.path(),
+            r#"echo '{"type":"storage.error","detail":"bind failed"}'"#,
+        );
+        let error = process
+            .announcement(
+                "storage.ready",
+                storage_announcement,
+                EPHEMERAL_STARTUP_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(error.contains("bind failed"), "{error}");
+        assert!(error.ends_with("final diagnostic"), "{error}");
+    }
+
+    #[test]
+    fn storage_ready_rejects_ports_that_would_wrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(
+            dir.path(),
+            r#"echo '{"type":"storage.ready","port":65537}'"#,
+        );
+        let error = process
+            .announcement(
+                "storage.ready",
+                storage_announcement,
+                EPHEMERAL_STARTUP_TIMEOUT,
+            )
+            .unwrap_err();
+        assert!(error.contains("invalid storage.ready port"), "{error}");
+    }
+
+    #[test]
+    fn read_error_does_not_masquerade_as_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(dir.path(), r#"printf '\377\n'"#);
+        let error = process
+            .announcement("listener", server_announcement, EPHEMERAL_STARTUP_TIMEOUT)
+            .unwrap_err();
+        assert!(
+            error.contains("read stdout") && !error.contains("EOF"),
+            "{error}"
+        );
+        assert!(error.ends_with("final diagnostic"), "{error}");
+    }
+
+    #[test]
+    fn valid_startup_ignores_unrelated_stdout_and_keeps_the_child_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(
+            dir.path(),
+            r#"echo starting
+echo '{"type":"storage.ready","port":65535}'
+kill -STOP $$"#,
+        );
+        let port = process
+            .announcement(
+                "storage.ready",
+                storage_announcement,
+                EPHEMERAL_STARTUP_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(port, u16::MAX);
+        assert!(process.child.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_listener_retains_server_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(
+            dir.path(),
+            "echo 'tofu-server listening on http://bad'\nkill -STOP $$",
+        );
+        let error = process
+            .announcement("listener", server_announcement, EPHEMERAL_STARTUP_TIMEOUT)
+            .unwrap_err();
+        assert!(
+            error.contains("listener") && error.contains("bad"),
+            "{error}"
+        );
+        assert!(error.ends_with("final diagnostic"), "{error}");
+        assert!(process.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn expired_http_deadline_distinguishes_a_dead_process_from_a_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dead = fixture(dir.path(), "exit 23");
+        dead.child.wait().unwrap();
+        let url = "http://127.0.0.1:0";
+        let error = wait_for_http(&mut dead, url, Instant::now()).unwrap_err();
+        assert!(
+            error.contains("exited before HTTP readiness") && error.contains("exit status: 23"),
+            "{error}"
+        );
+        assert!(error.ends_with("final diagnostic"), "{error}");
+
+        let mut live = idle_process(dir.path());
+        let error = wait_for_http(&mut live, url, Instant::now()).unwrap_err();
+        assert!(
+            error.contains("timed out waiting for HTTP readiness"),
+            "{error}"
+        );
+        assert!(live.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn http_readiness_belongs_to_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        for matching in [true, false] {
+            let mut process = idle_process(dir.path());
+            let pid = if matching {
+                process.child.id()
+            } else {
+                std::process::id()
+            };
+            let health = json!({"ok": true, "pid": pid, "bootId": "boot-1"});
+            let mut responses = vec![("200 OK", health.to_string())];
+            if matching {
+                responses.push(("200 OK", json!({"ready":true}).to_string()));
+            }
+            let (url, http) = spawn_loopback_http(responses);
+            let result = wait_for_http(
+                &mut process,
+                &url,
+                Instant::now() + EPHEMERAL_STARTUP_TIMEOUT,
+            );
+            let paths = http.join().unwrap();
+            if matching {
+                assert_eq!(paths, ["/api/health", "/api/ready"]);
+                assert_eq!(result.unwrap(), health);
+                assert!(process.child.try_wait().unwrap().is_none());
+            } else {
+                assert_eq!(paths, ["/api/health"]);
+                let error = result.unwrap_err();
+                assert!(error.contains("pid mismatch"), "{error}");
+                assert!(process.child.try_wait().unwrap().is_some());
+            }
+        }
+    }
 }

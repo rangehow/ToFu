@@ -52,7 +52,9 @@ namespace 是搜索域：过滤时只保留该 namespace 下的工具，未过�
 披露是一次性投递，但 ledger 是持久的：搜索页本身会随轮次老化、被压缩摘要吞掉，而任务上的 ledger 不会。Composer 因此在每轮尾部注入 `disclosed_tools` 块（`tools.disclosure`，placement=tail，≤700 tokens），从 ledger 恢复“已披露但不在 wire”的 deferred 工具名单及其参数签名（至多 16 条、每条至多 8 个参数名），并明确指示“用 execute 按精确全名调用，不要重跑宽检索；需要完整 schema 时用单个精确名搜索重新披露”。块跳过 wire 已可见或已不在 executable catalog 的名字；ledger 不可用时静默省略（`state_unavailable`），不阻断组装。该块只恢复名字与签名，不重新渲染完整 schema——精确名搜索的 `already_disclosed` 路径仍是唯一的按需全文重披露通道。
 宽检索仍然省略两类身份；零结果且本任务已有披露时，提示会说明已披露工具被省略、可按精确名重新查看 schema。
 handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结果带 `repeated_query` 字段，宽检索/零结果检索的 notice 替换为破循环指令（目录不变，重搜不会改变结果——直接行动或本轮视为无此能力）；但精确名恢复（`already_disclosed` / `already_visible` / `resolved_name`）是压缩后的合法找回，保留原恢复提示不被破循环文案覆盖。
-普通语义搜索不复制完整 help/errors；精确名称（含唯一维护别名）命中才返回最多 1,200 字符 help 和 8 个紧凑错误条目。完整 JSON 页硬限 24,000 字符，超出时从最低排名尾部分页，参数名和 required 字段不截断。下一步模型把精确名称与匹配 schema 的参数交给 `execute`；搜索不会签发 admission receipt，也不会扩大 executable catalog。
+精确名称命中或请求完整 schema 时，`items[].description` 与 `arguments_schema` 一起返回。描述保留任务目录投影的全文和换行，工具使用条件、模板和示例可能位于摘要之后。`signature` 和 `summary` 仍是短预览。批量 `describe` 默认只给签名和参数备注，使用 `detail="full"` 或 `include_schema=true` 可索取全文，显式 `detail="compact"` 保持批量简版。有契约文档的单项或搜索完整结果还提供最多 1,200 字符的 `help` 和 8 个紧凑错误条目。
+
+完整 JSON 页沿用 24,000 字符预算。检索按排名、完整批量描述按请求顺序保留整条工具记录，后续记录通过 `next_cursor` 获取。单条完整记录也放不下时返回 `arguments_schema_too_large`，不裁剪描述、参数名或必填字段。模型将精确名称与匹配 schema 的参数交给 `execute`。搜索不会签发 admission receipt，也不会扩大 executable catalog。
 
 普通调用使用：
 

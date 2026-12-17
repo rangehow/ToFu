@@ -1468,7 +1468,6 @@ async fn resolve_owned_conversation_workspace(
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("include_messages".to_owned(), Value::Bool(false));
     payload.insert("derive_messages".to_owned(), Value::Bool(false));
 
     let conv = match routes.query("conversation.get", payload).await {

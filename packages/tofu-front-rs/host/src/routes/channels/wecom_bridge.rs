@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
@@ -22,7 +22,7 @@ use tofu_channels_router::channels::{model, platforms, render};
 
 use crate::routes::{random_hex, NativeRoutes};
 
-use super::egress::connect_websocket;
+use super::egress::{connect_websocket, ws_close_bounded, ws_send_bounded};
 use super::inbound_delivery::{
     account_binding, ingest_bot_batch, read_vault_secret, set_account_status_if_matches,
     InboundMessage, SendOutcome,
@@ -120,6 +120,12 @@ pub fn max_markdown_bytes() -> usize {
 
 fn new_req_id() -> String {
     random_hex(16).unwrap_or_else(|_| format!("wc-{}", crate::routes::now_millis()))
+}
+
+fn sweep_closed_pending_answers(
+    pending_answers: &mut HashMap<String, oneshot::Sender<SendOutcome>>,
+) {
+    pending_answers.retain(|_, tx| !tx.is_closed());
 }
 
 fn classify_frame_to_outcome(frame: Option<&Value>) -> SendOutcome {
@@ -266,7 +272,7 @@ pub(crate) async fn run_session(
     };
 
     if stop_flag.load(Ordering::Acquire) {
-        let _ = ws.close(None).await;
+        ws_close_bounded(&mut ws).await;
         return;
     }
 
@@ -276,7 +282,7 @@ pub(crate) async fn run_session(
         "headers": {"req_id": subscribe_id},
         "body": {"bot_id": bot_id, "secret": secret},
     });
-    if let Err(err) = ws.send(Message::Text(sub_frame.to_string().into())).await {
+    if let Err(err) = ws_send_bounded(&mut ws, Message::Text(sub_frame.to_string().into())).await {
         set_account_status_if_matches(
             &routes.store,
             &account_key,
@@ -307,7 +313,7 @@ pub(crate) async fn run_session(
         tokio::select! {
             biased;
             _ = &mut stop_rx => {
-                let _ = ws.close(None).await;
+                ws_close_bounded(&mut ws).await;
                 terminal_reported = true;
                 break;
             }
@@ -365,21 +371,31 @@ pub(crate) async fn run_session(
                                 )
                                 .await;
                                 routes.channel_outbox_wake().notify_one();
-                            } else if let Some(tx) = pending_answers.remove(req_id) {
-                                let _ = tx.send(classify_frame_to_outcome(Some(&frame)));
+                            } else {
+                                sweep_closed_pending_answers(&mut pending_answers);
+                                if let Some(tx) = pending_answers.remove(req_id) {
+                                    let _ = tx.send(classify_frame_to_outcome(Some(&frame)));
+                                }
                             }
                         } else if cmd == "aibot_msg_callback" {
                             let body = frame.get("body").unwrap_or(&Value::Null);
                             let normalized = platforms::wecom_normalize(body);
                             if let Some(inbound) = InboundMessage::from_wecom_normalized(&normalized) {
-                                let _ = ingest_bot_batch(
+                                if let Err(err) = ingest_bot_batch(
                                     &routes,
                                     owner,
                                     "wecom",
                                     &[inbound],
                                     Some(Arc::clone(&stop_flag)),
                                 )
-                                .await;
+                                .await
+                                {
+                                    disconnect_reason =
+                                        format!("企业微信 inbound ingest failed: {err}");
+                                    eprintln!("[wecom_bridge] owner={owner} {disconnect_reason}");
+                                    ws_close_bounded(&mut ws).await;
+                                    break;
+                                }
                             }
                         } else if cmd == "aibot_event_callback"
                             && frame
@@ -402,7 +418,9 @@ pub(crate) async fn run_session(
                     }
                     Message::Ping(data) => {
                         pending_ping_id = None;
-                        let _ = ws.send(Message::Pong(data)).await;
+                        if ws_send_bounded(&mut ws, Message::Pong(data)).await.is_err() {
+                            break;
+                        }
                     }
                     Message::Pong(_) => {
                         pending_ping_id = None;
@@ -415,6 +433,10 @@ pub(crate) async fn run_session(
                 let Some(cmd) = maybe_cmd else {
                     break;
                 };
+                sweep_closed_pending_answers(&mut pending_answers);
+                if cmd.reply_tx.is_closed() {
+                    continue;
+                }
                 let req_id = if !cmd.marker.is_empty() && !pending_answers.contains_key(&cmd.marker) {
                     cmd.marker.clone()
                 } else {
@@ -432,7 +454,7 @@ pub(crate) async fn run_session(
                     }
                 });
                 pending_answers.insert(req_id.clone(), cmd.reply_tx);
-                if let Err(err) = ws.send(Message::Text(frame.to_string().into())).await {
+                if let Err(err) = ws_send_bounded(&mut ws, Message::Text(frame.to_string().into())).await {
                     if let Some(tx) = pending_answers.remove(&req_id) {
                         let outcome = match err {
                             tokio_tungstenite::tungstenite::Error::ConnectionClosed
@@ -453,22 +475,26 @@ pub(crate) async fn run_session(
                 }
             }
             _ = heartbeat.tick() => {
+                sweep_closed_pending_answers(&mut pending_answers);
                 if !is_subscribed {
                     // Subscribe handshake timed out within one platform heartbeat window.
                     disconnect_reason = "企业微信 subscribe handshake timed out; reconnecting".to_owned();
-                    let _ = ws.close(None).await;
+                    ws_close_bounded(&mut ws).await;
                     break;
                 }
                 if pending_ping_id.is_some() {
                     // Previous ping was never acknowledged within `heartbeatIntervalS`: zombie socket.
                     disconnect_reason = "企业微信 heartbeat ping timed out; reconnecting".to_owned();
-                    let _ = ws.close(None).await;
+                    ws_close_bounded(&mut ws).await;
                     break;
                 }
                 let ping_id = new_req_id();
                 let ping = json!({"cmd": "ping", "headers": {"req_id": ping_id}});
                 pending_ping_id = Some(ping_id);
-                if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
+                if ws_send_bounded(&mut ws, Message::Text(ping.to_string().into()))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -489,5 +515,254 @@ pub(crate) async fn run_session(
             false,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::channels::egress::tests::{
+        setup_test_routes, wait_status_until, TestChannelStore,
+    };
+    use crate::routes::fernet::vault_set_entry;
+    use futures_util::SinkExt;
+    use tokio::net::TcpListener;
+
+    fn seed_wecom_account(store: &TestChannelStore, routes: &NativeRoutes) {
+        vault_set_entry(&routes.config_dir(), "wc_sec", "wc-secret-val", None)
+            .ok()
+            .expect("vault_set_entry failed");
+        store.seed(
+            "u1/account/wecom",
+            json!({
+                "channel": "wecom",
+                "enabled": true,
+                "appId": "aib-1",
+                "credential": { "name": "wc_sec", "managed": true },
+                "status": { "state": "disconnected", "detail": "" },
+            }),
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_answers_sweeps_closed_receivers_and_allows_marker_reuse() {
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        seed_wecom_account(&store, &routes);
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+
+        let ws_task = crate::spawn_task(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let sub_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub: Value = serde_json::from_str(&sub_raw).unwrap();
+            let sub_id = sub["headers"]["req_id"].as_str().unwrap();
+            ws.send(Message::Text(
+                json!({"headers": {"req_id": sub_id}, "errcode": 0, "errmsg": "ok"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut send_count = 0usize;
+            while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                let frame: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let cmd = frame["cmd"].as_str().unwrap_or("");
+                let rid = frame
+                    .pointer("/headers/req_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if cmd == "ping" {
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({"cmd": "pong", "headers": {"req_id": rid}, "errcode": 0})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                } else if cmd == "aibot_send_msg" {
+                    send_count += 1;
+                    let _ = seen_tx.send(rid.clone());
+                    // Leave the first send unacked so the caller can drop its receiver;
+                    // ack subsequent sends immediately.
+                    if send_count >= 2 {
+                        let _ = ws
+                            .send(Message::Text(
+                                json!({"headers": {"req_id": rid}, "errcode": 0, "errmsg": "ok"})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+        });
+
+        let (handle, outbound_rx) = create_handle_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let session = crate::spawn_task(run_session(
+            Arc::clone(&routes),
+            1,
+            handle.clone(),
+            outbound_rx,
+            stop_rx,
+            Arc::clone(&stop_flag),
+            Some(format!("ws://127.0.0.1:{ws_port}")),
+            Some(Duration::from_millis(50)),
+        ));
+
+        wait_status_until(&store.changed, Duration::from_secs(5), || {
+            handle.is_connected()
+        })
+        .await;
+
+        // 1. Send with marker "idem-1"; while live, a concurrent send with the same marker
+        //    must pick a fresh req_id instead of colliding with the active waiter.
+        let handle_first = handle.clone();
+        let first_task = crate::spawn_task(async move {
+            handle_first
+                .send_markdown_with_marker("uid", "alice", "first", "idem-1")
+                .await
+        });
+        let first_req_id = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_req_id, "idem-1");
+
+        let live_dup = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.send_markdown_with_marker("uid", "alice", "concurrent", "idem-1"),
+        )
+        .await
+        .expect("concurrent wecom send timed out");
+        assert!(matches!(live_dup, SendOutcome::Sent { .. }));
+        let live_dup_req_id = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            live_dup_req_id, "idem-1",
+            "live pending_answers entry must not be clobbered"
+        );
+
+        // Cancel/drop the awaiting first future before any ack arrives.
+        first_task.abort();
+        let _ = first_task.await;
+
+        // 2. Retry with the same marker "idem-1": closed receiver must be swept so marker is reused.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle.send_markdown_with_marker("uid", "alice", "second", "idem-1"),
+        )
+        .await
+        .expect("second wecom send timed out");
+        assert!(matches!(outcome, SendOutcome::Sent { .. }));
+        let second_req_id = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second_req_id, "idem-1",
+            "expected cmd.marker reuse after prior receiver dropped"
+        );
+
+        stop_flag.store(true, Ordering::Release);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        ws_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inbound_ingest_error_surfaces_disconnected_instead_of_silent_drop() {
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        seed_wecom_account(&store, &routes);
+        store.set_fail_get_contains(Some("/thread/"));
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_task = crate::spawn_task(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let sub_raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub: Value = serde_json::from_str(&sub_raw).unwrap();
+            let sub_id = sub["headers"]["req_id"].as_str().unwrap();
+            ws.send(Message::Text(
+                json!({"headers": {"req_id": sub_id}, "errcode": 0, "errmsg": "ok"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "cmd": "aibot_msg_callback",
+                    "body": {
+                        "msgid": "wc-fail-1",
+                        "chattype": "single",
+                        "from": { "userid": "alice" },
+                        "msgtype": "text",
+                        "text": { "content": "hello" }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+        });
+
+        let (handle, outbound_rx) = create_handle_channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let session = crate::spawn_task(run_session(
+            Arc::clone(&routes),
+            1,
+            handle.clone(),
+            outbound_rx,
+            stop_rx,
+            Arc::clone(&stop_flag),
+            Some(format!("ws://127.0.0.1:{ws_port}")),
+            Some(Duration::from_secs(30)),
+        ));
+
+        wait_status_until(&store.changed, Duration::from_secs(5), || {
+            store.get("u1/account/wecom").is_some_and(|v| {
+                v["status"]["state"] == "disconnected"
+                    && v["status"]["detail"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("simulated thread read failure")
+            })
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("wecom_bridge did not exit after ingest error")
+            .unwrap();
+        drop(stop_tx);
+        assert!(!handle.is_connected());
+        ws_task.abort();
+    }
+
+    #[test]
+    fn sweep_closed_pending_answers_drops_only_closed_entries() {
+        let mut pending = HashMap::new();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let (open_tx, _open_rx) = oneshot::channel();
+        drop(closed_rx);
+        pending.insert("closed".to_owned(), closed_tx);
+        pending.insert("open".to_owned(), open_tx);
+        sweep_closed_pending_answers(&mut pending);
+        assert!(!pending.contains_key("closed"));
+        assert!(pending.contains_key("open"));
     }
 }

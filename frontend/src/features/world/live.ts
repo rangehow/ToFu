@@ -999,9 +999,14 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       sharedBgActivityBus().liveOwners += 1;
     }
     readFacts();
-    readPayroll();
     readActivity();
-    await discover();
+    try {
+      await discover();
+    } finally {
+      if (!lifetime.signal.aborted && !payrollInFlight && state.payrollStatus === 'idle') {
+        readPayroll();
+      }
+    }
   }
 
   async function discover(isRetry = false) {

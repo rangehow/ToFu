@@ -390,7 +390,6 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
             json!({
                 "user_id": ctx.owner_user_id,
                 "conv_id": router_conv_id,
-                "include_messages": false,
                 "derive_messages": false,
             })
             .as_object(),
@@ -4557,7 +4556,7 @@ fn resolve_channel_ui_lang(
         let payload = json!({
             "conv_id": conversation_id,
             "user_id": owner_user_id,
-            "include_messages": false,
+            "derive_messages": false,
         });
         if let Ok(conv) = client.query("conversation.get", payload.as_object(), None, None) {
             let conv_lang = conv
@@ -5253,7 +5252,6 @@ fn hydrate_queued_turn_config(
         json!({
             "user_id": ctx.owner_user_id,
             "conv_id": conversation_id,
-            "include_messages": false,
             "derive_messages": false,
         })
         .as_object(),
@@ -5740,16 +5738,9 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
     let now_ms = now_unix_ms();
     let mut dispatched = 0usize;
 
-    // 0. Deterministically reconcile any delegated workers whose stored status
-    //    is still `running`/`pending` despite having zero live worker jobs.
-    let _ = super::super::tools::coordination_runtime::reconcile_orphaned_delegated_workers(
-        &ctx.client,
-        ctx.owner_user_id,
-        &ctx.data_root,
-        Some(&ctx.registry),
-    );
-
-    // 1. Dispatch any accepted unbound pending attempts (`taskId == ""`).
+    // 0. Dispatch any accepted unbound pending attempts (`taskId == ""`) before
+    //    orphan reconciliation so freshly eligible attempts are already bound
+    //    with a live worker job when Step 1 inspects delegated assignments.
     if let Ok(Value::Array(attempts)) = ctx.client.query(
         "turn.attempt.dispatchable.list",
         json!({
@@ -5784,6 +5775,15 @@ pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
             }
         }
     }
+
+    // 1. Deterministically reconcile any delegated workers whose stored status
+    //    is still `running`/`pending` despite having zero live worker jobs.
+    let _ = super::super::tools::coordination_runtime::reconcile_orphaned_delegated_workers(
+        &ctx.client,
+        ctx.owner_user_id,
+        &ctx.data_root,
+        Some(&ctx.registry),
+    );
 
     // 2. Read-only probe of all queued conversations and expired queue leases.
     let probe = match ctx.client.query(
@@ -6294,7 +6294,7 @@ impl super::super::tools::DagPulseSink for EngineDagLeasePulse {
 }
 
 #[cfg(all(test, unix))]
-mod settlement_and_queue_tests {
+pub(super) mod settlement_and_queue_tests {
     use super::*;
     use crate::engine::redaction::ExactValueRedactor;
     use crate::engine::tools::SessionRole;
@@ -6305,7 +6305,7 @@ mod settlement_and_queue_tests {
     use tofu_db::engine::Engine;
     use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
 
-    fn test_serve_context(
+    pub(in crate::engine::serve) fn test_serve_context(
         client: Arc<StorageV2Client>,
         data_root: PathBuf,
         owner: u64,

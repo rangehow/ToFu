@@ -46,10 +46,8 @@
   gap: var(--space-3);
   border: var(--control-edge-inset) solid color-mix(in srgb, var(--studio-brass) 34%, var(--world-hairline));
   border-radius: var(--s-radius-lg);
-  background: var(--studio-walnut-glass);
+  background: var(--world-glass-strong);
   box-shadow: var(--studio-shadow), var(--studio-bevel);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   color: var(--studio-cream);
   text-align: center;
   line-height: 1.55;
@@ -600,10 +598,8 @@
   padding: var(--space-1);
   border: 1px solid var(--world-hairline);
   border-radius: var(--radius-pill);
-  background: var(--studio-walnut-glass);
+  background: var(--world-glass-strong);
   box-shadow: var(--studio-shadow), var(--studio-bevel);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 .w-stage-ctrl {
   min-width: 2.1em;
@@ -633,10 +629,8 @@
   padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
   border: 1px solid color-mix(in srgb, var(--studio-brass) 45%, var(--world-hairline));
   border-radius: var(--radius-pill);
-  background: var(--studio-walnut-glass);
+  background: var(--world-glass-strong);
   box-shadow: var(--studio-shadow), var(--studio-bevel);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   color: var(--studio-cream);
   font-size: var(--font-size-xs);
 }

@@ -204,7 +204,7 @@ test('worldToScreenInto and screenRectToWorld match worldToScreen/screenToWorld 
 test('opaque stages skip clearRect/backdrop, prune removed target dataset keys, and route shortcuts',async()=>{
  const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
  Object.assign(global,{window:d.window,document:d.window.document});
- let clears=0,backdrops=0;
+ let clears=0,backdrops=0,contextCalls=[];
  const fakeCtx={
   canvas:{width:960,height:720},
   setTransform(){},clearRect(){clears++;},fillRect(){},strokeRect(){},beginPath(){},moveTo(){},lineTo(){},
@@ -212,7 +212,7 @@ test('opaque stages skip clearRect/backdrop, prune removed target dataset keys, 
   setLineDash(){},measureText:t=>({width:t.length*7}),fillText(){},drawImage(){},
   createRadialGradient:()=>({addColorStop(){}}),
  };
- d.window.HTMLCanvasElement.prototype.getContext=()=>fakeCtx;
+ d.window.HTMLCanvasElement.prototype.getContext=(type,opts)=>{contextCalls.push([type,opts]);return fakeCtx;};
  const stage=loadTree('engine/stage').mountStage(document.getElementById('host'),{label:'Stage',fontFamily:'sans-serif',gestures:'camera',navigation:'targets'});
  let targets=[{id:'p1',label:'Worker',x:100,y:100,width:40,height:40,data:{person:'p1',emphasis:'decision'}}];
  const shortcuts=[],zooms=[];
@@ -228,6 +228,7 @@ test('opaque stages skip clearRect/backdrop, prune removed target dataset keys, 
  await waitFrame();
  assert.equal(clears,0,'opaque scene skips clearRect');
  assert.equal(backdrops,0,'opaque scene skips backdrop');
+ assert.deepEqual(contextCalls,[['2d',{alpha:false}]],'opaque scene requests { alpha: false } 2D context');
  const btn=document.querySelector('.evo-target[data-target=p1]');
  assert.equal(btn.dataset.emphasis,'decision');
  targets=[{id:'p1',label:'Worker',x:100,y:100,width:40,height:40,data:{person:'p1'}}];
@@ -239,6 +240,29 @@ test('opaque stages skip clearRect/backdrop, prune removed target dataset keys, 
  press('r');assert.equal(stage.camera.zoom,1);
  press('m');assert.deepEqual(shortcuts,['m']);
  assert.ok(zooms.length>=2);
+ stage.dispose();d.window.close();
+});
+
+test('syncTargets batches newly created evo-target buttons via DocumentFragment and preserves order on updates',async()=>{
+ const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
+ Object.assign(global,{window:d.window,document:d.window.document});
+ d.window.HTMLCanvasElement.prototype.getContext=()=>null;
+ const stage=loadTree('engine/stage').mountStage(document.getElementById('host'),{label:'Stage',fontFamily:'sans-serif'});
+ const layer=document.querySelector('.evo-stage-targets');
+ let liveInserts=0;
+ const origAppend=layer.appendChild.bind(layer);
+ const origInsert=layer.insertBefore.bind(layer);
+ layer.appendChild=node=>{liveInserts++;return origAppend(node);};
+ layer.insertBefore=(node,ref)=>{liveInserts++;return origInsert(node,ref);};
+ let targets=['a','b','c','d'].map((id,i)=>({id,label:id,x:i*20,y:0,width:10,height:10}));
+ stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},targets:()=>targets});
+ const waitFrame=()=>new Promise(r=>setTimeout(r,40));
+ await waitFrame();
+ assert.deepEqual([...layer.children].map(el=>el.dataset.target),['a','b','c','d']);
+ assert.equal(liveInserts,1,'initial batch inserts all new buttons via one DocumentFragment');
+ targets=['n1','b','n2','n3','a','n4'].map((id,i)=>({id,label:id,x:i*20,y:0,width:10,height:10}));
+ stage.wake();await waitFrame();
+ assert.deepEqual([...layer.children].map(el=>el.dataset.target),['n1','b','n2','n3','a','n4']);
  stage.dispose();d.window.close();
 });
 

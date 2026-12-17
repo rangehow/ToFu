@@ -185,9 +185,7 @@ impl ApiStoragePort for Wave6MockStore {
                 // `include_messages` is the retired Python read-boundary name.
                 // Catch a route regression here instead of materializing a
                 // multi-megabyte transcript for a metadata-only read.
-                if !payload.contains_key("derive_messages")
-                    && payload.contains_key("include_messages")
-                {
+                if payload.contains_key("include_messages") {
                     return Err(RouteStorageError::new(
                         "database_protocol_error",
                         "conversation.get requires derive_messages",

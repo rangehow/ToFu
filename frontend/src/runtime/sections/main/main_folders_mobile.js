@@ -266,6 +266,22 @@ function closeMobileSheet() {
   composerOptionsSheet.close();
 }
 
+function refreshMobileSheetOnOpen() {
+  updateMobileSheet();
+  const debugVisible = Boolean(runtimeScope._featureFlags?.debug_mode);
+  for (const id of ['mobileStudio', 'mobileWorkflowSection']) {
+    const element = document.getElementById(id);
+    if (element) element.style.display = debugVisible ? '' : 'none';
+  }
+  const locked = Boolean(document.getElementById('agentModeToggle')?.disabled);
+  document.querySelectorAll('.mobile-agent-mode-item, #mobileFlow').forEach((item) => {
+    if (item.disabled !== locked) item.disabled = locked;
+  });
+  if (typeof desktopControl !== 'undefined' && typeof desktopControl.paint === 'function') {
+    desktopControl.paint();
+  }
+}
+
 function updateMobileSheet() {
   paintOptionalProjectAttachment(document, t);
 
@@ -299,9 +315,9 @@ function updateMobileSheet() {
   for (const [mobileId, desktopId] of Object.entries(map)) {
     const mobileEl = document.getElementById(mobileId);
     const desktopEl = document.getElementById(desktopId);
-    if (!mobileEl || !desktopEl) continue;
+    if (!desktopEl) continue;
     const isActive = desktopEl.classList.contains("active");
-    mobileEl.classList.toggle("active", isActive);
+    if (mobileEl) mobileEl.classList.toggle("active", isActive);
     if (isActive) activeCount++;
   }
   const moreBtn = document.getElementById("mobileMoreBtn");

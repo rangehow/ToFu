@@ -60,6 +60,14 @@ fn long_poll_secs() -> u64 {
         .unwrap_or(30)
 }
 
+fn scrub_bot_token(detail: &str, token: &str) -> String {
+    if token.is_empty() {
+        detail.to_owned()
+    } else {
+        detail.replace(token, "[redacted]")
+    }
+}
+
 /// Live-probe Telegram `GET /bot{token}/getMe` and return the bot's handle (`@username` or numeric id).
 pub async fn probe_credentials(
     token: &str,
@@ -80,7 +88,10 @@ pub async fn probe_credentials(
     )
     .await
     .map_err(|err| {
-        TelegramProbeError::Unavailable(format!("Telegram getMe failed: {}", err.detail()))
+        TelegramProbeError::Unavailable(format!(
+            "Telegram getMe failed: {}",
+            scrub_bot_token(err.detail(), token)
+        ))
     })?;
 
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
@@ -218,7 +229,10 @@ pub async fn run_session(
                     &account_key,
                     Some(&binding),
                     "disconnected",
-                    &format!("Telegram getUpdates failed: {}", err.detail()),
+                    &format!(
+                        "Telegram getUpdates failed: {}",
+                        scrub_bot_token(err.detail(), &token)
+                    ),
                     false,
                 )
                 .await;
@@ -416,12 +430,12 @@ pub async fn send_outbox_text(
                 return SendOutcome::Deferred {
                     code: "not_connected".to_owned(),
                     retry_after_ms: None,
-                    detail,
+                    detail: scrub_bot_token(&detail, &token),
                 };
             }
             Err(err) => {
                 return SendOutcome::Unknown {
-                    detail: err.detail().to_owned(),
+                    detail: scrub_bot_token(err.detail(), &token),
                 };
             }
         };
@@ -505,4 +519,96 @@ async fn persist_cursor(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::channels::egress::tests::{setup_test_routes, TestChannelStore};
+    use crate::routes::fernet::vault_set_entry;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn failing_telegram_requests_never_persist_or_return_bot_token() {
+        let token = "123456789:TG_SECRET_TOKEN_XYZ";
+        let store = TestChannelStore::new();
+        let (_dir, routes) = setup_test_routes(Arc::clone(&store));
+        vault_set_entry(&routes.config_dir(), "tg_secret", token, None)
+            .ok()
+            .expect("vault_set_entry failed");
+
+        let account = json!({
+            "channel": "telegram",
+            "enabled": true,
+            "appId": "@secret_bot",
+            "credential": { "name": "tg_secret", "managed": true },
+            "status": { "state": "connecting", "detail": "" },
+        });
+        store.seed("u1/account/telegram", account.clone());
+        let account_map = account.as_object().cloned().unwrap();
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let endpoints = TelegramEndpoints {
+            api_base: format!("http://127.0.0.1:{closed_port}"),
+        };
+
+        // 1. Failing probe_credentials
+        let probe_err = probe_credentials(token, Some(&routes.config_dir()), Some(&endpoints))
+            .await
+            .unwrap_err();
+        let TelegramProbeError::Unavailable(probe_detail) = probe_err else {
+            panic!("expected Unavailable probe error");
+        };
+        assert!(
+            !probe_detail.contains(token),
+            "probe_credentials leaked token: {probe_detail}"
+        );
+
+        // 2. Failing getUpdates inside run_session must not persist token in durable account status
+        let (_stop_tx, stop_rx) = oneshot::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_session(
+                Arc::clone(&routes),
+                1,
+                stop_rx,
+                stop_flag,
+                Some(endpoints.clone()),
+            ),
+        )
+        .await
+        .expect("telegram run_session timed out");
+        let saved = store.get("u1/account/telegram").unwrap();
+        assert_eq!(saved["status"]["state"], "disconnected");
+        let saved_detail = saved["status"]["detail"].as_str().unwrap_or("");
+        assert!(
+            !saved_detail.contains(token),
+            "telegram getUpdates status leaked token: {saved_detail}"
+        );
+
+        // 3. Failing sendMessage (both connect failure and malformed api_base)
+        for bad_base in [
+            format!("http://127.0.0.1:{closed_port}"),
+            "ftp://user:PROXYPASS@bad.example".to_owned(),
+            "http://user:PROXYPASS@bad.example:99999".to_owned(),
+        ] {
+            let ep = TelegramEndpoints { api_base: bad_base };
+            let outcome =
+                send_outbox_text(&routes, &account_map, "55501", "hello", Some(&ep)).await;
+            let detail = match outcome {
+                SendOutcome::Deferred { detail, .. }
+                | SendOutcome::Unknown { detail }
+                | SendOutcome::Failed { detail, .. }
+                | SendOutcome::AuthFailed { detail } => detail,
+                SendOutcome::Sent { .. } => panic!("expected send failure"),
+            };
+            assert!(
+                !detail.contains(token) && !detail.contains("PROXYPASS"),
+                "telegram sendMessage leaked secret: {detail}"
+            );
+        }
+    }
 }

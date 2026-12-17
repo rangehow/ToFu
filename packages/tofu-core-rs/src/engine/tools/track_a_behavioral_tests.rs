@@ -273,8 +273,7 @@ fn deliverable_1_turn_dispatch_mode_input_actor_and_busy_lane_steer_queue_fallba
     let worker_doc = client
         .query(
             "conversation.get",
-            json!({"conv_id": worker_conv, "user_id": owner, "include_messages": false})
-                .as_object(),
+            json!({"conv_id": worker_conv, "user_id": owner, "derive_messages": false}).as_object(),
             None,
             None,
         )

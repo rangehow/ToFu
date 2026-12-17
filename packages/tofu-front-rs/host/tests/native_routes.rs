@@ -280,6 +280,15 @@ impl ApiStoragePort for MockApiStore {
                 }))
             }
             "conversation.get" => {
+                if payload.contains_key("include_messages") {
+                    return Err(RouteStorageError::new(
+                        "database_protocol_error",
+                        "conversation.get: does not accept include_messages; use derive_messages",
+                        false,
+                        None,
+                        Some("conversation.get".to_owned()),
+                    ));
+                }
                 let user_id = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let conv_id = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
                 let Some(doc) = self
@@ -802,6 +811,20 @@ impl ApiStoragePort for MockApiStore {
                     .remove(&(owner, tid))
                     .is_some();
                 Ok(json!({"deleted": deleted}))
+            }
+            "artifact.create" => {
+                let aid = payload
+                    .get("artifact_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut row = payload.clone();
+                row.insert("id".to_owned(), Value::String(aid));
+                if let Some(cid) = payload.get("conv_id").cloned() {
+                    row.entry("conversationId".to_owned()).or_insert(cid);
+                }
+                row.entry("version".to_owned()).or_insert(json!(1));
+                Ok(json!({ "artifact": Value::Object(row) }))
             }
             other => Err(RouteStorageError::new(
                 "unknown_operation",
@@ -3841,4 +3864,190 @@ async fn cloudflare_tunnel_magic_login_link_redeems_into_authenticated_session()
     );
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn conversations_preview_artifacts_and_complete_get_use_bounded_windowed_reads() {
+    let store = MockApiStore::new();
+    store.seed_conversation(
+        1,
+        "c-small",
+        json!({
+            "metadata": {"id": "c-small", "title": "Small", "msg_count": 3, "created_at": 1, "updated_at": 2, "rev": 1, "settings": {}},
+            "messages": [
+                {"role": "user", "content": "m0"},
+                {"role": "assistant", "content": "m1"},
+                {"role": "user", "content": "m2"},
+            ]
+        }),
+    );
+    store.seed_conversation(
+        1,
+        "c-empty",
+        json!({
+            "metadata": {"id": "c-empty", "title": "Empty", "msg_count": 0, "created_at": 1, "updated_at": 2, "rev": 1, "settings": {}},
+            "messages": []
+        }),
+    );
+    let mut large_msgs = Vec::with_capacity(505);
+    large_msgs.push(json!({"role": "assistant", "content": "greeting"}));
+    large_msgs.push(json!({"role": "user", "content": "hello first"}));
+    for i in 2..505 {
+        large_msgs.push(json!({"role": "assistant", "content": format!("msg-{i}")}));
+    }
+    store.seed_conversation(
+        1,
+        "c-large",
+        json!({
+            "metadata": {"id": "c-large", "title": "Large", "msg_count": 505, "created_at": 1, "updated_at": 2, "rev": 4, "settings": {}},
+            "messages": large_msgs
+        }),
+    );
+    let html_filler = "<p>Bounded artifact scan paragraph.</p>\n".repeat(70);
+    store.seed_conversation(
+        1,
+        "c-art",
+        json!({
+            "metadata": {"id": "c-art", "title": "Art", "msg_count": 2, "created_at": 1, "updated_at": 2, "rev": 2, "settings": {}},
+            "messages": [
+                {"role": "user", "content": "make report"},
+                {
+                    "role": "assistant",
+                    "_msgId": "m-art",
+                    "content": format!("```html\n<!DOCTYPE html><html><head><title>Report</title></head><body><h1>Hi</h1>\n{html_filler}</body></html>\n```")
+                }
+            ]
+        }),
+    );
+
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat", "artifacts"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let auth = &[("Authorization", "Bearer tofu_live_owner1")];
+
+    // 1. Small complete read: 1 bounded RPC with message_window=500, no `windowed: true`.
+    let small = send(server.addr, "GET", "/api/v4/conversations/c-small", auth).await;
+    assert_eq!(small.status, 200);
+    let small_json = small.json();
+    assert_eq!(small_json["data"]["messages"].as_array().unwrap().len(), 3);
+    assert!(small_json["data"].get("windowed").is_none());
+    let q_small: Vec<_> = store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get" && q.payload["conv_id"] == "c-small")
+        .collect();
+    assert_eq!(q_small.len(), 1);
+    assert_eq!(q_small[0].payload["message_window"], 500);
+
+    // 2. Large complete read (>500): stitches 500 then 5, never unwindowed.
+    let large = send(server.addr, "GET", "/api/v4/conversations/c-large", auth).await;
+    assert_eq!(large.status, 200);
+    let large_msgs = large.json()["data"]["messages"].as_array().unwrap().clone();
+    assert_eq!(large_msgs.len(), 505);
+    assert_eq!(large_msgs[0]["content"], "greeting");
+    assert_eq!(large_msgs[504]["content"], "msg-504");
+    let q_large: Vec<_> = store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get" && q.payload["conv_id"] == "c-large")
+        .collect();
+    assert_eq!(q_large.len(), 2);
+    assert_eq!(q_large[0].payload["message_window"], 500);
+    assert_eq!(q_large[1].payload["message_window"], 5);
+    assert_eq!(q_large[1].payload["before_sequence"], 5);
+
+    // 3. Preview scans only the head (window=1 then window=2), returning total_count=505.
+    let before_preview = store.recorded_queries().len();
+    let prev = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-large/preview",
+        auth,
+    )
+    .await;
+    assert_eq!(prev.status, 200);
+    let prev_data = prev.json()["data"].clone();
+    assert_eq!(prev_data["firstUserMessage"], "hello first");
+    assert_eq!(prev_data["msgCount"], 505);
+    let q_prev: Vec<_> = store.recorded_queries()[before_preview..]
+        .iter()
+        .filter(|q| q.operation == "conversation.get")
+        .cloned()
+        .collect();
+    assert_eq!(q_prev.len(), 2);
+    assert_eq!(q_prev[0].payload["message_window"], 1);
+    assert_eq!(q_prev[0].payload["before_sequence"], 1);
+    assert_eq!(q_prev[1].payload["message_window"], 2);
+    assert_eq!(q_prev[1].payload["before_sequence"], 3);
+
+    // Empty conversation preview completes in 1 bounded RPC.
+    let empty_prev = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/c-empty/preview",
+        auth,
+    )
+    .await;
+    assert_eq!(empty_prev.status, 200);
+    assert_eq!(empty_prev.json()["data"]["firstUserMessage"], "");
+    assert_eq!(empty_prev.json()["data"]["msgCount"], 0);
+
+    // 4. Artifacts scan uses bounded `get_document` and recovers from resource_bound refusal.
+    store.push_override(
+        "conversation.get",
+        Err(RouteStorageError::new(
+            "database_resource_exhausted",
+            "turn list exceeds its bounded streamed payload",
+            false,
+            None,
+            Some("conversation.get".to_owned()),
+        )),
+    );
+    let scan = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/artifacts/scan",
+        &[
+            ("Authorization", "Bearer tofu_live_owner1"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"conv_id":"c-art"}"#,
+    )
+    .await;
+    assert_eq!(
+        scan.status,
+        200,
+        "scan failed: {}",
+        String::from_utf8_lossy(&scan.body)
+    );
+    assert_eq!(scan.json()["data"]["scanned"], 1);
+    assert_eq!(scan.json()["data"]["created"], 1);
+
+    // Every single `conversation.get` emitted above carried no `include_messages`
+    // and either `derive_messages: false` or `message_window > 0`.
+    for q in store
+        .recorded_queries()
+        .into_iter()
+        .filter(|q| q.operation == "conversation.get")
+    {
+        assert!(
+            q.payload.get("include_messages").is_none(),
+            "{:?}",
+            q.payload
+        );
+        let meta_only = q.payload.get("derive_messages") == Some(&json!(false));
+        let windowed = q
+            .payload
+            .get("message_window")
+            .and_then(Value::as_i64)
+            .is_some_and(|w| w > 0);
+        assert!(
+            meta_only || windowed,
+            "unbounded conversation.get: {:?}",
+            q.payload
+        );
+    }
 }

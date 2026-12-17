@@ -95,10 +95,14 @@ fn machine_id() -> String {
 
 #[cfg(target_os = "macos")]
 fn machine_id() -> String {
-    let out = std::process::Command::new("ioreg")
-        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output();
-    let Ok(out) = out else { return String::new() };
+    let mut cmd = std::process::Command::new("ioreg");
+    cmd.args(["-rd1", "-c", "IOPlatformExpertDevice"]);
+    let Ok(out) = crate::util::run_short_probe(cmd) else {
+        return String::new();
+    };
+    if out.timed_out {
+        return String::new();
+    }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if line.contains("IOPlatformUUID") {
             let value = line.rsplit_once('=').map(|(_, v)| v).unwrap_or(line);
@@ -111,15 +115,19 @@ fn machine_id() -> String {
 #[cfg(windows)]
 fn machine_id() -> String {
     // HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid, the value winreg reads.
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-        ])
-        .output();
-    let Ok(out) = out else { return String::new() };
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args([
+        "query",
+        r"HKLM\SOFTWARE\Microsoft\Cryptography",
+        "/v",
+        "MachineGuid",
+    ]);
+    let Ok(out) = crate::util::run_short_probe(cmd) else {
+        return String::new();
+    };
+    if out.timed_out {
+        return String::new();
+    }
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() >= 3 && fields[0] == "MachineGuid" {

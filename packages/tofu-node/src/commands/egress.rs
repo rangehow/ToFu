@@ -222,52 +222,20 @@ fn os_proxy_url() -> String {
 
 #[cfg(target_os = "macos")]
 fn os_proxy_url() -> String {
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    let Ok(mut child) = Command::new("scutil")
-        .arg("--proxy")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return String::new();
-    };
-    let mut stdout = child.stdout.take();
-    let (send, receive) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(out) = stdout.as_mut() {
-            let _ = out.read_to_string(&mut text);
-        }
-        let _ = send.send(text);
-    });
-    // `_egress` gives scutil five seconds.
-    match receive.recv_timeout(Duration::from_secs(5)) {
-        Ok(text) => match child.wait() {
-            Ok(status) if status.success() => scutil_proxy_from(&text),
-            _ => String::new(),
-        },
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            String::new()
-        }
+    let mut cmd = std::process::Command::new("scutil");
+    cmd.arg("--proxy");
+    match crate::util::run_short_probe(cmd) {
+        Ok(out) if out.success() => scutil_proxy_from(&String::from_utf8_lossy(&out.stdout)),
+        _ => String::new(),
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn run_short_output(program: &str, args: &[&str]) -> Option<String> {
-    use std::process::{Command, Stdio};
-    let output = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    let output = crate::util::run_short_probe(cmd).ok()?;
     output
-        .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }

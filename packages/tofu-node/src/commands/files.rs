@@ -10,13 +10,14 @@ use super::project::{decode_text, local_time, py_repr, shared_path, thousands, t
 use crate::config::expand_user;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 // `cmd_list_files` returns at most this many entries (with the full `total`).
 const LIST_FILES_ENTRY_LIMIT: usize = 500;
 // `cmd_read_file` default `maxSize`.
-const READ_FILE_DEFAULT_MAX: f64 = 500_000.0;
+const READ_FILE_DEFAULT_MAX: u64 = 500_000;
 
 fn error(message: impl std::fmt::Display) -> Value {
     json!({ "error": message.to_string() })
@@ -102,11 +103,81 @@ pub fn list_files(params: &Value) -> Value {
     json!({"path": shown, "entries": entries, "total": total})
 }
 
-fn python_number(n: f64) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e18 {
-        thousands(n as i128)
+fn parse_max_size_f64(raw: f64, ceiling: u64) -> Result<u64, String> {
+    if !raw.is_finite() || raw < 0.0 {
+        return Err("maxSize must be a non-negative finite number".into());
+    }
+    if raw >= ceiling as f64 {
+        Ok(ceiling)
     } else {
-        n.to_string()
+        Ok(raw.floor() as u64)
+    }
+}
+
+fn parse_max_size(params: &Value) -> Result<u64, String> {
+    let ceiling = crate::contract::limit("result_bytes_floor") as u64;
+    match params.get("maxSize") {
+        None | Some(Value::Null) => Ok(READ_FILE_DEFAULT_MAX.min(ceiling)),
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(u.min(ceiling))
+            } else if n.is_i64() {
+                Err("maxSize must be a non-negative finite number".into())
+            } else if let Some(f) = n.as_f64() {
+                parse_max_size_f64(f, ceiling)
+            } else {
+                Err("maxSize must be a non-negative finite number".into())
+            }
+        }
+        Some(_) => Err("maxSize must be a non-negative finite number".into()),
+    }
+}
+
+fn too_large_error(size: u64, max_size: u64) -> Value {
+    error(format!(
+        "File too large ({} bytes > {} limit). Use maxSize param to override.",
+        thousands(size as i128),
+        thousands(max_size as i128)
+    ))
+}
+
+fn read_resolved_file(path: &Path, max_size: u64) -> Value {
+    let shown = path.display().to_string();
+    let mut file = match crate::util::open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error(format!("File not found: {shown}"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return error(format!("Not a file: {shown}"));
+        }
+        Err(e) => {
+            crate::log::warn(&format!("desktop_read_file failed for {shown}: {e}"));
+            return error(e);
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(e) => return error(e),
+    };
+    if !meta.file_type().is_file() {
+        return error(format!("Not a file: {shown}"));
+    }
+    let size = meta.len();
+    if size > max_size {
+        return too_large_error(size, max_size);
+    }
+    let mut bytes = Vec::new();
+    match (&mut file)
+        .take(max_size.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) if bytes.len() as u64 > max_size => too_large_error(bytes.len() as u64, max_size),
+        Ok(_) => json!({"path": shown, "size": bytes.len(), "content": decode_text(&bytes)}),
+        Err(e) => {
+            crate::log::warn(&format!("desktop_read_file failed for {shown}: {e}"));
+            error(e)
+        }
     }
 }
 
@@ -116,32 +187,11 @@ pub fn read_file(params: &Value) -> Value {
         Ok(path) => path,
         Err(e) => return error(e),
     };
-    let shown = path.display().to_string();
-    let max_size = params
-        .get("maxSize")
-        .and_then(Value::as_f64)
-        .unwrap_or(READ_FILE_DEFAULT_MAX);
-    if !path.is_file() {
-        return error(format!("File not found: {shown}"));
-    }
-    let size = match fs::metadata(&path) {
-        Ok(meta) => meta.len(),
+    let max_size = match parse_max_size(params) {
+        Ok(limit) => limit,
         Err(e) => return error(e),
     };
-    if size as f64 > max_size {
-        return error(format!(
-            "File too large ({} bytes > {} limit). Use maxSize param to override.",
-            thousands(size as i128),
-            python_number(max_size)
-        ));
-    }
-    match fs::read(&path) {
-        Ok(bytes) => json!({"path": shown, "size": size, "content": decode_text(&bytes)}),
-        Err(e) => {
-            crate::log::warn(&format!("desktop_read_file failed for {shown}: {e}"));
-            error(e)
-        }
-    }
+    read_resolved_file(&path, max_size)
 }
 
 /// Write content to a local file (Python text mode: `\n` becomes `\r\n` on Windows).
@@ -447,5 +497,80 @@ mod tests {
         assert!(move_file(&json!({"src": "/nonexistent/tofu-x", "dst": tmp.path().join("y").display().to_string()}))["error"].is_string());
         assert!(open_app(&json!({"app": "tofu-definitely-missing-binary"}))["error"].is_string());
         assert!(open_app(&json!({"app": "true", "args": "notalist"}))["error"].is_string());
+    }
+
+    #[test]
+    fn read_file_enforces_max_size_validation_and_ceiling() {
+        let (_tmp, shared, private) = shared_fixture();
+        let _ = &private;
+        let small = shared.join("A.txt").display().to_string();
+        let ceiling = crate::contract::limit("result_bytes_floor") as u64;
+        for bad_f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, -0.01] {
+            assert!(
+                parse_max_size_f64(bad_f, ceiling).is_err(),
+                "expected error for {bad_f}"
+            );
+        }
+        assert_eq!(parse_max_size_f64(1e308, ceiling), Ok(ceiling));
+        assert_eq!(
+            parse_max_size_f64((ceiling + 1) as f64, ceiling),
+            Ok(ceiling)
+        );
+        assert_eq!(parse_max_size_f64(4.9, ceiling), Ok(4));
+
+        for bad in [
+            json!(-1),
+            json!(-0.5),
+            json!("NaN"),
+            json!("Infinity"),
+            json!(true),
+        ] {
+            let res = read_file(&json!({"path": small, "maxSize": bad}));
+            assert!(
+                res["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("non-negative finite")),
+                "expected maxSize validation error for {bad}, got {res}"
+            );
+        }
+        assert_eq!(
+            read_file(&json!({"path": small, "maxSize": 1}))["content"],
+            "a"
+        );
+        assert_eq!(
+            read_file(&json!({"path": small, "maxSize": 1e308}))["content"],
+            "a"
+        );
+        let huge = shared.join("huge.bin");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(ceiling + 1).unwrap();
+        drop(f);
+        let res = read_file(&json!({"path": huge.display().to_string(), "maxSize": 1e308}));
+        assert!(
+            res["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("File too large")),
+            "expected File too large for 1e308 over ceiling, got {res}"
+        );
+        let dir_res = read_file(&json!({"path": shared.join("docs").display().to_string()}));
+        assert!(dir_res["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Not a file")));
+        let missing = read_file(&json!({"path": shared.join("nope.txt").display().to_string()}));
+        assert!(missing["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("File not found")));
+        #[cfg(unix)]
+        {
+            let swapped = shared.join("swapped.txt");
+            std::os::unix::fs::symlink(private.join("secret.txt"), &swapped).unwrap();
+            assert!(read_resolved_file(&swapped, ceiling)["error"].is_string());
+            let self_loop = shared.join("loop.txt");
+            std::os::unix::fs::symlink("loop.txt", &self_loop).unwrap();
+            assert!(
+                read_file(&json!({"path": self_loop.display().to_string()}))["error"].is_string()
+            );
+        }
+        set_test_roots(None);
     }
 }

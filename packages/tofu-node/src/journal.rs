@@ -10,11 +10,12 @@
 //! died mid-run) and never re-run. Records retire after the contract's
 //! `x-idempotency-journal-retention-seconds`, swept when the journal opens.
 
-use crate::config::{config_path, write_atomic};
+use crate::config::{config_path, create_private, write_atomic};
 use crate::contract;
 use crate::util::{sha256_hex, unix_now};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -112,17 +113,27 @@ impl CallJournal {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let metadata = fs::symlink_metadata(&path)?;
+            let max_bytes = contract::limit("result_bytes_floor") as u64;
+            let mut file = crate::util::open_regular_nofollow(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidInput {
+                    std::io::Error::other("invalid call journal record")
+                } else {
+                    e
+                }
+            })?;
+            let metadata = file.metadata()?;
             if !metadata.file_type().is_file() {
                 return Err(std::io::Error::other("invalid call journal record"));
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
-            let record: Value =
-                serde_json::from_slice(&fs::read(&path)?).map_err(std::io::Error::other)?;
+            let bytes = crate::util::read_file_bounded(&mut file, max_bytes)?;
+            // Close the read handle before renaming on Windows.
+            drop(file);
+            let record: Value = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
             let id = record
                 .get("id")
                 .and_then(Value::as_str)
@@ -138,12 +149,14 @@ impl CallJournal {
                 let temp = self
                     .directory
                     .join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+                let encoded = serde_json::to_vec(&redacted(&record))?;
+                let modified = metadata.modified()?;
+                let mut temp_file = create_private(&temp)?;
                 let outcome = (|| {
-                    write_atomic(&temp, &serde_json::to_vec(&redacted(&record))?)?;
-                    fs::File::options()
-                        .write(true)
-                        .open(&temp)?
-                        .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
+                    temp_file.write_all(&encoded)?;
+                    temp_file.set_times(fs::FileTimes::new().set_modified(modified))?;
+                    temp_file.sync_all()?;
+                    drop(temp_file);
                     fs::rename(&temp, &path)
                 })();
                 if outcome.is_err() {
@@ -171,7 +184,10 @@ impl CallJournal {
     }
 
     fn read(&self, cmd_id: &str) -> Option<Value> {
-        match fs::read(self.path(cmd_id)) {
+        match crate::util::read_regular_nofollow_bounded(
+            &self.path(cmd_id),
+            contract::limit("result_bytes_floor") as u64,
+        ) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             // An unreadable record is not proof the call never ran.
             Err(_) => Some(json!({"id": cmd_id, "state": "started"})),
@@ -443,5 +459,54 @@ mod tests {
         assert!(reopened
             .begin("r1", "desktop_read_file", &json!({}))
             .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_rejects_symlinks_without_changing_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.json");
+        fs::write(
+            &target,
+            r#"{"id":"sym","type":"desktop_write_file","state":"done","at":1,"result":"LEAKED"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let calls = dir.path().join("calls");
+        let journal = CallJournal::open(Some(calls.clone())).unwrap();
+        std::os::unix::fs::symlink(&target, journal.path("sym")).unwrap();
+
+        assert!(CallJournal::open(Some(calls)).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "open/migrate must not chmod symlink target"
+        );
+        let reply = journal
+            .begin("sym", "desktop_write_file", &json!({"path": "x"}))
+            .unwrap();
+        assert_eq!(reply["error"], UNKNOWN_OUTCOME);
+        assert_eq!(reply["result"], Value::Null);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let calls2 = dir.path().join("calls2");
+        let journal2 = CallJournal::open(Some(calls2.clone())).unwrap();
+        let huge = journal2.path("huge");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(contract::limit("result_bytes_floor") as u64 + 1)
+            .unwrap();
+        drop(f);
+        assert!(CallJournal::open(Some(calls2)).is_err());
+        assert_eq!(
+            journal2
+                .begin("huge", "desktop_write_file", &json!({"path": "x"}))
+                .unwrap()["error"],
+            UNKNOWN_OUTCOME
+        );
     }
 }

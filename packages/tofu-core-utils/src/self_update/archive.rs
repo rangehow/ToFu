@@ -8,7 +8,8 @@
 //!   cannot exhaust disk silently.
 //! - Uses constant-time digest comparison via `subtle::ConstantTimeEq`.
 
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -21,7 +22,7 @@ use super::manifest::{ArchiveCompression, ReleaseError};
 
 const HASH_CHUNK_BYTES: usize = 256 * 1024;
 /// Upper safety ceiling for one extracted release tree (4 GiB).
-const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Compute lowercase hex SHA-256 and exact byte length of a file incrementally.
 pub fn sha256_file_with_len(path: &Path) -> Result<(String, u64), ReleaseError> {
@@ -69,8 +70,21 @@ pub fn extract_tar_archive(
     compression: ArchiveCompression,
     dest_root: &Path,
 ) -> Result<u64, ReleaseError> {
-    fs::create_dir_all(dest_root)
-        .map_err(|err| ReleaseError::Io(format!("create {}: {err}", dest_root.display())))?;
+    match fs::symlink_metadata(dest_root) {
+        Ok(meta) => ensure_is_real_dir(dest_root, &meta)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dest_root).map_err(|err| {
+                ReleaseError::Io(format!("create {}: {err}", dest_root.display()))
+            })?;
+            ensure_real_dir_root(dest_root)?;
+        }
+        Err(err) => {
+            return Err(ReleaseError::Io(format!(
+                "stat {}: {err}",
+                dest_root.display()
+            )));
+        }
+    }
     let file = File::open(archive_path)
         .map_err(|err| ReleaseError::Io(format!("open {}: {err}", archive_path.display())))?;
     match compression {
@@ -142,145 +156,532 @@ fn validate_link_target(entry_rel: &Path, target: &Path) -> Result<PathBuf, Rele
     Ok(resolved)
 }
 
-fn extract_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<u64, ReleaseError> {
-    let mut archive = Archive::new(reader);
-    let mut total_written = 0u64;
-    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let entries = archive
-        .entries()
-        .map_err(|err| ReleaseError::Archive(format!("read tar entries: {err}")))?;
+struct BoundedReader<R> {
+    inner: io::Take<R>,
+    bytes_read: u64,
+    max_bytes: u64,
+}
 
-    for entry_res in entries {
-        let mut entry =
-            entry_res.map_err(|err| ReleaseError::Archive(format!("read tar entry: {err}")))?;
-        let raw_path = entry
-            .path()
-            .map_err(|err| ReleaseError::Archive(format!("invalid tar path: {err}")))?
-            .into_owned();
-        let rel = sanitize_relative_path(&raw_path)?;
-        if rel.as_os_str().is_empty() {
-            continue;
+impl<R: Read> BoundedReader<R> {
+    fn new(reader: R, max_bytes: u64) -> Self {
+        Self {
+            inner: reader.take(max_bytes.saturating_add(1)),
+            bytes_read: 0,
+            max_bytes,
         }
-        let dest = dest_root.join(&rel);
-        let kind = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(0o644);
+    }
 
-        match kind {
-            EntryType::Directory => {
-                fs::create_dir_all(&dest)
-                    .map_err(|err| ReleaseError::Io(format!("mkdir {}: {err}", dest.display())))?;
-            }
-            EntryType::Regular | EntryType::Continuous => {
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        ReleaseError::Io(format!("mkdir {}: {err}", parent.display()))
-                    })?;
-                }
-                let mut out = File::create(&dest)
-                    .map_err(|err| ReleaseError::Io(format!("create {}: {err}", dest.display())))?;
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = entry.read(&mut buf).map_err(|err| {
-                        ReleaseError::Archive(format!("read {}: {err}", rel.display()))
-                    })?;
-                    if n == 0 {
-                        break;
+    fn exceeded(&self) -> bool {
+        self.bytes_read > self.max_bytes
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive exceeds maximum extracted byte safety limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn ensure_is_real_dir(path: &Path, meta: &fs::Metadata) -> Result<(), ReleaseError> {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return Err(ReleaseError::Archive(format!(
+            "refusing to traverse symlink directory {}",
+            path.display()
+        )));
+    }
+    if !ft.is_dir() {
+        return Err(ReleaseError::Archive(format!(
+            "expected directory at {}, found non-directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_real_dir_root(dest_root: &Path) -> Result<(), ReleaseError> {
+    let meta = fs::symlink_metadata(dest_root)
+        .map_err(|err| ReleaseError::Io(format!("stat {}: {err}", dest_root.display())))?;
+    ensure_is_real_dir(dest_root, &meta)
+}
+
+fn ensure_real_dir(dest_root: &Path, rel_dir: &Path) -> Result<PathBuf, ReleaseError> {
+    ensure_real_dir_root(dest_root)?;
+    let mut cur = dest_root.to_path_buf();
+    let mut cur_rel = PathBuf::new();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            return Err(ReleaseError::Archive(format!(
+                "unsafe archive entry path: {}",
+                rel_dir.display()
+            )));
+        };
+        cur.push(part);
+        cur_rel.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => ensure_is_real_dir(&cur_rel, &meta)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&cur) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        let meta = fs::symlink_metadata(&cur).map_err(|stat_err| {
+                            ReleaseError::Io(format!("stat {}: {stat_err}", cur.display()))
+                        })?;
+                        ensure_is_real_dir(&cur_rel, &meta)?;
+                    } else {
+                        return Err(ReleaseError::Io(format!(
+                            "mkdir {}: {create_err}",
+                            cur.display()
+                        )));
                     }
-                    total_written = total_written.saturating_add(n as u64);
-                    if total_written > MAX_EXTRACTED_BYTES {
-                        return Err(ReleaseError::Archive(
-                            "archive exceeds maximum extracted byte safety limit".to_owned(),
-                        ));
-                    }
-                    out.write_all(&buf[..n]).map_err(|err| {
-                        ReleaseError::Io(format!("write {}: {err}", dest.display()))
-                    })?;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = fs::Permissions::from_mode(mode & 0o777);
-                    fs::set_permissions(&dest, perms).map_err(|err| {
-                        ReleaseError::Io(format!("chmod {}: {err}", dest.display()))
-                    })?;
                 }
             }
-            EntryType::Symlink => {
-                let target = entry
-                    .link_name()
-                    .map_err(|err| ReleaseError::Archive(format!("symlink name: {err}")))?
-                    .ok_or_else(|| {
-                        ReleaseError::Archive(format!("symlink {} has no target", rel.display()))
-                    })?
-                    .into_owned();
-                let _ = validate_link_target(&rel, &target)?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|err| {
-                        ReleaseError::Io(format!("mkdir {}: {err}", parent.display()))
-                    })?;
-                }
-                if dest.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&dest);
-                }
-                create_symlink(&target, &dest)?;
+            Err(err) => {
+                return Err(ReleaseError::Io(format!("stat {}: {err}", cur.display())));
             }
-            EntryType::Link => {
-                let target = entry
-                    .link_name()
-                    .map_err(|err| ReleaseError::Archive(format!("hardlink name: {err}")))?
-                    .ok_or_else(|| {
-                        ReleaseError::Archive(format!("hardlink {} has no target", rel.display()))
-                    })?
-                    .into_owned();
-                let target_rel = sanitize_relative_path(&target)?;
-                if target_rel.as_os_str().is_empty() {
+        }
+    }
+    Ok(cur)
+}
+
+fn ensure_real_dir_ancestors(dest_root: &Path, rel: &Path) -> Result<PathBuf, ReleaseError> {
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent_abs = ensure_real_dir(dest_root, parent)?;
+    let Some(file_name) = rel.file_name() else {
+        return Err(ReleaseError::Archive(format!(
+            "unsafe archive entry path: {}",
+            rel.display()
+        )));
+    };
+    Ok(parent_abs.join(file_name))
+}
+
+fn verify_no_symlink_ancestors(dest_root: &Path, rel: &Path) -> Result<(), ReleaseError> {
+    ensure_real_dir_root(dest_root)?;
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    let mut cur = dest_root.to_path_buf();
+    let mut cur_rel = PathBuf::new();
+    for comp in parent.components() {
+        let Component::Normal(part) = comp else {
+            return Err(ReleaseError::Archive(format!(
+                "unsafe archive entry path: {}",
+                rel.display()
+            )));
+        };
+        cur.push(part);
+        cur_rel.push(part);
+        let meta = fs::symlink_metadata(&cur).map_err(|err| {
+            ReleaseError::Archive(format!("missing ancestor {}: {err}", cur_rel.display()))
+        })?;
+        ensure_is_real_dir(&cur_rel, &meta)?;
+    }
+    Ok(())
+}
+
+fn reject_if_in_or_under_symlinks(
+    rel: &Path,
+    symlink_paths: &HashSet<PathBuf>,
+    context: &str,
+) -> Result<(), ReleaseError> {
+    let mut cur = PathBuf::new();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return Err(ReleaseError::Archive(format!(
+                "unsafe archive entry path: {}",
+                rel.display()
+            )));
+        };
+        cur.push(part);
+        if symlink_paths.contains(&cur) {
+            return Err(ReleaseError::Archive(format!(
+                "{context} {} conflicts with or traverses symlink {}",
+                rel.display(),
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symlink_chain(
+    dest_root: &Path,
+    entry_rel: &Path,
+    target: &Path,
+    deferred_symlinks: &HashSet<PathBuf>,
+) -> Result<(), ReleaseError> {
+    if target.as_os_str().is_empty() {
+        return Err(ReleaseError::Archive(format!(
+            "symlink {} has empty target",
+            entry_rel.display()
+        )));
+    }
+    let _ = validate_link_target(entry_rel, target)?;
+
+    let parent = entry_rel.parent().unwrap_or_else(|| Path::new(""));
+    let mut cur_rel = PathBuf::new();
+    for comp in parent.components() {
+        let Component::Normal(part) = comp else {
+            return Err(ReleaseError::Archive(format!(
+                "unsafe archive entry path: {}",
+                entry_rel.display()
+            )));
+        };
+        cur_rel.push(part);
+        if deferred_symlinks.contains(&cur_rel) {
+            return Err(ReleaseError::Archive(format!(
+                "symlink {} traverses symlink ancestor {}",
+                entry_rel.display(),
+                cur_rel.display()
+            )));
+        }
+        let cur_abs = dest_root.join(&cur_rel);
+        let meta = fs::symlink_metadata(&cur_abs)
+            .map_err(|err| ReleaseError::Io(format!("stat {}: {err}", cur_abs.display())))?;
+        ensure_is_real_dir(&cur_rel, &meta)?;
+    }
+
+    let target_components: Vec<Component<'_>> = target.components().collect();
+    for (idx, comp) in target_components.iter().enumerate() {
+        let is_last = idx + 1 == target_components.len();
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                cur_rel.push(part);
+                if deferred_symlinks.contains(&cur_rel) {
                     return Err(ReleaseError::Archive(format!(
-                        "hardlink {} has empty target",
-                        rel.display()
+                        "symlink {} chains through or targets symlink {}",
+                        entry_rel.display(),
+                        cur_rel.display()
                     )));
                 }
-                deferred_hardlinks.push((rel, target_rel));
+                let cur_abs = dest_root.join(&cur_rel);
+                match fs::symlink_metadata(&cur_abs) {
+                    Ok(meta) => {
+                        let ft = meta.file_type();
+                        if ft.is_symlink() {
+                            return Err(ReleaseError::Archive(format!(
+                                "symlink {} chains through or targets symlink {}",
+                                entry_rel.display(),
+                                cur_rel.display()
+                            )));
+                        }
+                        if !is_last && !ft.is_dir() {
+                            return Err(ReleaseError::Archive(format!(
+                                "symlink {} traverses non-directory {}",
+                                entry_rel.display(),
+                                cur_rel.display()
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(ReleaseError::Io(format!(
+                            "stat {}: {err}",
+                            cur_abs.display()
+                        )));
+                    }
+                }
             }
-            EntryType::XHeader
-            | EntryType::XGlobalHeader
-            | EntryType::GNULongName
-            | EntryType::GNULongLink => {}
-            other => {
+            Component::ParentDir => {
+                if !cur_rel.pop() {
+                    return Err(ReleaseError::Archive(format!(
+                        "archive link {} escapes extraction root via {}",
+                        entry_rel.display(),
+                        target.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
                 return Err(ReleaseError::Archive(format!(
-                    "unsupported tar entry type {other:?} at {}",
-                    rel.display()
+                    "archive link {} has forbidden target {}",
+                    entry_rel.display(),
+                    target.display()
                 )));
             }
         }
     }
+    Ok(())
+}
+
+fn prepare_file_dest(dest: &Path, rel: &Path) -> Result<bool, ReleaseError> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::Archive(format!(
+            "refusing to overwrite existing symlink {}",
+            rel.display()
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Err(ReleaseError::Archive(format!(
+            "refusing to overwrite non-file {}",
+            rel.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ReleaseError::Io(format!("stat {}: {err}", dest.display()))),
+    }
+}
+
+fn extract_tar_stream<R: Read>(reader: R, dest_root: &Path) -> Result<u64, ReleaseError> {
+    extract_tar_stream_with_limit(reader, dest_root, MAX_EXTRACTED_BYTES)
+}
+
+fn extract_tar_stream_with_limit<R: Read>(
+    reader: R,
+    dest_root: &Path,
+    max_bytes: u64,
+) -> Result<u64, ReleaseError> {
+    ensure_real_dir_root(dest_root)?;
+    let mut archive = Archive::new(BoundedReader::new(reader, max_bytes));
+    let mut total_written = 0u64;
+    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deferred_symlink_paths: HashSet<PathBuf> = HashSet::new();
+
+    let scan_result: Result<(), ReleaseError> = (|| {
+        let entries = archive
+            .entries()
+            .map_err(|err| ReleaseError::Archive(format!("read tar entries: {err}")))?;
+
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|err| ReleaseError::Archive(format!("read tar entry: {err}")))?;
+            let raw_path = entry
+                .path()
+                .map_err(|err| ReleaseError::Archive(format!("invalid tar path: {err}")))?
+                .into_owned();
+            let rel = sanitize_relative_path(&raw_path)?;
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let kind = entry.header().entry_type();
+            let mode = entry.header().mode().unwrap_or(0o644);
+
+            match kind {
+                EntryType::Directory => {
+                    reject_if_in_or_under_symlinks(&rel, &deferred_symlink_paths, "directory")?;
+                    ensure_real_dir(dest_root, &rel)?;
+                }
+                EntryType::Regular | EntryType::Continuous => {
+                    if total_written.saturating_add(entry.size()) > max_bytes {
+                        return Err(ReleaseError::Archive(
+                            "archive exceeds maximum extracted byte safety limit".to_owned(),
+                        ));
+                    }
+                    reject_if_in_or_under_symlinks(&rel, &deferred_symlink_paths, "file")?;
+                    let dest = ensure_real_dir_ancestors(dest_root, &rel)?;
+                    if prepare_file_dest(&dest, &rel)? {
+                        fs::remove_file(&dest).map_err(|err| {
+                            ReleaseError::Io(format!("remove {}: {err}", dest.display()))
+                        })?;
+                    }
+                    let mut out = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .map_err(|err| {
+                            ReleaseError::Io(format!("create {}: {err}", dest.display()))
+                        })?;
+                    let write_result: Result<(), ReleaseError> = (|| {
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = entry.read(&mut buf).map_err(|err| {
+                                ReleaseError::Archive(format!("read {}: {err}", rel.display()))
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            total_written = total_written.saturating_add(n as u64);
+                            if total_written > max_bytes {
+                                return Err(ReleaseError::Archive(
+                                    "archive exceeds maximum extracted byte safety limit"
+                                        .to_owned(),
+                                ));
+                            }
+                            out.write_all(&buf[..n]).map_err(|err| {
+                                ReleaseError::Io(format!("write {}: {err}", dest.display()))
+                            })?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = write_result {
+                        drop(out);
+                        let _ = fs::remove_file(&dest);
+                        return Err(err);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let perms = fs::Permissions::from_mode(mode & 0o777);
+                        fs::set_permissions(&dest, perms).map_err(|err| {
+                            ReleaseError::Io(format!("chmod {}: {err}", dest.display()))
+                        })?;
+                    }
+                }
+                EntryType::Symlink => {
+                    let target = entry
+                        .link_name()
+                        .map_err(|err| ReleaseError::Archive(format!("symlink name: {err}")))?
+                        .ok_or_else(|| {
+                            ReleaseError::Archive(format!(
+                                "symlink {} has no target",
+                                rel.display()
+                            ))
+                        })?
+                        .into_owned();
+                    if target.as_os_str().is_empty() {
+                        return Err(ReleaseError::Archive(format!(
+                            "symlink {} has empty target",
+                            rel.display()
+                        )));
+                    }
+                    let _ = validate_link_target(&rel, &target)?;
+                    if let Some(parent) = rel.parent() {
+                        reject_if_in_or_under_symlinks(parent, &deferred_symlink_paths, "symlink")?;
+                    }
+                    if !deferred_symlink_paths.insert(rel.clone()) {
+                        return Err(ReleaseError::Archive(format!(
+                            "duplicate symlink entry {}",
+                            rel.display()
+                        )));
+                    }
+                    deferred_symlinks.push((rel, target));
+                }
+                EntryType::Link => {
+                    let target = entry
+                        .link_name()
+                        .map_err(|err| ReleaseError::Archive(format!("hardlink name: {err}")))?
+                        .ok_or_else(|| {
+                            ReleaseError::Archive(format!(
+                                "hardlink {} has no target",
+                                rel.display()
+                            ))
+                        })?
+                        .into_owned();
+                    let target_rel = sanitize_relative_path(&target)?;
+                    if target_rel.as_os_str().is_empty() {
+                        return Err(ReleaseError::Archive(format!(
+                            "hardlink {} has empty target",
+                            rel.display()
+                        )));
+                    }
+                    deferred_hardlinks.push((rel, target_rel));
+                }
+                EntryType::XHeader
+                | EntryType::XGlobalHeader
+                | EntryType::GNULongName
+                | EntryType::GNULongLink => {}
+                other => {
+                    return Err(ReleaseError::Archive(format!(
+                        "unsupported tar entry type {other:?} at {}",
+                        rel.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let mut bounded = archive.into_inner();
+    if bounded.exceeded() {
+        return Err(ReleaseError::Archive(
+            "archive exceeds maximum extracted byte safety limit".to_owned(),
+        ));
+    }
+    scan_result?;
+
+    // Drain any trailing bytes after tar's EOF marker within the same cumulative
+    // stream budget so padding cannot bypass `max_bytes` and decoders verify their
+    // trailers (e.g. gzip CRC32/ISIZE, zstd frame checksum/EOF).
+    let drain_result = io::copy(&mut bounded, &mut io::sink());
+    if bounded.exceeded() {
+        return Err(ReleaseError::Archive(
+            "archive exceeds maximum extracted byte safety limit".to_owned(),
+        ));
+    }
+    drain_result
+        .map_err(|err| ReleaseError::Archive(format!("read trailing archive stream: {err}")))?;
 
     for (rel, target_rel) in deferred_hardlinks {
-        let dest = dest_root.join(&rel);
+        reject_if_in_or_under_symlinks(&target_rel, &deferred_symlink_paths, "hardlink target")?;
+        reject_if_in_or_under_symlinks(&rel, &deferred_symlink_paths, "hardlink")?;
+        verify_no_symlink_ancestors(dest_root, &target_rel)?;
         let src = dest_root.join(&target_rel);
-        if !src.is_file() {
-            return Err(ReleaseError::Archive(format!(
+        let src_meta = fs::symlink_metadata(&src).map_err(|_| {
+            ReleaseError::Archive(format!(
                 "hardlink target {} missing for {}",
+                target_rel.display(),
+                rel.display()
+            ))
+        })?;
+        let src_ft = src_meta.file_type();
+        if src_ft.is_symlink() {
+            return Err(ReleaseError::Archive(format!(
+                "hardlink target {} is a symlink for {}",
                 target_rel.display(),
                 rel.display()
             )));
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| ReleaseError::Io(format!("mkdir {}: {err}", parent.display())))?;
+        if !src_ft.is_file() {
+            return Err(ReleaseError::Archive(format!(
+                "hardlink target {} is not a regular file for {}",
+                target_rel.display(),
+                rel.display()
+            )));
         }
-        if dest.symlink_metadata().is_ok() {
-            let _ = fs::remove_file(&dest);
+
+        let dest = ensure_real_dir_ancestors(dest_root, &rel)?;
+        let exists = prepare_file_dest(&dest, &rel)?;
+        if rel == target_rel {
+            continue;
+        }
+        if exists {
+            fs::remove_file(&dest)
+                .map_err(|err| ReleaseError::Io(format!("remove {}: {err}", dest.display())))?;
         }
         // Prefer hardlink (zero extra disk space for multicall binaries); fall back to copy.
         if fs::hard_link(&src, &dest).is_err() {
-            fs::copy(&src, &dest).map_err(|err| {
+            if total_written.saturating_add(src_meta.len()) > max_bytes {
+                return Err(ReleaseError::Archive(
+                    "archive exceeds maximum extracted byte safety limit".to_owned(),
+                ));
+            }
+            let copied = fs::copy(&src, &dest).map_err(|err| {
                 ReleaseError::Io(format!(
                     "link/copy {} -> {}: {err}",
                     src.display(),
                     dest.display()
                 ))
             })?;
+            total_written = total_written.saturating_add(copied);
         }
+    }
+
+    for (rel, target) in deferred_symlinks {
+        if let Some(parent) = rel.parent() {
+            reject_if_in_or_under_symlinks(parent, &deferred_symlink_paths, "symlink")?;
+        }
+        let dest = ensure_real_dir_ancestors(dest_root, &rel)?;
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                return Err(ReleaseError::Archive(format!(
+                    "refusing to create symlink over existing entry {}",
+                    rel.display()
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ReleaseError::Io(format!("stat {}: {err}", dest.display())));
+            }
+        }
+        validate_symlink_chain(dest_root, &rel, &target, &deferred_symlink_paths)?;
+        create_symlink(&target, &dest)?;
     }
 
     Ok(total_written)
@@ -300,7 +701,7 @@ fn create_symlink(target: &Path, dest: &Path) -> Result<(), ReleaseError> {
 #[cfg(not(unix))]
 fn create_symlink(target: &Path, dest: &Path) -> Result<(), ReleaseError> {
     let resolved = dest.parent().unwrap_or_else(|| Path::new(".")).join(target);
-    if resolved.is_file() {
+    if fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_file()) {
         fs::copy(&resolved, dest)
             .map(|_| ())
             .map_err(|err| ReleaseError::Io(format!("copy symlink fallback: {err}")))
@@ -460,5 +861,253 @@ mod tests {
         let resolved =
             validate_link_target(Path::new("bin/x"), Path::new("../VERSION")).expect("valid link");
         assert_eq!(resolved, PathBuf::from("VERSION"));
+    }
+
+    fn append_dir_entry<W: Write>(builder: &mut tar::Builder<W>, path: &str) {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(EntryType::Directory);
+        hdr.set_size(0);
+        hdr.set_mode(0o755);
+        hdr.set_cksum();
+        builder.append_data(&mut hdr, path, io::empty()).unwrap();
+    }
+
+    fn append_file_entry<W: Write>(builder: &mut tar::Builder<W>, path: &str, data: &[u8]) {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(EntryType::Regular);
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder.append_data(&mut hdr, path, data).unwrap();
+    }
+
+    fn append_link_entry<W: Write>(
+        builder: &mut tar::Builder<W>,
+        kind: EntryType,
+        path: &str,
+        target: &str,
+    ) {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(kind);
+        hdr.set_size(0);
+        hdr.set_mode(0o777);
+        hdr.set_cksum();
+        builder.append_link(&mut hdr, path, target).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_two_step_symlink_chain_tar_escape() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("root");
+        fs::create_dir(&dest).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            append_dir_entry(&mut builder, "dir");
+            append_link_entry(&mut builder, EntryType::Symlink, "dir/up", "..");
+            append_link_entry(&mut builder, EntryType::Symlink, "dir/up/out", "..");
+            append_file_entry(&mut builder, "dir/up/out/pwn", b"escaped");
+            builder.finish().unwrap();
+        }
+
+        let res = extract_tar_stream_with_limit(tar_bytes.as_slice(), &dest, MAX_EXTRACTED_BYTES);
+        assert!(
+            matches!(res, Err(ReleaseError::Archive(_))),
+            "expected symlink-chain escape rejection, got {res:?}"
+        );
+        assert!(
+            !tmp.path().join("pwn").exists(),
+            "escape file must not be written outside dest_root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hardlink_to_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("root");
+        fs::create_dir(&dest).unwrap();
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            append_file_entry(&mut builder, "real.txt", b"secret");
+            append_link_entry(&mut builder, EntryType::Symlink, "alias", "real.txt");
+            append_link_entry(&mut builder, EntryType::Link, "steal", "alias");
+            builder.finish().unwrap();
+        }
+
+        let res = extract_tar_stream_with_limit(tar_bytes.as_slice(), &dest, MAX_EXTRACTED_BYTES);
+        assert!(
+            matches!(res, Err(ReleaseError::Archive(_))),
+            "expected hardlink-to-symlink rejection, got {res:?}"
+        );
+        assert!(fs::symlink_metadata(dest.join("steal")).is_err());
+
+        // Also reject hardlink targeting a pre-existing symlink inside dest_root.
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        let dest2 = tmp.path().join("root2");
+        fs::create_dir(&dest2).unwrap();
+        std::os::unix::fs::symlink(&outside, dest2.join("pre")).unwrap();
+
+        let mut tar_bytes2 = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes2);
+            append_link_entry(&mut builder, EntryType::Link, "steal2", "pre");
+            builder.finish().unwrap();
+        }
+        let res2 =
+            extract_tar_stream_with_limit(tar_bytes2.as_slice(), &dest2, MAX_EXTRACTED_BYTES);
+        assert!(
+            matches!(res2, Err(ReleaseError::Archive(_))),
+            "expected hardlink-to-preexisting-symlink rejection, got {res2:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_non_regular_tar_stream() {
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path().join("root");
+        fs::create_dir(&dest).unwrap();
+
+        // Zero regular-file bytes, only empty directory headers + tar EOF padding (> 2048 bytes).
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for i in 0..8 {
+                append_dir_entry(&mut builder, &format!("d{i}"));
+            }
+            builder.finish().unwrap();
+        }
+        assert!(tar_bytes.len() > 2048);
+
+        let res = extract_tar_stream_with_limit(tar_bytes.as_slice(), &dest, 2048);
+        match res {
+            Err(ReleaseError::Archive(msg)) => {
+                assert!(msg.contains("safety limit"), "unexpected msg={msg}");
+            }
+            other => panic!("expected oversized non-regular tar rejection, got {other:?}"),
+        }
+
+        // Also reject trailing zero padding past the tar end-of-archive blocks.
+        let mut padded_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut padded_tar);
+            append_file_entry(&mut builder, "empty", b"");
+            builder.finish().unwrap();
+        }
+        padded_tar.resize(8192, 0);
+        let dest2 = tmp.path().join("root2");
+        fs::create_dir(&dest2).unwrap();
+        let res2 = extract_tar_stream_with_limit(padded_tar.as_slice(), &dest2, 2048);
+        assert!(
+            matches!(res2, Err(ReleaseError::Archive(_))),
+            "expected oversized trailing-padding rejection, got {res2:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforces_symlink_chaining_preexisting_symlinks_and_allows_valid_links() {
+        let tmp = TempDir::new().unwrap();
+
+        // Lexical collapse bypass: `dir/a -> ..` and `b -> dir/a/../escape`.
+        let dest1 = tmp.path().join("r1");
+        fs::create_dir(&dest1).unwrap();
+        let mut tar1 = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar1);
+            append_dir_entry(&mut b, "dir");
+            append_link_entry(&mut b, EntryType::Symlink, "dir/a", "..");
+            append_link_entry(&mut b, EntryType::Symlink, "b", "dir/a/../escape");
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_tar_stream_with_limit(tar1.as_slice(), &dest1, MAX_EXTRACTED_BYTES),
+            Err(ReleaseError::Archive(_))
+        ));
+
+        // Direct symlink-to-symlink chain (even in reverse archive order).
+        let dest2 = tmp.path().join("r2");
+        fs::create_dir(&dest2).unwrap();
+        let mut tar2 = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar2);
+            append_file_entry(&mut b, "VERSION", b"1.0\n");
+            append_link_entry(&mut b, EntryType::Symlink, "chain", "first");
+            append_link_entry(&mut b, EntryType::Symlink, "first", "VERSION");
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_tar_stream_with_limit(tar2.as_slice(), &dest2, MAX_EXTRACTED_BYTES),
+            Err(ReleaseError::Archive(_))
+        ));
+
+        // Pre-existing symlink at dest file and at dest_root.
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        let dest3 = tmp.path().join("r3");
+        fs::create_dir(&dest3).unwrap();
+        std::os::unix::fs::symlink(&outside, dest3.join("file.txt")).unwrap();
+        let mut tar3 = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar3);
+            append_file_entry(&mut b, "file.txt", b"clobber");
+            b.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_tar_stream_with_limit(tar3.as_slice(), &dest3, MAX_EXTRACTED_BYTES),
+            Err(ReleaseError::Archive(_))
+        ));
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+
+        let real_outside_dir = tmp.path().join("outside-dir");
+        fs::create_dir(&real_outside_dir).unwrap();
+        let link_root = tmp.path().join("link-root");
+        std::os::unix::fs::symlink(&real_outside_dir, &link_root).unwrap();
+        assert!(matches!(
+            extract_tar_stream_with_limit(tar3.as_slice(), &link_root, MAX_EXTRACTED_BYTES),
+            Err(ReleaseError::Archive(_))
+        ));
+
+        // Valid intra-root relative symlink and hardlink succeed.
+        let dest4 = tmp.path().join("r4");
+        fs::create_dir(&dest4).unwrap();
+        let mut tar4 = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar4);
+            append_file_entry(&mut b, "VERSION", b"1.0\n");
+            append_dir_entry(&mut b, "bin");
+            append_link_entry(&mut b, EntryType::Symlink, "bin/ver", "../VERSION");
+            append_link_entry(&mut b, EntryType::Link, "VERSION.hard", "VERSION");
+            b.finish().unwrap();
+        }
+        extract_tar_stream_with_limit(tar4.as_slice(), &dest4, MAX_EXTRACTED_BYTES)
+            .expect("valid symlink and hardlink must succeed");
+        assert_eq!(fs::read(dest4.join("bin/ver")).unwrap(), b"1.0\n");
+        assert_eq!(fs::read(dest4.join("VERSION.hard")).unwrap(), b"1.0\n");
+    }
+
+    #[test]
+    fn rejects_corrupt_gzip_trailer_in_extract_tar_archive() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("VERSION"), b"1.0\n").unwrap();
+        let archive = tmp.path().join("bad.tar.gz");
+        pack_directory_tar(&src, &archive, ArchiveCompression::Gzip).unwrap();
+        let mut raw = fs::read(&archive).unwrap();
+        let len = raw.len();
+        raw[len - 6] ^= 0xff;
+        fs::write(&archive, &raw).unwrap();
+
+        let dest = tmp.path().join("out");
+        assert!(matches!(
+            extract_tar_archive(&archive, ArchiveCompression::Gzip, &dest),
+            Err(ReleaseError::Archive(_))
+        ));
     }
 }

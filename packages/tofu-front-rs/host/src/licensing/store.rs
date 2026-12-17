@@ -150,6 +150,7 @@ pub struct OwnerLicenseSnapshot {
 pub struct LicenseStore {
     root_dir: PathBuf,
     static_public_keys: Vec<String>,
+    verification: String,
     config_cache: RwLock<Option<ConfigSnapshot>>,
     owner_cache: RwLock<HashMap<String, CachedOwnerReport>>,
     ledger_cache: RwLock<HashMap<String, CachedLedger>>,
@@ -161,13 +162,14 @@ pub struct LicenseStore {
 impl LicenseStore {
     /// Create a store rooted at `<data_dir>/licensing`.
     pub fn new(data_dir: impl AsRef<Path>, static_public_keys: Vec<String>) -> Self {
-        let cleaned = static_public_keys
+        let cleaned: Vec<String> = static_public_keys
             .into_iter()
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty())
             .collect();
         Self {
             root_dir: data_dir.as_ref().join("licensing"),
+            verification: super::distribution::verification(&cleaned),
             static_public_keys: cleaned,
             config_cache: RwLock::new(None),
             owner_cache: RwLock::new(HashMap::new()),
@@ -195,6 +197,10 @@ impl LicenseStore {
         self.admin_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn verification(&self) -> &str {
+        &self.verification
     }
 
     pub(crate) fn trusted_public_keys_snapshot(&self) -> Vec<String> {

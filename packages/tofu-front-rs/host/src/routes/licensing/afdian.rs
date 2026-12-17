@@ -10,9 +10,30 @@ use tofu_resource_fabric::cloud_drive::md5_hex;
 
 #[derive(Deserialize)]
 struct Merchant {
+    #[serde(default)]
     user_id: String,
+    #[serde(default)]
     token: String,
+    #[serde(default)]
     early_bird_sku: String,
+}
+
+impl Merchant {
+    fn configuration(&self) -> (bool, bool) {
+        // Only check local mistakes. A syntactically plausible value is not proof
+        // that an order belongs to this shop or SKU.
+        let filled = |value: &str| {
+            !value.is_empty()
+                && !value.contains(['<', '>'])
+                && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+                && !value.contains("://")
+        };
+        let sku = &self.early_bird_sku;
+        (
+            filled(&self.user_id) && filled(&self.token),
+            filled(sku) && !sku.contains(['/', '?', '#']),
+        )
+    }
 }
 
 type Failure = (StatusCode, &'static str, &'static str);
@@ -120,15 +141,13 @@ async fn settings(routes: &NativeRoutes) -> Option<Merchant> {
     config
         .remove("afdian")
         .and_then(|value| serde_json::from_value::<Merchant>(value).ok())
-        .filter(|m| {
-            [&m.user_id, &m.token, &m.early_bird_sku]
-                .iter()
-                .all(|v| !v.trim().is_empty())
-        })
 }
 
-pub(super) async fn configured(routes: &NativeRoutes) -> bool {
-    settings(routes).await.is_some()
+pub(super) async fn configuration(routes: &NativeRoutes) -> (bool, bool) {
+    settings(routes)
+        .await
+        .map(|m| m.configuration())
+        .unwrap_or_default()
 }
 
 pub(super) async fn lookup(
@@ -142,11 +161,14 @@ pub(super) async fn lookup(
             "Expected one numeric Afdian order number.",
         ));
     }
-    let merchant = settings(routes).await.ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "afdian_not_configured",
-        "Configure payments.json afdian.user_id, token and early_bird_sku on the issuer.",
-    ))?;
+    let merchant = settings(routes)
+        .await
+        .filter(|m| m.configuration() == (true, true))
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "afdian_not_configured",
+            "Configure payments.json afdian.user_id, token and early_bird_sku on the issuer.",
+        ))?;
     let params = json!({"out_trade_no":number}).to_string();
     let body = signed_body(&merchant, &params, now_seconds() as u64);
     let response = http_client::request_bytes(
@@ -170,6 +192,25 @@ pub(super) async fn lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_distinguishes_missing_credentials_and_sku() {
+        for (fields, status) in [
+            (json!({"early_bird_sku":"demo"}), (false, true)),
+            (
+                json!({"user_id":"demo","token":"<merchant-api-token>","early_bird_sku":"demo"}),
+                (false, true),
+            ),
+            (
+                json!({"user_id":"demo","token":"fixture","early_bird_sku":"  "}),
+                (true, false),
+            ),
+            (json!({"user_id":"demo","token":"fixture"}), (true, false)),
+        ] {
+            let settings: Merchant = serde_json::from_value(fields).unwrap();
+            assert_eq!(settings.configuration(), status);
+        }
+    }
 
     #[test]
     fn provider_signature_matches_published_vector_without_exposing_token() {

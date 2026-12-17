@@ -428,7 +428,18 @@ pub trait HarnessHook: Send + Sync {
     }
 
     /// Invoked after a tool call settles with its final redacted result.
-    fn after_tool(&self, _round: u32, _call: &ToolCall, _result: &str, _is_error: bool) {}
+    /// Returning `Some(feedback)` appends non-empty model-visible feedback as a
+    /// separate transient `is_meta` user message after the round's tool results
+    /// without mutating committed `toolContent`.
+    fn after_tool(
+        &self,
+        _round: u32,
+        _call: &ToolCall,
+        _result: &str,
+        _is_error: bool,
+    ) -> Option<String> {
+        None
+    }
 
     /// Invoked when an accepted model round finishes (either final answer or after its tool batch).
     fn on_round_complete(
@@ -641,6 +652,11 @@ pub trait DurableStore: Send + Sync {
     fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError>;
     /// Commit a tool-effect settlement (result already redacted).
     fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError>;
+    /// Return the authoritative `(content, thinking)` presentation lanes already
+    /// committed to the durable Turn projection, when this store maintains one.
+    fn committed_presentation(&self) -> Option<(String, String)> {
+        None
+    }
     /// Commit a round checkpoint (the protocol-valid history boundary).
     fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError>;
     /// Commit a context-compaction archive (original transcript + compacted view).

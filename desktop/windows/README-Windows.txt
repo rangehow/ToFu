@@ -11,7 +11,9 @@ Quick Start / 快速开始
    - Portable mode (data & logs stored beside Tofu.exe):
      e.g. C:\Users\<YourName>\Tofu\
    - Read-only install (e.g. C:\Program Files\Tofu\):
-     Tofu automatically stores data and logs in %LOCALAPPDATA%\Tofu\.
+     Run `.\Create-Tofu-Shortcut.ps1` once from an Administrator PowerShell so
+     the `bin\` runtime aliases are created inside the install folder; Tofu
+     automatically stores user data and logs in %LOCALAPPDATA%\Tofu\.
 
 2. Double-click `Tofu.exe`.
    - Tofu starts the local Rust lifecycle manager, storage engine, web server,
@@ -37,11 +39,19 @@ Desktop and Start Menu shortcuts for `Tofu.exe`.
 From PowerShell you can also run:
   .\Create-Tofu-Shortcut.ps1                       # Create Desktop + Start Menu shortcuts
   .\Create-Tofu-Shortcut.ps1 -Autostart            # Also enable Tofu Node login autostart
-  .\Create-Tofu-Shortcut.ps1 -Remove               # Remove shortcuts and login autostart
+  .\Create-Tofu-Shortcut.ps1 -Remove               # Remove shortcuts
+  .\Create-Tofu-Shortcut.ps1 -Remove -Autostart    # Also disable Tofu Node login autostart
 
 CLI & Diagnostics / 命令行诊断
 ------------------------------
-All native binaries live under `bin\` (and `target\release\`):
+Each unique native binary is stored once in the ZIP (at `Tofu.exe` and under
+`bin\`). On first launch of `Tofu.exe` (or when running
+`Create-Tofu-Shortcut.ps1`), the multicall aliases listed in `bin\hardlinks.tsv`
+(`tofu.exe`, `tofu-engine.exe`, `tofu-mcp-host.exe`, `tofu-project-cli.exe`,
+and `tofu-manager.exe` when aliased) are materialized as zero-extra-byte NTFS
+hardlinks (with automatic copy fallback on non-NTFS drives).
+
+  .\Tofu.exe version
   .\bin\tofu.exe version
   .\bin\tofu.exe doctor
   .\bin\tofu.exe ctl status

@@ -11,7 +11,7 @@ use tofu_research::research::evaluation_resume::{retained_review_progress, Revie
 use tofu_research::research::published_resume::{prepare_atomic_publication, publication_write};
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),

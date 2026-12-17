@@ -20,7 +20,7 @@ const RETRIEVAL_K: usize = 5;
 const ARXIV_MAX_BYTES: usize = 1024 * 1024;
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),

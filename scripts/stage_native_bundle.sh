@@ -8,16 +8,24 @@
 #   `tofu-project-cli` hardlink to `tofu-server`; `tofu-manager` hardlinks to
 #   `tofu`, cutting duplicate binary weight by ~90 MiB uncompressed while
 #   preserving exact `argv[0]` dispatch and `canonicalize()` identity.
+# - For Windows (`.exe`) or `--no-hardlink-dups`, omits `target/release/` and
+#   stores each unique binary once in `bin/`, recording multicall aliases in
+#   `bin/hardlinks.tsv` (because ZIP archives cannot store hardlinks and would
+#   otherwise inflate every hardlink into a full duplicate copy). `tofu` /
+#   `Tofu.exe` and `Create-Tofu-Shortcut.ps1` materialize those aliases via
+#   NTFS hardlinks idempotently on first run (with atomic copy fallback on
+#   non-NTFS filesystems).
 # - Prunes `static/vite/` to ONLY the files referenced in `static/vite/manifest.json`.
-# - Maintains `target/release/` compatibility links to `bin/` so desktop
-#   launchers and legacy invocations resolve seamlessly.
+# - On Unix tar/DMG bundles, maintains `target/release/` compatibility hardlinks
+#   to `bin/` so desktop launchers and legacy invocations resolve seamlessly.
 #
-# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] <stage-dir> <version>
+# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>
 set -euo pipefail
 
 PROFILE="release"
 BIN_DIR=""
 EXE_SUFFIX_OVERRIDE=""
+DEDUP_HARDLINKS=0
 POSITIONAL=()
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
@@ -33,8 +41,12 @@ while [[ "$#" -gt 0 ]]; do
       EXE_SUFFIX_OVERRIDE="${2:?--exe-suffix requires a suffix (e.g. .exe)}"
       shift 2
       ;;
+    --no-hardlink-dups)
+      DEDUP_HARDLINKS=1
+      shift
+      ;;
     -h|--help)
-      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -45,7 +57,7 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 if [[ "${#POSITIONAL[@]}" -ne 2 ]]; then
-  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] <stage-dir> <version>" >&2
+  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>" >&2
   exit 2
 fi
 
@@ -78,6 +90,10 @@ else
   fi
 fi
 
+if [[ "$EXE_SUFFIX" == ".exe" ]]; then
+  DEDUP_HARDLINKS=1
+fi
+
 # Assert the checkout's frontend bundle before staging (AGENTS.md: the frontend
 # bundle is an artifact, never an assumption).
 SRC_FRONTEND_DIGEST=""
@@ -86,7 +102,12 @@ if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_diges
 fi
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/bin" "$STAGE/target/release" "$STAGE/contracts" "$STAGE/static/vite"
+mkdir -p "$STAGE/bin" "$STAGE/contracts" "$STAGE/static/vite"
+if [[ "$DEDUP_HARDLINKS" -eq 0 ]]; then
+  mkdir -p "$STAGE/target/release"
+else
+  printf '# alias\ttarget (materialized via NTFS hardlinks on first launch)\n' > "$STAGE/bin/hardlinks.tsv"
+fi
 
 # Copy lean runtime assets only (no Rust sources, tests, or frontend/src).
 for file in index.html LICENSE; do
@@ -197,8 +218,10 @@ stage_binary() {
   cp "$src" "$dst"
   strip_debug "$dst"
   [[ -n "$EXE_SUFFIX" ]] || chmod 0755 "$dst"
-  ln -f "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}" 2>/dev/null \
-    || cp "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}"
+  if [[ "$DEDUP_HARDLINKS" -eq 0 ]]; then
+    ln -f "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}" 2>/dev/null \
+      || cp "$dst" "${STAGE}/target/release/${name}${EXE_SUFFIX}"
+  fi
 }
 
 stage_multicall_alias() {
@@ -206,6 +229,11 @@ stage_multicall_alias() {
   local target_name="$2"
   local target="${STAGE}/bin/${target_name}${EXE_SUFFIX}"
   local dst="${STAGE}/bin/${alias_name}${EXE_SUFFIX}"
+  [[ -s "$target" ]] || { echo "missing multicall target for ${alias_name}: $target" >&2; exit 1; }
+  if [[ "$DEDUP_HARDLINKS" -eq 1 ]]; then
+    printf 'bin/%s%s\tbin/%s%s\n' "$alias_name" "$EXE_SUFFIX" "$target_name" "$EXE_SUFFIX" >> "${STAGE}/bin/hardlinks.tsv"
+    return 0
+  fi
   # Prefer hardlink so argv[0] and fs::canonicalize() preserve alias_name at 0 extra bytes.
   ln -f "$target" "$dst" 2>/dev/null || cp "$target" "$dst"
   ln -f "$dst" "${STAGE}/target/release/${alias_name}${EXE_SUFFIX}" 2>/dev/null \
@@ -220,9 +248,11 @@ stage_binary tofu-sql-authority
 stage_binary tofu-overleaf-mcp
 stage_binary tofu-node
 
-# Prefer standalone `tofu-manager` when built in BIN_DIR; fall back to the
-# `tofu` multicall alias (which embeds the identical in-process manager).
-if [[ -f "${BIN_DIR}/tofu-manager${EXE_SUFFIX}" ]]; then
+# Prefer standalone `tofu-manager` when built in BIN_DIR as a distinct binary;
+# when absent or byte-identical to `tofu` (e.g. `make build-native` multicall
+# hardlink), alias it to `tofu` (which embeds the identical in-process manager).
+if [[ -f "${BIN_DIR}/tofu-manager${EXE_SUFFIX}" ]] \
+  && ! cmp -s "${BIN_DIR}/tofu-manager${EXE_SUFFIX}" "${BIN_DIR}/tofu${EXE_SUFFIX}"; then
   stage_binary tofu-manager
 else
   stage_multicall_alias tofu-manager tofu
@@ -234,7 +264,8 @@ stage_multicall_alias tofu-engine tofu-server
 stage_multicall_alias tofu-mcp-host tofu-server
 stage_multicall_alias tofu-project-cli tofu-server
 
-# Windows portable UX helpers (Quick Start README + Desktop/Start Menu shortcut script).
+# Windows portable UX helpers (Quick Start README, Desktop/Start Menu shortcut
+# script, and multi-resolution shortcut/executable icon).
 if [[ "$EXE_SUFFIX" == ".exe" ]]; then
   for win_asset in \
     desktop/windows/README-Windows.txt \
@@ -242,15 +273,22 @@ if [[ "$EXE_SUFFIX" == ".exe" ]]; then
     [[ -s "$win_asset" ]] || { echo "missing or empty Windows asset: $win_asset" >&2; exit 1; }
     cp -a "$win_asset" "$STAGE/$(basename "$win_asset")"
   done
+  [[ -s "$STAGE/static/icons/tofu.ico" ]] || {
+    echo "missing or empty Windows icon in staged bundle: static/icons/tofu.ico" >&2
+    exit 1
+  }
 fi
 
 # Verify staged bundle hygiene: zero legacy Python/NSIS/PyInstaller artifacts,
-# and any .bmp/.ico image present must have a valid binary header.
+# valid .bmp/.ico binary headers, and (when deduplicated) valid hardlinks.tsv
+# with zero duplicate .exe payloads.
 if command -v node >/dev/null 2>&1; then
-  node - "$STAGE" <<'NODE'
+  node - "$STAGE" "$DEDUP_HARDLINKS" <<'NODE'
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const root = process.argv[2];
+const dedupMode = process.argv[3] === "1";
 const forbiddenDirs = new Set(["_internal", "__pycache__"]);
 const forbiddenFiles = new Set([
   "welcome.bmp",
@@ -260,41 +298,108 @@ const forbiddenFiles = new Set([
   "installer.nsi",
   "installer.nsi.tmpl",
 ]);
+const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const exeDigests = new Map();
+
+function isSafeRel(rel) {
+  if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes(":")) return false;
+  return rel.split("/").every((seg) => seg && seg !== "." && seg !== "..");
+}
 
 function walk(dir) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
+    const rel = path.relative(root, full).split(path.sep).join("/");
     const lower = entry.name.toLowerCase();
     if (entry.isDirectory()) {
       if (forbiddenDirs.has(lower)) {
-        throw new Error(`legacy pre-Rust directory found in staged bundle: ${path.relative(root, full)}`);
+        throw new Error(`legacy pre-Rust directory found in staged bundle: ${rel}`);
       }
       walk(full);
       continue;
     }
     if (!entry.isFile()) continue;
     if (forbiddenFiles.has(lower) || lower.endsWith(".pyc") || lower.endsWith(".nsi")) {
-      throw new Error(`legacy pre-Rust file found in staged bundle: ${path.relative(root, full)}`);
+      throw new Error(`legacy pre-Rust file found in staged bundle: ${rel}`);
     }
     if (lower.endsWith(".bmp")) {
       const buf = fs.readFileSync(full);
       if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) {
-        throw new Error(`invalid BMP header in staged bundle: ${path.relative(root, full)}`);
+        throw new Error(`invalid BMP header in staged bundle: ${rel}`);
       }
       const declaredSize = buf.readUInt32LE(2);
       const dibHeaderSize = buf.readUInt32LE(14);
       if (dibHeaderSize < 40 || declaredSize > buf.length) {
-        throw new Error(`malformed BMP DIB/size header in staged bundle: ${path.relative(root, full)}`);
+        throw new Error(`malformed BMP DIB/size header in staged bundle: ${rel}`);
       }
     } else if (lower.endsWith(".ico")) {
       const buf = fs.readFileSync(full);
-      if (buf.length < 22 || buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1 || buf.readUInt16LE(4) === 0) {
-        throw new Error(`invalid ICO header in staged bundle: ${path.relative(root, full)}`);
+      if (buf.length < 22 || buf.readUInt16LE(0) !== 0 || buf.readUInt16LE(2) !== 1) {
+        throw new Error(`invalid ICO header in staged bundle: ${rel}`);
       }
+      const count = buf.readUInt16LE(4);
+      if (count === 0 || buf.length < 6 + count * 16) {
+        throw new Error(`truncated ICO directory in staged bundle: ${rel}`);
+      }
+      for (let i = 0; i < count; i++) {
+        const base = 6 + i * 16;
+        const w = buf.readUInt8(base) || 256;
+        const h = buf.readUInt8(base + 1) || 256;
+        const bytesInRes = buf.readUInt32LE(base + 8);
+        const offset = buf.readUInt32LE(base + 12);
+        if (bytesInRes === 0 || offset < 6 + count * 16 || offset + bytesInRes > buf.length) {
+          throw new Error(`invalid ICO frame #${i} bounds in staged bundle: ${rel}`);
+        }
+        const frame = buf.subarray(offset, offset + bytesInRes);
+        if (frame.length >= 24 && frame.subarray(0, 8).equals(pngSig)) {
+          if (frame.readUInt32BE(16) !== w || frame.readUInt32BE(20) !== h) {
+            throw new Error(`ICO PNG frame #${i} dimension mismatch in staged bundle: ${rel}`);
+          }
+        }
+      }
+    } else if (dedupMode && lower.endsWith(".exe")) {
+      const digest = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      const prev = exeDigests.get(digest);
+      if (prev) {
+        throw new Error(`duplicate .exe payload in deduplicated staged bundle: ${prev} and ${rel} (${digest})`);
+      }
+      exeDigests.set(digest, rel);
     }
   }
 }
 walk(root);
+
+if (dedupMode) {
+  const manifestPath = path.join(root, "bin", "hardlinks.tsv");
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error("deduplicated staged bundle is missing bin/hardlinks.tsv");
+  }
+  const seenAliases = new Set();
+  const lines = fs.readFileSync(manifestPath, "utf8").split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split("\t");
+    if (parts.length !== 2) {
+      throw new Error(`invalid hardlinks.tsv line: ${raw}`);
+    }
+    const [aliasRel, targetRel] = parts;
+    if (!isSafeRel(aliasRel) || !isSafeRel(targetRel) || aliasRel === targetRel) {
+      throw new Error(`unsafe hardlinks.tsv entry: ${aliasRel} -> ${targetRel}`);
+    }
+    if (seenAliases.has(aliasRel)) {
+      throw new Error(`duplicate alias in hardlinks.tsv: ${aliasRel}`);
+    }
+    seenAliases.add(aliasRel);
+    const targetFull = path.join(root, targetRel);
+    if (!fs.existsSync(targetFull) || !fs.statSync(targetFull).isFile() || fs.statSync(targetFull).size === 0) {
+      throw new Error(`hardlinks.tsv target missing or empty: ${targetRel}`);
+    }
+    if (fs.existsSync(path.join(root, aliasRel))) {
+      throw new Error(`hardlinks.tsv alias must not also be stored as a file: ${aliasRel}`);
+    }
+  }
+}
 NODE
 fi
 

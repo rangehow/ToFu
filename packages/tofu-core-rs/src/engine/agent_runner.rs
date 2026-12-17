@@ -44,7 +44,7 @@ use super::context::{
     estimate_messages_tokens, estimate_text_tokens, ArtifactOffloadPort, ContextBudgetConfig,
     ScratchArtifactOffloader,
 };
-use super::hooks_declarative::{DeclarativeHookConfig, DeclarativeHookRunner, HookDecisionKind};
+use super::hooks_declarative::{DeclarativeHookConfig, DeclarativeHookRunner};
 use super::jsonl_session::{export_atif_trajectory_with_options, AtifExportOptions};
 use super::ledger_runtime::LedgerStorageConfig;
 use super::memory_distill::{distill_compaction_lessons, distill_turn_lessons, DistillationReport};
@@ -1501,36 +1501,9 @@ struct StandaloneLedgerToolPort {
     ledger: Arc<InMemoryContextLedgerPort>,
     frame: LedgerFrame,
     seen_compaction_gen: AtomicU64,
-    declarative_hooks: Option<Arc<DeclarativeHookRunner>>,
 }
 
 impl StandaloneLedgerToolPort {
-    fn enrich_with_post_tool_hooks(&self, round: u32, call: &ToolCall, run: ToolRun) -> ToolRun {
-        let Some(hooks) = self.declarative_hooks.as_ref() else {
-            return run;
-        };
-        match run {
-            ToolRun::Finished { output, is_error } => {
-                if let Some(note) =
-                    hooks.run_post_tool_and_collect_feedback(round, call, &output, is_error)
-                {
-                    let combined = if output.trim().is_empty() {
-                        note
-                    } else {
-                        format!("{output}\n\n{note}")
-                    };
-                    ToolRun::Finished {
-                        output: combined,
-                        is_error,
-                    }
-                } else {
-                    ToolRun::Finished { output, is_error }
-                }
-            }
-            other => other,
-        }
-    }
-
     fn sync_compaction_epoch(&self) {
         let current = self.ledger.compaction_generation();
         let prev = self.seen_compaction_gen.load(Ordering::Acquire);
@@ -1632,13 +1605,12 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             res
         } else {
             self.inner
                 .run_with_live_events(call, round, operation_id, publish, cancel)
-        };
-        self.enrich_with_post_tool_hooks(round, call, run)
+        }
     }
 
     fn run_with_live_events_in_llm_round(
@@ -1651,7 +1623,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             res
         } else {
             self.inner.run_with_live_events_in_llm_round(
@@ -1662,8 +1634,7 @@ impl ToolPort for StandaloneLedgerToolPort {
                 publish,
                 cancel,
             )
-        };
-        self.enrich_with_post_tool_hooks(round, call, run)
+        }
     }
 
     fn run_with_live_events_in_llm_round_parsed(
@@ -1677,7 +1648,7 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             res
         } else {
             self.inner.run_with_live_events_in_llm_round_parsed(
@@ -1689,8 +1660,7 @@ impl ToolPort for StandaloneLedgerToolPort {
                 publish,
                 cancel,
             )
-        };
-        self.enrich_with_post_tool_hooks(round, call, run)
+        }
     }
 
     fn prepare_human_guidance<'a>(
@@ -1757,12 +1727,11 @@ impl ToolPort for StandaloneLedgerToolPort {
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             res
         } else {
             self.inner.run(call, cancel)
-        };
-        self.enrich_with_post_tool_hooks(0, call, run)
+        }
     }
 
     fn run_parsed(
@@ -1772,22 +1741,20 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             res
         } else {
             self.inner.run_parsed(call, parsed_args, cancel)
-        };
-        self.enrich_with_post_tool_hooks(0, call, run)
+        }
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, None, cancel) {
             res
         } else {
             self.inner.run_in_round(call, round, cancel)
-        };
-        self.enrich_with_post_tool_hooks(round, call, run)
+        }
     }
 
     fn run_in_round_parsed(
@@ -1798,13 +1765,12 @@ impl ToolPort for StandaloneLedgerToolPort {
         cancel: &CancelToken,
     ) -> ToolRun {
         self.sync_compaction_epoch();
-        let run = if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
+        if let Some(res) = self.maybe_run_ledger_tool(call, parsed_args, cancel) {
             res
         } else {
             self.inner
                 .run_in_round_parsed(call, parsed_args, round, cancel)
-        };
-        self.enrich_with_post_tool_hooks(round, call, run)
+        }
     }
 
     fn drain_pending_subframe_folds(&self) -> Vec<(u64, String)> {
@@ -3070,7 +3036,6 @@ impl AgentRunner {
             ledger: Arc::clone(&self.ledger),
             frame: ledger_frame.clone(),
             seen_compaction_gen: AtomicU64::new(initial_compaction_gen),
-            declarative_hooks: declarative_hooks.clone(),
         };
 
         let store = MemoryStore::new();
@@ -3183,6 +3148,7 @@ impl AgentRunner {
             runtime = runtime.with_hook(Arc::clone(hook) as Arc<dyn HarnessHook>);
         }
         if let Some(hook) = declarative_hooks.as_ref() {
+            hook.reset_stop_followup();
             runtime = runtime.with_hook(Arc::clone(hook) as Arc<dyn HarnessHook>);
         }
         let pause = |seconds: f64| {
@@ -3223,47 +3189,6 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
-
-        // If a declarative `Stop` hook returned `deny` with feedback, run a single
-        // corrective continuation pass so the agent addresses the hook feedback.
-        if outcome.kind == super::settlement::TerminalKind::Done && !cancel.is_cancelled() {
-            if let Some(hook) = declarative_hooks.as_ref() {
-                let stop_denials: Vec<String> = hook
-                    .take_stop_outcomes()
-                    .into_iter()
-                    .filter(|fb| fb.decision == HookDecisionKind::Deny)
-                    .filter_map(|fb| {
-                        fb.feedback
-                            .or(fb.reason)
-                            .or(fb.additional_context)
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .collect();
-                if !stop_denials.is_empty() {
-                    let mut followup_msgs = outcome.messages.clone();
-                    followup_msgs.push(Message::text(
-                        Role::User,
-                        format!(
-                            "[Stop hook requested follow-up before completing]:\n{}",
-                            stop_denials.join("\n")
-                        ),
-                    ));
-                    let followup_cfg = SessionConfig {
-                        attempt_id: format!("{}-stop-followup", self.config.task_id),
-                        ..session_cfg
-                    };
-                    outcome = run_with_runtime(
-                        &followup_cfg,
-                        followup_msgs,
-                        String::new(),
-                        &ports,
-                        &runtime,
-                        cancel,
-                    );
-                    let _ = hook.take_stop_outcomes();
-                }
-            }
-        }
 
         // Strip ephemeral Layer-4 `<system_turn_context>` meta messages before
         // committing digests or returning durable history.

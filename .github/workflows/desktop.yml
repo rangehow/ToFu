@@ -11,6 +11,8 @@ on:
       - '.github/workflows/desktop.yml'
       - 'scripts/build_desktop_bundle.sh'
       - 'scripts/stage_native_bundle.sh'
+      - 'scripts/verify_macos_dmg.sh'
+      - 'packages/tofu-resource-fabric/**'
       - 'desktop/**'
       - 'packages/tofu-cli/src/desktop_launcher*.rs'
       - 'VERSION'
@@ -92,7 +94,8 @@ jobs:
             -p tofu-sql-authority --bin tofu-sql-authority \
             -p tofu-server --bin tofu-server \
             -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
-            -p tofu-node --bin tofu-node
+            -p tofu-node --bin tofu-node \
+            -p tofu-resource-fabric --bin tofu-fabric
           npm ci
           npm run build:frontend
           node scripts/frontend_bundle_digest.mjs --project . --quiet
@@ -108,27 +111,6 @@ jobs:
           elif [[ "${{ matrix.asset_os }}" == "windows" ]]; then
             asset="Tofu-${version}-windows-${{ matrix.asset_arch }}.zip"
           else
-            # Cross-compiled macOS x86_64 builds on arm64 host write host arch; rename cleanly.
-            host_arch="$(uname -m)"
-            if [[ "${host_arch}" != "${{ matrix.asset_arch }}" && -f "dist/Tofu-${version}-macos-${host_arch}.dmg" ]]; then
-              mv "dist/Tofu-${version}-macos-${host_arch}.dmg" "dist/Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
-              (cd dist && shasum -a 256 "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg" > "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg.sha256")
-              if [[ -f "dist/Tofu-${version}-macos-${host_arch}.dmg.attestation.json" ]]; then
-                node -e '
-                  const fs = require("node:fs");
-                  const [src, dst, fname, arch] = process.argv.slice(1);
-                  const doc = JSON.parse(fs.readFileSync(src, "utf8"));
-                  doc.filename = fname;
-                  doc.arch = arch;
-                  doc.label = `macOS (${arch}) DMG`;
-                  fs.writeFileSync(dst, JSON.stringify(doc, null, 2) + "\n");
-                  fs.unlinkSync(src);
-                ' "dist/Tofu-${version}-macos-${host_arch}.dmg.attestation.json" \
-                  "dist/Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg.attestation.json" \
-                  "Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg" \
-                  "${{ matrix.asset_arch }}"
-              fi
-            fi
             asset="Tofu-${version}-macos-${{ matrix.asset_arch }}.dmg"
           fi
           [[ -f "dist/${asset}" ]] || { echo "missing dist/${asset}" >&2; exit 1; }
@@ -180,7 +162,7 @@ jobs:
             fi
             node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
             "$smoke_dir/Tofu.exe" --help >/dev/null
-            "$smoke_dir/bin/tofu.exe" version --json >/dev/null
+            cli="$smoke_dir/bin/tofu.exe"
             "$smoke_dir/bin/tofu-manager.exe" source-fingerprint >/dev/null
             "$smoke_dir/bin/tofu-server.exe" --help >/dev/null
             "$smoke_dir/bin/tofu-db.exe" --build-info >/dev/null
@@ -195,7 +177,7 @@ jobs:
             tar -xzf "$asset" -C "$smoke_dir"
             node scripts/frontend_bundle_digest.mjs --project "$smoke_dir" --quiet
             "$smoke_dir/Tofu" --help >/dev/null
-            "$smoke_dir/bin/tofu" version --json >/dev/null
+            cli="$smoke_dir/bin/tofu"
             "$smoke_dir/bin/tofu-manager" source-fingerprint >/dev/null
             "$smoke_dir/bin/tofu-server" --help >/dev/null
             "$smoke_dir/bin/tofu-db" --build-info >/dev/null
@@ -203,11 +185,26 @@ jobs:
             "$smoke_dir/bin/tofu-project-cli" --help >/dev/null
           else
             node scripts/frontend_bundle_digest.mjs --project "dist/desktop/Tofu.app/Contents/Resources" --quiet
-            if [[ "$(uname -m)" == "${{ matrix.asset_arch }}" ]]; then
-              "dist/desktop/Tofu.app/Contents/MacOS/Tofu" --help >/dev/null
-              "dist/desktop/Tofu.app/Contents/Resources/bin/tofu-manager" source-fingerprint >/dev/null
+            if [[ "$(uname -m)" != "${{ matrix.asset_arch }}" ]]; then
+              echo "Cross-built DMG passed mounted image verification. Native execution requires a matching Mac."
+              exit 0
             fi
+            "dist/desktop/Tofu.app/Contents/MacOS/Tofu" --help >/dev/null
+            "dist/desktop/Tofu.app/Contents/Resources/bin/tofu-manager" source-fingerprint >/dev/null
+            cli="dist/desktop/Tofu.app/Contents/Resources/bin/tofu"
           fi
+          "$cli" version --json >"$smoke_dir/inventory.json"
+          "$cli" fabric self-check </dev/null >"$smoke_dir/fabric.json"
+          node - "$smoke_dir" <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const read = name => JSON.parse(fs.readFileSync(path.join(process.argv[2], name)));
+          const inventory = read("inventory.json");
+          const missing = inventory.binaries.filter(b => !b.found || !["self", "sibling"].includes(b.source));
+          if (missing.length) throw new Error("Missing bundled executables: " + missing.map(b => b.name));
+          const fabric = read("fabric.json");
+          if (!fabric.ok || !fabric.commands.includes("resource-center")) throw new Error("Resource Fabric unavailable");
+          NODE
 
       - uses: actions/upload-artifact@v4
         with:

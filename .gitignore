@@ -169,6 +169,7 @@
 !/scripts/vite_test_bundle.mjs
 !/scripts/package_extension.sh
 !/scripts/verify_macos_dmg.sh
+!/scripts/verify_android_apk.mjs
 !/scripts/frontend_api_inventory.mjs
 !/scripts/forward_proxy_auth_reuse.cjs
 !/scripts/forward_proxy_response_close_guard.cjs

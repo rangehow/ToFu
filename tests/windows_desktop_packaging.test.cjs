@@ -50,6 +50,8 @@ function makeSyntheticCheckout(root) {
   for (const rel of [
     "scripts/stage_native_bundle.sh",
     "scripts/build_desktop_bundle.sh",
+    "scripts/package_release.sh",
+    "scripts/verify_macos_dmg.sh",
     "scripts/frontend_bundle_digest.mjs",
     "static/icons/tofu.ico",
     "desktop/tofu.desktop",
@@ -83,11 +85,21 @@ function makeSyntheticCheckout(root) {
   );
 }
 
-function writeFakeBin(dir, name, sizeBytes, seed, executable) {
+function writeFakeBin(dir, name, sizeBytes, seed, executable, machine = 0x8664) {
   const buf = Buffer.alloc(sizeBytes);
   const tag = Buffer.from(`TOFU-BIN:${seed}:`);
   for (let i = 0; i < sizeBytes; i++) {
     buf[i] = tag[i % tag.length] ^ ((i * 31) & 0xff);
+  }
+  if (name.endsWith(".exe")) {
+    // Synthetic DOS/PE headers only. Native execution belongs to the Windows job.
+    buf.write("MZ");
+    buf.writeUInt32LE(0x80, 0x3c);
+    buf.write("PE\0\0", 0x80);
+    buf.writeUInt16LE(machine, 0x84);
+    buf.writeUInt16LE(0xf0, 0x94);
+    buf.writeUInt16LE(0x22, 0x96);
+    buf.writeUInt16LE(0x20b, 0x98);
   }
   const full = path.join(dir, name);
   fs.writeFileSync(full, buf);
@@ -155,6 +167,27 @@ test("Create-Tofu-Shortcut.ps1 is PS 5.1 compatible pure ASCII and covers icon +
   assert.equal((ps1.match(/\(/g) || []).length, (ps1.match(/\)/g) || []).length);
 });
 
+test("make build-native keeps the executable suffix on Windows multicall aliases", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-windows-make-"));
+  try {
+    const dir = path.join(work, "release");
+    fs.mkdirSync(dir);
+    for (const name of ["tofu", "tofu-server"]) writeFakeBin(dir, name + ".exe", 4096, name, false);
+    // Stand in only for Cargo. Run the real post-build alias recipe twice.
+    for (const pass of [1, 2]) {
+      const run = spawnSync("make", ["build-native", "CARGO=true", "CARGO_TARGET_DIR=" + work],
+        { cwd: REPO_ROOT, encoding: "utf8" });
+      assert.equal(run.status, 0, `pass ${pass}: ${run.stderr}`);
+      for (const alias of ["tofu-manager", "tofu-engine", "tofu-mcp-host", "tofu-project-cli"]) {
+        const target = alias === "tofu-manager" ? "tofu" : "tofu-server";
+        assert.equal(fs.statSync(path.join(dir, alias + ".exe")).ino, fs.statSync(path.join(dir, target + ".exe")).ino);
+      }
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
 test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Linux hardlinks", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-stage-pkg-"));
   try {
@@ -162,9 +195,9 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
     makeSyntheticCheckout(repo);
     const stageScript = path.join(repo, "scripts", "stage_native_bundle.sh");
 
-    // 1. Windows with 7 distinct binaries (including standalone tofu-manager.exe).
-    const winBins7 = path.join(work, "win-bins-7");
-    fs.mkdirSync(winBins7);
+    // 1. Windows with distinct binaries (including standalone tofu-manager.exe).
+    const winBinsStandalone = path.join(work, "win-bins-standalone");
+    fs.mkdirSync(winBinsStandalone);
     const primaryNames = [
       "tofu",
       "tofu-server",
@@ -172,29 +205,30 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
       "tofu-sql-authority",
       "tofu-overleaf-mcp",
       "tofu-node",
+      "tofu-fabric",
       "tofu-manager",
     ];
     for (const [idx, name] of primaryNames.entries()) {
-      writeFakeBin(winBins7, `${name}.exe`, 4096 + idx * 128, name, false);
+      writeFakeBin(winBinsStandalone, `${name}.exe`, 4096 + idx * 128, name, false);
     }
-    const winStage7 = path.join(work, "win-stage-7");
-    execFileSync("bash", [stageScript, "--exe-suffix", ".exe", "--bin-dir", winBins7, winStage7, "0.20.0"]);
+    const winStageStandalone = path.join(work, "win-stage-standalone");
+    execFileSync("bash", [stageScript, "--exe-suffix", ".exe", "--bin-dir", winBinsStandalone, winStageStandalone, "0.20.0"]);
 
-    const files7 = walkFiles(winStage7);
-    const exes7 = files7.filter((f) => f.endsWith(".exe"));
-    assert.equal(exes7.length, 7, `expected 7 unique .exe files, got: ${exes7.join(", ")}`);
-    assert.ok(!fs.existsSync(path.join(winStage7, "target")), "target/release must be omitted on Windows");
-    assert.ok(files7.includes(".tofu-prebuilt"));
-    assert.ok(files7.includes("static/icons/tofu.ico"));
-    assert.ok(files7.includes("README-Windows.txt"));
-    assert.ok(files7.includes("Create-Tofu-Shortcut.ps1"));
+    const filesStandalone = walkFiles(winStageStandalone);
+    const exesStandalone = filesStandalone.filter((f) => f.endsWith(".exe"));
+    assert.deepEqual(exesStandalone, primaryNames.map((name) => `bin/${name}.exe`).sort());
+    assert.ok(!fs.existsSync(path.join(winStageStandalone, "target")), "target/release must be omitted on Windows");
+    assert.ok(filesStandalone.includes(".tofu-prebuilt"));
+    assert.ok(filesStandalone.includes("static/icons/tofu.ico"));
+    assert.ok(filesStandalone.includes("README-Windows.txt"));
+    assert.ok(filesStandalone.includes("Create-Tofu-Shortcut.ps1"));
     assert.equal(
-      sha256File(path.join(winStage7, "static/icons/tofu.ico")),
+      sha256File(path.join(winStageStandalone, "static/icons/tofu.ico")),
       sha256File(path.join(REPO_ROOT, "static/icons/tofu.ico")),
     );
-    const links7 = parseHardlinks(fs.readFileSync(path.join(winStage7, "bin/hardlinks.tsv"), "utf8"));
+    const linksStandalone = parseHardlinks(fs.readFileSync(path.join(winStageStandalone, "bin/hardlinks.tsv"), "utf8"));
     assert.deepEqual(
-      [...links7.entries()].sort(),
+      [...linksStandalone.entries()].sort(),
       [
         ["bin/tofu-engine.exe", "bin/tofu-server.exe"],
         ["bin/tofu-mcp-host.exe", "bin/tofu-server.exe"],
@@ -202,10 +236,10 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
       ],
     );
 
-    // 2. Windows where tofu-manager.exe is byte-identical to tofu.exe -> deduplicated to 6 files.
+    // 2. Windows where tofu-manager.exe is byte-identical to tofu.exe -> deduplicated.
     const winBinsSame = path.join(work, "win-bins-same");
     fs.mkdirSync(winBinsSame);
-    for (const [idx, name] of primaryNames.slice(0, 6).entries()) {
+    for (const [idx, name] of primaryNames.slice(0, -1).entries()) {
       writeFakeBin(winBinsSame, `${name}.exe`, 4096 + idx * 128, name, false);
     }
     fs.copyFileSync(path.join(winBinsSame, "tofu.exe"), path.join(winBinsSame, "tofu-manager.exe"));
@@ -220,7 +254,7 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
       "0.20.0",
     ]);
     const exesSame = walkFiles(winStageSame).filter((f) => f.endsWith(".exe"));
-    assert.equal(exesSame.length, 6);
+    assert.equal(exesSame.length, primaryNames.length - 1);
     const linksSame = parseHardlinks(
       fs.readFileSync(path.join(winStageSame, "bin/hardlinks.tsv"), "utf8"),
     );
@@ -229,7 +263,7 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
     // 3. Windows rejects duplicate payloads between distinct primary binaries.
     const winBinsDup = path.join(work, "win-bins-dup");
     fs.mkdirSync(winBinsDup);
-    for (const [idx, name] of primaryNames.slice(0, 6).entries()) {
+    for (const [idx, name] of primaryNames.slice(0, -1).entries()) {
       writeFakeBin(winBinsDup, `${name}.exe`, 4096 + idx * 128, name, false);
     }
     fs.copyFileSync(path.join(winBinsDup, "tofu-db.exe"), path.join(winBinsDup, "tofu-node.exe"));
@@ -241,15 +275,22 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
     assert.notEqual(dupRun.status, 0, "duplicate .exe payload must be rejected");
     assert.match(dupRun.stderr, /duplicate \.exe payload/);
 
+    fs.unlinkSync(path.join(winBinsSame, "tofu-fabric.exe"));
+    const missing = spawnSync("bash", [stageScript, "--exe-suffix", ".exe", "--bin-dir",
+      winBinsSame, path.join(work, "incomplete"), "0.20.0"], { encoding: "utf8" });
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /missing executable: .*tofu-fabric\.exe/);
+
     // 4. Linux staging preserves hardlinks in bin/ and target/release/ with no hardlinks.tsv.
     const linBins = path.join(work, "lin-bins");
     fs.mkdirSync(linBins);
-    for (const [idx, name] of primaryNames.slice(0, 6).entries()) {
+    for (const [idx, name] of primaryNames.slice(0, -1).entries()) {
       writeFakeBin(linBins, name, 2048 + idx * 64, name, true);
     }
     const linStage = path.join(work, "lin-stage");
     execFileSync("bash", [stageScript, "--bin-dir", linBins, linStage, "0.20.0"]);
     assert.ok(!fs.existsSync(path.join(linStage, "bin/hardlinks.tsv")));
+    assert.equal(sha256File(path.join(linStage, "bin/tofu-fabric")), sha256File(path.join(linBins, "tofu-fabric")));
     const serverStat = fs.statSync(path.join(linStage, "bin/tofu-server"));
     for (const alias of [
       "bin/tofu-engine",
@@ -267,15 +308,13 @@ test("stage_native_bundle.sh deduplicates Windows .exe aliases and preserves Lin
   }
 });
 
-test("build_desktop_bundle.sh emits zero-duplicate Windows ZIP (~5.4x smaller) and valid Linux tarball", () => {
+test("build_desktop_bundle.sh emits zero-duplicate Windows ZIP and valid Linux tarball", () => {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-bundle-pkg-"));
   try {
     const repo = path.join(work, "repo");
     makeSyntheticCheckout(repo);
     const buildScript = path.join(repo, "scripts", "build_desktop_bundle.sh");
 
-    // Proportional sizes (1 KB == 1 MB of the real 299 MB unique / 1,613 MB duplicated release):
-    // 160*8 + 55*3 + (24+20+16+14+10)*2 = 1,613 KB vs 299 KB unique (5.39x).
     const sizes = {
       "tofu-server": 160 * 1024,
       tofu: 55 * 1024,
@@ -283,20 +322,10 @@ test("build_desktop_bundle.sh emits zero-duplicate Windows ZIP (~5.4x smaller) a
       "tofu-manager": 20 * 1024,
       "tofu-sql-authority": 16 * 1024,
       "tofu-node": 14 * 1024,
+      "tofu-fabric": 4 * 1024,
       "tofu-overleaf-mcp": 10 * 1024,
     };
     const uniqueTotal = Object.values(sizes).reduce((a, b) => a + b, 0);
-    // Naive layout: 8x tofu-server, 3x tofu, 2x each of the 5 others = 21 copies.
-    const naiveTotal =
-      sizes["tofu-server"] * 8 +
-      sizes.tofu * 3 +
-      (sizes["tofu-db"] +
-        sizes["tofu-manager"] +
-        sizes["tofu-sql-authority"] +
-        sizes["tofu-node"] +
-        sizes["tofu-overleaf-mcp"]) *
-        2;
-
     const winBins = path.join(work, "win-bins");
     fs.mkdirSync(winBins);
     for (const [name, sz] of Object.entries(sizes)) {
@@ -352,6 +381,8 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       path.join(repo, "scripts/frontend_bundle_digest.mjs"), "--project", repo,
     ], { encoding: "utf8" }));
     assert.equal(attestation.build_fingerprint.split(":").at(-1), treeSha256.slice(0, 12));
+    assert.equal(attestation.sha256, sha256File(zipPath));
+    assert.equal(attestation.size, fs.statSync(zipPath).size);
 
     const psText = fs.readFileSync(capturedPs, "utf8");
     for (const token of [
@@ -392,11 +423,12 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       "bin/tofu-sql-authority.exe",
       "bin/tofu-overleaf-mcp.exe",
       "bin/tofu-node.exe",
+      "bin/tofu-fabric.exe",
     ]) {
       assert.ok(zipFiles.includes(req), `ZIP missing required entry: ${req}`);
     }
     const zipExes = zipFiles.filter((f) => f.endsWith(".exe"));
-    assert.equal(zipExes.length, 7, `expected 7 .exe entries in ZIP, got ${zipExes.join(", ")}`);
+    assert.equal(zipExes.length, Object.keys(sizes).length);
     const digests = new Set();
     let actualTotal = 0;
     for (const rel of zipExes) {
@@ -407,7 +439,6 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       digests.add(d);
     }
     assert.equal(actualTotal, uniqueTotal);
-    assert.ok(naiveTotal / actualTotal > 5.3, `expected >5.3x reduction, got ${naiveTotal / actualTotal}`);
     const links = parseHardlinks(fs.readFileSync(path.join(unpacked, "bin/hardlinks.tsv"), "utf8"));
     assert.deepEqual(
       [...links.entries()].sort(),
@@ -419,26 +450,51 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       ],
     );
 
-    // Also verify 6-binary Windows bundle (no standalone tofu-manager.exe) rewrites
+    // Also verify Windows bundle (no standalone tofu-manager.exe) rewrites
     // bin/tofu-manager.exe -> Tofu.exe directly (no 2-hop chain through bin/tofu.exe).
-    const winBins6 = path.join(work, "win-bins-6");
-    fs.mkdirSync(winBins6);
+    const winBinsMulticall = path.join(work, "win-bins-multicall");
+    fs.mkdirSync(winBinsMulticall);
     for (const [name, sz] of Object.entries(sizes)) {
       if (name === "tofu-manager") continue;
-      writeFakeBin(winBins6, `${name}.exe`, Math.min(sz, 4096), name, false);
+      writeFakeBin(winBinsMulticall, `${name}.exe`, Math.min(sz, 4096), name, false);
     }
-    const winOut6 = path.join(work, "win-out-6");
-    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBins6, "--out", winOut6], {
+    const winOutMulticall = path.join(work, "win-out-multicall");
+    execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", winBinsMulticall, "--out", winOutMulticall], {
       env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` },
     });
-    const unpacked6 = path.join(work, "unpacked-6");
-    fs.mkdirSync(unpacked6);
-    execFileSync("unzip", ["-q", path.join(winOut6, "Tofu-0.20.0-windows-x86_64.zip"), "-d", unpacked6]);
-    const exes6 = walkFiles(unpacked6).filter((f) => f.endsWith(".exe"));
-    assert.equal(exes6.length, 6);
-    const links6 = parseHardlinks(fs.readFileSync(path.join(unpacked6, "bin/hardlinks.tsv"), "utf8"));
-    assert.equal(links6.get("bin/tofu.exe"), "Tofu.exe");
-    assert.equal(links6.get("bin/tofu-manager.exe"), "Tofu.exe");
+    const unpackedMulticall = path.join(work, "unpacked-multicall");
+    fs.mkdirSync(unpackedMulticall);
+    execFileSync("unzip", ["-q", path.join(winOutMulticall, "Tofu-0.20.0-windows-x86_64.zip"), "-d", unpackedMulticall]);
+    const exesMulticall = walkFiles(unpackedMulticall).filter((f) => f.endsWith(".exe"));
+    assert.equal(exesMulticall.length, Object.keys(sizes).length - 1);
+    const linksMulticall = parseHardlinks(fs.readFileSync(path.join(unpackedMulticall, "bin/hardlinks.tsv"), "utf8"));
+    assert.equal(linksMulticall.get("bin/tofu.exe"), "Tofu.exe");
+    assert.equal(linksMulticall.get("bin/tofu-manager.exe"), "Tofu.exe");
+
+    // A foreign or truncated component must not get a rust-native attestation.
+    const wrong = path.join(work, "wrong");
+    const foreign = writeFakeBin(winBinsMulticall, "tofu-fabric.exe", 4096, "arm64", false, 0xaa64);
+    for (const kind of ["ARM64", "truncated"]) {
+      if (kind === "truncated") fs.truncateSync(foreign, 65);
+      const run = spawnSync("bash", [buildScript, "--skip-build", "--bin-dir", winBinsMulticall, "--out", wrong], {
+        env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}` }, encoding: "utf8",
+      });
+      assert.notEqual(run.status, 0, kind);
+      assert.match(run.stderr, /PE.*tofu-fabric\.exe/);
+      assert.ok(!fs.existsSync(path.join(wrong, "Tofu-0.20.0-windows-x86_64.zip.attestation.json")));
+    }
+
+    // The same payload is used for updater archives. Both records must cover the binary.
+    const release = path.join(work, "release");
+    execFileSync("bash", [path.join(repo, "scripts/package_release.sh"), "bundle", "--platform",
+      "windows-x86_64", "--version", "0.20.0", "--bin-dir", winBins, "--out", release]);
+    const slot = JSON.parse(execFileSync("unzip", ["-p", path.join(release,
+      "tofu-0.20.0-windows-x86_64.zip"), "release-slot.json"], { encoding: "utf8" }));
+    const {artifact} = JSON.parse(fs.readFileSync(path.join(release, "platform-windows-x86_64.json"), "utf8"));
+    assert.deepEqual(slot.binaries["tofu-fabric"], {
+      size: sizes["tofu-fabric"], sha256: sha256File(path.join(winBins, "tofu-fabric.exe")),
+    });
+    assert.deepEqual(artifact.binaries, slot.binaries);
 
     // Linux desktop tarball still preserves hardlinks and includes .tofu-prebuilt + tofu.ico.
     const linBins = path.join(work, "lin-bins");
@@ -463,7 +519,68 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
     assert.ok(hardlinkLines.length >= 10, `expected >=10 POSIX hardlinks in tarball, got ${hardlinkLines.length}`);
     assert.ok(hardlinkLines.some((l) => /tofu-(server|engine|mcp-host|project-cli)/.test(l)));
     assert.match(listing, /\.tofu-prebuilt/);
+    assert.match(listing, /bin\/tofu-fabric/);
     assert.match(listing, /static\/icons\/tofu\.ico/);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("macOS cross-build uses launcher architecture and checks the mounted payload before attesting", () => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "tofu-dmg-test-"));
+  try {
+    const repo = path.join(work, "repo");
+    makeSyntheticCheckout(repo);
+    const bins = path.join(work, "bins");
+    const shims = path.join(work, "tools");
+    fs.mkdirSync(bins);
+    fs.mkdirSync(shims);
+    for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp", "tofu-node", "tofu-fabric"]) {
+      fs.writeFileSync(path.join(bins, name), "x86_64\n", { mode: 0o755 });
+    }
+    // Shell-only stand-ins for Apple's tools. Never use a real signing identity.
+    const shim = (name, body) => fs.writeFileSync(path.join(shims, name),
+      "#!/usr/bin/env bash\nset -eu\n" + body + "\n", { mode: 0o755 });
+    shim("uname", 'if [[ "$1" == -m ]]; then echo arm64; else echo Darwin; fi');
+    shim("lipo", '[[ "$1" == -archs ]] && cat "$2"');
+    shim("codesign", '[[ "$1" == --verify || "$*" == *"--sign - "* ]]');
+    shim("plutil", `case "$2" in
+      CFBundleIdentifier) echo com.tofu.desktop ;;
+      CFBundleShortVersionString) echo 0.20.0 ;;
+      CFBundleExecutable) echo Tofu ;;
+      *) exit 1 ;;
+    esac`);
+    shim("hdiutil", `case "$1" in
+      create) tar -C "$5" -cf "\${!#}" . ;;
+      verify) tar -tf "$2" >/dev/null ;;
+      attach)
+        tar -xf "\${!#}" -C "$6"
+        if [[ -n "\${CORRUPT_MOUNT:-}" ]]; then
+          echo arm64 >"$6/Tofu.app/Contents/Resources/bin/tofu-fabric"
+        fi ;;
+      detach) rm -r "$2/Tofu.app" "$2/Applications"; touch "$TMPDIR/detached" ;;
+      *) exit 1 ;;
+    esac`);
+    const out = path.join(work, "dist");
+    const build = (corrupt) => spawnSync("bash", [path.join(repo, "scripts/build_desktop_bundle.sh"),
+      "--skip-build", "--bin-dir", bins, "--out", out], {
+      env: { PATH: `${shims}:${process.env.PATH}`, TMPDIR: work, CORRUPT_MOUNT: corrupt }, encoding: "utf8",
+    });
+    const result = build("");
+    assert.equal(result.status, 0, result.stderr);
+    const dmg = path.join(out, "Tofu-0.20.0-macos-x86_64.dmg");
+    const att = JSON.parse(fs.readFileSync(dmg + ".attestation.json", "utf8"));
+    assert.equal(att.arch, "x86_64");
+    assert.equal(att.filename, path.basename(dmg));
+    assert.equal(att.sha256, sha256File(dmg));
+    assert.ok(fs.existsSync(path.join(work, "detached")));
+    fs.unlinkSync(path.join(work, "detached"));
+    const failed = build("yes");
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, /wrong architecture .*tofu-fabric/);
+    assert.ok(fs.existsSync(path.join(work, "detached")));
+    assert.ok(!fs.existsSync(dmg + ".attestation.json"));
+    assert.ok(!fs.existsSync(dmg + ".sha256"));
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

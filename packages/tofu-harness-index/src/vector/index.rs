@@ -5,7 +5,7 @@ use crate::kv::{KvRead, KvWrite};
 use crate::{validate_doc_id, IndexError, IndexScope};
 
 use super::distance::{to_vector_hit, validate_vector};
-use super::hnsw::{max_links_for_level, HnswPruneScratch, HnswSearchScratch};
+use super::hnsw::{max_links_for_level, HnswPruneScratch, HnswSearchScratch, QueryDistances};
 use super::quantization::{
     decode_neighbors_into, decode_u64_le, encode_fp32_vector, encode_neighbors, QuantizedVector,
     QueryVector, StoredVector,
@@ -578,42 +578,23 @@ impl VectorIndex {
         };
 
         let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
-        let (curr_ep, curr_dist) = if meta.max_level > 0 {
-            self.greedy_descend_zerocopy(
-                kv,
-                &mut scratch,
-                &mut neighbors_buf,
-                dim_usize,
-                meta.metric,
-                &qv,
-                entry_point,
-                meta.max_level,
-                1,
-            )?
-        } else {
-            let d = self.distance_to_node_zerocopy(
-                kv,
-                &mut scratch,
-                dim_usize,
-                meta.metric,
-                &qv,
-                entry_point,
-            )?;
-            (entry_point, d)
-        };
-
         let ef = effective_ef_search(meta.count, limit);
-        let raw_hits = self.search_layer_zerocopy(
+        let mut distances = QueryDistances::new(qv, meta.metric, ef);
+        let curr_ep = self.greedy_descend_zerocopy(
             kv,
             &mut scratch,
             &mut neighbors_buf,
-            dim_usize,
-            meta.metric,
-            &qv,
+            &mut distances,
+            entry_point,
+            meta.max_level,
+        )?;
+        let raw_hits = self.search_base_zerocopy(
+            kv,
+            &mut scratch,
+            &mut neighbors_buf,
+            distances,
             curr_ep,
-            curr_dist,
             ef,
-            0,
         )?;
 
         let mut hits: Vec<(f32, String)> = Vec::with_capacity(limit.min(raw_hits.len()));
@@ -705,42 +686,23 @@ impl VectorIndex {
         };
 
         let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
-        let (curr_ep, curr_dist) = if meta.max_level > 0 {
-            self.greedy_descend_zerocopy(
-                kv,
-                &mut scratch,
-                &mut neighbors_buf,
-                dim_usize,
-                meta.metric,
-                &qv,
-                entry_point,
-                meta.max_level,
-                1,
-            )?
-        } else {
-            let d = self.distance_to_node_zerocopy(
-                kv,
-                &mut scratch,
-                dim_usize,
-                meta.metric,
-                &qv,
-                entry_point,
-            )?;
-            (entry_point, d)
-        };
-
         let ef = effective_ef_search(meta.count, limit);
-        let mut hits = self.search_layer_filtered_zerocopy(
+        let mut distances = QueryDistances::new(qv, meta.metric, ef);
+        let curr_ep = self.greedy_descend_zerocopy(
             kv,
             &mut scratch,
             &mut neighbors_buf,
-            dim_usize,
-            meta.metric,
-            &qv,
+            &mut distances,
+            entry_point,
+            meta.max_level,
+        )?;
+        let mut hits = self.search_base_filtered_zerocopy(
+            kv,
+            &mut scratch,
+            &mut neighbors_buf,
+            distances,
             curr_ep,
-            curr_dist,
             ef,
-            0,
             &mut predicate,
         )?;
 

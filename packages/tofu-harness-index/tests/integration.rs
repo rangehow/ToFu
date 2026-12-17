@@ -667,16 +667,20 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
         temporal_boost: None,
     };
 
-    struct CountDocReads<'a> {
+    struct CountIndexReads<'a> {
         kv: &'a MemKv,
-        prefix: Vec<u8>,
-        reads: Cell<usize>,
+        doc_prefix: Vec<u8>,
+        doc_reads: Cell<usize>,
+        vector_prefix: Vec<u8>,
+        vector_reads: std::cell::RefCell<Vec<Vec<u8>>>,
     }
 
-    impl KvRead for CountDocReads<'_> {
+    impl KvRead for CountIndexReads<'_> {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-            if key.starts_with(&self.prefix) {
-                self.reads.set(self.reads.get() + 1);
+            if key.starts_with(&self.doc_prefix) {
+                self.doc_reads.set(self.doc_reads.get() + 1);
+            } else if key.starts_with(&self.vector_prefix) {
+                self.vector_reads.borrow_mut().push(key.to_vec());
             }
             self.kv.get(key)
         }
@@ -686,12 +690,22 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
         }
     }
 
-    let counted = CountDocReads {
+    let counted = CountIndexReads {
         kv: &kv,
-        prefix: [tenant_a.scope().as_bytes(), b"/doc/"].concat(),
-        reads: Cell::new(0),
+        doc_prefix: [tenant_a.scope().as_bytes(), b"/doc/"].concat(),
+        doc_reads: Cell::new(0),
+        vector_prefix: [tenant_a.scope().as_bytes(), b"/vvec/"].concat(),
+        vector_reads: Default::default(),
+    };
+    // A neighbor scored during descent can be reached again at layer zero.
+    let check_vector_reads = || {
+        let reads = counted.vector_reads.take();
+        let distinct = reads.iter().collect::<HashSet<_>>().len();
+        assert!(distinct >= query.limit);
+        assert_eq!(reads.len(), distinct, "repeated HNSW vector reads");
     };
     let a_hits = tenant_a.search(&counted, &query).unwrap();
+    check_vector_reads();
     assert_eq!(
         a_hits.len(),
         10,
@@ -704,7 +718,7 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
     }
     // Every document matches the text, but too few pass to fill the candidate set.
     // Filter each once across both legs, then hydrate only the final hits.
-    assert_eq!(counted.reads.replace(0), doc_count + a_hits.len());
+    assert_eq!(counted.doc_reads.replace(0), doc_count + a_hits.len());
 
     let cache = HybridReadCache::new();
     let root = kv.root_fingerprint();
@@ -718,7 +732,21 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
             .unwrap(),
         a_hits
     );
-    assert_eq!(counted.reads.get(), 0);
+    assert_eq!(counted.doc_reads.get(), 0);
+    assert!(counted.vector_reads.borrow().is_empty());
+
+    let embedding = query.embedding.as_deref().unwrap();
+    let vectors = tenant_a.vector();
+    let nearest = vectors
+        .search_vectors(&counted, embedding, query.limit)
+        .unwrap();
+    check_vector_reads();
+    assert_eq!(
+        nearest,
+        vectors
+            .search_vectors_cached(&kv, &cache, root, embedding, query.limit)
+            .unwrap()
+    );
 
     // Tenant B only sees its own single doc, never tenant A's 380 docs.
     let b_hits = tenant_b.search(&kv, &query).unwrap();

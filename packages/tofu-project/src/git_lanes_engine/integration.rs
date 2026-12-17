@@ -68,7 +68,7 @@ fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     Ok((root, common))
 }
 
-fn checkout_paths(path: &Path) -> ProjectResult<(PathBuf, PathBuf, PathBuf)> {
+pub(super) fn checkout_paths(path: &Path) -> ProjectResult<(PathBuf, PathBuf, PathBuf)> {
     let env = HashMap::new();
     let canonical = fs::canonicalize(path)
         .map_err(|error| lane_err(format!("Cannot open project path: {error}")))?;

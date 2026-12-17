@@ -75,6 +75,48 @@ function fakeStore(overrides: Partial<DevicesSnapshot> = {}) {
 
 const ports = { backToChat: vi.fn(), openDevice: vi.fn(), openWizard: vi.fn(), ensureRelay: vi.fn() };
 
+it('guides a paired node through disconnect, reconnect and removal using the current registry', () => {
+  const store = fakeStore();
+  const openPairing = vi.fn();
+  const ensureRelay = vi.fn();
+  const close = openDeviceDrawer(store, 'node:mac', { ensureRelay, openPairing });
+  const drawer = document.querySelector<HTMLDialogElement>('dialog.devices-drawer-shell')!;
+  const recovery = () => drawer.querySelector<HTMLElement>('[data-device-recovery]');
+  const publishNodes = (state: 'online' | 'offline' | 'revoked') => {
+    const next = sources();
+    if (next.nodes.state !== 'ok') throw new Error('Expected the simulated registry');
+    next.nodes.value = next.nodes.value.map(row => row.node_id === 'mac'
+      ? { ...row, online: state === 'online', state: state === 'revoked' ? 'revoked' : 'active' }
+      : row);
+    store.publish({ sources: next, fleet: projectFleet(next), staleSources: [] });
+  };
+
+  try {
+    expect(recovery()).toBeNull();
+    publishNodes('offline');
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.offline'));
+    const relay = recovery()!.querySelector<HTMLButtonElement>('button')!;
+    relay.focus();
+    relay.click();
+    expect(ensureRelay).toHaveBeenCalledTimes(1);
+    publishNodes('online');
+    expect(recovery()).toBeNull();
+    expect(document.activeElement).toBe(drawer.querySelector('.ui-dialog__header button'));
+
+    store.publish({ disconnected: true });
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.stale'));
+    publishNodes('revoked');
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.stale'));
+    expect(recovery()?.textContent).not.toContain(t('devicesPage.recovery.pairAgain'));
+    store.publish({ disconnected: false });
+    expect(recovery()?.textContent).toContain(t('devicesPage.recovery.removed'));
+    recovery()!.querySelector<HTMLButtonElement>('button')!.click();
+    expect(openPairing).toHaveBeenCalledTimes(1);
+  } finally {
+    close();
+  }
+});
+
 it.each([
   { language: 'en', catalog: en, title: 'Resources', home: 'Your Tofu',
     fleet: 'Your devices', role: 'A computer',

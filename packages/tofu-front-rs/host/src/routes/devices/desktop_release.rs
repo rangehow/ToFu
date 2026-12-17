@@ -625,7 +625,14 @@ pub(super) async fn read_desktop_presence(
             });
         let mut row = node_row_from_record(record, credential_rows.get(credential), predecessor);
         if let Some(agent) = live_by_node.get(node) {
-            for field in ["online", "last_seen", "version", "system", "share_roots"] {
+            for field in [
+                "online",
+                "last_seen",
+                "version",
+                "system",
+                "share_roots",
+                "route",
+            ] {
                 row[field] = agent[field].clone();
             }
             if agent["platform"]

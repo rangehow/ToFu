@@ -224,6 +224,13 @@ export function _mountDevicesPage(): void {
             entry.restoreFocus = false;
             return openBrowserAccessSettings();
           },
+          openPairing: nodeId => {
+            if (current !== entry || workspacePath() !== path) return;
+            const pairingPath = nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add';
+            if (opener?.path === path) opener.path = pairingPath;
+            window.history.replaceState(window.history.state, '', `#/${pairingPath}`);
+            route(pairingPath);
+          },
         }, closed);
     }
   };

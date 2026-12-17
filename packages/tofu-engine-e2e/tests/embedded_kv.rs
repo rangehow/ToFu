@@ -20,6 +20,7 @@ enum Workload {
     Read,
     Mixed,
     Checkpoint,
+    Recurring,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +54,8 @@ impl Values {
 }
 
 const BATCH: usize = 128;
+// Eight publications exercise a binary carry through three occupied levels.
+const CHECKPOINT_CYCLES: usize = 8;
 const NS: &str = "objects";
 const SELECT: &str = "SELECT v FROM objects WHERE k=?1";
 
@@ -91,6 +94,20 @@ impl Fixture {
         assert_eq!(v, self.values[i]);
     }
 
+    fn rounds(&self, workload: Workload) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let count = if matches!(workload, Workload::Recurring) {
+            CHECKPOINT_CYCLES
+        } else {
+            1
+        };
+        let rows = self.values.len() / count;
+        assert_eq!(rows * count, self.values.len());
+        if matches!(workload, Workload::Recurring) {
+            assert!(rows.is_multiple_of(BATCH));
+        }
+        (0..count).map(move |cycle| cycle * rows..(cycle + 1) * rows)
+    }
+
     fn native(&self, path: &Path, workload: Workload, samples: &mut Samples) {
         let lifecycle = Instant::now();
         let mut db = EntityDatabase::initialize(path).unwrap();
@@ -98,30 +115,54 @@ impl Fixture {
             db.writer_engine_mut().unwrap().wal_durability(),
             tofu_db::wal::WalDurability::Strict
         );
-        samples.batches(
-            "native.insert",
-            "native.insert_batch",
-            self.values.chunks(BATCH).enumerate(),
-            |(batch, values)| {
-                let mut tx = db.begin(1, 1).unwrap();
-                for (i, v) in values.iter().enumerate() {
-                    db.put(&mut tx, self.keys[batch * BATCH + i].clone(), v.clone())
-                        .unwrap();
-                }
-                db.commit(tx).unwrap();
-            },
-        );
-        let checkpoint = if matches!(workload, Workload::Checkpoint) {
-            let sequence = samples.timed("native.checkpoint", || db.checkpoint().unwrap());
-            assert!(sequence > 0);
-            assert_eq!(db.writer_engine_mut().unwrap().wal_len(), 0);
-            Some(sequence)
-        } else {
-            samples.timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
-            None
-        };
-        samples.timed("native.close", || drop(db));
         let open = || EntityDatabase::open(path).unwrap();
+        let mut checkpoint = None;
+        for rows in self.rounds(workload) {
+            let start = rows.start;
+            let end = rows.end;
+            samples.batches(
+                "native.insert",
+                "native.insert_batch",
+                self.values[rows].chunks(BATCH).enumerate(),
+                |(batch, values)| {
+                    let mut tx = db.begin(1, 1).unwrap();
+                    for (i, v) in values.iter().enumerate() {
+                        db.put(
+                            &mut tx,
+                            self.keys[start + batch * BATCH + i].clone(),
+                            v.clone(),
+                        )
+                        .unwrap();
+                    }
+                    db.commit(tx).unwrap();
+                },
+            );
+            if matches!(workload, Workload::Checkpoint | Workload::Recurring) {
+                let sequence = samples.timed("native.checkpoint", || db.checkpoint().unwrap());
+                assert!(sequence > checkpoint.unwrap_or(0));
+                assert_eq!(db.writer_engine_mut().unwrap().wal_len(), 0);
+                checkpoint = Some(sequence);
+                if matches!(workload, Workload::Recurring) {
+                    samples.timed("native.close", || drop(db));
+                    db = samples.timed("native.open", open);
+                    let state = db.writer_engine_mut().unwrap().state();
+                    assert_eq!(state.checkpoint_sequence, sequence);
+                    assert_eq!(state.durable_sequence, sequence);
+                    samples.timed("native.first_scan", || {
+                        self.scan_native_checkpoint(&db, end)
+                    });
+                }
+            } else {
+                samples.timed("native.merge_overlay", || db.merge_overlay_fully().unwrap());
+            }
+        }
+        if matches!(workload, Workload::Recurring) {
+            drop(db);
+            samples.elapsed("native.total", lifecycle);
+            samples.bytes("native.footprint", checkpoint::directory_bytes(path));
+            return;
+        }
+        samples.timed("native.close", || drop(db));
         let first = |db: &EntityDatabase| {
             let read = db.begin_read(1, 1).unwrap();
             assert_eq!(
@@ -138,7 +179,9 @@ impl Fixture {
             let state = db.writer_engine_mut().unwrap().state();
             assert_eq!(state.checkpoint_sequence, sequence);
             assert_eq!(state.durable_sequence, sequence);
-            samples.timed("native.first_scan", || self.scan_native_checkpoint(&db));
+            samples.timed("native.first_scan", || {
+                self.scan_native_checkpoint(&db, self.values.len())
+            });
             drop(db);
             samples.elapsed("native.total", lifecycle);
             samples.warm_reopens(
@@ -219,39 +262,59 @@ impl Fixture {
             .query_row("PRAGMA synchronous", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sync, 2, "SQLite synchronous must be FULL");
-        samples.batches(
-            "sqlite.insert",
-            "sqlite.insert_batch",
-            self.values.chunks(BATCH).enumerate(),
-            |(batch, values)| {
-                let tx = db.transaction().unwrap();
-                {
-                    let mut insert = tx
-                        .prepare_cached("INSERT INTO objects VALUES(?1,?2)")
-                        .unwrap();
-                    for (i, v) in values.iter().enumerate() {
-                        insert
-                            .execute(params![self.keys[batch * BATCH + i].encoded(), v])
-                            .unwrap();
-                    }
-                }
-                tx.commit().unwrap();
-            },
-        );
-        samples.timed("sqlite.checkpoint", || {
-            let result: (i64, i64, i64) = db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .unwrap();
-            assert_eq!(result, (0, 0, 0), "SQLite WAL was not truncated");
-        });
-        samples.timed("sqlite.close", || db.close().unwrap());
         let open = || {
             let db = Connection::open(path).unwrap();
             db.execute_batch("PRAGMA synchronous=FULL").unwrap();
             db
         };
+        for rows in self.rounds(workload) {
+            let start = rows.start;
+            let end = rows.end;
+            samples.batches(
+                "sqlite.insert",
+                "sqlite.insert_batch",
+                self.values[rows].chunks(BATCH).enumerate(),
+                |(batch, values)| {
+                    let tx = db.transaction().unwrap();
+                    {
+                        let mut insert = tx
+                            .prepare_cached("INSERT INTO objects VALUES(?1,?2)")
+                            .unwrap();
+                        for (i, v) in values.iter().enumerate() {
+                            insert
+                                .execute(params![self.keys[start + batch * BATCH + i].encoded(), v])
+                                .unwrap();
+                        }
+                    }
+                    tx.commit().unwrap();
+                },
+            );
+            samples.timed("sqlite.checkpoint", || {
+                let result: (i64, i64, i64) = db
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
+                assert_eq!(result, (0, 0, 0), "SQLite WAL was not truncated");
+            });
+            if matches!(workload, Workload::Recurring) {
+                samples.timed("sqlite.close", || db.close().unwrap());
+                db = samples.timed("sqlite.open", open);
+                samples.timed("sqlite.first_scan", || {
+                    self.scan_sqlite_checkpoint(&db, end)
+                });
+            }
+        }
+        if matches!(workload, Workload::Recurring) {
+            db.close().unwrap();
+            samples.elapsed("sqlite.total", lifecycle);
+            samples.bytes(
+                "sqlite.footprint",
+                checkpoint::directory_bytes(path.parent().unwrap()),
+            );
+            return;
+        }
+        samples.timed("sqlite.close", || db.close().unwrap());
         let first = |db: &Connection| {
             let value: Vec<u8> = db
                 .query_row(SELECT, [self.keys[0].encoded()], |r| r.get(0))
@@ -264,7 +327,9 @@ impl Fixture {
         samples.elapsed("sqlite.open_to_first", reopen);
         samples.elapsed("sqlite.end_to_end", lifecycle);
         if matches!(workload, Workload::Checkpoint) {
-            samples.timed("sqlite.first_scan", || self.scan_sqlite_checkpoint(&db));
+            samples.timed("sqlite.first_scan", || {
+                self.scan_sqlite_checkpoint(&db, self.values.len())
+            });
             db.close().unwrap();
             samples.elapsed("sqlite.total", lifecycle);
             samples.warm_reopens(
@@ -331,7 +396,7 @@ impl Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let mut samples = Samples::default();
         let native = |s: &mut Samples| self.native(&tmp.path().join("native"), workload, s);
-        let sql_path = if matches!(workload, Workload::Checkpoint) {
+        let sql_path = if matches!(workload, Workload::Checkpoint | Workload::Recurring) {
             // Include SQLite sidecars in its own footprint, regardless of leg order.
             let directory = tmp.path().join("sqlite");
             std::fs::create_dir(&directory).unwrap();
@@ -391,6 +456,31 @@ fn embedded_binary_key_parity() {
         }
     }
     assert_eq!(stats["native.transaction"].count, 10);
+}
+
+#[test]
+fn consecutive_checkpoints_preserve_every_prior_batch() {
+    for values in [Values::Repeated, Values::Pseudorandom] {
+        let fixture = Fixture::with_values(BATCH * CHECKPOINT_CYCLES, values);
+        let stats = fixture.compare(true, Workload::Recurring).summary();
+        for engine in ["native", "sqlite"] {
+            for phase in [
+                "insert",
+                "insert_batch",
+                "checkpoint",
+                "close",
+                "open",
+                "first_scan",
+            ] {
+                assert_eq!(
+                    stats[format!("{engine}.{phase}").as_str()].count,
+                    CHECKPOINT_CYCLES
+                );
+            }
+            assert_eq!(stats[format!("{engine}.total").as_str()].count, 1);
+            assert!(stats[format!("{engine}.footprint").as_str()].median > 0.0);
+        }
+    }
 }
 
 #[test]
@@ -459,6 +549,18 @@ fn measure(rows: usize, workload: Workload, values: Values) {
         );
     }
     println!("verified rows={rows} workload={workload:?} legs={LEGS} values={values:?}");
+}
+
+#[test]
+#[ignore = "manual consecutive checkpoint and reopen timing"]
+fn measure_recurring_embedded_binary_keys() {
+    measure(8_192, Workload::Recurring, Values::Repeated);
+}
+
+#[test]
+#[ignore = "manual consecutive checkpoint and reopen timing"]
+fn measure_recurring_pseudorandom_embedded_binary_keys() {
+    measure(8_192, Workload::Recurring, Values::Pseudorandom);
 }
 
 #[test]

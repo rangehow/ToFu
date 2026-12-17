@@ -58,7 +58,7 @@ pub(super) async fn handle(
     let Some(attempt) = task.strip_prefix(TASK_PREFIX).filter(|id| !id.is_empty()) else {
         return file_history_mutation_unsupported(method, path, request_id);
     };
-    let Some((conversation, mut turn)) =
+    let Some((conversation, turn)) =
         (match resolve_turn(routes, owner, task, attempt, selector("convId")).await {
             Ok(target) => target,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -85,12 +85,25 @@ pub(super) async fn handle(
             );
         }
     }
-    if matches!(block["state"].as_str(), Some("undoing" | "redoing"))
+    let selected = if matches!(block["state"].as_str(), Some("undoing" | "redoing"))
         && block["effect"]["resumeRequest"].is_null()
     {
-        attach_legacy_file_history_resume(routes, principal, owner, &conversation, &mut turn).await;
-    }
-    let (command, revision) = match select_command(&turn, operation) {
+        // The recovered request selects the command. Applying it still compares
+        // the exact persisted Turn block with the private reservation.
+        let mut with_resume = turn.clone();
+        attach_legacy_file_history_resume(
+            routes,
+            principal,
+            owner,
+            &conversation,
+            &mut with_resume,
+        )
+        .await;
+        select_command(&with_resume, operation)
+    } else {
+        select_command(&turn, operation)
+    };
+    let (command, revision) = match selected {
         Ok(Some(command)) => command,
         Ok(None) => return file_history_mutation_unsupported(method, path, request_id),
         Err(error) => return error.into_problem(method, path, request_id),

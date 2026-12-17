@@ -912,12 +912,16 @@ impl Engine {
                             ));
                         }
                     }
-                    None if carried_recovery.witnessed_present(*block_id) => {
+                    None if record.sequence <= state.durable_sequence
+                        && carried_recovery.witnessed_present(*block_id) =>
+                    {
                         // The recovery witness matched CONTROL's manifest:
                         // this reference's presence was proven when its
                         // transaction committed against that catalog, and
                         // later byte reads still verify through the
-                        // ordinary paths (recovery_witness.rs).
+                        // ordinary paths (recovery_witness.rs). A valid
+                        // frame beyond CONTROL still needs a real lookup
+                        // before recovery can publish it as durable.
                     }
                     None => match blocks.verify_wal_reference(*block_id, &mut carried_recovery) {
                         Ok(()) => {}

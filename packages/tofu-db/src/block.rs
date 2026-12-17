@@ -270,6 +270,8 @@ pub(crate) mod packed_filter_counters {
 /// and verified, so an unlocated ID is in no catalogued segment.
 #[derive(Default)]
 pub(crate) struct CarriedRecoveryLookup {
+    /// Only for an exclusive open with neither payload nor history catalog.
+    loose: Option<Box<LooseReplay>>,
     /// Reused only during this open. The envelope bounds one carried
     /// payload independently of the number of records in the WAL.
     hash_input: Vec<u8>,
@@ -288,6 +290,13 @@ pub(crate) struct CarriedRecoveryLookup {
 }
 
 impl CarriedRecoveryLookup {
+    pub(crate) fn without_catalog() -> Self {
+        Self {
+            loose: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
     fn carried_id(&mut self, payload: &[u8]) -> BlockId {
         // A single contiguous hash lets BLAKE3 process independent chunks
         // together, even though the domain is shorter than one chunk.
@@ -845,6 +854,44 @@ struct PendingBlocks {
     /// incrementally at every mutation: rescanning the whole set per call
     /// made the gate O(pending) per pack tick on large-write workloads.
     staged_bytes: u64,
+}
+
+/// During an exclusive open no other reader can observe the pending set.
+/// Keep the final indexes here and move them into the fresh store once.
+/// Only the current record needs an undo list for an ambiguous suffix.
+#[derive(Default)]
+struct LooseReplay {
+    pending: PendingBlocks,
+    new_payloads: Vec<BlockId>,
+    loose_files: Vec<BlockId>,
+}
+
+impl LooseReplay {
+    fn stage(&mut self, id: BlockId, payload: &[u8]) {
+        let input = DeferredBlockInput::Bytes(Cow::Borrowed(payload));
+        if self.pending.insert_staged(id, input) {
+            self.new_payloads.push(id);
+        }
+    }
+
+    fn admit(&mut self) {
+        // A carried payload can also have a pre-crash loose file. Preserve
+        // that file's barrier even if the bytes were recovered from the WAL.
+        self.pending.sync_only.extend(self.new_payloads.drain(..));
+        self.pending.sync_only.extend(self.loose_files.drain(..));
+    }
+
+    fn into_admitted(mut self) -> PendingBlocks {
+        // A later missing reference can reject a whole unconfirmed record.
+        // Keep any earlier identifier-only sync mark for the same block.
+        for id in self.new_payloads {
+            let payload = self.pending.payloads.remove(&id).unwrap();
+            self.pending.staged_bytes -= payload.len() as u64;
+            self.pending.staged_order.remove(&id);
+            self.pending.next_stage_seq -= 1;
+        }
+        self.pending
+    }
 }
 
 impl PendingBlocks {
@@ -3252,6 +3299,7 @@ impl BlockStore {
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<CarriedRecoveryLookup> {
         let mut lookup = CarriedRecoveryLookup {
+            loose: None,
             hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: true,
@@ -3361,6 +3409,7 @@ impl BlockStore {
         ids: BTreeSet<BlockId>,
     ) -> CarriedRecoveryLookup {
         CarriedRecoveryLookup {
+            loose: None,
             hash_input: Vec::new(),
             locations: ids.into_iter().map(|id| (id, (None, false))).collect(),
             complete: false,
@@ -3407,6 +3456,12 @@ impl BlockStore {
         lookup: &mut CarriedRecoveryLookup,
     ) -> io::Result<BlockId> {
         let id = lookup.carried_id(payload);
+        if let Some(loose) = &mut lookup.loose {
+            // Compute the content ID even for repeats. The caller compares
+            // it to this slot's authenticated reference before admission.
+            loose.stage(id, payload);
+            return Ok(id);
+        }
         // This proof is scoped to the exclusive open and to content bytes,
         // including verified historical copies. Check it before consulting
         // history: that lookup can read cold routing pages and source files.
@@ -3528,6 +3583,63 @@ impl BlockStore {
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
             .insert(id, &payload);
         Ok(payload)
+    }
+
+    pub(crate) fn verify_wal_reference(
+        &self,
+        id: BlockId,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        // Includes a root carried in an earlier slot of the same record.
+        // Its content was already verified; there is no need to clone it.
+        if lookup
+            .loose
+            .as_ref()
+            .is_some_and(|loose| loose.pending.staged_order.contains_key(&id))
+        {
+            return Ok(());
+        }
+        self.get_for_recovery(id, lookup)?;
+        if let Some(loose) = &mut lookup.loose {
+            loose.loose_files.push(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_recovery_references(
+        &self,
+        ids: &[BlockId],
+        root: Option<BlockId>,
+        lookup: &mut CarriedRecoveryLookup,
+    ) -> io::Result<()> {
+        if let Some(loose) = &mut lookup.loose {
+            loose.admit();
+            return Ok(());
+        }
+        for id in root.into_iter().chain(ids.iter().copied()) {
+            self.stage_pending_sync_for_recovery(id, lookup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_carried_recovery(&self, lookup: CarriedRecoveryLookup) -> io::Result<()> {
+        let Some(loose) = lookup.loose else {
+            return Ok(());
+        };
+        let admitted = loose.into_admitted();
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+        debug_assert_eq!(pending.payload_count(), 0);
+        debug_assert!(pending.sync_only.is_empty());
+        let count = admitted.payloads.len() as u64;
+        let bytes = admitted.staged_bytes + count * (HEADER_BYTES + FOOTER_BYTES) as u64;
+        *pending = admitted;
+        self.sync_pending_count(&pending);
+        self.blocks_staged.fetch_add(count, Ordering::Relaxed);
+        self.bytes_staged.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     fn stage_pending_payload(&self, id: BlockId, payload: Cow<'_, [u8]>) -> io::Result<()> {

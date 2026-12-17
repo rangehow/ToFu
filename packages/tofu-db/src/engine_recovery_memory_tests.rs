@@ -74,6 +74,109 @@ fn recovery_buffer_memory_does_not_retain_a_third_copy_of_inline_backlog() {
 }
 
 #[test]
+fn uncatalogued_carried_replay_skips_history_and_accounts_each_unique_block_once() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    let a = engine.write_block(b"first page").unwrap();
+    let b = engine.write_block(b"second page").unwrap();
+    let expected = engine.block_write_metrics();
+    for root in [a, b] {
+        engine
+            .commit_references_with_authority_state(b"root", &[a, b], Some(root))
+            .unwrap();
+    }
+    drop(engine);
+    vfs.crash().unwrap();
+    crate::block::take_history_lookup_calls_for_test();
+    let reopened = Engine::open_with_vfs(Path::new("/data"), vfs).unwrap();
+    assert_eq!(crate::block::take_history_lookup_calls_for_test(), 0);
+    assert_eq!(reopened.block_write_metrics().blocks_staged, 2);
+    assert_eq!(
+        reopened.block_write_metrics().bytes_staged,
+        expected.bytes_staged
+    );
+    assert_eq!(reopened.blocks.pending_staged_bytes().unwrap(), 21);
+    let (payloads, sync) = reopened.blocks.pending_checkpoint_snapshot().unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_eq!(sync, [a.min(b), a.max(b)]);
+}
+
+#[test]
+fn uncatalogued_replay_stages_only_the_verified_prefix_and_checks_every_copy() {
+    for mismatch in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut engine = Engine::initialize(directory.path()).unwrap();
+        let first = b"carried twice and then referenced";
+        let id = engine.write_block(first).unwrap();
+        let loose = b"already loose";
+        let loose_id = engine.blocks.put_loose(loose).unwrap();
+        engine
+            .commit_references_with_authority_state(b"first", &[id], Some(id))
+            .unwrap();
+        let parent_hash = engine.committed_transactions()[0].record_hash;
+        drop(engine);
+        let mut wal = ActiveLog::open(directory.path()).unwrap();
+        let repeated = TransactionEnvelope {
+            block_ids: vec![id, id, loose_id],
+            inline_payload: b"second".to_vec(),
+            authority_state_update: Some(Some(id)),
+        }
+        .encode_with_carried(&[Some(first), None, None], None)
+        .unwrap();
+        let hash = wal.append(2, parent_hash, &repeated).unwrap();
+        let orphan = b"belongs to the discarded suffix";
+        let orphan_id = BlockId::for_payload(orphan);
+        let missing = BlockId::for_payload(b"not on disk");
+        let tail = TransactionEnvelope {
+            block_ids: vec![orphan_id, loose_id, id],
+            inline_payload: b"invalid tail".to_vec(),
+            authority_state_update: Some(Some(missing)),
+        }
+        .encode_with_carried(
+            &[
+                Some(orphan),
+                Some(loose),
+                Some(if mismatch { b"another payload" } else { first }),
+            ],
+            None,
+        )
+        .unwrap();
+        wal.append(3, hash, &tail).unwrap();
+        drop(wal);
+        let wal_path = directory.path().join("active.wal");
+        if mismatch {
+            let before = std::fs::read(&wal_path).unwrap();
+            let error = Engine::open(directory.path()).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error
+                .to_string()
+                .contains("does not match its block reference"));
+            assert_eq!(std::fs::read(wal_path).unwrap(), before);
+            continue;
+        }
+        let reopened = Engine::open(directory.path()).unwrap();
+        assert_eq!(reopened.state().durable_sequence, 2);
+        assert_eq!(
+            reopened.committed_transactions()[1].encoded_envelope,
+            repeated
+        );
+        let (payloads, sync) = reopened.blocks.pending_checkpoint_snapshot().unwrap();
+        assert_eq!(sync, [id.min(loose_id), id.max(loose_id)]);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].0, id);
+        assert_eq!(payloads[0].1.as_slice(), first);
+        assert_eq!(
+            reopened.blocks.pending_staged_bytes().unwrap(),
+            first.len() as u64
+        );
+        assert_eq!(reopened.block_write_metrics().blocks_staged, 1);
+        assert_eq!(
+            reopened.read_block(orphan_id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}
+
+#[test]
 fn recovery_keeps_exact_valid_prefix_when_a_later_reference_is_missing() {
     for durable_tail in [false, true] {
         let directory = tempfile::tempdir().unwrap();

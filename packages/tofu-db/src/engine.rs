@@ -816,7 +816,9 @@ impl Engine {
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);
         profile.advance(Phase::PackedLookup);
         check_cancelled()?;
-        let mut carried_recovery = if !has_payload_references {
+        let mut carried_recovery = if !has_catalog && !recovery.records.is_empty() {
+            crate::block::CarriedRecoveryLookup::without_catalog()
+        } else if !has_payload_references {
             // Inline-only WAL deltas need the same verified root point reads
             // as an empty window. Unrelated packed history must not tax open.
             Default::default()
@@ -910,8 +912,8 @@ impl Engine {
                         // later byte reads still verify through the
                         // ordinary paths (recovery_witness.rs).
                     }
-                    None => match blocks.get_for_recovery(*block_id, &carried_recovery) {
-                        Ok(_) => {}
+                    None => match blocks.verify_wal_reference(*block_id, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
@@ -956,8 +958,8 @@ impl Engine {
                             ));
                         }
                     }
-                    None => match blocks.get_for_recovery(root, &carried_recovery) {
-                        Ok(_) => {}
+                    None => match blocks.verify_wal_reference(root, &mut carried_recovery) {
+                        Ok(()) => {}
                         Err(error)
                             if error.kind() == io::ErrorKind::NotFound
                                 || error.kind() == io::ErrorKind::InvalidData =>
@@ -977,14 +979,15 @@ impl Engine {
                         Err(error) => return Err(error),
                     },
                 }
-                blocks.stage_pending_sync_for_recovery(root, &carried_recovery)?;
             }
             // Every replayed loose file may predate the last power event, so
             // the next checkpoint re-fsyncs all of them before its CONTROL
             // publication can retire these WAL records.
-            for block_id in &envelope.block_ids {
-                blocks.stage_pending_sync_for_recovery(*block_id, &carried_recovery)?;
-            }
+            blocks.admit_recovery_references(
+                &envelope.block_ids,
+                envelope.authority_state_update.flatten(),
+                &mut carried_recovery,
+            )?;
             committed.push(CommittedTransaction {
                 sequence: record.sequence,
                 record_hash: record.record_hash,
@@ -995,7 +998,7 @@ impl Engine {
                 encoded_envelope: std::mem::take(&mut record.payload),
             });
         }
-        drop(carried_recovery);
+        blocks.finish_carried_recovery(carried_recovery)?;
         profile.set_work(Work::ReplayedTransactions, committed.len() as u64);
         profile.advance(Phase::WitnessPublish);
         check_cancelled()?;

@@ -413,81 +413,79 @@ fn is_diagnostic_anchor_line(line: &str) -> bool {
 /// Extracts diagnostic anchors with a `[-1, +3]` line window (adjacent
 /// windows merge) and always keeps the final two lines of a traceback.
 pub fn extract_error_diagnostics_window(content: &str, max_bytes: usize) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.is_empty() {
-        return String::new();
-    }
-    let mut raw_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut saw_traceback = false;
+    diagnostics_from_lines(content.lines(), max_bytes)
+}
 
-    for (idx, &line) in lines.iter().enumerate() {
-        if is_diagnostic_anchor_line(line) {
-            raw_ranges.push((idx.saturating_sub(1), (idx + 3).min(lines.len() - 1)));
+fn diagnostics_from_lines<'a>(lines: impl Iterator<Item = &'a str>, max_bytes: usize) -> String {
+    // Windows arrive in source order. A line can belong to several windows,
+    // but once emitted it can never be displaced by a later match.
+    let mut out = String::new();
+    let mut last_written = 0;
+    let mut emit = |number: usize, line: &str| {
+        if number <= last_written {
+            return true;
         }
-        if contains_ascii_ci(line, b"traceback (most recent call last)") {
-            saw_traceback = true;
-            let mut scan = idx + 1;
-            let mut saw_frame = false;
-            let mut last_non_empty = idx;
-            while scan < lines.len() {
-                let trimmed = lines[scan].trim();
-                if trimmed.is_empty() && saw_frame {
-                    break;
-                }
-                if lines[scan].starts_with(' ') || lines[scan].starts_with('\t') {
-                    saw_frame = true;
-                }
-                if !trimmed.is_empty() {
-                    last_non_empty = scan;
-                    if saw_frame && !lines[scan].starts_with(' ') && !lines[scan].starts_with('\t')
-                    {
-                        break;
-                    }
-                }
-                scan += 1;
-            }
-            raw_ranges.push((last_non_empty.saturating_sub(1), last_non_empty));
-        }
-    }
-
-    if saw_traceback {
-        if let Some(last_idx) = lines.iter().rposition(|l| !l.trim().is_empty()) {
-            raw_ranges.push((last_idx.saturating_sub(1), last_idx));
-        }
-    }
-    if raw_ranges.is_empty() {
-        return String::new();
-    }
-
-    raw_ranges.sort_by_key(|&(s, _)| s);
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
-    for (s, e) in raw_ranges {
-        if let Some(last) = merged.last_mut() {
-            if s <= last.1 + 1 {
-                last.1 = last.1.max(e);
-                continue;
-            }
-        }
-        merged.push((s, e));
-    }
-
-    let mut out = String::with_capacity(max_bytes.min(1024));
-    for (bi, (start, end)) in merged.into_iter().enumerate() {
-        if bi > 0 {
+        if last_written != 0 && number > last_written + 1 {
             out.push_str("  ...\n");
         }
-        for (offset, line) in lines[start..=end].iter().enumerate() {
-            let line_no = start + offset;
-            let formatted = format!("L{}: {}\n", line_no + 1, utf8_prefix_by_bytes(line, 240));
-            if out.len() + formatted.len() > max_bytes {
-                let rem = max_bytes.saturating_sub(out.len());
-                out.push_str(utf8_prefix_by_bytes(&formatted, rem));
+        last_written = number;
+        let formatted = format!("L{number}: {}\n", utf8_prefix_by_bytes(line, 240));
+        let remaining = max_bytes.saturating_sub(out.len());
+        out.push_str(utf8_prefix_by_bytes(&formatted, remaining));
+        formatted.len() <= remaining
+    };
+
+    let mut previous = "";
+    let mut through = 0;
+    let mut last_non_empty = None;
+    let mut awaiting_frame = false;
+    let mut in_frame = false;
+    for (idx, line) in lines.enumerate() {
+        let number = idx + 1;
+        let anchor = is_diagnostic_anchor_line(line);
+        let header = anchor && contains_ascii_ci(line, b"traceback (most recent call last)");
+        if header || last_non_empty.is_some() {
+            let blank = line.trim().is_empty();
+            let indented = line.starts_with([' ', '\t']);
+            if !blank {
+                last_non_empty = Some((number, previous, line));
+            }
+
+            // Headers waiting for indentation share their next frame. All
+            // open frames end together on a blank or an unindented line.
+            // An indented header can be inside a frame and start a new one.
+            if in_frame && (blank || !indented) {
+                if let Some((end, before, last)) = last_non_empty {
+                    if !emit(end - 1, before) || !emit(end, last) {
+                        return out.trim_end().to_owned();
+                    }
+                }
+                in_frame = false;
+            }
+            if awaiting_frame && indented {
+                in_frame = true;
+                awaiting_frame = false;
+            }
+            awaiting_frame |= header;
+        }
+        if anchor {
+            through = number + 3;
+            if !emit(number - 1, previous) {
                 return out.trim_end().to_owned();
             }
-            out.push_str(&formatted);
+        }
+        if number <= through && !emit(number, line) {
+            return out.trim_end().to_owned();
+        }
+        previous = line;
+    }
+    if let Some((end, before, last)) = last_non_empty {
+        if emit(end - 1, before) {
+            emit(end, last);
         }
     }
-    out.trim_end().to_owned()
+    out.truncate(out.trim_end().len());
+    out
 }
 
 fn short_sha_hex(sha256_hash: &[u8; 32]) -> String {
@@ -566,7 +564,14 @@ pub fn build_l1_content_stub(
             if content_text.len() <= TOOL_RESULT_STUB_THRESHOLD_BYTES {
                 return content_text.to_owned();
             }
-            let lines: Vec<&str> = content_text.lines().collect();
+            // Consume disjoint ends of one iterator. Short logs still have
+            // every line available for the failure midpoint split.
+            const WINDOW_LINES: usize = 10;
+            let mut source = content_text.lines();
+            let mut lines: Vec<_> = source.by_ref().take(WINDOW_LINES).collect();
+            let head_len = lines.len();
+            lines.extend(source.rev().take(WINDOW_LINES));
+            lines[head_len..].reverse();
             let (head, tail) = if lines.len() <= 2 {
                 // Single/two-line oversized payload (e.g. minified JSON): take non-overlapping
                 // byte prefix and suffix instead of repeating the same truncated prefix twice.
@@ -582,35 +587,27 @@ pub fn build_l1_content_stub(
                 // On failure, split overlapping windows at the midpoint so even
                 // a short log with long lines keeps its terminal evidence. The
                 // middle of three lines may hold the result before an exit code.
-                let head_end = if *is_error {
-                    lines.len() / 2
-                } else {
-                    lines.len()
-                }
-                .min(10);
-                let head_raw: String = lines[..head_end]
+                let head_end = if *is_error { lines.len() / 2 } else { head_len };
+                let (head_lines, tail_lines) = lines.split_at(head_end);
+                let head_raw = head_lines
                     .iter()
                     .map(|l| utf8_prefix_by_bytes(l, 200))
                     .collect::<Vec<_>>()
                     .join("\n");
-                let h = utf8_prefix_by_bytes(&head_raw, 600).to_owned();
-                let tail_start = lines.len().saturating_sub(10).max(head_end);
-                let t = if tail_start < lines.len() {
-                    let clip = if *is_error {
-                        utf8_suffix_by_bytes
-                    } else {
-                        utf8_prefix_by_bytes
-                    };
-                    let tail_raw: String = lines[tail_start..]
-                        .iter()
-                        .map(|l| clip(l, 200))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    utf8_suffix_by_bytes(&tail_raw, 600).to_owned()
+                let clip = if *is_error {
+                    utf8_suffix_by_bytes
                 } else {
-                    String::new()
+                    utf8_prefix_by_bytes
                 };
-                (h, t)
+                let tail_raw = tail_lines
+                    .iter()
+                    .map(|l| clip(l, 200))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    utf8_prefix_by_bytes(&head_raw, 600).to_owned(),
+                    utf8_suffix_by_bytes(&tail_raw, 600).to_owned(),
+                )
             };
 
             let status = if *is_error { "err" } else { "ok" };
@@ -728,6 +725,67 @@ pub fn compute_dual_span_token_costs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_stop_reading_repeated_tracebacks_at_the_first_clipped_line() {
+        let header = "Traceback (most recent call last):";
+        let mut visited = 0;
+        let lines = std::iter::repeat_n(header, 256).inspect(|_| visited += 1);
+        let expected = format!("L1: {header}\nL2: Trace");
+        assert_eq!(diagnostics_from_lines(lines, expected.len()), expected);
+        assert_eq!(visited, 2);
+    }
+
+    #[test]
+    fn diagnostics_keep_nested_frame_endings_and_the_final_nonempty_pair() {
+        let header = "Traceback (most recent call last):";
+        let log = format!(
+            "boot\n{header}\n\t{header}\nouter\na\nb\nomitted\n  run()\n  nested()\n内层\n\n\
+             {header}\n\tstart\n\ta\n\tb\n\tomitted\n\tc\n\tlast frame\n\nomitted\nexit\n结束\n\n"
+        );
+        let expected = format!(
+            "L1: boot\nL2: {header}\nL3: \t{header}\nL4: outer\nL5: a\nL6: b\n  ...\n\
+             L9:   nested()\nL10: 内层\nL11: \nL12: {header}\nL13: \tstart\nL14: \ta\nL15: \tb\n  ...\n\
+             L17: \tc\nL18: \tlast frame\n  ...\nL21: exit\nL22: 结束"
+        );
+        assert_eq!(
+            extract_error_diagnostics_window(&log, DIAGNOSTICS_MAX_BYTES),
+            expected
+        );
+        let clipped = expected.find("内层").unwrap() + "内".len() + 1;
+        assert_eq!(
+            extract_error_diagnostics_window(&log, clipped),
+            &expected[..clipped - 1]
+        );
+    }
+
+    #[test]
+    fn receipt_windows_preserve_order_across_the_overlap_boundary() {
+        for (count, is_error, head_len, tail_start) in [
+            (19, false, 10, 10),
+            (19, true, 9, 9),
+            (20, true, 10, 10),
+            (21, true, 10, 11),
+            (21, false, 10, 11),
+        ] {
+            let lines: Vec<_> = (0..count)
+                .map(|i| format!("{i:02} {}", "x".repeat(40)))
+                .collect();
+            let role = SpanRole::ToolResult {
+                tool_call_id: "call".into(),
+                tool_name: "run_command".into(),
+                is_error,
+            };
+            let stub = build_l1_content_stub(7, &role, &lines.join("\r\n"), &[0; 32]);
+            let (_, body) = stub.split_once(RECEIPT_HEAD).unwrap();
+            let (head, tail) = body.split_once(RECEIPT_TAIL).unwrap();
+            assert_eq!(head, lines[..head_len].join("\n"));
+            assert_eq!(
+                tail.strip_suffix(&receipt_footer(7)).unwrap(),
+                lines[tail_start..].join("\n")
+            );
+        }
+    }
 
     #[test]
     fn max_bytes_is_treated_as_partial_slice_and_never_tombstones_full_read() {

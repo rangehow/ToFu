@@ -1643,6 +1643,7 @@ async fn compute_month_cost_overview(
             if candidates.is_empty() {
                 any_source_ok = true;
             } else {
+                let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
                 let mut turn_batches_ok = 0usize;
                 for chunk in candidates.chunks(TURN_USAGE_BATCH_SIZE) {
                     let payloads: Vec<Map<String, Value>> =
@@ -1719,50 +1720,18 @@ async fn compute_month_cost_overview(
                                                 &["providerId", "provider_id"],
                                             )
                                             .or(turn_provider);
-                                            let priced = round_obj
-                                                .get("usage")
-                                                .and_then(Value::as_object)
-                                                .filter(|u| !u.is_empty())
-                                                .and_then(|usage| {
-                                                    pricing::compute_cost_struct(
-                                                        usage,
-                                                        model,
-                                                        provider,
-                                                        &pricing_data,
-                                                    )
-                                                });
-                                            if let Some(cost) = priced {
-                                                fold_priced_cost_struct(
-                                                    day,
-                                                    &cost,
-                                                    &mut day_costs,
-                                                    today_day,
-                                                    &mut today_acc,
-                                                );
-                                                let dt = per_day_totals.entry(day).or_default();
-                                                office_payroll::add_priced_cost_struct(
-                                                    dt, model, &cost,
-                                                );
+                                            let dt = per_day_totals.entry(day).or_default();
+                                            if office_payroll::attribute_round_cost(
+                                                dt,
+                                                round_obj,
+                                                model,
+                                                provider,
+                                                &pricing_data,
+                                                Some(usd_to_cny),
+                                                &plan_ids,
+                                            ) {
                                                 turn_counted_days.insert(day);
                                                 turn_counted = true;
-                                            } else if let Some(recorded) =
-                                                round_obj.get("cost").and_then(Value::as_object)
-                                            {
-                                                if fold_recorded_cost_fallback(
-                                                    day,
-                                                    recorded,
-                                                    usd_to_cny,
-                                                    &mut day_costs,
-                                                    today_day,
-                                                    &mut today_acc,
-                                                ) {
-                                                    let dt = per_day_totals.entry(day).or_default();
-                                                    office_payroll::add_fallback_recorded_cost(
-                                                        dt, model, recorded, usd_to_cny,
-                                                    );
-                                                    turn_counted_days.insert(day);
-                                                    turn_counted = true;
-                                                }
                                             }
                                         }
                                     }
@@ -1770,30 +1739,17 @@ async fn compute_month_cost_overview(
                                         if let Some(day) =
                                             day_index_for_timestamp(turn_ts, &boundaries, ndays)
                                         {
-                                            if let Some(usage) = turn_obj
-                                                .get("usage")
-                                                .and_then(Value::as_object)
-                                                .filter(|u| !u.is_empty())
-                                            {
-                                                if let Some(cost) = pricing::compute_cost_struct(
-                                                    usage,
-                                                    turn_model,
-                                                    turn_provider,
-                                                    &pricing_data,
-                                                ) {
-                                                    fold_priced_cost_struct(
-                                                        day,
-                                                        &cost,
-                                                        &mut day_costs,
-                                                        today_day,
-                                                        &mut today_acc,
-                                                    );
-                                                    let dt = per_day_totals.entry(day).or_default();
-                                                    office_payroll::add_priced_cost_struct(
-                                                        dt, turn_model, &cost,
-                                                    );
-                                                    turn_counted_days.insert(day);
-                                                }
+                                            let dt = per_day_totals.entry(day).or_default();
+                                            if office_payroll::attribute_round_cost(
+                                                dt,
+                                                turn_obj,
+                                                turn_model,
+                                                turn_provider,
+                                                &pricing_data,
+                                                None,
+                                                &plan_ids,
+                                            ) {
+                                                turn_counted_days.insert(day);
                                             }
                                         }
                                     }
@@ -1802,6 +1758,15 @@ async fn compute_month_cost_overview(
                                             dt.turns = dt.turns.saturating_add(1);
                                         }
                                     }
+                                }
+                                for (&d, totals) in &per_day_totals {
+                                    fold_conv_day_totals(
+                                        d,
+                                        totals,
+                                        &mut day_costs,
+                                        today_day,
+                                        &mut today_acc,
+                                    );
                                 }
                                 if let Some(st) = cand.stamp {
                                     for &d in &cand.candidate_days {
@@ -1848,15 +1813,14 @@ async fn compute_month_cost_overview(
                     for (cid, entry) in updates {
                         entries.insert(cid, entry);
                     }
-                    let doc = office_payroll::PersistedDayProjection {
-                        v: 1,
+                    let doc = office_payroll::PersistedDayProjection::new(
                         owner_id,
-                        date: date_str,
-                        day_start_ms: d_start,
-                        day_end_ms: d_end,
-                        pricing_hash: pricing_hash.clone(),
+                        date_str,
+                        d_start,
+                        d_end,
+                        pricing_hash.clone(),
                         entries,
-                    };
+                    );
                     persist_futs.push(async move {
                         let _ = office_payroll::save_persisted_day_projection(
                             routes,
@@ -2387,7 +2351,17 @@ async fn handle_task_status(
             request_id,
         ),
         Ok(Err(JsonFileError::Mutator(msg))) => v4_internal_error(method, &msg, path, request_id),
-        Ok(Err(err)) => v4_internal_error(method, &format!("{err:?}"), path, request_id),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[daily_report] task_status persist failed owner_id={owner_id} date={date_str} request_id={request_id} detail={err:?}"
+            );
+            v4_internal_error(
+                method,
+                "Failed to update daily report task status",
+                path,
+                request_id,
+            )
+        }
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
 }
@@ -2534,7 +2508,17 @@ async fn mutate_tomorrow_toggle(
         Ok(Ok(MutateOutcome::Updated(()))) => {
             v4_json_response(method, StatusCode::OK, &json!({}), request_id)
         }
-        Ok(Err(err)) => v4_internal_error(method, &format!("{err:?}"), path, request_id),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[daily_report] tomorrow_toggle persist failed owner_id={owner_id} date={date_str} request_id={request_id} detail={err:?}"
+            );
+            v4_internal_error(
+                method,
+                "Failed to update daily report todo",
+                path,
+                request_id,
+            )
+        }
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
 }
@@ -2620,7 +2604,12 @@ async fn handle_delete_inherited_todo(
         Ok(Ok(MutateOutcome::Updated(()))) => {
             v4_json_response(method, StatusCode::OK, &json!({}), request_id)
         }
-        Ok(Err(err)) => v4_internal_error(method, &format!("{err:?}"), path, request_id),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[daily_report] delete_inherited_todo persist failed owner_id={owner_id} date={origin_date} request_id={request_id} detail={err:?}"
+            );
+            v4_internal_error(method, "Failed to delete inherited todo", path, request_id)
+        }
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
 }
@@ -2700,7 +2689,12 @@ async fn handle_add_task(
             &json!({"task_id": todo_id, "report": saved_report}),
             request_id,
         ),
-        Ok(Err(err)) => v4_internal_error(method, &format!("{err:?}"), path, request_id),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[daily_report] add_task persist failed owner_id={owner_id} date={date_str} request_id={request_id} detail={err:?}"
+            );
+            v4_internal_error(method, "Failed to add daily report task", path, request_id)
+        }
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
 }
@@ -2781,7 +2775,17 @@ async fn handle_delete_task(
             &json!({"report": saved_report}),
             request_id,
         ),
-        Ok(Err(err)) => v4_internal_error(method, &format!("{err:?}"), path, request_id),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[daily_report] delete_task persist failed owner_id={owner_id} date={date_str} request_id={request_id} detail={err:?}"
+            );
+            v4_internal_error(
+                method,
+                "Failed to delete daily report task",
+                path,
+                request_id,
+            )
+        }
         Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
     }
 }
@@ -3095,5 +3099,342 @@ mod tests {
         let fail_body: Value = serde_json::from_slice(&fail_bytes).unwrap();
         assert!(fail_body["data"].get("today_token_costs").is_none());
         assert_eq!(fail_body["data"]["cost_days"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn calendar_persists_v3_day_projection_with_billing_channel_split() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingCalendarStore {
+            conversations: Vec<Value>,
+            turn_usage: HashMap<String, Value>,
+            puts: Mutex<Vec<Map<String, Value>>>,
+        }
+
+        impl crate::routes::ApiStoragePort for RecordingCalendarStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                match operation {
+                    "record.get" => Ok(Value::Null),
+                    "record.list" => Ok(Value::Array(Vec::new())),
+                    "conversation.activity_dates" => Ok(json!({ "counts": [] })),
+                    "conversation.list" => Ok(Value::Array(self.conversations.clone())),
+                    "conversation.turn_usage" => {
+                        let cid = payload
+                            .get("conv_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        Ok(self
+                            .turn_usage
+                            .get(cid)
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "turns": [] })))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                if operation == "record.put" {
+                    self.puts.lock().unwrap().push(payload.clone());
+                    return Ok(json!({ "version": 1 }));
+                }
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let today = local_now();
+        let day_start_ms = local_midnight_ms(today.year, today.month, today.day);
+        let (ny, nm, nd) = shift_date_days(today.year, today.month, today.day, 1);
+        let day_end_ms = local_midnight_ms(ny, nm, nd);
+        let mid_ms = day_start_ms + 3_600_000;
+        let today_str = format!("{:04}-{:02}-{:02}", today.year, today.month, today.day);
+
+        let pricing_routes = NativeRoutes::with_store(Arc::new(RecordingCalendarStore {
+            conversations: Vec::new(),
+            turn_usage: HashMap::new(),
+            puts: Mutex::new(Vec::new()),
+        }))
+        .with_data_dir(tmp.path());
+        let pricing_data = pricing::load_pricing_data(&pricing_routes).await;
+        let pricing_hash = pricing::pricing_config_hash(&pricing_data);
+
+        let usage_map = Map::from_iter([
+            ("prompt_tokens".to_owned(), json!(10_000)),
+            ("completion_tokens".to_owned(), json!(2_000)),
+        ]);
+        let sub_round_cost = pricing::compute_cost_struct(
+            &usage_map,
+            "qwen3.5-plus",
+            Some("kimi_code"),
+            &pricing_data,
+        )
+        .unwrap();
+        let cash_round_cost =
+            pricing::compute_cost_struct(&usage_map, "qwen3.5-plus", Some("openai"), &pricing_data)
+                .unwrap();
+        let sub_turn_cost = pricing::compute_cost_struct(
+            &usage_map,
+            "qwen3.5-plus",
+            Some("ark_coding_plan"),
+            &pricing_data,
+        )
+        .unwrap();
+        let cash_turn_cost = pricing::compute_cost_struct(
+            &usage_map,
+            "qwen3.5-plus",
+            Some("deepseek"),
+            &pricing_data,
+        )
+        .unwrap();
+
+        let turns = vec![
+            json!({
+                "timestamp": mid_ms,
+                "model": "qwen3.5-plus",
+                "apiRounds": [
+                    {
+                        "requestTimestampMs": mid_ms,
+                        "model": "qwen3.5-plus",
+                        "providerId": "kimi_code",
+                        "usage": Value::Object(usage_map.clone()),
+                    },
+                    {
+                        "requestTimestampMs": mid_ms + 1_000,
+                        "model": "qwen3.5-plus",
+                        "providerId": "openai",
+                        "usage": Value::Object(usage_map.clone()),
+                    },
+                    {
+                        "requestTimestampMs": mid_ms + 2_000,
+                        "model": "qwen3.5-plus",
+                        "providerId": "oauth_openai",
+                        "cost": { "costCny": 1.25, "costUsd": 0.17, "inputTokens": 100 },
+                    },
+                    {
+                        "requestTimestampMs": mid_ms + 3_000,
+                        "model": "qwen3.5-plus",
+                        "providerId": "openai",
+                        "cost": { "costCny": 0.50, "costUsd": 0.07, "outputTokens": 50 },
+                    },
+                ],
+            }),
+            json!({
+                "timestamp": mid_ms + 4_000,
+                "model": "qwen3.5-plus",
+                "providerId": "ark_coding_plan",
+                "usage": Value::Object(usage_map.clone()),
+            }),
+            json!({
+                "timestamp": mid_ms + 5_000,
+                "model": "qwen3.5-plus",
+                "providerId": "deepseek",
+                "usage": Value::Object(usage_map),
+            }),
+        ];
+
+        let store = Arc::new(RecordingCalendarStore {
+            conversations: vec![json!({
+                "id": "conv-split",
+                "rev": 4,
+                "createdAt": day_start_ms,
+                "updatedAt": mid_ms + 5_000,
+                "msgCount": 6,
+                "settings": { "model": "qwen3.5-plus" },
+            })],
+            turn_usage: HashMap::from([(
+                "conv-split".to_owned(),
+                json!({
+                    "metadata": { "id": "conv-split", "settings": { "model": "qwen3.5-plus" } },
+                    "turns": turns.clone(),
+                }),
+            )]),
+            puts: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path());
+        let principal = owner_principal(7);
+        let path = format!(
+            "/api/v4/daily-report/calendar/{}/{}",
+            today.year, today.month
+        );
+        let resp = handle_calendar(
+            &routes,
+            today.year,
+            today.month as i32,
+            &Method::GET,
+            &path,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-cal-v3",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let expected_key = office_payroll::day_projection_key(7, &today_str);
+        let puts = store.puts.lock().unwrap();
+        let put = puts
+            .iter()
+            .find(|p| {
+                p.get("namespace").and_then(Value::as_str)
+                    == Some(office_payroll::PAYROLL_DAY_PROJECTION_NAMESPACE)
+                    && p.get("key").and_then(Value::as_str) == Some(expected_key.as_str())
+            })
+            .expect("expected persisted day projection record.put for today");
+        let val = &put["value"];
+        assert_eq!(
+            val["v"],
+            json!(office_payroll::PROJECTION_SCHEMA_VERSION),
+            "projection schema version must match PROJECTION_SCHEMA_VERSION"
+        );
+        let doc: office_payroll::PersistedDayProjection =
+            serde_json::from_value(val.clone()).unwrap();
+        assert!(
+            doc.matches_scope(7, &today_str, day_start_ms, day_end_ms, &pricing_hash),
+            "persisted doc must match office_payroll scope"
+        );
+        let totals = doc
+            .entries
+            .get("conv-split")
+            .and_then(|e| e.t.as_ref())
+            .expect("conv-split totals");
+        let expected_sub_cny = sub_round_cost.cost_cny + 1.25 + sub_turn_cost.cost_cny;
+        let expected_cash_cny = cash_round_cost.cost_cny + 0.50 + cash_turn_cost.cost_cny;
+        assert_eq!(totals.subscription_rounds, 3);
+        assert_eq!(totals.api_cash_rounds, 3);
+        assert!((totals.subscription_cost_cny - expected_sub_cny).abs() < 1e-9);
+        assert!((totals.api_cash_cost_cny - expected_cash_cny).abs() < 1e-9);
+
+        let usd_to_cny = pricing_data
+            .get("usdToCny")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 0.0 && v.is_finite())
+            .unwrap_or(pricing::DEFAULT_USD_CNY_RATE);
+        let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        let expected_totals = office_payroll::compile_turns_day_cost(
+            &turns,
+            "qwen3.5-plus",
+            &pricing_data,
+            usd_to_cny,
+            &plan_ids,
+        );
+        let expected_doc = office_payroll::PersistedDayProjection::new(
+            7,
+            today_str,
+            day_start_ms,
+            day_end_ms,
+            pricing_hash,
+            BTreeMap::from([(
+                "conv-split".to_owned(),
+                office_payroll::PersistedConvEntry {
+                    r: 4,
+                    u: mid_ms + 5_000,
+                    t: Some(expected_totals),
+                },
+            )]),
+        );
+        assert_eq!(
+            serde_json::to_vec(val).unwrap(),
+            serde_json::to_vec(&serde_json::to_value(&expected_doc).unwrap()).unwrap(),
+            "daily_report persisted projection must match office_payroll v3 byte-for-byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_error_responses_omit_debug_formatting() {
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(CalendarMockStore {
+            conversations: Vec::new(),
+            turn_usage: HashMap::new(),
+            records: BTreeMap::new(),
+            fail_all: false,
+        }))
+        .with_data_dir(tmp.path());
+        let date_str = "2026-12-10";
+        let fpath = report_file_path(&routes, 7, date_str);
+        std::fs::create_dir_all(&fpath).unwrap();
+
+        let principal = owner_principal(7);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let tmp_str = tmp.path().to_string_lossy().into_owned();
+
+        let responses = [
+            handle_task_status(
+                &routes,
+                &Method::PATCH,
+                "/api/v4/daily-report/task-status",
+                &headers,
+                br#"{"date":"2026-12-10","task_id":"t1","status":"done"}"#,
+                Some(&principal),
+                "r-status",
+            )
+            .await,
+            handle_todo_toggle(
+                &routes,
+                &Method::PATCH,
+                "/api/v4/daily-report/todo-toggle",
+                &headers,
+                br#"{"date":"2026-12-10","todo_id":"t1","done":true}"#,
+                Some(&principal),
+                "r-toggle",
+            )
+            .await,
+            handle_delete_inherited_todo(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/daily-report/inherited-todo",
+                &headers,
+                br#"{"origin_date":"2026-12-10","todo_id":"t1"}"#,
+                Some(&principal),
+                "r-del-inh",
+            )
+            .await,
+            handle_add_task(
+                &routes,
+                &Method::POST,
+                "/api/v4/daily-report/task",
+                &headers,
+                br#"{"date":"2026-12-10","task":"follow up"}"#,
+                Some(&principal),
+                "r-add",
+            )
+            .await,
+            handle_delete_task(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/daily-report/task",
+                &headers,
+                br#"{"date":"2026-12-10","task_id":"t1"}"#,
+                Some(&principal),
+                "r-del",
+            )
+            .await,
+        ];
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("Io("), "leaked Debug Io: {text}");
+            assert!(!text.contains("Corrupt("), "leaked Debug Corrupt: {text}");
+            assert!(!text.contains("Mutator("), "leaked Debug Mutator: {text}");
+            assert!(!text.contains("os error"), "leaked os error: {text}");
+            assert!(!text.contains(&tmp_str), "leaked path: {text}");
+        }
     }
 }

@@ -250,7 +250,14 @@ fn suggested_redirect_uri(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('@'));
     if let Some(host) = host {
-        let host_name = host.split(':').next().unwrap_or(host);
+        let host_name = if let Some(rest) = host.strip_prefix('[') {
+            match rest.find(']') {
+                Some(end) => &host[..=end + 1],
+                None => host,
+            }
+        } else {
+            host.split(':').next().unwrap_or(host)
+        };
         let loopback = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
         let scheme = forwarded_proto.unwrap_or(if loopback { "http" } else { "https" });
         let candidate = format!("{scheme}://{host}");
@@ -258,7 +265,7 @@ fn suggested_redirect_uri(headers: &HeaderMap) -> String {
             return format!("{origin}{CALLBACK_PATH}");
         }
     }
-    format!("http://localhost:8000{CALLBACK_PATH}")
+    format!("http://localhost:15000{CALLBACK_PATH}")
 }
 
 async fn write_oauth_config_file(
@@ -1157,5 +1164,47 @@ mod tests {
         symlink(&victim, link_dir.join("colab-oauth.json")).unwrap();
         assert!(write_oauth_config_to_dir(link_dir, &cfg).await.is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn suggested_redirect_uri_handles_ipv6_loopback_and_default_port_15000() {
+        assert_eq!(
+            suggested_redirect_uri(&HeaderMap::new()),
+            format!("http://localhost:15000{CALLBACK_PATH}")
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, http::HeaderValue::from_static("[::1]:15000"));
+        assert_eq!(
+            suggested_redirect_uri(&h),
+            format!("http://[::1]:15000{CALLBACK_PATH}")
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, http::HeaderValue::from_static("[::1]"));
+        assert_eq!(
+            suggested_redirect_uri(&h),
+            format!("http://[::1]{CALLBACK_PATH}")
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::HOST,
+            http::HeaderValue::from_static("[2001:db8::1]:8443"),
+        );
+        assert_eq!(
+            suggested_redirect_uri(&h),
+            format!("https://[2001:db8::1]:8443{CALLBACK_PATH}")
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::HeaderName::from_static("x-forwarded-host"),
+            http::HeaderValue::from_static("[::1]:15000"),
+        );
+        assert_eq!(
+            suggested_redirect_uri(&h),
+            format!("http://[::1]:15000{CALLBACK_PATH}")
+        );
     }
 }

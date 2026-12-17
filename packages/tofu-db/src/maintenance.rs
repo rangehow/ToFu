@@ -3977,21 +3977,23 @@ mod tests {
         database.set_write_overlay_for_test(true);
         database.set_overlay_budget_for_test(256 << 20);
         database.set_overlay_wal_watermark_for_test(u64::MAX);
-        // Write enough distinct overlay keys with ~7.5 KiB inline values
-        // (within MAX_ENTITY_INLINE_VALUE_BYTES) so as AIMD ramps up past
-        // MERGE_CHUNK_ENTRIES_INITIAL (64 -> 96 -> 144 -> 216 -> 324+), a COW
-        // B+Tree merge slice naturally exceeds `MAX_CARRIED_PAYLOAD_BYTES` (2 MiB).
+        // Exercise segment publication on the very first slice. Depending
+        // on elapsed publication times to grow the slice can leave every
+        // merge below the WAL carry limit on a busy host.
+        const VALUE_BYTES: usize = 7_500;
+        let oversized = crate::transaction::MAX_CARRIED_PAYLOAD_BYTES / VALUE_BYTES + 1;
+        database.set_background_merge_entries_for_test(oversized);
         let count = 950_u32;
         let payload_for = |index: u32| -> Vec<u8> {
-            let mut out = Vec::with_capacity(7_500);
+            let mut out = Vec::with_capacity(VALUE_BYTES);
             let mut seed = index as u64 + 1;
-            while out.len() < 7_500 {
+            while out.len() < VALUE_BYTES {
                 seed = seed
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
                 out.extend_from_slice(&seed.to_le_bytes());
             }
-            out.truncate(7_500);
+            out.truncate(VALUE_BYTES);
             out
         };
         for chunk_start in (0..count).step_by(4) {

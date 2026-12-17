@@ -1,7 +1,8 @@
 # Immutable entity-page storage
 
-Owner: `packages/tofu-db/src/entity_page_codec.rs`. Tree traversal, OCC,
-publication and snapshot ownership remain in `entity.rs`. Format and packing
+Owner: `packages/tofu-db/src/entity_page_codec.rs`. `entity.rs` owns point reads,
+publication and transaction state. `entity_scan.rs` owns ordered walks, read-only
+snapshots and range witnesses. Format and packing
 policy are declared once in `contracts/tofudb_ir_v1.json` under
 `entityPageCodec` and `entityPagePacking`.
 
@@ -59,6 +60,41 @@ contiguous arena bytes (`data.len() + slots_bytes + struct_size`) plus entry
 overhead (replacing the earlier 4x decoded-expansion overestimate).
 Zero-capacity eviction still releases roots. No resident worker, queue,
 background sampler or durable namespace is added.
+
+## Reading a stable view
+
+When a range read built an intermediate vector of tree rows, it copied even
+the values hidden by newer writes. Ordinary pages now lend slices to a single
+ordered merge. Staged writes take precedence over the pinned overlay, which
+takes precedence over the tree. Deletions suppress older rows. A directory
+with active mounts still merges its sources into a bounded ordered map.
+
+Writable scans own only the visible output and retain each raw window's
+leaf IDs for optimistic conflict detection. Validation uses the same walk
+without collecting result rows. Cutting the witness at the last visible
+key could drop conflict evidence when inserts fill a page. A failed scan
+repays its own reservations while preserving earlier witnesses.
+`get_with` borrows staged or transaction-retained bytes after witnessing
+the original point version. Hybrid index point projections use this API.
+
+`begin_read` returns a separate type with no mutation or commit operation.
+It keeps a database-instance and owner-scoped pin and captures the original
+overlay even if the writer subsequently merges it. A buffered writer must
+cover that head with its WAL acknowledgement before granting a new view.
+Streaming readers retain no per-key values or leaf witnesses. An early stop
+or error ends the walk without rolling back prior callback effects. A long
+read still pins the source pages and the overlay. See the
+[embedding guide](../packages/tofu-db/README.md#embed-a-byte-key-store-in-a-rust-project).
+
+## Mounted ranges with deleted rows
+
+A restored range may still contain rows hidden by newer base tombstones.
+Taking only the first physical page of a mount can return an empty result
+while later rows are live. Both scan directions advance past masked windows
+until the mount is exhausted or no remaining key can enter the result.
+Validation repeats the same windows. A larger fixed first page would still
+fail for a longer run of deletions. The regression in
+`entity_range_demand_tests.rs` requests one row between two runs of masks.
 
 ## Durability, compatibility and lifecycle
 

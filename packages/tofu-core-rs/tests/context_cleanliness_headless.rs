@@ -1999,30 +1999,31 @@ return {
         "JS PTC model-facing output must NOT leak raw unfiltered childCalls output: {ptc_out}"
     );
 
-    // Bracket-indexing `tools['...'](...)` must emit an inline `tools.invoke` recovery hint
-    // so the model recovers immediately without burning a `search_tools("execute")` turn.
+    // A computed name must go through the same child bridge on the first try.
     let ToolRun::Finished {
-        output: bad_ptc_out,
-        is_error: true,
+        output: indexed_out,
+        is_error: false,
     } = port.run(
         &ToolCall {
-            id: "ptc-bracket-err".into(),
+            id: "ptc-indexed".into(),
             name: "execute".into(),
-            arguments: json!({"input": "return await tools['read_file']({path:'notes.txt'});"})
-                .to_string(),
+            arguments: json!({"input": r#"
+                const name = "read_file";
+                const raw = await tools[name]({path: "notes.txt"});
+                return String(raw).includes("alpha=1");
+            "#})
+            .to_string(),
         },
         &cancel,
     )
     else {
-        panic!("expected bracket call on tools to error with hint");
+        panic!("expected the computed call to succeed");
     };
-    let bad_ptc_json: Value = serde_json::from_str(&bad_ptc_out).expect("valid error JSON");
-    assert!(
-        bad_ptc_json["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("await tools.invoke(name, args)")),
-        "tools[name](args) TypeError must return inline tools.invoke recovery hint: {bad_ptc_json}"
-    );
+    let indexed: Value = serde_json::from_str(&indexed_out).expect("valid result JSON");
+    assert_eq!(indexed["result"], true, "{indexed}");
+    assert_eq!(indexed["stats"]["tool_calls"], 1);
+    assert!(indexed.get("hint").is_none());
+    assert!(indexed.get("childCalls").is_none() && !indexed_out.contains("beta=2"));
 
     // 7. System prompt omits coding-agent instructions when all local coding tools are disabled.
     let mut saas_cfg = Map::new();

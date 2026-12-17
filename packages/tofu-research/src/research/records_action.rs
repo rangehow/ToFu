@@ -1049,6 +1049,10 @@ pub fn idea_packet(idea: &Value) -> Value {
         "new_invariant",
         "intervention_level",
         "core_mechanism",
+        "shared_assumption_broken",
+        "formal_claim",
+        "distinguishing_ablation",
+        "closest_neighbor",
         "novelty_claim",
         "falsifiable_prediction",
         "why_not_AB",
@@ -1082,8 +1086,8 @@ pub fn draft_messages(
     let language = if lang == "zh" { "Chinese" } else { "English" };
     let system = format!(
         "You are Tofu Research Foundry. Turn one accepted research idea into \
-the smallest decisive experiment protocol a careful reviewer would \
-accept. Ground every field in the provided survey, gap and idea — \
+a decisive experiment and a prioritized program of follow-up comparisons. \
+Ground every field in the provided survey, gap and idea — \
 never invent a paper, dataset, baseline or metric the evidence does \
 not support; when the surveyed literature establishes a standard \
 choice, name it. The falsifier is the concrete observed result that \
@@ -1095,18 +1099,21 @@ Return ONLY one JSON object, without markdown fences: \
 Propose decision_rule only when metric direction, minimum oriented effect and positive SE multiplier are grounded and explicit. \
 Use the supplied scientific_decision_rule_contract. Omit the rule when those choices are unknown; do not guess defaults from a metric name. \
 The rule is a proposal for review and freezing before execution, not a measured verdict or formal confidence interval. \
-random_seeds: 2-5 distinct integers. stop_conditions: at most 6 short lines. \
-resources: compute, wall-time and data budget in one sentence. \
+Use paired distinct random_seeds across systems. Record the supplied compute, wall-time and data allowances in resources. \
+Mark unknown resources explicitly. Never infer an allowance from hardware or a prior paper. \
 Also return matched_budget, exploratory_plan, validation_plan strings. \
 Return competing_hypotheses [{{id,statement,prediction,scope}}] and \
 discriminating_experiments [{{id,hypothesis_ids,design,decision_rule,\
 expected_information,expected_value,cost}}] in priority order. Costs and \
 expected information/value are qualitative estimates, not invented probabilities. \
-Design the minimum discriminating experiment: a strong baseline and \
+Start with the strongest comparable baseline, the proposed distinguishing_ablation and an \
 explicit falsifier with matched total budgets including detector, tool, \
 token, compute, wall-time and data costs. Separate exploratory tuning \
 from held-out validation, freeze the decision threshold before validation, \
 and specify supported/refuted/inconclusive decision rules with uncertainty. \
+Allocate remaining authorized resources by expected information to independent replications, \
+boundary cases and cost-quality curves. For each design specify the competing prediction it tests, \
+what is held fixed, cost in declared units when known and a stopping condition. Preserve null results. \
 Do not launch jobs or imply that execution completion supports a hypothesis."
     );
     let payload = json!({
@@ -1283,15 +1290,13 @@ Compare a baseline and a falsifier under matched budgets including \
 detector, tool, token, compute and wall-time costs. Separate exploratory \
 tuning from held-out validation; do not tune on validation results. ";
     let specific = match action {
-        "experiment" => "Execute the smallest decisive experiment allowed by the frozen \
-protocol and central hypothesis. Do not return revisions to them; a changed plan requires a new confirmed workspace revision. Return {\"summary\":str,\"run\":\
+        "experiment" => "Execute the complete authorized frozen comparison covering every paired seed and control. Use comparison_plan to reconcile per-system budgets and coverage. Report incomplete pairs, failed runs and actual costs. Never multiply the allowance by seed count or execute proposed followups without confirmation. A changed plan requires a new confirmed workspace revision. Return {\"summary\":str,\"run\":\
 {\"id\":str,\"label\":str,\"status\":\"passed|failed|inconclusive\",\
 \"metric\":str,\"baseline\":str,\"delta\":str,\"backend\":str,\
 \"remote_job_id\":str,\"artifact_refs\":[str],\"notes\":str},\
 \"claims\":[{\"id\":str,\"text\":str,\"status\":str,\
 \"evidence_refs\":[str]}]}.",
-        "analyze" => "Analyze existing run evidence, compute uncertainty/ablations when \
-possible, and design reproducible figures/tables. Return \
+        "analyze" => "Compare observed runs with comparison_plan. Identify missing controls and seed pairs. For matched data report paired effects and uncertainty, boundary failures and cost-quality tradeoffs where measured. Compare the mechanism against the strongest competing explanation. Separate estimates, null results and untested followups. Design reproducible figures and tables. Return \
 {\"summary\":str,\"claims\":[...],\"figures\":[{\"id\":str,\
 \"title\":str,\"caption\":str,\"data_ref\":str,\"script_ref\":str,\
 \"output_ref\":str,\"status\":str}],\"tables\":[same shape]}.",
@@ -1432,6 +1437,10 @@ pub fn build_action_messages(
         Value::Array(bindings.to_vec()),
     );
     if action == "experiment" || action == "analyze" {
+        payload.insert(
+            "comparison_plan".into(),
+            super::protocol_draft::comparison_plan(&workspace["protocol"]),
+        );
         if let Some(base_schema) = observation_base_schema {
             payload.insert(
                 "scientific_observation_contract".into(),

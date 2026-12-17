@@ -22,9 +22,11 @@
 
 # Tofu
 
-**Keep your data local and your deliverables verifiable — turn your machines and existing AI subscriptions into a 24/7 private AI team commanded from WeChat, WeCom, Feishu, or desktop.**
+**Run a private AI workspace on your machines. Trace research results to sources and turn them into editable presentations.**
 
-Cloud chatbots fail serious work in two ways: you cannot hand over unpublished manuscripts, private codebases, or intranet logins, and raw LLM outputs routinely invent citations and numbers. **Tofu** solves both in one unified architecture:
+Cloud models, search services and messaging integrations can send data to external providers. Review your setup before using private material.
+
+ToFu brings task execution and review into one workspace.
 - **Execution Sovereignty (Core Platform):** Global Router → Project Leads → isolated Git-worktree Workers visualized in a live 2D Office (`#/world`), commanded from WeChat / WeCom / Feishu / QQ / GitHub, paired with a real logged-in browser bridge, multi-subscription overflow routing, and multi-device Resource Fabric.
 - **Verified Deliverables (Flagship Packs):** Hard-gated production pipelines that trace every metric to source files and every citation to real OpenAlex/Crossref PIDs — shipping conference-ready LaTeX papers, column-preserving bilingual PDFs, editable Morph PPTX decks, podcasts, and narrated explainer videos.
 
@@ -34,7 +36,7 @@ Cloud chatbots fail serious work in two ways: you cannot hand over unpublished m
 |---|---|---|
 | **Private Execution** | **24/7 Virtual AI Team & IM Command (`#/world`)** | Assign long-running work from WeChat / WeCom / Feishu / QQ / GitHub and review decisions & finished deliverables instead of babysitting chat logs |
 | **Private Execution** | **Logged-in Browser Bridge, Sub Overflow & Multi-Device Fabric** | Work inside real logged-in tabs behind paywalls/intranets; unify existing AI subscriptions (`primary → companion API credits → BYO`); link laptops & lab GPUs via zero-trust `tofu://` |
-| **Verified Deliverables** | **Zero-Hallucination Academic & Paper Studio** ([`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)) | 11-stage checkpointed pipeline enforcing **zero invented numbers**, **PID-verified OpenAlex/Crossref citations**, official annual ACL/EMNLP/ICLR/NeurIPS/ICML LaTeX kits, and blind A/B adoption |
+| **Verified Deliverables** | **Academic & Paper Studio** ([`docs/DOCUMENT_PIPELINE.md`](docs/DOCUMENT_PIPELINE.md)) | 11-stage checkpointed pipeline enforcing **numeric provenance checks**, **PID-verified OpenAlex/Crossref citations**, official annual ACL/EMNLP/ICLR/NeurIPS/ICML LaTeX kits, and blind A/B adoption |
 | **Verified Deliverables** | **Publication-Grade Multi-Format Studio** | Drop one PDF or brief to ship column-preserving bilingual PDFs, editable Morph PPTX decks, paper podcasts, and narrated explainer videos |
 | **ToB Deployment Moat** | **Pure-Rust Single Binary & TofuDB** | Zero Python/Conda runtime tax for air-gapped university clusters and enterprise intranets, with crash-safe TofuDB + native BM25/HNSW search and drop-in PostgreSQL multi-user authority |
 
@@ -45,10 +47,11 @@ Cloud chatbots fail serious work in two ways: you cannot hand over unpublished m
 | Edition | Best for | Pricing (Global / China) | Highlights |
 |---|---|---|---|
 | **Self-Hosted (MIT Source)** | Developers, researchers & contributors building from source | **$0 / ¥0 forever** | Unrestricted local workspace, unlimited devices, native Rust runtime & TypeScript SDK |
-| **Sprint Credit Packs (ToC)** | Deadline-driven individuals (zero setup) | **$5 / $15 / $49** (¥19 / ¥49 / ¥199) | Zero API-key setup, no annual lock-in — run your first verified paper audit, PDF translation, or Morph deck in 60 seconds |
-| **Studio Pro (ToC)** | PhDs, indie builders, solo founders & analysts | **$19/mo · $149/yr** (Early Bird **$99/yr**)<br>¥39/mo · ¥299/yr (Early Bird **¥199/yr** · Student **¥99/yr**) | Official desktop installers & auto-update, zero-config WeChat/WeCom/Feishu cloud relay, encrypted multi-device tunneling (5 devices), maintained venue/slide packs, clean exports & SHA-256 receipts (BYOK zero markup) |
-| **Research Lab & Team (ToB)** | University labs, PIs & hospital research teams | **$2,900/yr** · **¥19,800/yr** (25 seats; Dept ¥49,800/yr for 100 seats) | Priced inside university direct-procurement thresholds; air-gapped Ed25519 offline license, unlimited GPU/SSH nodes, multi-user isolation, shared local models & 1-page printable procurement brief ([`site/lab-brief.html`](site/lab-brief.html)) |
-| **Enterprise Private & Overlay (ToB)** | R&D orgs, consulting & regulated enterprises | **$8,900/yr+** · **¥58,000/yr+** (Custom overlays ¥120k–¥300k+) | Private WeCom/Feishu/DingTalk & SSO/LDAP overlays via `tofu.bundles` ([`PUBLIC_CORE.md`](docs/PUBLIC_CORE.md)), PostgreSQL audit governance, single-binary offline Linux delivery |
+| **Studio Pro** | Researchers and individuals | Early bird $99 / ¥199 per year, standard $149 / ¥299, $19 / ¥39 for 30 days, verified students ¥99 per year | Commercial edition with setup assistance, offline activation, up to five devices and clean exports. Bring your own models |
+| **Research Lab** | Labs and departments | $2,900 / ¥19,800 annually for 25 seats or $7,200 / ¥49,800 for 100 seats | 14-day pilot for 25 seats and a [printable budget brief](site/lab-brief.html) |
+| **Private team deployment** | R&D and consulting teams | From $8,900 / ¥58,000 per year | Scope model gateways, sign-in and messaging integrations per deployment |
+
+[Ask about plans or a pilot](mailto:rangehow@foxmail.com) · [Merchant setup](deploy/DEPLOY_GUIDE.md). Prices are estimates. Confirm invoicing and service scope before purchasing. Wallet credits and software licenses are separate.
 
 See [Commercialization & Licensing](docs/COMMERCIALIZATION.md), the bilingual landing page at [`site/index.html`](site/index.html), and the Rust offline licensing engine at [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/).
 

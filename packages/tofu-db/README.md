@@ -4,7 +4,43 @@
 >
 > **2026-12-10 self-management hardening:** GC marks answer retained-history references from version-2 segment indexes instead of decoding every segment (R5); reopen is bounded by the last catalog publication via a synced recovery witness (lever 2, skipping the catalog-wide index pass); group commits queue WAL frames to the barrier writer like single appends; spill flushes stop re-fsyncing verified loose copies; legacy stores persist their format watermark after the proving scan; the GC driver re-senses volume pressure and re-derives budgets at runtime; health covers the search collector, the reclaim hold, and live search availability; panicked driver threads surface as unhealthy.
 >
-> **External / standalone adopters:** `packages/tofu-db` is tailored to Tofu Studio's full application schema and `storage.v2` authority protocol. If you want a standalone, zero-coupling, dual-licensed (`MIT OR Apache-2.0`) pure-Rust storage kernel or Agent Harness Database for external frameworks, use the standalone [`tofu-harness-index`](../tofu-harness-index/README.md) library and the `tofu-db` binary in this workspace.
+## Embed a byte-key store in a Rust project
+
+Use the [inventory example](examples/embedded_kv.rs) for a local application
+that needs atomic batches, consistent reads and ordered binary keys. Run it
+from the repository root with a temporary store.
+
+```sh
+cargo run --locked --offline -p tofu-db --no-default-features --example embedded_kv
+```
+
+A Rust consumer can use a path dependency on this checkout. Adjust the path
+to the location of the repository.
+
+```toml
+[dependencies]
+tofu-db = { path = "../ToFu/packages/tofu-db", default-features = false }
+```
+
+Keep the checkout intact. The crate builds with sibling libraries and contract
+inputs. Disabling default features removes native runtime checkpoints. The
+entity API needs no running Tofu service, SQL driver or application schema.
+The independent [tofu-harness-index](../tofu-harness-index/README.md) crate
+provides search over a KV store.
+
+* Use `EntityDatabase::initialize` for a new directory and `open` for an
+  existing store. Keep one writer open. Use a private store for your app.
+* Construct `EntityKey` with positive tenant and owner IDs, a namespace and
+  raw key bytes. Big-endian unsigned integers preserve numeric ordering.
+  Inline values are limited to 8 KiB. The application owns its value codec.
+* Use `begin` for read-modify-write. `get_with` projects a borrowed value.
+  A concurrent change to a witnessed key can make `commit` return
+  `WouldBlock`. Re-evaluate dependent writes on a fresh transaction.
+* For queries, `begin_read` pins a stable view. Use `get` for one owned
+  value or `scan_prefix` for borrowed keys and values in either direction.
+  The callback can stop with `ControlFlow::Break(())`. It may already have
+  processed some rows when a later error occurs. Drop the snapshot promptly
+  so its old pages and overlay entries can be reclaimed.
 
 ## Detailed Engine & Authority Technical Notes
 

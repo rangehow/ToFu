@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
@@ -20,7 +20,7 @@ const SLIDE_SCALE: f64 = 1.5;
 const EDITOR_SLIDE_SCALE: f64 = 2.0;
 const SLIDE_MAX_EDGE: u32 = 4096;
 const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
-const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct SlideCapture {
     pub png_base64: String,
@@ -325,8 +325,12 @@ impl PdfPrint {
                 let mut pipe = BufReader::new(output);
                 loop {
                     let mut bytes = Vec::new();
-                    match pipe.read_until(0, &mut bytes) {
-                        Ok(size) if size > 1 && bytes.pop() == Some(0) => {
+                    match crate::cdp_pipe::read_nul_frame_bounded(
+                        &mut pipe,
+                        &mut bytes,
+                        crate::cdp_pipe::MAX_CDP_FRAME_BYTES,
+                    ) {
+                        Ok(true) if !bytes.is_empty() => {
                             let Ok(value) = serde_json::from_slice(&bytes) else {
                                 break;
                             };

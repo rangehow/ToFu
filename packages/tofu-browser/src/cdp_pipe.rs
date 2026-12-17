@@ -17,12 +17,14 @@ use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::ExitStatus;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -30,6 +32,58 @@ use serde_json::{json, Value};
 /// Best-effort protocol budget for graceful `Browser.close` handshake on teardown.
 /// If Chromium is already exiting or hung, we proceed immediately to `kill` + `wait`.
 const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Liveness poll interval for `Child::try_wait` on Unix (Rust `std` exposes no
+/// blocking wait-with-timeout without `unsafe`/`libc`).
+#[cfg(unix)]
+const CHILD_EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// Maximum NUL-delimited CDP frame payload in bytes (excluding the trailing NUL).
+/// Derived strictly from existing crate bounds: a max-size base64-encoded slide
+/// PNG (`pdf_print::SLIDE_MAX_PNG_BYTES`) plus one JSON envelope
+/// (`bridge::MAX_POLL_BODY_BYTES`).
+pub(crate) const MAX_CDP_FRAME_BYTES: usize =
+    crate::pdf_print::SLIDE_MAX_PNG_BYTES.div_ceil(3) * 4 + crate::bridge::MAX_POLL_BODY_BYTES;
+
+/// Read one NUL-delimited frame into `buf` (clearing it first and stripping the
+/// trailing NUL), bounding bytes read to `max_bytes` payload bytes plus 1 NUL byte.
+///
+/// Returns `Ok(true)` for a complete NUL-terminated frame with payload `<= max_bytes`,
+/// `Ok(false)` on EOF (including an unterminated trailing fragment `<= max_bytes`),
+/// and `Err(io::ErrorKind::InvalidData)` when the frame exceeds `max_bytes` (with or
+/// without NUL), leaving `buf` cleared so callers disconnect instead of misparsing
+/// the remainder as a subsequent frame.
+pub(crate) fn read_nul_frame_bounded(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<bool> {
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = match reader.by_ref().take(limit).read_until(0, buf) {
+        Ok(n) => n,
+        Err(err) => {
+            buf.clear();
+            return Err(err);
+        }
+    };
+    if read == 0 {
+        return Ok(false);
+    }
+    if buf.last() == Some(&0) {
+        buf.pop();
+        return Ok(true);
+    }
+    if buf.len() > max_bytes {
+        buf.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CDP frame exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    buf.clear();
+    Ok(false)
+}
 
 #[derive(Debug, Clone)]
 pub enum CdpError {
@@ -285,18 +339,92 @@ fn current_process_group_id() -> Option<u32> {
     parse_proc_stat_pgid(&stat)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn current_process_group_id() -> Option<u32> {
-    let output = Command::new("ps")
-        .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+#[cfg(unix)]
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(remaining.min(CHILD_EXIT_POLL));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn run_command_stdout_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let limit = (max_bytes as u64).saturating_add(1);
+    let Ok(stdout_thread) = thread::Builder::new()
+        .name("tofu-cdp-cmd-stdout".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            stdout
+                .take(limit)
+                .read_to_end(&mut buf)
+                .ok()
+                .filter(|_| buf.len() <= max_bytes)
+                .map(|_| buf)
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let Ok(stderr_thread) = thread::Builder::new()
+        .name("tofu-cdp-cmd-stderr".into())
+        .spawn(move || {
+            let _ = io::copy(&mut stderr.take(limit), &mut io::sink());
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_thread.join();
+        return None;
+    };
+    let status = wait_child_bounded(&mut child, timeout)?;
+    let stdout_bytes = stdout_thread.join().ok().flatten();
+    let _ = stderr_thread.join();
+    if !status.success() {
         return None;
     }
-    std::str::from_utf8(&output.stdout)
+    stdout_bytes
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_process_group_id() -> Option<u32> {
+    let mut cmd = Command::new("ps");
+    cmd.args(["-o", "pgid=", "-p", &std::process::id().to_string()]);
+    let stdout = run_command_stdout_bounded(
+        cmd,
+        GRACEFUL_CLOSE_TIMEOUT,
+        crate::bridge::MAX_POLL_BODY_BYTES,
+    )?;
+    std::str::from_utf8(&stdout)
         .ok()?
         .trim()
         .parse::<u32>()
@@ -304,13 +432,13 @@ fn current_process_group_id() -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn unix_kill_program() -> &'static str {
+fn unix_kill_program() -> Option<&'static str> {
     if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
+        Some("/bin/kill")
     } else if Path::new("/usr/bin/kill").is_file() {
-        "/usr/bin/kill"
+        Some("/usr/bin/kill")
     } else {
-        "kill"
+        None
     }
 }
 
@@ -319,15 +447,35 @@ fn kill_process_group_if_owned(pid: u32) {
     if !should_signal_process_group(pid, std::process::id(), current_process_group_id()) {
         return;
     }
+    // Never fall back to a `PATH`-resolved `kill`; if absent, `OwnedChild::drop`
+    // still kills and reaps the leader directly via `Child::kill`.
+    let Some(program) = unix_kill_program() else {
+        return;
+    };
     // `tofu-browser` forbids `unsafe` and carries no `rustix`/`libc` dep;
     // invoke `kill -s KILL -- -<pid>` (the `--` prevents procps `kill` from
     // misparsing `-<pid>` as an option/signal).
-    let _ = Command::new(unix_kill_program())
+    let Ok(mut child) = Command::new(program)
         .args(["-s", "KILL", "--", &format!("-{pid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    else {
+        return;
+    };
+    let _ = wait_child_bounded(&mut child, GRACEFUL_CLOSE_TIMEOUT);
+}
+
+struct ShutdownDoneGuard<'a>(&'a (Mutex<bool>, Condvar));
+
+impl Drop for ShutdownDoneGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
 }
 
 /// Full-duplex CDP client talking to one Headless Chromium process over pipes.
@@ -340,6 +488,9 @@ pub struct CdpPipeClient {
     child: Mutex<Option<OwnedChild>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     writer: Mutex<Option<JoinHandle<()>>>,
+    reader_tid: ThreadId,
+    writer_tid: ThreadId,
+    shutdown_done: (Mutex<bool>, Condvar),
 }
 
 impl CdpPipeClient {
@@ -377,8 +528,8 @@ impl CdpPipeClient {
                 let mut buf_reader = BufReader::new(stdout);
                 loop {
                     let mut frame = Vec::new();
-                    match buf_reader.read_until(0, &mut frame) {
-                        Ok(n) if n > 1 && frame.pop() == Some(0) => {
+                    match read_nul_frame_bounded(&mut buf_reader, &mut frame, MAX_CDP_FRAME_BYTES) {
+                        Ok(true) if !frame.is_empty() => {
                             let Ok(mut msg) = serde_json::from_slice::<Value>(&frame) else {
                                 continue;
                             };
@@ -469,6 +620,8 @@ impl CdpPipeClient {
             }
         };
 
+        let reader_tid = reader.thread().id();
+        let writer_tid = writer.thread().id();
         Ok(Self {
             pid,
             next_id: AtomicU64::new(1),
@@ -478,6 +631,9 @@ impl CdpPipeClient {
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader)),
             writer: Mutex::new(Some(writer)),
+            reader_tid,
+            writer_tid,
+            shutdown_done: (Mutex::new(false), Condvar::new()),
         })
     }
 
@@ -594,33 +750,52 @@ impl CdpPipeClient {
 
     /// Deterministically close Chromium and reap the entire child process tree.
     pub fn shutdown(&self) {
+        let current = thread::current().id();
+        let on_reader = current == self.reader_tid;
+        let on_writer = current == self.writer_tid;
         if self.closed.swap(true, Ordering::AcqRel) {
+            // Concurrent external callers wait until in-flight teardown completes;
+            // reader/writer threads return immediately to avoid deadlocking with
+            // the owner thread waiting on `join()`.
+            if !on_reader && !on_writer {
+                let (lock, cv) = &self.shutdown_done;
+                let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
+                }
+            }
             return;
         }
+        let _done_guard = ShutdownDoneGuard(&self.shutdown_done);
+
         // Best-effort graceful Browser.close before tearing down the pipe.
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut wire) =
-            serde_json::to_vec(&json!({"id": id, "method": "Browser.close", "params": {}}))
-        {
-            wire.push(0);
-            let (tx, rx) = mpsc::sync_channel::<CallWake>(1);
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, tx);
-            let sent = self
-                .write_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|sender| sender.send(wire).is_ok());
-            if sent {
-                let _ = rx.recv_timeout(GRACEFUL_CLOSE_TIMEOUT);
+        // Skip when running on the reader or writer thread, since the current
+        // thread is responsible for pumping the request/reply itself.
+        if !on_reader && !on_writer {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut wire) =
+                serde_json::to_vec(&json!({"id": id, "method": "Browser.close", "params": {}}))
+            {
+                wire.push(0);
+                let (tx, rx) = mpsc::sync_channel::<CallWake>(1);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, tx);
+                let sent = self
+                    .write_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|sender| sender.send(wire).is_ok());
+                if sent {
+                    let _ = rx.recv_timeout(GRACEFUL_CLOSE_TIMEOUT);
+                }
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
             }
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
         }
 
         // Drop stdin channel so writer thread exits cleanly.
@@ -646,11 +821,17 @@ impl CdpPipeClient {
         // before joining threads so no descendant holds stdout open.
         drop(self.child.lock().unwrap_or_else(|e| e.into_inner()).take());
 
-        if let Some(handle) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !on_writer {
+            if let Some(handle) = writer {
+                let _ = handle.join();
+            }
         }
-        if let Some(handle) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = handle.join();
+        let reader = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !on_reader {
+            if let Some(handle) = reader {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -911,7 +1092,10 @@ mod tests {
                 return false;
             }
         }
-        Command::new(unix_kill_program())
+        let Some(kill_bin) = unix_kill_program() else {
+            return false;
+        };
+        Command::new(kill_bin)
             .args(["-s", "0", "--", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -954,8 +1138,8 @@ mod tests {
     #[cfg(unix)]
     impl Drop for TestPidCleanup {
         fn drop(&mut self) {
-            if let Some(pid) = self.0.take() {
-                let _ = Command::new(unix_kill_program())
+            if let (Some(pid), Some(kill_bin)) = (self.0.take(), unix_kill_program()) {
+                let _ = Command::new(kill_bin)
                     .args(["-s", "KILL", "--", &pid.to_string()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -1040,7 +1224,7 @@ exec sleep 60"#,
         while (unix_pid_alive(leader_pid) || unix_pid_alive(grandchild_pid))
             && Instant::now() < deadline
         {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(CHILD_EXIT_POLL);
         }
         assert!(
             !unix_pid_alive(leader_pid),
@@ -1083,7 +1267,7 @@ exec sleep 60"#,
                 }
             }
             assert!(Instant::now() < wait_file);
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(CHILD_EXIT_POLL);
         };
         let _cleanup_gc = TestPidCleanup(Some(grandchild_pid));
 
@@ -1098,9 +1282,340 @@ exec sleep 60"#,
         while (unix_pid_alive(leader_pid) || unix_pid_alive(grandchild_pid))
             && Instant::now() < deadline
         {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(CHILD_EXIT_POLL);
         }
         assert!(!unix_pid_alive(leader_pid));
         assert!(!unix_pid_alive(grandchild_pid));
+    }
+
+    #[test]
+    fn read_nul_frame_bounded_enforces_limit_and_handles_boundaries() {
+        let mut buf = Vec::new();
+
+        // Exact max_bytes payload + trailing NUL is accepted.
+        let mut exact = io::Cursor::new(b"abcd\0".as_slice());
+        assert!(read_nul_frame_bounded(&mut exact, &mut buf, 4).unwrap());
+        assert_eq!(buf, b"abcd");
+        assert!(!read_nul_frame_bounded(&mut exact, &mut buf, 4).unwrap());
+        assert!(buf.is_empty());
+
+        // Exceeding max_bytes with trailing NUL fails with InvalidData and clears buf.
+        buf.extend_from_slice(b"stale");
+        let mut over_with_nul = io::Cursor::new(b"abcde\0next\0".as_slice());
+        let err = read_nul_frame_bounded(&mut over_with_nul, &mut buf, 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(buf.is_empty());
+
+        // Exceeding max_bytes without NUL fails with InvalidData and clears buf.
+        buf.extend_from_slice(b"stale");
+        let mut over_no_nul = io::Cursor::new(b"abcdef".as_slice());
+        let err = read_nul_frame_bounded(&mut over_no_nul, &mut buf, 4).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(buf.is_empty());
+
+        // Zero max_bytes accepts an empty NUL frame and rejects any payload byte.
+        let mut empty_frame = io::Cursor::new(b"\0".as_slice());
+        assert!(read_nul_frame_bounded(&mut empty_frame, &mut buf, 0).unwrap());
+        assert!(buf.is_empty());
+        let mut one_byte = io::Cursor::new(b"a\0".as_slice());
+        assert_eq!(
+            read_nul_frame_bounded(&mut one_byte, &mut buf, 0)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(buf.is_empty());
+
+        // Clean EOF and unterminated trailing bytes within the limit yield Ok(false).
+        let mut eof = io::Cursor::new(b"".as_slice());
+        assert!(!read_nul_frame_bounded(&mut eof, &mut buf, 4).unwrap());
+        assert!(buf.is_empty());
+        let mut partial = io::Cursor::new(b"abcd".as_slice());
+        assert!(!read_nul_frame_bounded(&mut partial, &mut buf, 4).unwrap());
+        assert!(buf.is_empty());
+
+        // Back-to-back NUL-delimited frames decode cleanly into a reused buffer.
+        let mut stream = io::Cursor::new(b"{\"a\":1}\0{\"b\":22}\0".as_slice());
+        assert!(read_nul_frame_bounded(&mut stream, &mut buf, 8).unwrap());
+        assert_eq!(buf, br#"{"a":1}"#);
+        assert!(read_nul_frame_bounded(&mut stream, &mut buf, 8).unwrap());
+        assert_eq!(buf, br#"{"b":22}"#);
+        assert!(!read_nul_frame_bounded(&mut stream, &mut buf, 8).unwrap());
+        assert!(buf.is_empty());
+        assert_eq!(
+            MAX_CDP_FRAME_BYTES,
+            crate::pdf_print::SLIDE_MAX_PNG_BYTES.div_ceil(3) * 4
+                + crate::bridge::MAX_POLL_BODY_BYTES
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_stdout_bounded_enforces_cap_and_timeout() {
+        assert!(matches!(
+            unix_kill_program(),
+            Some("/bin/kill" | "/usr/bin/kill") | None
+        ));
+
+        let mut exact = Command::new("/bin/sh");
+        exact.args(["-c", "printf err >&2; printf ok"]);
+        assert_eq!(
+            run_command_stdout_bounded(exact, GRACEFUL_CLOSE_TIMEOUT, 2),
+            Some(b"ok".to_vec())
+        );
+
+        let mut oversized = Command::new("/bin/sh");
+        oversized.args(["-c", "printf oops"]);
+        assert_eq!(
+            run_command_stdout_bounded(oversized, GRACEFUL_CLOSE_TIMEOUT, 2),
+            None
+        );
+
+        let mut hanging = Command::new("/bin/sh");
+        hanging.args(["-c", "exec sleep 60"]);
+        let start = Instant::now();
+        assert_eq!(
+            run_command_stdout_bounded(hanging, Duration::from_millis(50), 64),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_last_arc_from_on_disconnect_completes_promptly() {
+        let profile = TempProfileDir::create(11).unwrap();
+        // Close fd 4 immediately so the reader hits EOF while the child stays alive.
+        let script = write_test_script(
+            profile.path(),
+            "fake-chromium-eof.sh",
+            "exec 4>&-\nexec sleep 60",
+        );
+
+        let slot: Arc<(Mutex<Option<Arc<CdpPipeClient>>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_reader = Arc::clone(&slot);
+        let (elapsed_tx, elapsed_rx) = mpsc::channel::<Duration>();
+        let elapsed_tx = Mutex::new(Some(elapsed_tx));
+
+        let on_disconnect = Arc::new(move || {
+            let client = {
+                let (lock, cv) = &*slot_reader;
+                let mut guard = lock.lock().unwrap();
+                while guard.is_none() {
+                    guard = cv.wait(guard).unwrap();
+                }
+                guard.take().unwrap()
+            };
+            let start = Instant::now();
+            drop(client);
+            let elapsed = start.elapsed();
+            if let Some(tx) = elapsed_tx.lock().unwrap().take() {
+                let _ = tx.send(elapsed);
+            }
+        });
+
+        let raw_child = direct_pipe_command(&script, profile.path())
+            .spawn()
+            .expect("spawn fake chromium");
+        let client = Arc::new(
+            CdpPipeClient::spawn_with_child(
+                OwnedChild::new(raw_child, true),
+                Arc::new(|_| {}),
+                on_disconnect,
+            )
+            .expect("create CdpPipeClient"),
+        );
+        let leader_pid = client.pid();
+        let _cleanup = TestPidCleanup(Some(leader_pid));
+
+        // Transfer the sole Arc to on_disconnect so Drop runs on the reader thread.
+        {
+            let (lock, cv) = &*slot;
+            *lock.lock().unwrap() = Some(client);
+            cv.notify_all();
+        }
+
+        let elapsed = elapsed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping last Arc in on_disconnect must not hang or panic");
+        assert!(
+            elapsed < GRACEFUL_CLOSE_TIMEOUT / 2,
+            "stalled for {elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unix_pid_alive(leader_pid) && Instant::now() < deadline {
+            thread::sleep(CHILD_EXIT_POLL);
+        }
+        assert!(!unix_pid_alive(leader_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_from_reader_thread_completes_promptly_without_self_join() {
+        let profile = TempProfileDir::create(9).unwrap();
+        // Emit Test.ready and intentionally ignore Browser.close forever.
+        let script = write_test_script(
+            profile.path(),
+            "fake-chromium-silent.sh",
+            r#"printf '{"method":"Test.ready","params":{}}\0' >&4
+exec sleep 60"#,
+        );
+
+        let slot: Arc<(Mutex<Option<Arc<CdpPipeClient>>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let slot_reader = Arc::clone(&slot);
+        let (elapsed_tx, elapsed_rx) = mpsc::channel::<Duration>();
+        let elapsed_tx = Mutex::new(Some(elapsed_tx));
+
+        let on_event = Arc::new(move |ev: CdpEvent| {
+            if ev.method != "Test.ready" {
+                return;
+            }
+            let client = {
+                let (lock, cv) = &*slot_reader;
+                let mut guard = lock.lock().unwrap();
+                while guard.is_none() {
+                    guard = cv.wait(guard).unwrap();
+                }
+                guard.take().unwrap()
+            };
+            let start = Instant::now();
+            client.shutdown();
+            let elapsed = start.elapsed();
+            if let Some(tx) = elapsed_tx.lock().unwrap().take() {
+                let _ = tx.send(elapsed);
+            }
+        });
+
+        let raw_child = direct_pipe_command(&script, profile.path())
+            .spawn()
+            .expect("spawn fake chromium");
+        let client = Arc::new(
+            CdpPipeClient::spawn_with_child(
+                OwnedChild::new(raw_child, true),
+                on_event,
+                Arc::new(|| {}),
+            )
+            .expect("create CdpPipeClient"),
+        );
+        let leader_pid = client.pid();
+        let _cleanup = TestPidCleanup(Some(leader_pid));
+
+        {
+            let (lock, cv) = &*slot;
+            *lock.lock().unwrap() = Some(Arc::clone(&client));
+            cv.notify_all();
+        }
+
+        let elapsed = elapsed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader-thread shutdown must finish without hanging");
+        assert!(
+            elapsed < GRACEFUL_CLOSE_TIMEOUT / 2,
+            "reader-thread shutdown stalled for {elapsed:?} (expected << {GRACEFUL_CLOSE_TIMEOUT:?})"
+        );
+        assert!(client.is_closed());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unix_pid_alive(leader_pid) && Instant::now() < deadline {
+            thread::sleep(CHILD_EXIT_POLL);
+        }
+        assert!(!unix_pid_alive(leader_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_shutdown_waits_for_inflight_teardown() {
+        let profile = TempProfileDir::create(10).unwrap();
+        let gate = profile.path().join("release-close");
+        // Emit Test.ready, wait for the first byte of Browser.close, notify
+        // Test.closing, hold until the gate file appears, then reply and exit.
+        let script = write_test_script(
+            profile.path(),
+            "fake-chromium-gated.sh",
+            &format!(
+                r#"printf '{{"method":"Test.ready","params":{{}}}}\0' >&4
+dd bs=1 count=1 <&3 >/dev/null 2>&1 || true
+printf '{{"method":"Test.closing","params":{{}}}}\0' >&4
+until [ -f "{}" ]; do sleep 0.02; done
+printf '{{"id":1,"result":{{}}}}\0' >&4"#,
+                gate.display()
+            ),
+        );
+
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let ready_tx = Mutex::new(Some(ready_tx));
+        let (closing_tx, closing_rx) = mpsc::channel::<()>();
+        let closing_tx = Mutex::new(Some(closing_tx));
+
+        let on_event = Arc::new(move |ev: CdpEvent| match ev.method.as_str() {
+            "Test.ready" => {
+                if let Some(tx) = ready_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            "Test.closing" => {
+                if let Some(tx) = closing_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            _ => {}
+        });
+
+        let raw_child = direct_pipe_command(&script, profile.path())
+            .spawn()
+            .expect("spawn fake chromium");
+        let client = Arc::new(
+            CdpPipeClient::spawn_with_child(
+                OwnedChild::new(raw_child, true),
+                on_event,
+                Arc::new(|| {}),
+            )
+            .expect("create CdpPipeClient"),
+        );
+        let leader_pid = client.pid();
+        let _cleanup = TestPidCleanup(Some(leader_pid));
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("fake chromium should emit Test.ready");
+
+        let c1 = Arc::clone(&client);
+        let t1 = thread::spawn(move || c1.shutdown());
+
+        closing_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("first shutdown should send Browser.close");
+
+        let c2 = Arc::clone(&client);
+        let (t2_tx, t2_rx) = mpsc::channel::<(bool, bool)>();
+        let t2 = thread::spawn(move || {
+            c2.shutdown();
+            let child_cleared = c2.child.lock().unwrap().is_none();
+            let leader_alive = unix_pid_alive(leader_pid);
+            let _ = t2_tx.send((child_cleared, leader_alive));
+        });
+
+        let early = t2_rx.recv_timeout(Duration::from_millis(150));
+        let _ = fs::write(&gate, b"go");
+        assert!(
+            early.is_err(),
+            "concurrent shutdown returned early before in-flight teardown completed: {early:?}"
+        );
+
+        let (child_cleared, leader_alive) = t2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("concurrent shutdown should return once teardown completes");
+        assert!(
+            child_cleared,
+            "child must be dropped before concurrent shutdown returns"
+        );
+        assert!(
+            !leader_alive,
+            "leader pid must be reaped before concurrent shutdown returns"
+        );
+
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 }

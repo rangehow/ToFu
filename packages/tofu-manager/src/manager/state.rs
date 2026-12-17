@@ -584,10 +584,10 @@ impl LifecycleManager {
 
     pub(super) fn disable_legacy_guard(&self) {
         let _ = std::fs::create_dir_all(&self.data_dir);
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.data_dir.join(".tofu_guard_disabled"));
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(
+            self.data_dir
+                .join(crate::datapaths::LEGACY_GUARD_DISABLED_FILE),
+        );
     }
 
     pub(super) fn maintain_process_logs(&self, s: &mut Inner, force: bool) {

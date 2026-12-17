@@ -125,9 +125,10 @@ The runtime check verifies the public index or the sign-in page for a private
 workspace.
 
 Automatic data layout keeps existing checkout data in place and otherwise uses
-the per-user data directory. Frontend build locks, supervisor records and their
-transport or cache files do not select the checkout. The manager resolves the
-data directory before preparation and passes the same absolute path to the
+the per-user data directory. A checkout containing only lifecycle artifacts,
+such as frontend build locks, supervisor journals, the legacy guard marker,
+or runtime release slots, continues using per-user storage. The manager resolves
+the data directory before preparation and passes the same absolute path to the
 managed processes. It records that directory while startup waits for a storage
 lease and carries it through retries and manager reloads. Once a worker
 starts, its lock, heartbeat and storage diagnostics use the recorded launch

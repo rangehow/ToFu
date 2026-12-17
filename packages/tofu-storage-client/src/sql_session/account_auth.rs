@@ -427,6 +427,37 @@ fn evaluate_owned_credential_for_owner(
     payload: &Map<String, Value>,
     auth: &AccountAuthScope,
 ) -> Result<Option<&'static str>, WireResponse> {
+    if operation == "credential.create_if_owner_empty" {
+        // Only the personal first-run request can reach the authority's atomic
+        // create-if-empty operation. In particular it cannot bind an account.
+        let fields = [
+            "owner_user_id",
+            "tenant_id",
+            "credential_id",
+            "name",
+            "prefix",
+            "secret_hash",
+            "scopes",
+            "rate_limit_rpm",
+            "rate_limit_tpd",
+            "created_at",
+            "metadata",
+        ];
+        let personal_bootstrap = payload.get("owner_user_id").and_then(Value::as_u64)
+            == Some(owner)
+            && payload.get("tenant_id").and_then(Value::as_str) == Some("")
+            && payload.get("scopes") == Some(&json!(["admin"]))
+            && payload.get("metadata") == Some(&json!({"origin": "bootstrap_personal_key"}))
+            && payload.keys().all(|key| fields.contains(&key.as_str()));
+        return if personal_bootstrap {
+            Ok(Some("command"))
+        } else {
+            Err(refusal(
+                "database_forbidden",
+                "Personal admin bootstrap escaped the configured owner or credential scope",
+            ))
+        };
+    }
     let admin_user_key_mint = &auth.admin_user_key_mint;
     let password_session_mint = &auth.password_session_mint;
     let operator_key = &auth.operator_key;

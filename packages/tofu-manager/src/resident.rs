@@ -1317,6 +1317,8 @@ fn probe_init_authority(
             })
             .collect(),
         timeout,
+        stdin: None,
+        cancel: None,
     })
     .map_err(|error| format!("candidate engine init failed: {error}"))?;
     if !init.status.success() {

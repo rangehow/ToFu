@@ -91,6 +91,8 @@ fn source_head_with(program: &OsStr, root: &Path, timeout: f64) -> Option<String
             (OsString::from("GIT_OPTIONAL_LOCKS"), OsString::from("0")),
         ],
         timeout,
+        stdin: None,
+        cancel: None,
     })
     .ok()?;
     if !output.status.success() {

@@ -419,6 +419,8 @@ fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
         env_clear: false,
         envs: Vec::new(),
         timeout,
+        stdin: None,
+        cancel: None,
     }) else {
         return Vec::new();
     };

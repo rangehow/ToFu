@@ -14,7 +14,7 @@
 //! the API build and the execution engine all describe one revision.
 
 use crate::certification::sha256_file;
-use crate::child::{self, Spec};
+use crate::child::{self, CaptureError, CaptureSpec, Spec};
 use crate::envpolicy::Env;
 use crate::flock::FlockLease;
 use crate::json::{read_object, write_private_atomic, Object, ObjectExt};
@@ -26,6 +26,7 @@ use crate::toml_lite;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -409,16 +410,39 @@ fn acquire_build_lock(root: &Path, cancel: Option<&AtomicBool>) -> Result<FlockL
     fs::create_dir_all(root)
         .map_err(|error| format!("Cannot prepare runtime build directory: {error}"))?;
     let lock_path = root.join(BUILD_LOCK_FILE);
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!(
+                "Cannot open runtime build lock {}: refusing to follow symlink",
+                lock_path.display()
+            ));
+        }
+    }
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
-    options.mode(0o600);
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let file = options.open(&lock_path).map_err(|error| {
         format!(
             "Cannot open runtime build lock {}: {error}",
             lock_path.display()
         )
     })?;
+    let metadata = file.metadata().map_err(|error| {
+        format!(
+            "Cannot inspect runtime build lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "Cannot open runtime build lock {}: path is not a regular file",
+            lock_path.display()
+        ));
+    }
     let deadline = Instant::now() + Duration::from_secs_f64(ARTIFACT_PREPARATION_SECONDS);
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -542,11 +566,8 @@ fn git_read_blobs_batch(
     git_env: &Env,
     revision: &str,
     paths: &[String],
-    _cancel: Option<&AtomicBool>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Option<String>>, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     if paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -557,23 +578,30 @@ fn git_read_blobs_batch(
         stdin_buf.push_str(path);
         stdin_buf.push('\n');
     }
-    let mut cmd = Command::new("git");
-    cmd.current_dir(project)
-        .env_clear()
-        .envs(git_env)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("Read runtime Cargo manifests failed to start git: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(stdin_buf.as_bytes());
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("Read runtime Cargo manifests failed: {error}"))?;
+    let envs: Vec<(OsString, OsString)> = git_env
+        .iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect();
+    let output = child::run_captured(CaptureSpec {
+        program: OsStr::new("git"),
+        args: vec![OsString::from("cat-file"), OsString::from("--batch")],
+        cwd: Some(project),
+        env_clear: true,
+        envs,
+        timeout: ARTIFACT_PREPARATION_SECONDS,
+        stdin: Some(stdin_buf.as_bytes()),
+        cancel,
+    })
+    .map_err(|error| match error {
+        CaptureError::Spawn(err) | CaptureError::Setup(err) => {
+            format!("Read runtime Cargo manifests failed to start git: {err}")
+        }
+        CaptureError::Cancelled => {
+            "Read runtime Cargo manifests was cancelled because a restart needs the generation."
+                .into()
+        }
+        other => format!("Read runtime Cargo manifests failed: {other}"),
+    })?;
     if !output.status.success() {
         return Err(format!(
             "Read runtime Cargo manifests failed: {}",
@@ -600,15 +628,18 @@ fn git_read_blobs_batch(
             .next()
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| format!("Unexpected git cat-file header: {header}"))?;
-        if pos + size > bytes.len() {
+        let Some(end) = pos.checked_add(size) else {
+            return Err("Truncated git cat-file --batch output".into());
+        };
+        if end > bytes.len() {
             return Err("Truncated git cat-file --batch output".into());
         }
         let body = if kind == "blob" {
-            Some(String::from_utf8_lossy(&bytes[pos..pos + size]).into_owned())
+            Some(String::from_utf8_lossy(&bytes[pos..end]).into_owned())
         } else {
             None
         };
-        pos += size;
+        pos = end;
         if pos < bytes.len() && bytes[pos] == b'\n' {
             pos += 1;
         }
@@ -2285,6 +2316,103 @@ done
         assert_eq!(
             fs::read_to_string(&runtime.server.binary).unwrap(),
             "tofu-server recovered\n"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn acquire_build_lock_rejects_symlink_and_fifo_without_blocking() {
+        let root = scratch("build-lock-special");
+
+        let target = root.join("target-lock");
+        fs::write(&target, b"real").unwrap();
+        let sym_dir = root.join("sym");
+        fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join(BUILD_LOCK_FILE)).unwrap();
+        let sym_err = match acquire_build_lock(&sym_dir, None) {
+            Ok(_) => panic!("acquire_build_lock must reject a symlink lockfile"),
+            Err(err) => err,
+        };
+        assert!(!sym_err.is_empty());
+
+        let dangling_target = root.join("dangling-target");
+        let dangling_dir = root.join("dangling");
+        fs::create_dir_all(&dangling_dir).unwrap();
+        std::os::unix::fs::symlink(&dangling_target, dangling_dir.join(BUILD_LOCK_FILE)).unwrap();
+        assert!(acquire_build_lock(&dangling_dir, None).is_err());
+        assert!(
+            !dangling_target.exists(),
+            "acquire_build_lock must not create a dangling symlink target"
+        );
+
+        let clean_dir = root.join("clean");
+        let lease = acquire_build_lock(&clean_dir, None).unwrap();
+        let mode = fs::symlink_metadata(clean_dir.join(BUILD_LOCK_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(lease);
+
+        let fifo_dir = root.join("fifo");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join(BUILD_LOCK_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fifo_dir_clone = fifo_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = acquire_build_lock(&fifo_dir_clone, None).map(|_| ());
+            let _ = tx.send(result);
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            let _ = OpenOptions::new().write(true).open(&fifo);
+        }
+        handle.join().unwrap();
+        let result = outcome.expect("acquire_build_lock blocked on FIFO");
+        assert!(
+            result.is_err(),
+            "acquire_build_lock must reject FIFO lockfile"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_read_blobs_batch_reads_binary_and_respects_cancel() {
+        let root = repository("blob-batch");
+        let binary_bytes: &[u8] = b"\xff\xfe\x00not-utf8\nline2";
+        fs::write(root.join("bin.dat"), binary_bytes).unwrap();
+        fs::write(root.join("after.txt"), "hello after binary\n").unwrap();
+        let revision = commit_all(&root, "add binary and text blobs");
+        let git_env = clean_git_env(&env_with_cargo(&root));
+
+        let paths = vec![
+            "bin.dat".to_owned(),
+            "missing.txt".to_owned(),
+            "after.txt".to_owned(),
+        ];
+        let blobs = git_read_blobs_batch(&root, &git_env, &revision, &paths, None).unwrap();
+        assert_eq!(blobs.len(), 3);
+        assert_eq!(
+            blobs[0].as_deref(),
+            Some(String::from_utf8_lossy(binary_bytes).as_ref())
+        );
+        assert_eq!(blobs[1], None);
+        assert_eq!(blobs[2].as_deref(), Some("hello after binary\n"));
+
+        let cancel = AtomicBool::new(true);
+        let err =
+            git_read_blobs_batch(&root, &git_env, &revision, &paths, Some(&cancel)).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("cancel"),
+            "expected cancellation error, got: {err}"
         );
 
         let _ = fs::remove_dir_all(root);

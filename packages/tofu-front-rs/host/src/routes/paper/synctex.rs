@@ -1,6 +1,7 @@
 //! Pure-Rust SyncTeX parser, PDF MediaBox/geometry parser, and LaTeX layout section scanner.
 
 use super::*;
+pub(super) use tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
 
 // ── Retained Paper Build SyncTeX + Layout (zero external crates) ─────
 
@@ -8,7 +9,6 @@ const TEX_PT_TO_BP: f64 = 72.0 / 72.27;
 const ONE_INCH_PT: f64 = 72.27;
 const SP_TO_BP: f64 = (72.0 / 72.27) / 65536.0;
 const BODY_BOTTOM_EPS_BP: f64 = 3.0;
-pub(super) const MAX_SYNCTEX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 struct SyncTexBox {

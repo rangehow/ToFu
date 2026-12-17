@@ -70,6 +70,7 @@ function setupDom(initialHeight = 96) {
   });
   return {
     wrapper,
+    chat,
     area,
     scope,
     ports,
@@ -293,4 +294,54 @@ it('falls back to .scroll-to-bottom-btn and resolves #scrollToBottomBtn via wrap
   expect(globalButton.style.getPropertyValue('--input-area-h')).toBe('');
   detachedScope.destroy();
   expect(detachedButton.style.getPropertyValue('--input-area-h')).toBe('');
+});
+
+it('skips #chatContainer scroll callbacks while hidden by world workspace and preserves visible single-frame coalescing', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const frames: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+    frames.push(callback);
+    return frames.length;
+  });
+  const cafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+  cleanups.push(() => { rafSpy.mockRestore(); cafSpy.mockRestore(); });
+  const flush = () => frames.splice(0).forEach(callback => callback(0));
+
+  const f = setupDom(96);
+  document.body.dataset.workspace = 'world';
+  delete document.body.dataset.conversationDock;
+  installChromeGeometry(f.scope, document, f.ports);
+
+  f.chat.dispatchEvent(new Event('scroll'));
+  f.chat.dispatchEvent(new Event('scroll'));
+  expect(frames).toHaveLength(1);
+  flush();
+  expect(f.ports.updateActiveTurn).not.toHaveBeenCalled();
+  expect(f.ports.updateScrollButton).not.toHaveBeenCalled();
+
+  // Returning to chat still schedules a single coalesced frame for scroll bursts (frame latch was cleared).
+  document.body.dataset.workspace = 'chat';
+  f.chat.dispatchEvent(new Event('scroll'));
+  f.chat.dispatchEvent(new Event('scroll'));
+  expect(frames).toHaveLength(1);
+  flush();
+  expect(f.ports.updateActiveTurn).toHaveBeenCalledTimes(1);
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
+
+  // Hiding into world workspace before a queued scroll frame runs suppresses both callbacks.
+  f.chat.dispatchEvent(new Event('scroll'));
+  expect(frames).toHaveLength(1);
+  document.body.dataset.workspace = 'world';
+  flush();
+  expect(f.ports.updateActiveTurn).toHaveBeenCalledTimes(1);
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(1);
+
+  // Docked chat inside world workspace remains visible and updates normally.
+  document.body.dataset.conversationDock = 'chat';
+  f.chat.dispatchEvent(new Event('scroll'));
+  flush();
+  expect(f.ports.updateActiveTurn).toHaveBeenCalledTimes(2);
+  expect(f.ports.updateScrollButton).toHaveBeenCalledTimes(2);
 });

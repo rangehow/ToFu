@@ -1019,3 +1019,138 @@ it('paneResize leaves a queued scrollToTurn layout correction intact', () => {
   f.flush();
   expect(f.viewport.scrollTop).toBe(260);
 });
+
+it('skips writeBottom layout reads and writes while hidden by world workspace and re-pins on same-height reveal', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const prevWorkspace = document.body.dataset.workspace;
+  const prevDock = document.body.dataset.conversationDock;
+  const prevLanding = document.documentElement.dataset.landing;
+  const prevHash = window.location.hash;
+  document.body.dataset.workspace = 'chat';
+  delete document.body.dataset.conversationDock;
+
+  const viewport = document.createElement('main');
+  const root = document.createElement('article');
+  viewport.append(root);
+  document.body.append(viewport);
+  let clientHeight = 400;
+  let scrollHeight = 1000;
+  let scrollTop = 600;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let scrollTopReads = 0;
+  let scrollTopWrites = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTopWrites += 1; scrollTop = value; },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') scrollTop = options.top;
+  }) as unknown as typeof viewport.scrollTo;
+  const frames: Array<() => void> = [];
+  const cancels: Array<ReturnType<typeof vi.fn>> = [];
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: (cb) => {
+      frames.push(cb);
+      const cancel = vi.fn();
+      cancels.push(cancel);
+      return cancel;
+    },
+  });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+    if (prevWorkspace === undefined) delete document.body.dataset.workspace;
+    else document.body.dataset.workspace = prevWorkspace;
+    if (prevDock === undefined) delete document.body.dataset.conversationDock;
+    else document.body.dataset.conversationDock = prevDock;
+    if (prevLanding === undefined) delete document.documentElement.dataset.landing;
+    else document.documentElement.dataset.landing = prevLanding;
+    window.location.hash = prevHash;
+  });
+
+  const resetCounters = () => {
+    clientHeightReads = 0;
+    scrollHeightReads = 0;
+    scrollTopReads = 0;
+    scrollTopWrites = 0;
+    scrollCalls.length = 0;
+  };
+
+  // Deferred followLatest firing after #/world hides classic chat must not read layout or scroll to 0.
+  port.followLatest?.(root, { force: false });
+  document.body.dataset.workspace = 'world';
+  clientHeight = 0;
+  scrollHeight = 0;
+  resetCounters();
+  frames.splice(0).forEach(cb => cb());
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollTopWrites).toBe(0);
+  expect(scrollCalls).toEqual([]);
+  expect(scrollTop).toBe(600);
+
+  // Returning to chat at the exact previous height (without an intervening 0 entry) still re-pins via needsResizePin.
+  document.body.dataset.workspace = 'chat';
+  clientHeight = 400;
+  scrollHeight = 1400;
+  resetCounters();
+  FakeResizeObserver.deliver([{ contentRect: { height: 400 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollCalls).toEqual([{ top: 1000, behavior: 'instant' }]);
+  expect(scrollTop).toBe(1000);
+
+  // Once re-pinned, a repeated unchanged-height delivery stays a zero-read no-op.
+  scrollTop = 200;
+  resetCounters();
+  FakeResizeObserver.deliver([{ contentRect: { height: 400 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+
+  // A stale positive-height resize while hidden also skips layout reads, keeps a queued follow frame, and re-pins on reveal.
+  document.body.dataset.workspace = 'world';
+  clientHeight = 0;
+  scrollHeight = 0;
+  port.followLatest?.(root, { force: false });
+  const pendingCancel = cancels.at(-1)!;
+  resetCounters();
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollTopWrites).toBe(0);
+  expect(scrollCalls).toEqual([]);
+  expect(pendingCancel).not.toHaveBeenCalled();
+
+  document.body.dataset.workspace = 'chat';
+  clientHeight = 450;
+  scrollHeight = 1600;
+  resetCounters();
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollCalls).toEqual([{ top: 1150, behavior: 'instant' }]);
+  expect(pendingCancel).toHaveBeenCalledTimes(1);
+
+  // Docked chat inside world workspace remains visible and pins normally.
+  document.body.dataset.workspace = 'world';
+  document.body.dataset.conversationDock = 'chat';
+  scrollHeight = 1800;
+  resetCounters();
+  port.followLatest?.(root, { force: false });
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollCalls).toEqual([{ top: 1350, behavior: 'instant' }]);
+});

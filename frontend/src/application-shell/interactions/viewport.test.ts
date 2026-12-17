@@ -37,3 +37,44 @@ it('coalesces mobile keyboard geometry, preserves reader intent and retires ever
     expect(follow).toHaveBeenCalledTimes(2);
   } finally { dispose(); input.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
 });
+
+it('applies initial viewport height once without scheduling a redundant post-boot frame, and still schedules on resize', () => {
+  const frames: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+    frames.push(callback);
+    return frames.length;
+  });
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+  const prevInnerHeight = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+  Object.defineProperty(window, 'innerHeight', { value: 900, configurable: true, writable: true });
+  const isMobileViewport = vi.fn(() => false);
+  const maintainConversationFollow = vi.fn();
+  const dispose = installViewportHeightGuard(window, document, {
+    isMobileViewport,
+    maintainConversationFollow,
+  });
+  try {
+    expect(isMobileViewport).toHaveBeenCalledTimes(1);
+    expect(maintainConversationFollow).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.style.getPropertyValue('height')).toBe('900px');
+    expect(document.documentElement.style.getPropertyPriority('height')).toBe('important');
+    expect(document.body.style.getPropertyValue('height')).toBe('900px');
+    expect(document.documentElement.style.getPropertyValue('--vh100')).toBe('900px');
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(0);
+
+    Object.defineProperty(window, 'innerHeight', { value: 760, configurable: true, writable: true });
+    window.dispatchEvent(new Event('resize'));
+    expect(frames).toHaveLength(1);
+    frames.splice(0).forEach(callback => callback(0));
+    expect(isMobileViewport).toHaveBeenCalledTimes(2);
+    expect(maintainConversationFollow).toHaveBeenCalledTimes(2);
+    expect(document.documentElement.style.getPropertyValue('height')).toBe('760px');
+    expect(document.body.style.getPropertyValue('height')).toBe('760px');
+    expect(document.documentElement.style.getPropertyValue('--vh100')).toBe('760px');
+  } finally {
+    dispose();
+    if (prevInnerHeight) Object.defineProperty(window, 'innerHeight', prevInnerHeight);
+    vi.restoreAllMocks();
+  }
+});

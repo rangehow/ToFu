@@ -249,6 +249,56 @@ fn windowed_sealed_read_uses_exact_window_semantics() {
 }
 
 #[test]
+fn read_window_serves_sealed_prefix_when_unsealed_tail_exists_and_reports_lane_total() {
+    let mut database = authority();
+    seal_to(&mut database, "conv-partial", 80, 0);
+    let mut transaction = database.begin(1, 7).unwrap();
+
+    let (messages, total, start, end) = read_window(
+        &database,
+        &mut transaction,
+        "conv-partial",
+        5,
+        Some(30),
+        100,
+    )
+    .unwrap()
+    .expect("window fully inside sealed prefix must hit archive");
+    assert_eq!((total, start, end, messages.len()), (100, 25, 30, 5));
+    assert_eq!(messages[0]["content"], json!("message 25"));
+
+    let (edge, total, start, end) = read_window(
+        &database,
+        &mut transaction,
+        "conv-partial",
+        5,
+        Some(80),
+        100,
+    )
+    .unwrap()
+    .expect("window ending exactly at sealed_messages must hit archive");
+    assert_eq!((total, start, end, edge.len()), (100, 75, 80, 5));
+    assert_eq!(edge[4]["content"], json!("message 79"));
+
+    // Straddling or tail windows must return `None` instead of clamping to `sealed_messages`.
+    assert!(read_window(
+        &database,
+        &mut transaction,
+        "conv-partial",
+        5,
+        Some(81),
+        100
+    )
+    .unwrap()
+    .is_none());
+    assert!(
+        read_window(&database, &mut transaction, "conv-partial", 5, None, 100)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn zero_window_reads_all_sealed_messages_and_respects_before() {
     let mut database = authority();
     seal_to(&mut database, "full-window", 80, 0);

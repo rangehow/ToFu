@@ -1,3 +1,21 @@
+#[test]
+fn carried_recovery_hash_matches_every_block_size_after_reusing_storage() {
+    let mut lookup = CarriedRecoveryLookup::default();
+    for len in [
+        0,
+        1,
+        1024 - BlockId::DOMAIN.len(),
+        1024,
+        4096,
+        crate::transaction::MAX_CARRIED_PAYLOAD_BYTES,
+        9,
+        0,
+    ] {
+        let payload: Vec<_> = (0..len).map(|i| i as u8).collect();
+        assert_eq!(lookup.carried_id(&payload), BlockId::for_payload(&payload));
+    }
+}
+
 struct PausingHistoryReader {
     inner: Arc<dyn VfsPositionedReader>,
     entered: std::sync::mpsc::Sender<()>,

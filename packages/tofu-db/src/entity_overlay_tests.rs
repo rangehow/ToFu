@@ -1247,3 +1247,275 @@ fn private_overlay_merge_retains_partial_key_cursor_and_empty_tail_case() {
         );
     }
 }
+
+fn pending_prefix(count: u16) -> (Arc<DeterministicVfs>, AuthorityDatabase) {
+    let (vfs, mut db) = overlay_authority();
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    for i in 0..count {
+        db.entity_put(
+            &mut tx,
+            entity_key("items", &i.to_be_bytes()),
+            vec![i as u8; 128],
+        )
+        .unwrap();
+    }
+    db.commit(tx).unwrap();
+    db.set_overlay_budget_for_test(1);
+    (vfs, db)
+}
+
+fn replace_and_delete(db: &mut AuthorityDatabase) -> io::Result<u64> {
+    let mut tx = db.begin(TENANT, OWNER)?;
+    db.entity_delete(&mut tx, entity_key("items", &0u16.to_be_bytes()))?;
+    db.entity_put(
+        &mut tx,
+        entity_key("items", &1u16.to_be_bytes()),
+        b"replaced".to_vec(),
+    )?;
+    db.entity_put(&mut tx, entity_key("items", b"new"), b"appended".to_vec())?;
+    db.commit(tx).map(|result| result.transaction_sequence)
+}
+
+#[test]
+fn full_drain_publishes_one_root_for_an_in_budget_leaf_span() {
+    let (vfs, mut db) = overlay_authority();
+    for base in [0u32, 4096] {
+        for batch in 0..32 {
+            let mut tx = db.begin(TENANT, OWNER).unwrap();
+            for i in 0..128 {
+                let key = base + batch * 128 + i;
+                db.entity_put(
+                    &mut tx,
+                    entity_key("span", &key.to_be_bytes()),
+                    vec![7; 128],
+                )
+                .unwrap();
+            }
+            db.commit(tx).unwrap();
+        }
+        let first = base.to_be_bytes();
+        let last = (base + 4095).to_be_bytes();
+        let pinned = db.build_read_replica().unwrap();
+        put(&mut db, "span", &first, b"new");
+        delete(&mut db, "span", &last);
+        let head = db.writer_engine().unwrap().state().durable_sequence;
+        db.merge_entity_overlay_fully().unwrap();
+        assert_eq!(
+            db.writer_engine().unwrap().state().durable_sequence,
+            head + 1
+        );
+        assert_eq!(db.entity_overlay_entries_for_test(), 0);
+        assert_eq!(get(&pinned, "span", &first), Some(vec![7; 128]));
+        assert_eq!(get(&pinned, "span", &last), Some(vec![7; 128]));
+        let recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+        assert_eq!(recovered.entity_overlay_entries_for_test(), 0);
+        assert_eq!(get(&recovered, "span", &first), Some(b"new".to_vec()));
+        assert_eq!(get(&recovered, "span", &last), None);
+        for i in 1..4095 {
+            assert_eq!(
+                get(&recovered, "span", &(base + i).to_be_bytes()),
+                Some(vec![7; 128])
+            );
+        }
+    }
+}
+
+#[test]
+fn foreground_merge_and_new_writes_share_one_durable_sequence() {
+    // The initial slice consumes at most 64 positions, then adds three.
+    for (count, pending) in [(8, 3), (256, 195)] {
+        let (vfs, mut db) = pending_prefix(count);
+        let before = scan_all(&db, "items");
+        let reader = db.build_read_replica().unwrap();
+        let mut conflict = db.begin(TENANT, OWNER).unwrap();
+        let key = entity_key("items", &1u16.to_be_bytes());
+        assert_eq!(
+            db.entity_get(&mut conflict, &key).unwrap(),
+            Some(vec![1; 128])
+        );
+        db.entity_put(&mut conflict, key, b"stale".to_vec())
+            .unwrap();
+        let head = db.engine_mut_for_test().state().durable_sequence;
+        let sequence = replace_and_delete(&mut db).unwrap();
+        assert_eq!(
+            sequence,
+            head + 1,
+            "a forced merge must share the caller's WAL append"
+        );
+        assert_eq!(scan_all(&reader, "items"), before);
+        assert_eq!(db.entity_overlay_entries_for_test(), pending);
+        assert_eq!(
+            db.commit(conflict).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let after = scan_all(&db, "items");
+        assert_eq!(after.len(), count as usize);
+        assert_eq!(after[0].1, b"replaced");
+        assert_eq!(after[1..after.len() - 1], before[2..]);
+        assert_eq!(after.last().unwrap().1, b"appended");
+        // Reopen from the synced WAL before Drop, then from retired history.
+        for checkpoint in [false, true] {
+            if checkpoint {
+                db.checkpoint_wal_window().unwrap();
+            }
+            let mut recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+            assert_eq!(scan_all(&recovered, "items"), after);
+            assert_eq!(recovered.entity_overlay_entries_for_test(), pending);
+            recovered.merge_entity_overlay_fully().unwrap();
+            assert_eq!(scan_all(&recovered, "items"), after);
+        }
+    }
+}
+
+#[test]
+fn foreground_merge_replays_with_blob_after_deferred_spill() {
+    use crate::engine::SpillDeferralScope;
+    use crate::transaction::MAX_CARRIED_PAYLOAD_BYTES;
+
+    // Leave room for the blob metadata but less than the 64 existing values.
+    let mut blob = vec![0; MAX_CARRIED_PAYLOAD_BYTES - 4096];
+    blake3::Hasher::new().finalize_xof().fill(&mut blob);
+    let stage = |db: &AuthorityDatabase| {
+        let mut tx = db.begin(TENANT, OWNER).unwrap();
+        let reference = db
+            .stage_blob(&mut tx, &mut blob.as_slice(), blob.len() as u64)
+            .unwrap();
+        db.entity_put(
+            &mut tx,
+            entity_key("attachments", b"k"),
+            reference.manifest_block_id.0.to_vec(),
+        )
+        .unwrap();
+        (tx, reference)
+    };
+    // The blob by itself fits in a single carried transaction.
+    let (_, mut control) = overlay_authority();
+    {
+        let _scope = SpillDeferralScope::allow();
+        control.commit(stage(&control).0).unwrap();
+    }
+    let (vfs, mut db) = pending_prefix(64);
+    let before = scan_all(&db, "items");
+    let head = db.writer_engine().unwrap().state().clone();
+    let wal_len = db.writer_engine().unwrap().wal_len();
+    let deferred = {
+        let scope = SpillDeferralScope::allow();
+        let err = db.commit(stage(&db).0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        scope.take_deferred().unwrap()
+    };
+    assert_eq!(db.writer_engine().unwrap().state(), &head);
+    assert_eq!(db.writer_engine().unwrap().wal_len(), wal_len);
+    assert_eq!(db.entity_overlay_entries_for_test(), 64);
+    assert_eq!(scan_all(&db, "items"), before);
+    assert_eq!(get(&db, "attachments", b"k"), None);
+    db.block_store_shared()
+        .publish_deferred_spill(&deferred)
+        .unwrap();
+    let (tx, reference) = stage(&db);
+    let committed = db.commit(tx).unwrap();
+    assert_eq!(committed.transaction_sequence, head.durable_sequence + 1);
+    let recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+    assert_eq!(recovered.entity_overlay_entries_for_test(), 1);
+    assert_eq!(scan_all(&recovered, "items"), before);
+    assert_eq!(
+        get(&recovered, "attachments", b"k"),
+        Some(reference.manifest_block_id.0.to_vec())
+    );
+    let mut reader = recovered.blob_reader(TENANT, OWNER, reference).unwrap();
+    for chunk in blob.chunks(crate::blob::BLOB_CHUNK_BYTES) {
+        assert_eq!(reader.next_chunk().unwrap().unwrap().as_slice(), chunk);
+    }
+    assert!(reader.next_chunk().unwrap().is_none());
+}
+
+#[test]
+fn foreground_merge_faults_never_publish_a_prefix_without_its_delta() {
+    let (vfs, mut db) = pending_prefix(96);
+    let before = scan_all(&db, "items");
+    let head = db.engine_mut_for_test().state().durable_sequence;
+    vfs.arm_fault(None).unwrap();
+    let committed = replace_and_delete(&mut db).unwrap();
+    let trace = vfs.trace().unwrap();
+    let after = scan_all(&db, "items");
+    assert_eq!(committed, head + 1);
+    assert!(trace.contains(&Operation::Write));
+    for (index, operation) in trace.iter().enumerate() {
+        let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
+        match operation {
+            Operation::Write => actions.push(FaultAction::ShortWrite(7)),
+            Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory => {
+                actions.push(FaultAction::DropSync)
+            }
+            _ => {}
+        }
+        for action in actions {
+            let (vfs, mut db) = pending_prefix(96);
+            vfs.arm_fault(Some(FaultRule {
+                operation_number: index as u64 + 1,
+                action,
+            }))
+            .unwrap();
+            let attempt = replace_and_delete(&mut db);
+            let mut recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+            let recovered_sequence = recovered.engine_mut_for_test().state().durable_sequence;
+            let expected = if recovered_sequence == head {
+                assert!(attempt.is_err() || matches!(action, FaultAction::DropSync));
+                &before
+            } else {
+                assert_eq!(recovered_sequence, committed);
+                &after
+            };
+            assert_eq!(
+                &scan_all(&recovered, "items"),
+                expected,
+                "operation {index} {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn embedded_foreground_merge_preparation_can_be_discarded() {
+    use crate::entity::EntityDatabase;
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    let dir = Path::new("/db");
+    vfs.create_dir(dir).unwrap();
+    vfs.sync_directory(Path::new("/")).unwrap();
+    let mut db = EntityDatabase::initialize_with_vfs(dir, vfs.clone()).unwrap();
+    db.set_write_overlay_enabled(true);
+    db.set_overlay_budget_for_test(1);
+    let key = entity_key("items", b"a");
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"old".to_vec()).unwrap();
+    let head = db.commit(tx).unwrap();
+    let old = db.begin_read(TENANT, OWNER).unwrap();
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"discard".to_vec()).unwrap();
+    drop(db.prepare_commit(tx).unwrap());
+    assert_eq!(db.writer_engine().unwrap().state().durable_sequence, head);
+    assert!(db.overlay_has_entries().unwrap());
+    assert_eq!(
+        db.begin_read(TENANT, OWNER)
+            .unwrap()
+            .get(&db, &key)
+            .unwrap()
+            .unwrap(),
+        b"old"
+    );
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"committed".to_vec()).unwrap();
+    assert_eq!(db.commit(tx).unwrap(), head + 1);
+    assert_eq!(old.get(&db, &key).unwrap().unwrap(), b"old");
+    let recovered =
+        EntityDatabase::open_with_vfs(dir, Arc::new(vfs.fork_durable().unwrap())).unwrap();
+    assert_eq!(
+        recovered
+            .begin_read(TENANT, OWNER)
+            .unwrap()
+            .get(&recovered, &key)
+            .unwrap()
+            .unwrap(),
+        b"committed"
+    );
+}

@@ -1230,6 +1230,16 @@ fn parse_message_page(
     Ok((start, total))
 }
 
+fn malformed_conversation_get(message: &str) -> RouteStorageError {
+    RouteStorageError::new(
+        "database_protocol_error",
+        message,
+        false,
+        None,
+        Some("conversation.get".to_owned()),
+    )
+}
+
 pub(super) async fn get_document(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -1250,72 +1260,95 @@ pub(super) async fn get_document(
         return Ok(result.as_object().cloned());
     }
 
-    // Complete read: single RPC when it fits, else rev-pinned windowed stitching
-    // matching `packages/tofu-front-rs/host/src/routes/conversations.rs.get_complete`.
-    let mut full_payload = Map::new();
-    full_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    full_payload.insert("user_id".to_owned(), Value::from(user_id));
-    full_payload.insert("derive_messages".to_owned(), Value::Bool(true));
-    match routes.query("conversation.get", full_payload).await {
-        Ok(value) => return Ok(value.as_object().cloned()),
-        Err(error) if error.is_resource_bound_refusal() => {}
-        Err(error) => return Err(error),
-    }
+    // Complete read: start with a bounded `MAX_WINDOW` page (still 1 RPC when
+    // `total <= MAX_WINDOW` and it fits) instead of an unwindowed read that can
+    // fail-first at the authority payload bound. Stitch older pages with a
+    // rev-pinned cursor, falling back to a 1-message tail probe and page-size
+    // halving on `is_resource_bound_refusal()`.
+    let query_window = |page_window: i64, before_seq: Option<i64>| {
+        let mut payload = Map::new();
+        payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+        payload.insert("user_id".to_owned(), Value::from(user_id));
+        payload.insert("derive_messages".to_owned(), Value::Bool(true));
+        payload.insert("message_window".to_owned(), Value::from(page_window));
+        if let Some(seq) = before_seq {
+            payload.insert("before_sequence".to_owned(), Value::from(seq));
+        }
+        payload
+    };
 
-    // Tail probe (1 message) to get authoritative total_count.
-    let mut probe_payload = Map::new();
-    probe_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    probe_payload.insert("user_id".to_owned(), Value::from(user_id));
-    probe_payload.insert("derive_messages".to_owned(), Value::Bool(true));
-    probe_payload.insert("message_window".to_owned(), Value::from(1));
-    let probe_val = routes.query("conversation.get", probe_payload).await?;
-    let Some(probe_doc) = probe_val.as_object() else {
+    let (first_val, used_probe) = match routes
+        .query("conversation.get", query_window(MAX_WINDOW, None))
+        .await
+    {
+        Ok(value) => (value, false),
+        Err(error) if error.is_resource_bound_refusal() => {
+            // Tail probe (1 message) to get authoritative `total_count` and
+            // avoid repeated overshooting refusals when shrinking `page_size`.
+            let probe_val = routes
+                .query("conversation.get", query_window(1, None))
+                .await?;
+            (probe_val, true)
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(mut first_doc) = first_val.as_object().cloned() else {
         return Ok(None);
     };
-    let probe_msgs = probe_doc
+    let first_msgs_len = first_doc
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| {
-            RouteStorageError::new(
-                "database_protocol_error",
-                "conversation transcript projection is malformed",
-                false,
-                None,
-                Some("conversation.get".to_owned()),
-            )
-        })?;
-    let (_, total) = parse_message_page(probe_doc, probe_msgs.len() as i64, None)?;
-    if total == 0 {
-        let mut out = Map::new();
-        out.insert(
-            "metadata".to_owned(),
-            probe_doc
-                .get("metadata")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        );
-        out.insert("messages".to_owned(), Value::Array(Vec::new()));
-        return Ok(Some(out));
+            malformed_conversation_get("conversation transcript projection is malformed")
+        })?
+        .len() as i64;
+    let (first_start, first_total) = parse_message_page(&first_doc, first_msgs_len, None)?;
+    if first_start == 0 {
+        first_doc.remove("message_page");
+        return Ok(Some(first_doc));
     }
 
-    let mut page_size = (total / 2).clamp(1, MAX_WINDOW);
-    let mut before_seq = total;
-    let mut stitched_metadata: Option<Map<String, Value>> = None;
-    let mut pinned_rev: Option<i64> = None;
-    let mut pinned_total: Option<i64> = None;
-    let mut windows: Vec<Vec<Value>> = Vec::new();
+    let stitched_metadata = first_doc
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| {
+            malformed_conversation_get("conversation metadata projection is malformed")
+        })?;
+    let pinned_rev = stitched_metadata
+        .get("rev")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| malformed_conversation_get("conversation revision is malformed"))?;
+    let pinned_total = first_total;
+    let first_msgs = match first_doc.remove("messages") {
+        Some(Value::Array(msgs)) => msgs,
+        _ => {
+            return Err(malformed_conversation_get(
+                "conversation transcript projection is malformed",
+            ));
+        }
+    };
+
+    let mut page_size = if used_probe {
+        (first_total / 2).clamp(1, (MAX_WINDOW / 2).max(1))
+    } else {
+        MAX_WINDOW
+    };
+    let mut before_seq = first_start;
+    let mut windows: Vec<Vec<Value>> = vec![first_msgs];
 
     loop {
-        let mut win_payload = Map::new();
-        win_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-        win_payload.insert("user_id".to_owned(), Value::from(user_id));
-        win_payload.insert("derive_messages".to_owned(), Value::Bool(true));
-        win_payload.insert("message_window".to_owned(), Value::from(page_size));
-        win_payload.insert("before_sequence".to_owned(), Value::from(before_seq));
-        let win_val = match routes.query("conversation.get", win_payload).await {
+        let req_window = page_size.min(before_seq);
+        let win_val = match routes
+            .query(
+                "conversation.get",
+                query_window(req_window, Some(before_seq)),
+            )
+            .await
+        {
             Ok(value) => value,
-            Err(error) if error.is_resource_bound_refusal() && page_size > 1 => {
-                page_size = (page_size / 2).max(1);
+            Err(error) if error.is_resource_bound_refusal() && req_window > 1 => {
+                page_size = (req_window / 2).max(1);
                 continue;
             }
             Err(error) => return Err(error),
@@ -1327,53 +1360,24 @@ pub(super) async fn get_document(
             .get("metadata")
             .and_then(Value::as_object)
             .ok_or_else(|| {
-                RouteStorageError::new(
-                    "database_protocol_error",
-                    "conversation metadata projection is malformed",
-                    false,
-                    None,
-                    Some("conversation.get".to_owned()),
-                )
+                malformed_conversation_get("conversation metadata projection is malformed")
             })?;
         let msgs = win_doc
             .get("messages")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                RouteStorageError::new(
-                    "database_protocol_error",
-                    "conversation transcript projection is malformed",
-                    false,
-                    None,
-                    Some("conversation.get".to_owned()),
-                )
+                malformed_conversation_get("conversation transcript projection is malformed")
             })?;
         let (start, win_total) = parse_message_page(win_doc, msgs.len() as i64, Some(before_seq))?;
-        let rev = meta.get("rev").and_then(Value::as_i64).ok_or_else(|| {
-            RouteStorageError::new(
-                "database_protocol_error",
-                "conversation revision is malformed",
-                false,
-                None,
-                Some("conversation.get".to_owned()),
-            )
-        })?;
-        let changed = match (pinned_rev, pinned_total) {
-            (None, None) => {
-                stitched_metadata = Some(meta.clone());
-                pinned_rev = Some(rev);
-                pinned_total = Some(win_total);
-                start + (msgs.len() as i64) != win_total
-            }
-            (Some(prev_rev), Some(prev_total)) => {
-                // Historical pages strictly below `prev_total` remain consistent
-                // while live tail streaming advances `rev` or appends new turns
-                // past `prev_total`. Reject only truncation/rewind or mismatched
-                // page boundaries (already enforced by `parse_message_page`).
-                rev < prev_rev || win_total < prev_total
-            }
-            _ => true,
-        };
-        if changed {
+        let rev = meta
+            .get("rev")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| malformed_conversation_get("conversation revision is malformed"))?;
+        // Historical pages strictly below `pinned_total` remain consistent
+        // while live tail streaming advances `rev` or appends new turns
+        // past `pinned_total`. Reject only truncation/rewind or mismatched
+        // page boundaries (already enforced by `parse_message_page`).
+        if rev < pinned_rev || win_total < pinned_total {
             return Err(RouteStorageError::new(
                 "database_conflict",
                 "conversation changed during a windowed read",
@@ -1394,10 +1398,7 @@ pub(super) async fn get_document(
         all_messages.extend(page);
     }
     let mut out = Map::new();
-    out.insert(
-        "metadata".to_owned(),
-        Value::Object(stitched_metadata.unwrap_or_default()),
-    );
+    out.insert("metadata".to_owned(), Value::Object(stitched_metadata));
     out.insert("messages".to_owned(), Value::Array(all_messages));
     Ok(Some(out))
 }

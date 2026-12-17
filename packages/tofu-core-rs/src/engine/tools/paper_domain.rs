@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use flate2::read::{GzDecoder, MultiGzDecoder};
@@ -395,6 +395,205 @@ fn fetch_openalex_work(
     Ok(tofu_paper::bib_citations::normalize_work(&resp))
 }
 
+#[derive(Debug)]
+enum BoundedReadError {
+    Io(std::io::Error),
+    NotRegularFile,
+    TooLarge { limit: usize },
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::NotRegularFile => write!(f, "not a regular file"),
+            Self::TooLarge { limit } => write!(f, "exceeded {limit}-byte limit"),
+            Self::InvalidUtf8(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// Reject a symlink at the unresolved leaf path after `resolve_confined_path`
+/// has already proven workspace confinement (since `resolve_confined_path`
+/// expands internal symlinks).
+fn reject_symlink_leaf(path: &Path) -> Result<(), BoundedReadError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    Ok(())
+}
+
+fn open_regular_file(path: &Path) -> Result<(std::fs::File, std::fs::Metadata), BoundedReadError> {
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).map_err(BoundedReadError::Io)?;
+        if !meta.file_type().is_file() {
+            return Err(BoundedReadError::NotRegularFile);
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path).map_err(BoundedReadError::Io)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    Ok((file, meta))
+}
+
+fn read_regular_bytes_bounded(path: &Path, limit: usize) -> Result<Vec<u8>, BoundedReadError> {
+    let (file, meta) = open_regular_file(path)?;
+    let limit_u64 = limit as u64;
+    if meta.len() > limit_u64 {
+        return Err(BoundedReadError::TooLarge { limit });
+    }
+    let cap = limit_u64.saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(BoundedReadError::Io)?;
+    if buf.len() > limit {
+        return Err(BoundedReadError::TooLarge { limit });
+    }
+    Ok(buf)
+}
+
+fn read_regular_string_bounded(path: &Path, limit: usize) -> Result<String, BoundedReadError> {
+    let bytes = read_regular_bytes_bounded(path, limit)?;
+    String::from_utf8(bytes).map_err(BoundedReadError::InvalidUtf8)
+}
+
+fn map_bounded_read_err(path: &Path, label: &str, err: BoundedReadError) -> DomainCliError {
+    match err {
+        BoundedReadError::TooLarge { limit } => paper_err_typed(
+            "PayloadTooLarge",
+            format!("{label}{} exceeded {limit}-byte limit", path.display()),
+        ),
+        other => paper_err(format!("failed reading {label}{}: {other}", path.display())),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PopplerProbeError {
+    NotFound,
+    TimedOut { timeout_ms: u128 },
+    Truncated { max_bytes: usize },
+    NonZeroExit(String),
+    Io(String),
+}
+
+struct PopplerProbeSpec<'a> {
+    program: &'a str,
+    pre_args: &'a [&'a str],
+    pdf_path: &'a Path,
+    post_args: &'a [&'a str],
+    timeout: Duration,
+    max_stream_bytes: usize,
+    context: &'a str,
+}
+
+fn build_poppler_command(spec: &PopplerProbeSpec<'_>) -> Command {
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.pre_args)
+        .arg("--")
+        .arg(spec.pdf_path)
+        .args(spec.post_args)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run_poppler_probe(spec: &PopplerProbeSpec<'_>) -> Result<String, PopplerProbeError> {
+    let mut cmd = build_poppler_command(spec);
+    match tofu_paper::build_runner::toolchain::run_command_bounded(
+        &mut cmd,
+        spec.timeout,
+        spec.max_stream_bytes,
+        spec.context,
+    ) {
+        Ok(out) if out.status.success() && out.stdout_truncated => {
+            Err(PopplerProbeError::Truncated {
+                max_bytes: spec.max_stream_bytes,
+            })
+        }
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(PopplerProbeError::NonZeroExit(out.status.to_string())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(PopplerProbeError::NotFound),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            Err(PopplerProbeError::TimedOut {
+                timeout_ms: spec.timeout.as_millis(),
+            })
+        }
+        Err(err) => Err(PopplerProbeError::Io(err.kind().to_string())),
+    }
+}
+
+fn poppler_error_note(program: &str, err: &PopplerProbeError) -> String {
+    match err {
+        PopplerProbeError::NotFound => format!("{program} binary not found"),
+        PopplerProbeError::TimedOut { timeout_ms } => {
+            format!("{program} probe timed out after {timeout_ms}ms")
+        }
+        PopplerProbeError::Truncated { max_bytes } => {
+            format!("{program} probe output exceeded {max_bytes}-byte limit")
+        }
+        PopplerProbeError::NonZeroExit(status) => format!("{program} exited with {status}"),
+        PopplerProbeError::Io(kind) => format!("{program} failed to run ({kind})"),
+    }
+}
+
+fn run_poppler_check(
+    spec: &PopplerProbeSpec<'_>,
+    build_rows: fn(Option<&str>) -> Vec<Value>,
+) -> Vec<Value> {
+    match run_poppler_probe(spec) {
+        Ok(txt) => build_rows(Some(&txt)),
+        Err(err) => {
+            let mut rows = build_rows(None);
+            let note = poppler_error_note(spec.program, &err);
+            if let Some(first) = rows.first_mut().and_then(Value::as_object_mut) {
+                let message = match first.get("message").and_then(Value::as_str) {
+                    Some(existing) if !existing.is_empty() => format!("{existing} ({note})"),
+                    _ => note,
+                };
+                first.insert("message".to_owned(), Value::String(message));
+            }
+            rows
+        }
+    }
+}
+
+fn sanitize_stage_hint(name_hint: &str) -> String {
+    let cleaned: String = name_hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "arxiv-paper".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn create_arxiv_stage_dir(workspace: &Path, name_hint: &str) -> std::io::Result<tempfile::TempDir> {
+    let safe_hint = sanitize_stage_hint(name_hint);
+    tempfile::Builder::new()
+        .prefix(&format!(".{safe_hint}.stage."))
+        .tempdir_in(workspace)
+}
+
 fn read_confined_synctex(root: &Path, file_name: &str, gzipped: bool) -> Option<String> {
     let limit = tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
     let resolved = resolve_confined_path(root, file_name).ok()?;
@@ -407,61 +606,44 @@ fn read_confined_synctex(root: &Path, file_name: &str, gzipped: bool) -> Option<
     {
         return None;
     }
-    if !std::fs::symlink_metadata(&resolved)
-        .ok()?
-        .file_type()
-        .is_file()
-    {
-        return None;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(&resolved).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let limit_u64 = limit as u64;
-    let cap = limit_u64.saturating_add(1);
-    let mut buf = Vec::new();
     if gzipped {
+        let (file, _meta) = open_regular_file(&resolved).ok()?;
+        let cap = (limit as u64).saturating_add(1);
+        let mut buf = Vec::new();
         MultiGzDecoder::new(file)
             .take(cap)
             .read_to_end(&mut buf)
             .ok()?;
-    } else {
-        if meta.len() > limit_u64 {
+        if buf.len() > limit {
             return None;
         }
-        file.take(cap).read_to_end(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    } else {
+        read_regular_string_bounded(&resolved, limit).ok()
     }
-    if buf.len() > limit {
-        return None;
-    }
-    String::from_utf8(buf).ok()
 }
 
 fn read_single_paper_file(workspace: &Path, raw_path: &str) -> Result<Value, DomainCliError> {
     let resolved = resolve_confined_path(workspace, raw_path).map_err(paper_err)?;
-    if !resolved.is_file() {
-        return Err(paper_err(format!(
-            "paper file not found: {}",
-            resolved.display()
-        )));
-    }
+    reject_symlink_leaf(&workspace.join(raw_path))
+        .map_err(|e| map_bounded_read_err(&resolved, "", e))?;
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let map_single_err = |label: &str, err: BoundedReadError| match err {
+        BoundedReadError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            paper_err(format!("paper file not found: {}", resolved.display()))
+        }
+        other => map_bounded_read_err(&resolved, label, other),
+    };
     if ext == "pdf" {
-        let bytes = std::fs::read(&resolved)
-            .map_err(|e| paper_err(format!("failed reading PDF {}: {e}", resolved.display())))?;
+        let bytes = read_regular_bytes_bounded(
+            &resolved,
+            tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES,
+        )
+        .map_err(|e| map_single_err("PDF ", e))?;
         let (page_count, text) = tofu_paper::pdf_text::extract_pdf_text(&bytes);
         return Ok(json!({
             "ok": true,
@@ -472,8 +654,8 @@ fn read_single_paper_file(workspace: &Path, raw_path: &str) -> Result<Value, Dom
             "text": text,
         }));
     }
-    let raw = std::fs::read_to_string(&resolved)
-        .map_err(|e| paper_err(format!("failed reading {}: {e}", resolved.display())))?;
+    let raw = read_regular_string_bounded(&resolved, tofu_paper::bib_citations::MAX_BIB_BYTES)
+        .map_err(|e| map_single_err("", e))?;
     if ext == "bib" {
         let (entries, duplicates) = tofu_paper::bib_citations::parse_bib_entries(
             &raw,
@@ -582,7 +764,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 }
                 if !main_file.is_empty() {
                     let main_path = root.join(&main_file);
-                    if let Ok(tex) = std::fs::read_to_string(&main_path) {
+                    if let Ok(tex) = read_regular_string_bounded(
+                        &main_path,
+                        tofu_paper::bib_citations::MAX_BIB_BYTES,
+                    ) {
                         syntax_issues =
                             tofu_paper::document_engine::latex_syntax_audit(&main_file, &tex, true);
                     }
@@ -597,9 +782,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     .and_then(|s| s.to_str())
                     .unwrap_or("main");
                 let pdf_path = root.join(format!("{stem}.pdf"));
-                if pdf_path.is_file() {
-                    if let Ok(bytes) = std::fs::read(&pdf_path) {
-                        let size_bytes = bytes.len();
+                let pdf_limit = tofu_paper::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
+                match open_regular_file(&pdf_path) {
+                    Ok((_file, meta)) if meta.len() <= pdf_limit as u64 => {
+                        let size_bytes = meta.len();
                         if let Ok(pg) = tofu_paper::tex_diagnostics::pages_from_pdf_bytes(
                             &json!({"pdf_path": pdf_path.to_string_lossy()}),
                         ) {
@@ -612,44 +798,75 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                                 pdf_rows.push(size_row);
                             }
                         }
-                        if let Ok(out) = Command::new("pdffonts").arg(&pdf_path).output() {
-                            if out.status.success() {
-                                let txt = String::from_utf8_lossy(&out.stdout);
-                                pdf_rows
-                                    .extend(tofu_paper::tex_diagnostics::fonts_rows(Some(&txt)));
-                            }
-                        }
-                        if let Ok(out) = Command::new("pdfimages")
-                            .arg("-list")
-                            .arg(&pdf_path)
-                            .output()
-                        {
-                            if out.status.success() {
-                                let txt = String::from_utf8_lossy(&out.stdout);
-                                pdf_rows.extend(tofu_paper::tex_diagnostics::image_dpi_rows(Some(
-                                    &txt,
-                                )));
-                            }
-                        }
-                        if let Ok(out) = Command::new("pdftotext")
-                            .arg("-bbox-layout")
-                            .arg(&pdf_path)
-                            .arg("-")
-                            .output()
-                        {
-                            if out.status.success() {
-                                let txt = String::from_utf8_lossy(&out.stdout);
-                                pdf_rows.extend(
-                                    tofu_paper::tex_diagnostics::lonely_float_page_rows(Some(&txt)),
-                                );
-                            }
-                        }
+                        let probe_timeout =
+                            tofu_paper::build_runner::toolchain::helper_subprocess_timeout();
+                        let probe_max_bytes =
+                            tofu_paper::build_runner::toolchain::subprocess_output_max_bytes();
+                        let bbox_max_bytes =
+                            tofu_paper::build_runner::toolchain::bbox_xml_max_bytes();
+                        pdf_rows.extend(run_poppler_check(
+                            &PopplerProbeSpec {
+                                program: "pdffonts",
+                                pre_args: &[],
+                                pdf_path: &pdf_path,
+                                post_args: &[],
+                                timeout: probe_timeout,
+                                max_stream_bytes: probe_max_bytes,
+                                context: "paper_domain_pdffonts",
+                            },
+                            tofu_paper::tex_diagnostics::fonts_rows,
+                        ));
+                        pdf_rows.extend(run_poppler_check(
+                            &PopplerProbeSpec {
+                                program: "pdfimages",
+                                pre_args: &["-list"],
+                                pdf_path: &pdf_path,
+                                post_args: &[],
+                                timeout: probe_timeout,
+                                max_stream_bytes: probe_max_bytes,
+                                context: "paper_domain_pdfimages",
+                            },
+                            tofu_paper::tex_diagnostics::image_dpi_rows,
+                        ));
+                        pdf_rows.extend(run_poppler_check(
+                            &PopplerProbeSpec {
+                                program: "pdftotext",
+                                pre_args: &["-bbox-layout"],
+                                pdf_path: &pdf_path,
+                                post_args: &["-"],
+                                timeout: probe_timeout,
+                                max_stream_bytes: bbox_max_bytes,
+                                context: "paper_domain_pdftotext",
+                            },
+                            tofu_paper::tex_diagnostics::lonely_float_page_rows,
+                        ));
                     }
-                } else if scope == "pdf" {
-                    return Err(paper_err(format!(
-                        "no compiled PDF found at {}; run paper_build first",
-                        pdf_path.display()
-                    )));
+                    Ok((_, meta)) if scope == "pdf" => {
+                        return Err(paper_err_typed(
+                            "PayloadTooLarge",
+                            format!(
+                                "compiled PDF {} ({} bytes) exceeds {pdf_limit}-byte limit",
+                                pdf_path.display(),
+                                meta.len(),
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(BoundedReadError::Io(e))
+                        if scope == "pdf" && e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return Err(paper_err(format!(
+                            "no compiled PDF found at {}; run paper_build first",
+                            pdf_path.display()
+                        )));
+                    }
+                    Err(e) if scope == "pdf" => {
+                        return Err(paper_err(format!(
+                            "no compiled PDF found at {} ({e}); run paper_build first",
+                            pdf_path.display()
+                        )));
+                    }
+                    Err(_) => {}
                 }
             }
 
@@ -1021,13 +1238,16 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             }
 
             // Resolve .bib file confined to workspace.
-            let bib_path = if let Some(cf) = payload
+            let (bib_path, bib_leaf) = if let Some(cf) = payload
                 .get("cite_file")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                resolve_confined_path(&workspace, cf).map_err(paper_err)?
+                (
+                    resolve_confined_path(&workspace, cf).map_err(paper_err)?,
+                    workspace.join(cf),
+                )
             } else {
                 let default_bib = tofu_paper::bib_citations::citation_default_bib_path(&json!({
                     "base": root.to_string_lossy(),
@@ -1042,15 +1262,24 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 })
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "refs.bib".to_owned());
-                resolve_confined_path(&workspace, &root.join(default_bib).to_string_lossy())
-                    .map_err(paper_err)?
+                let candidate = root.join(default_bib);
+                (
+                    resolve_confined_path(&workspace, &candidate.to_string_lossy())
+                        .map_err(paper_err)?,
+                    candidate,
+                )
             };
 
-            let existing_bib = if bib_path.is_file() {
-                std::fs::read_to_string(&bib_path)
-                    .map_err(|e| paper_err(format!("failed reading {}: {e}", bib_path.display())))?
-            } else {
-                String::new()
+            reject_symlink_leaf(&bib_leaf).map_err(|e| map_bounded_read_err(&bib_path, "", e))?;
+            let existing_bib = match read_regular_string_bounded(
+                &bib_path,
+                tofu_paper::bib_citations::MAX_BIB_BYTES,
+            ) {
+                Ok(text) => text,
+                Err(BoundedReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    String::new()
+                }
+                Err(e) => return Err(map_bounded_read_err(&bib_path, "", e)),
             };
             let append_plan = tofu_paper::bib_citations::plan_append_bib_entries(
                 &existing_bib,
@@ -1090,7 +1319,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    resolve_confined_path(&workspace, tf).map_err(paper_err)?
+                    let resolved = resolve_confined_path(&workspace, tf).map_err(paper_err)?;
+                    reject_symlink_leaf(&workspace.join(tf))
+                        .map_err(|e| map_bounded_read_err(&resolved, "", e))?;
+                    resolved
                 } else if !main_file.is_empty() {
                     root.join(&main_file)
                 } else {
@@ -1098,9 +1330,11 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         "paper_cite_insert anchor insertion requires 'tex_file' or a discoverable main .tex file",
                     ));
                 };
-                let tex_raw = std::fs::read_to_string(&tex_path).map_err(|e| {
-                    paper_err(format!("failed reading {}: {e}", tex_path.display()))
-                })?;
+                let tex_raw = read_regular_string_bounded(
+                    &tex_path,
+                    tofu_paper::bib_citations::MAX_BIB_BYTES,
+                )
+                .map_err(|e| map_bounded_read_err(&tex_path, "", e))?;
                 let tex_rel = tex_path
                     .strip_prefix(&workspace)
                     .ok()
@@ -1186,16 +1420,16 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             {
                 let archive_file =
                     resolve_confined_path(&workspace, archive_rel).map_err(paper_err)?;
-                let meta = std::fs::metadata(&archive_file)
-                    .map_err(|e| paper_err(format!("cannot stat archive: {e}")))?;
-                if meta.len() as usize > MAX_ARXIV_ARCHIVE_BYTES {
-                    return Err(paper_err_typed(
-                        "archive_limit",
-                        "archive exceeds 64 MiB limit",
-                    ));
-                }
-                std::fs::read(&archive_file)
-                    .map_err(|e| paper_err(format!("cannot read archive: {e}")))?
+                reject_symlink_leaf(&workspace.join(archive_rel))
+                    .map_err(|e| paper_err(format!("cannot read archive: {e}")))?;
+                read_regular_bytes_bounded(&archive_file, MAX_ARXIV_ARCHIVE_BYTES).map_err(|e| {
+                    match e {
+                        BoundedReadError::TooLarge { .. } => {
+                            paper_err_typed("archive_limit", "archive exceeds 64 MiB limit")
+                        }
+                        other => paper_err(format!("cannot read archive: {other}")),
+                    }
+                })?
             } else {
                 let url = payload
                     .get("eprint_url")
@@ -1205,26 +1439,18 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 http_get_bytes(&url, MAX_ARXIV_ARCHIVE_BYTES)?
             };
 
-            let stage_dir = workspace.join(format!(".{name_hint}.stage.{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            std::fs::create_dir_all(&stage_dir)
+            let stage_dir = create_arxiv_stage_dir(&workspace, name_hint)
                 .map_err(|e| paper_err(format!("failed creating staging dir: {e}")))?;
 
-            let extracted = match extract_arxiv_payload(&raw_bytes, &stage_dir) {
-                Ok(files) => files,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
-                    return Err(err);
-                }
-            };
+            let extracted = extract_arxiv_payload(&raw_bytes, stage_dir.path())?;
 
-            if let Err(e) = std::fs::rename(&stage_dir, &dest_dir) {
-                let _ = std::fs::remove_dir_all(&stage_dir);
+            if let Err(e) = std::fs::rename(stage_dir.path(), &dest_dir) {
                 return Err(paper_err(format!(
                     "failed committing extracted arXiv directory {}: {e}",
                     dest_dir.display()
                 )));
             }
+            let _ = stage_dir.keep();
 
             let root_scan =
                 tofu_paper::tex_diagnostics::find_compile_root_in_dir(&dest_dir.to_string_lossy())
@@ -1294,8 +1520,9 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             }
 
             let tex_path = root.join(&main_file);
-            let tex_raw = std::fs::read_to_string(&tex_path)
-                .map_err(|e| paper_err(format!("failed reading {}: {e}", tex_path.display())))?;
+            let tex_raw =
+                read_regular_string_bounded(&tex_path, tofu_paper::bib_citations::MAX_BIB_BYTES)
+                    .map_err(|e| map_bounded_read_err(&tex_path, "", e))?;
             let sections: Vec<Value> = tofu_paper::tex_diagnostics::iter_section_headings(&tex_raw)
                 .into_iter()
                 .map(|(line, sec_type, title)| {
@@ -1303,15 +1530,11 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 })
                 .collect();
             let pdf_path = root.join(format!("{stem}.pdf"));
-            let pages = if pdf_path.is_file() {
-                tofu_paper::tex_diagnostics::pages_from_pdf_bytes(&json!({
-                    "pdf_path": pdf_path.to_string_lossy()
-                }))
-                .ok()
-                .and_then(|v| v.as_i64())
-            } else {
-                None
-            };
+            let pages = tofu_paper::tex_diagnostics::pages_from_pdf_bytes(&json!({
+                "pdf_path": pdf_path.to_string_lossy()
+            }))
+            .ok()
+            .and_then(|v| v.as_i64());
             Ok(json!({
                 "ok": true,
                 "has_synctex": false,
@@ -1357,17 +1580,26 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         continue;
                     }
                     match resolve_confined_path(&base_dir, rel) {
-                        Ok(target) => match std::fs::read_to_string(&target) {
-                            Ok(text) => {
-                                file_contents.insert(rel.to_owned(), Value::String(text));
+                        Ok(target) => {
+                            let read_res =
+                                reject_symlink_leaf(&base_dir.join(rel)).and_then(|()| {
+                                    read_regular_string_bounded(
+                                        &target,
+                                        tofu_paper::bib_citations::MAX_BIB_BYTES,
+                                    )
+                                });
+                            match read_res {
+                                Ok(text) => {
+                                    file_contents.insert(rel.to_owned(), Value::String(text));
+                                }
+                                Err(e) => {
+                                    file_errors.insert(
+                                        rel.to_owned(),
+                                        Value::String(format!("cannot read {rel}: {e}")),
+                                    );
+                                }
                             }
-                            Err(e) => {
-                                file_errors.insert(
-                                    rel.to_owned(),
-                                    Value::String(format!("cannot read {rel}: {e}")),
-                                );
-                            }
-                        },
+                        }
                         Err(e) => {
                             file_errors.insert(rel.to_owned(), Value::String(e));
                         }
@@ -1451,7 +1683,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                             let mut tex_sources = to_pairs("tex");
                             let bib_sources = to_pairs("bibs");
                             if tex_sources.is_empty() {
-                                if let Ok(raw) = std::fs::read_to_string(root.join(&main_file)) {
+                                if let Ok(raw) = read_regular_string_bounded(
+                                    &root.join(&main_file),
+                                    tofu_paper::bib_citations::MAX_BIB_BYTES,
+                                ) {
                                     tex_sources.push((main_file.clone(), raw));
                                 }
                             }
@@ -1740,8 +1975,11 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             }))
             .unwrap_or_else(|_| json!([]));
 
-            let main_text =
-                std::fs::read_to_string(project_root.join(&main_rel)).unwrap_or_default();
+            let main_text = read_regular_string_bounded(
+                &project_root.join(&main_rel),
+                tofu_paper::bib_citations::MAX_BIB_BYTES,
+            )
+            .unwrap_or_default();
             let engine_requested = payload
                 .get("engine")
                 .and_then(Value::as_str)
@@ -1989,6 +2227,366 @@ mod tests {
             run_layout(ws.path())["has_synctex"],
             json!(false),
             "oversized .synctex must be ignored"
+        );
+    }
+
+    #[test]
+    fn paper_read_check_and_import_reject_symlinks_oversized_and_keep_existing_stage_dir() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let tex_path = ws.path().join("main.tex");
+        std::fs::write(&tex_path, SAMPLE_TEX).expect("write main.tex");
+
+        // Oversized sparse .tex must be rejected by paper_read.
+        let big_tex = ws.path().join("big.tex");
+        {
+            let mut f = std::fs::File::create(&big_tex).expect("create big.tex");
+            f.write_all(SAMPLE_TEX.as_bytes()).expect("write header");
+            f.set_len((tofu_paper::bib_citations::MAX_BIB_BYTES + 1) as u64)
+                .expect("extend sparse tex");
+        }
+        assert!(
+            dispatch_paper(
+                "paper_read",
+                &json!({"workspace": ws.path().to_string_lossy(), "path": "big.tex"}),
+            )
+            .is_err(),
+            "paper_read must reject oversized sparse .tex"
+        );
+
+        // Oversized sparse .pdf must be rejected by paper_read and paper_check(scope=pdf).
+        let big_pdf = ws.path().join("big.pdf");
+        {
+            let mut f = std::fs::File::create(&big_pdf).expect("create big.pdf");
+            f.write_all(b"%PDF-1.4\n/Type /Page\n%%EOF")
+                .expect("write pdf header");
+            f.set_len((MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .expect("extend sparse pdf");
+        }
+        assert!(
+            dispatch_paper(
+                "paper_read",
+                &json!({"workspace": ws.path().to_string_lossy(), "path": "big.pdf"}),
+            )
+            .is_err(),
+            "paper_read must reject oversized sparse .pdf"
+        );
+        std::fs::copy(&tex_path, ws.path().join("big_doc.tex")).expect("write big_doc.tex");
+        let big_doc_pdf = ws.path().join("big_doc.pdf");
+        {
+            let f = std::fs::File::create(&big_doc_pdf).expect("create big_doc.pdf");
+            f.set_len((MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .expect("extend sparse big_doc.pdf");
+        }
+        assert!(
+            dispatch_paper(
+                "paper_check",
+                &json!({"workspace": ws.path().to_string_lossy(), "path": "big_doc.tex", "scope": "pdf"}),
+            )
+            .is_err(),
+            "paper_check(scope=pdf) must reject oversized sparse .pdf"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Internal symlinked .tex must be rejected by paper_read.
+            symlink(&tex_path, ws.path().join("link.tex")).expect("symlink tex");
+            assert!(
+                dispatch_paper(
+                    "paper_read",
+                    &json!({"workspace": ws.path().to_string_lossy(), "path": "link.tex"}),
+                )
+                .is_err(),
+                "paper_read must reject internal symlink"
+            );
+
+            // Symlinked .pdf must be rejected by paper_check(scope=pdf).
+            let real_pdf = ws.path().join("real.pdf");
+            std::fs::write(&real_pdf, b"%PDF-1.4\n/Type /Page\n%%EOF").expect("write real.pdf");
+            symlink(&real_pdf, ws.path().join("main.pdf")).expect("symlink main.pdf");
+            assert!(
+                dispatch_paper(
+                    "paper_check",
+                    &json!({"workspace": ws.path().to_string_lossy(), "path": "main.tex", "scope": "pdf"}),
+                )
+                .is_err(),
+                "paper_check(scope=pdf) must reject symlinked PDF"
+            );
+
+            // Internal symlinked archive must be rejected by paper_import_arxiv.
+            let src_tex = ws.path().join("payload.tex");
+            std::fs::write(&src_tex, SAMPLE_TEX).expect("write payload.tex");
+            symlink(&src_tex, ws.path().join("payload_link.tex")).expect("symlink archive");
+            assert!(
+                dispatch_paper(
+                    "paper_import_arxiv",
+                    &json!({
+                        "workspace": ws.path().to_string_lossy(),
+                        "arxiv": "2301.00001",
+                        "archive_path": "payload_link.tex",
+                    }),
+                )
+                .is_err(),
+                "paper_import_arxiv must reject symlinked archive"
+            );
+        }
+
+        // paper_import_arxiv must not wipe a pre-existing predictable PID stage directory.
+        let legacy_stage = ws
+            .path()
+            .join(format!(".arxiv-2301.12345.stage.{}", std::process::id()));
+        std::fs::create_dir_all(&legacy_stage).expect("create legacy stage dir");
+        let sentinel = legacy_stage.join("keep");
+        std::fs::write(&sentinel, b"alive").expect("write sentinel");
+
+        let archive = ws.path().join("single.tex");
+        std::fs::write(&archive, SAMPLE_TEX).expect("write single.tex");
+        let imported = dispatch_paper(
+            "paper_import_arxiv",
+            &json!({
+                "workspace": ws.path().to_string_lossy(),
+                "arxiv": "2301.12345",
+                "archive_path": "single.tex",
+            }),
+        )
+        .expect("paper_import_arxiv should succeed");
+        assert_eq!(imported["ok"], json!(true));
+        assert!(
+            sentinel.is_file(),
+            "paper_import_arxiv must not delete a pre-existing PID-named staging directory"
+        );
+    }
+
+    #[test]
+    fn bounded_read_helper_rejects_symlink_non_regular_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = dir.path().join("ok.txt");
+        std::fs::write(&regular, b"hello").expect("write regular");
+        assert_eq!(
+            read_regular_string_bounded(&regular, 5).expect("exact limit ok"),
+            "hello"
+        );
+        assert!(matches!(
+            read_regular_bytes_bounded(&regular, 4),
+            Err(BoundedReadError::TooLarge { limit: 4 })
+        ));
+
+        let bad_utf8 = dir.path().join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write bad utf8");
+        assert!(matches!(
+            read_regular_string_bounded(&bad_utf8, 16),
+            Err(BoundedReadError::InvalidUtf8(_))
+        ));
+
+        // Directory rejected as non-regular file.
+        assert!(matches!(
+            read_regular_bytes_bounded(dir.path(), 16),
+            Err(BoundedReadError::NotRegularFile)
+        ));
+
+        // Oversized sparse file rejected without reading its contents.
+        let sparse = dir.path().join("sparse.bin");
+        {
+            let f = std::fs::File::create(&sparse).expect("create sparse");
+            f.set_len((MAX_ARXIV_ARCHIVE_BYTES + 1) as u64)
+                .expect("extend sparse");
+        }
+        assert!(matches!(
+            read_regular_bytes_bounded(&sparse, MAX_ARXIV_ARCHIVE_BYTES),
+            Err(BoundedReadError::TooLarge {
+                limit: MAX_ARXIV_ARCHIVE_BYTES
+            })
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            assert!(
+                read_regular_bytes_bounded(&link, 16).is_err(),
+                "O_NOFOLLOW must reject symlink"
+            );
+
+            // FIFO with no writer must return immediately (O_NONBLOCK) and fail as non-regular.
+            let fifo = dir.path().join("pipe.fifo");
+            if Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                assert!(matches!(
+                    read_regular_bytes_bounded(&fifo, 16),
+                    Err(BoundedReadError::NotRegularFile)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn arxiv_stage_dir_helper_is_unique_preserves_existing_and_sanitizes_hint() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let existing = ws
+            .path()
+            .join(format!(".arxiv-2301.12345.stage.{}", std::process::id()));
+        std::fs::create_dir_all(&existing).expect("create existing");
+        std::fs::write(existing.join("marker"), b"keep").expect("write marker");
+
+        let s1 = create_arxiv_stage_dir(ws.path(), "arxiv-2301.12345").expect("stage 1");
+        let s2 = create_arxiv_stage_dir(ws.path(), "arxiv-2301.12345").expect("stage 2");
+        assert_ne!(s1.path(), s2.path());
+        assert_eq!(s1.path().parent(), Some(ws.path()));
+        assert_eq!(s2.path().parent(), Some(ws.path()));
+        assert!(existing.join("marker").is_file());
+
+        let p1 = s1.path().to_path_buf();
+        drop(s1);
+        assert!(!p1.exists(), "TempDir RAII must remove stage dir on drop");
+
+        assert_eq!(sanitize_stage_hint("arxiv-2301.12345"), "arxiv-2301.12345");
+        assert_eq!(sanitize_stage_hint(".."), "arxiv-paper");
+        assert_eq!(sanitize_stage_hint(""), "arxiv-paper");
+        assert_eq!(sanitize_stage_hint("foo..bar"), "arxiv-paper");
+        let sanitized = sanitize_stage_hint("../evil/name\\x");
+        assert!(!sanitized.contains('/'));
+        assert!(!sanitized.contains('\\'));
+        assert!(!sanitized.contains(".."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poppler_probe_helper_passes_dashdash_closes_stdin_and_bounds_time_and_output() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dash_pdf = Path::new("-leading.pdf");
+
+        let args_of = |program, pre_args, post_args| -> Vec<String> {
+            let spec = PopplerProbeSpec {
+                program,
+                pre_args,
+                pdf_path: dash_pdf,
+                post_args,
+                timeout: Duration::from_secs(5),
+                max_stream_bytes: 1024,
+                context: "test_args",
+            };
+            build_poppler_command(&spec)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(args_of("pdffonts", &[], &[]), vec!["--", "-leading.pdf"]);
+        assert_eq!(
+            args_of("pdfimages", &["-list"], &[]),
+            vec!["-list", "--", "-leading.pdf"]
+        );
+        assert_eq!(
+            args_of("pdftotext", &["-bbox-layout"], &["-"]),
+            vec!["-bbox-layout", "--", "-leading.pdf", "-"]
+        );
+
+        let write_stub = |name: &str, body: &str| -> String {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).expect("write stub");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+            p.to_string_lossy().into_owned()
+        };
+
+        // Echo args and drain stdin (verifies `--` placement and closed stdin EOF).
+        let echo_stub = write_stub(
+            "echo-args.sh",
+            "#!/bin/sh\nin=$(cat)\nprintf 'stdin=%s;' \"$in\"\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\n",
+        );
+        let echoed = run_poppler_probe(&PopplerProbeSpec {
+            program: &echo_stub,
+            pre_args: &["-bbox-layout"],
+            pdf_path: dash_pdf,
+            post_args: &["-"],
+            timeout: Duration::from_secs(5),
+            max_stream_bytes: 1024,
+            context: "test_echo",
+        })
+        .expect("echo stub succeeds");
+        assert_eq!(echoed, "stdin=;[-bbox-layout][--][-leading.pdf][-]");
+
+        // Hanging stub times out promptly and is killed.
+        let hang_stub = write_stub("hang.sh", "#!/bin/sh\nsleep 30\n");
+        let start = Instant::now();
+        let hang_err = run_poppler_probe(&PopplerProbeSpec {
+            program: &hang_stub,
+            pre_args: &[],
+            pdf_path: dash_pdf,
+            post_args: &[],
+            timeout: Duration::from_millis(100),
+            max_stream_bytes: 1024,
+            context: "test_hang",
+        })
+        .unwrap_err();
+        assert_eq!(hang_err, PopplerProbeError::TimedOut { timeout_ms: 100 });
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "hanging probe took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Chatty stub beyond byte cap reports truncation.
+        let chatty_stub = write_stub("chatty.sh", "#!/bin/sh\nprintf '0123456789abcdef'\n");
+        assert_eq!(
+            run_poppler_probe(&PopplerProbeSpec {
+                program: &chatty_stub,
+                pre_args: &[],
+                pdf_path: dash_pdf,
+                post_args: &[],
+                timeout: Duration::from_secs(5),
+                max_stream_bytes: 8,
+                context: "test_chatty",
+            })
+            .unwrap_err(),
+            PopplerProbeError::Truncated { max_bytes: 8 }
+        );
+
+        // Non-zero exit stub is surfaced without dumping unbounded stderr.
+        let fail_stub = write_stub("fail.sh", "#!/bin/sh\necho secret >&2\nexit 2\n");
+        assert!(matches!(
+            run_poppler_probe(&PopplerProbeSpec {
+                program: &fail_stub,
+                pre_args: &[],
+                pdf_path: dash_pdf,
+                post_args: &[],
+                timeout: Duration::from_secs(5),
+                max_stream_bytes: 1024,
+                context: "test_fail",
+            }),
+            Err(PopplerProbeError::NonZeroExit(msg)) if !msg.contains("secret")
+        ));
+
+        // Missing binary reports NotFound and yields a non-fatal diagnostic row.
+        let missing = dir.path().join("no-such-poppler-bin");
+        let missing_str = missing.to_string_lossy().into_owned();
+        let rows = run_poppler_check(
+            &PopplerProbeSpec {
+                program: &missing_str,
+                pre_args: &[],
+                pdf_path: dash_pdf,
+                post_args: &[],
+                timeout: Duration::from_secs(5),
+                max_stream_bytes: 1024,
+                context: "test_missing",
+            },
+            tofu_paper::tex_diagnostics::fonts_rows,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["severity"], json!("info"));
+        assert_eq!(rows[0]["code"], json!("fonts_check_failed"));
+        assert!(
+            rows[0]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("binary not found"),
+            "unexpected missing row: {rows:?}"
         );
     }
 }

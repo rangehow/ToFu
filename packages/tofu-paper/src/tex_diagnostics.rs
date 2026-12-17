@@ -3999,17 +3999,21 @@ const GRAPHIC_EXTENSIONS: &[&str] = &[
     ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".ps", ".gif", ".bmp", ".tiff", ".tif", ".svg",
 ];
 
-fn mediabox_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn mediabox_bytes_re() -> Option<&'static regex::bytes::Regex> {
+    static RE: OnceLock<Option<regex::bytes::Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"/MediaBox\s*\[\s*([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s*\]")
-            .expect("valid mediabox regex")
+        regex::bytes::Regex::new(
+            r"(?-u)/MediaBox\s*\[\s*([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s*\]",
+        )
+        .ok()
     })
+    .as_ref()
 }
 
-fn pdf_page_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"/Type\s*/Page").expect("valid pdf page regex"))
+fn pdf_page_bytes_re() -> Option<&'static regex::bytes::Regex> {
+    static RE: OnceLock<Option<regex::bytes::Regex>> = OnceLock::new();
+    RE.get_or_init(|| regex::bytes::Regex::new(r"(?-u)/Type\s*/Page").ok())
+        .as_ref()
 }
 
 fn end_document_re() -> &'static Regex {
@@ -4157,74 +4161,126 @@ pub fn has_pdf_cross_reference(bytes: &[u8]) -> bool {
     }
 }
 
-fn count_pdf_pages_in_latin1(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
+fn read_pdf_file_bounded(path: &Path) -> PaperResult<Vec<u8>> {
+    use std::io::Read;
+
+    let limit = crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}"))
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(PaperError::build_error(
+                "pdf_path",
+                "PDF input must be a regular file",
+            ));
+        }
+        std::fs::File::open(path).map_err(|e| {
+            PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}"))
+        })?
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
+    if !meta.file_type().is_file() {
+        return Err(PaperError::build_error(
+            "pdf_path",
+            "PDF input must be a regular file",
+        ));
+    }
+    let limit_u64 = limit as u64;
+    if meta.len() > limit_u64 {
+        return Err(PaperError::build_error(
+            "pdf_limit",
+            format!("PDF exceeds {limit}-byte limit"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| PaperError::build_error("pdf_path", format!("Cannot read PDF safely: {e}")))?;
+    if buf.len() > limit {
+        return Err(PaperError::build_error(
+            "pdf_limit",
+            format!("PDF exceeds {limit}-byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn count_pdf_pages_in_bytes(bytes: &[u8]) -> Option<usize> {
+    let re = pdf_page_bytes_re()?;
     let mut count = 0usize;
-    for m in pdf_page_re().find_iter(s) {
-        let next = bytes.get(m.end()).copied();
-        if next != Some(b's') {
+    for m in re.find_iter(bytes) {
+        if bytes.get(m.end()).copied() != Some(b's') {
             count += 1;
         }
     }
-    if count > 0 {
-        Some(count)
-    } else {
-        None
-    }
+    (count > 0).then_some(count)
 }
 
 /// Op: `pages_from_pdf_bytes`
 pub fn pages_from_pdf_bytes(payload: &Value) -> PaperResult<Value> {
-    let text: String = if let Some(path) = payload.get("pdf_path").and_then(Value::as_str) {
-        let bytes = std::fs::read(path).unwrap_or_default();
-        bytes.iter().map(|&b| b as char).collect()
+    let count = if let Some(path) = payload.get("pdf_path").and_then(Value::as_str) {
+        let bytes = read_pdf_file_bounded(Path::new(path))?;
+        count_pdf_pages_in_bytes(&bytes)
     } else if let Some(b64) = payload.get("data_b64").and_then(Value::as_str) {
         let bytes = crate::build_ops::base64_decode_strict(b64).unwrap_or_default();
-        bytes.iter().map(|&b| b as char).collect()
+        count_pdf_pages_in_bytes(&bytes)
     } else {
-        payload
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+        count_pdf_pages_in_bytes(text.as_bytes())
     };
-    Ok(match count_pdf_pages_in_latin1(&text) {
+    Ok(match count {
         Some(n) => json!(n),
         None => Value::Null,
     })
 }
 
-fn mediabox_height_in_str(s: &str) -> Option<f64> {
-    let cap = mediabox_re().captures(s)?;
-    let y0: f64 = cap.get(2)?.as_str().parse().ok()?;
-    let y1: f64 = cap.get(4)?.as_str().parse().ok()?;
+fn mediabox_height_in_bytes(bytes: &[u8]) -> Option<f64> {
+    let cap = mediabox_bytes_re()?.captures(bytes)?;
+    let y0: f64 = std::str::from_utf8(cap.get(2)?.as_bytes())
+        .ok()?
+        .parse()
+        .ok()?;
+    let y1: f64 = std::str::from_utf8(cap.get(4)?.as_bytes())
+        .ok()?
+        .parse()
+        .ok()?;
     let h = y1 - y0;
-    if h.is_finite() && h > 0.0 {
-        Some(h)
-    } else {
-        None
-    }
+    (h.is_finite() && h > 0.0).then_some(h)
 }
 
 /// Op: `parse_mediabox_height_text`
 pub fn parse_mediabox_height_text(payload: &Value) -> PaperResult<Value> {
     if let Some(path) = payload.get("pdf_path").and_then(Value::as_str) {
-        if let Ok(bytes) = std::fs::read(path) {
-            let latin1: String = bytes.iter().map(|&b| b as char).collect();
-            if let Some(h) = mediabox_height_in_str(&latin1) {
+        if let Ok(bytes) = read_pdf_file_bounded(Path::new(path)) {
+            if let Some(h) = mediabox_height_in_bytes(&bytes) {
                 return Ok(json!(h));
             }
         }
     }
     if let Some(text) = payload.get("text").and_then(Value::as_str) {
-        if let Some(h) = mediabox_height_in_str(text) {
+        if let Some(h) = mediabox_height_in_bytes(text.as_bytes()) {
             return Ok(json!(h));
         }
     }
     if let Some(chunks) = payload.get("chunks").and_then(Value::as_array) {
         for chunk in chunks {
             if let Some(s) = chunk.as_str() {
-                if let Some(h) = mediabox_height_in_str(s) {
+                if let Some(h) = mediabox_height_in_bytes(s.as_bytes()) {
                     return Ok(json!(h));
                 }
             }
@@ -4490,21 +4546,19 @@ pub fn section_page_map_from_dir(payload: &Value) -> PaperResult<Value> {
         .ok()
         .map(|b| String::from_utf8_lossy(&b).into_owned());
     let pdf_path = wd.join(format!("{stem}.pdf"));
-    let pdf_bytes = std::fs::read(&pdf_path).ok();
+    let pdf_bytes = read_pdf_file_bounded(&pdf_path).ok();
 
     let mut pages = pages_from_log_text(log_text.as_deref());
     if pages.is_none() {
         if let Some(ref pb) = pdf_bytes {
-            let latin1: String = pb.iter().map(|&b| b as char).collect();
-            pages = count_pdf_pages_in_latin1(&latin1).map(|n| n as i64);
+            pages = count_pdf_pages_in_bytes(pb).map(|n| n as i64);
         }
     }
 
     let mut page_height = payload.get("mediabox_height").and_then(Value::as_f64);
     if page_height.is_none() {
         if let Some(ref pb) = pdf_bytes {
-            let latin1: String = pb.iter().map(|&b| b as char).collect();
-            page_height = mediabox_height_in_str(&latin1);
+            page_height = mediabox_height_in_bytes(pb);
         }
     }
     let (page_height_val, height_source) = match page_height {
@@ -4999,6 +5053,76 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(row["message"], "PDF 1.00 MiB, 8 pages (build abcdef012345)");
+    }
+
+    #[test]
+    fn pages_from_pdf_bytes_rejects_symlink_dir_and_oversized_and_scans_raw_bytes() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes: &[u8] =
+            b"%PDF-1.4\n\xff\xfe\x80\x00/Type /Pages /Type /Page\x81/Type\n/Page\x99/MediaBox [0 0 612 792]\n%%EOF";
+        let pdf_path = dir.path().join("sample.pdf");
+        std::fs::write(&pdf_path, pdf_bytes).expect("write pdf");
+
+        assert_eq!(
+            pages_from_pdf_bytes(&json!({"pdf_path": pdf_path.to_string_lossy()})).unwrap(),
+            2
+        );
+        let b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(pdf_bytes)
+        };
+        assert_eq!(pages_from_pdf_bytes(&json!({"data_b64": b64})).unwrap(), 2);
+        assert_eq!(
+            parse_mediabox_height_text(&json!({"pdf_path": pdf_path.to_string_lossy()})).unwrap(),
+            792.0
+        );
+        // Valid PDF containing only `/Type /Pages` (no individual `/Type /Page`) returns null.
+        assert_eq!(
+            pages_from_pdf_bytes(&json!({"text": "%PDF-1.4 /Type /Pages %%EOF"})).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            pages_from_pdf_bytes(&json!({"text": "/Type\t/Page/Type\r\n/Page"})).unwrap(),
+            2
+        );
+
+        // Directory is not a regular file.
+        let dir_err =
+            pages_from_pdf_bytes(&json!({"pdf_path": dir.path().to_string_lossy()})).unwrap_err();
+        assert_eq!(dir_err.code.as_deref(), Some("pdf_path"));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.pdf");
+            std::os::unix::fs::symlink(&pdf_path, &link_path).expect("symlink pdf");
+            let link_err = pages_from_pdf_bytes(&json!({"pdf_path": link_path.to_string_lossy()}))
+                .unwrap_err();
+            assert_eq!(link_err.code.as_deref(), Some("pdf_path"));
+            assert_eq!(
+                parse_mediabox_height_text(&json!({"pdf_path": link_path.to_string_lossy()}))
+                    .unwrap(),
+                Value::Null
+            );
+        }
+
+        // Oversized sparse PDF is rejected without allocating/reading unbounded data.
+        let big_path = dir.path().join("oversized.pdf");
+        {
+            let mut file = std::fs::File::create(&big_path).expect("create sparse pdf");
+            file.write_all(b"%PDF-1.4\n/Type /Page\n")
+                .expect("write pdf header");
+            file.set_len((crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .expect("extend sparse pdf");
+        }
+        let big_err =
+            pages_from_pdf_bytes(&json!({"pdf_path": big_path.to_string_lossy()})).unwrap_err();
+        assert_eq!(big_err.code.as_deref(), Some("pdf_limit"));
+        assert_eq!(
+            parse_mediabox_height_text(&json!({"pdf_path": big_path.to_string_lossy()})).unwrap(),
+            Value::Null
+        );
     }
 
     #[test]

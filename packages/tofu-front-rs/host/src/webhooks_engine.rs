@@ -1848,9 +1848,9 @@ mod tests {
         let routes = NativeRoutes::with_store(store as Arc<dyn ApiStoragePort>)
             .with_data_dir(tmp.path())
             .with_test_webhook_loopback();
-        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused = tokio::net::TcpSocket::new_v4().unwrap();
+        unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = unused.local_addr().unwrap().port();
-        drop(unused);
 
         let sub = json!({
             "id": "wh_net",

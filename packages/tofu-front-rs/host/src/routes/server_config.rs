@@ -1924,9 +1924,9 @@ mod tests {
 
         // Personal admin targeting a closed loopback port passes SSRF validation,
         // redacts embedded proxy credentials, and returns closed error codes (no raw OS/reqwest text).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpSocket::new_v4().unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
         let body_str = format!(
             r#"{{"url":"http://alice:super-secret-pw@127.0.0.1:{closed_port}","scope":"global"}}"#
         );

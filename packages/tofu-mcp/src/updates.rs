@@ -1128,9 +1128,9 @@ mod tests {
         }
 
         // Unreachable loopback port fails closed without panicking.
-        let dead = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let dead_port = dead.local_addr().expect("addr").port();
-        drop(dead);
         assert_eq!(
             fetch_latest_version(
                 &network,

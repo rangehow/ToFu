@@ -1795,9 +1795,9 @@ pub(super) mod tests {
             redact_url_origin(&format!("socks5h://user:{proxy_secret}@[::1]:1080/x?y=1#z")),
             "socks5h://[::1]:1080"
         );
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_port = closed.local_addr().unwrap().port();
-        drop(closed);
         let client = build_http_client(&EgressRoute::Direct, false).unwrap();
         let secret_url = format!("http://127.0.0.1:{closed_port}/bot{bot_token}/getUpdates");
         let req_err = client.get(&secret_url).send().await.unwrap_err();

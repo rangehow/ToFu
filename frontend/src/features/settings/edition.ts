@@ -159,12 +159,17 @@ export function createEditionPanelController(
       }
       if (current.seats > 1) rows.push([t('settings.editionStatSeats'), String(current.seats)]);
       if (current.has_stored_license) {
-        const graceUntil = current.status === 'grace_period' ? current.grace_until : null;
-        const expiry = graceUntil || current.expires_at;
-        rows.push([
-          t(graceUntil ? 'settings.editionGraceUntil' : 'settings.editionStatExpires'),
-          expiry ? formatDate(expiry) : t('settings.editionPerpetual'),
-        ]);
+        const timestamp = (seconds: number) => new Intl.DateTimeFormat(language(), {
+          dateStyle: 'medium', timeStyle: 'long',
+        }).format(seconds * 1000);
+        if (current.expires_at != null) {
+          rows.push([t('settings.editionStatExpires'), timestamp(current.expires_at)]);
+        } else if (current.status === 'active') {
+          rows.push([t('settings.editionStatExpires'), t('settings.editionPerpetual')]);
+        }
+        if (current.status === 'grace_period' && current.grace_until != null) {
+          rows.push([t('settings.editionGraceUntil'), timestamp(current.grace_until)]);
+        }
       }
     }
     facts(stats, rows, 'ed-stat');

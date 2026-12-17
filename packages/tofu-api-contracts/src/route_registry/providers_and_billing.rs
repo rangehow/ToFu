@@ -209,6 +209,17 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
     .operation("licensing_admin_init_key")
     .describe(&["licensing"], "Initialize the license issuer key")
     .handler(LICENSING, "handle_admin_init_key"),
+    v4(
+        "POST",
+        "/api/v4/licensing/admin/fulfillment",
+        Require(&["admin"]),
+    )
+    .operation("licensing_admin_fulfillment")
+    .describe(
+        &["licensing"],
+        "Record verified delivery or a completed full refund",
+    )
+    .handler(LICENSING, "handle_admin_fulfillment"),
     v4("POST", "/api/v4/licensing/admin/mint", Require(&["admin"]))
         .operation("licensing_admin_mint")
         .describe(&["licensing"], "Issue licenses")

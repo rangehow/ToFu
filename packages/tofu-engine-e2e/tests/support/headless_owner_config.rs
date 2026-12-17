@@ -38,7 +38,7 @@ fn public_headless_task_uses_owner_data_config_after_cold_start() {
             PROMPT
         );
         observed_calls.fetch_add(1, Ordering::SeqCst);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         let usage = json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":4,"total_tokens":11}});
         let response = sse_text(DELIVERABLE)
             + &sse_finish("stop")
@@ -194,7 +194,7 @@ fn public_headless_client_tool_round_trip(sqlite: bool) {
                 r#"{"ticket":"fixture-1"}"#,
             ) + &sse_finish("tool_calls")
         };
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(frames + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });

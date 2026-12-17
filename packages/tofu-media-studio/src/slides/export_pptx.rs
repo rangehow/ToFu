@@ -2472,6 +2472,92 @@ mod tests {
     }
 
     #[test]
+    fn blank_paragraphs_keep_their_positions_in_reveals() {
+        for text in [
+            "<p>第一行<br/>続き</p><p></p><p>Next</p>",
+            "第一行\r\n\r\nNext",
+        ] {
+            let (_, visible) = build_tx_body(
+                "p:txBody",
+                &json!({"text": text}),
+                &Value::Null,
+                &HashMap::new(),
+                &mut SlideRelAlloc::new("../slideLayouts/slideLayout1.xml"),
+            );
+            assert_eq!(visible, [0, 2], "{text}");
+        }
+    }
+
+    #[test]
+    fn multiline_text_roundtrips_in_text_boxes_and_table_cells() {
+        use super::super::import_pptx::import_pptx;
+        use super::super::ooxml::{
+            clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P,
+        };
+
+        let dir = temp_dir("multiline");
+        let source = dir.join("source.pptx");
+        let text = "<p></p><p><strong>東京</strong> <em>R&amp;D</em><br/>続き</p><p></p><p>Next</p><p></p>";
+        write_pptx_package(&json!({
+            "out_path": source,
+            "deck": {"pages": [{"elements": [
+                {"elementId": "title", "elementType": "text", "bounds": [40,40,600,200],
+                 "content": {"text": text}},
+                {"elementId": "cell", "elementType": "table", "bounds": [40,300,600,200],
+                 "rows": [[{"text": text}]]}
+            ]}]}
+        }))
+        .expect("write source");
+        let imported = import_pptx(source.to_str().unwrap(), dir.to_str().unwrap(), "", None)
+            .expect("import source");
+        let mut page = imported["pages"][0]["data"].clone();
+        let elements = &page["elements"];
+        for content in [&elements[0]["content"], &elements[1]["rows"][0][0]] {
+            assert!(content["text"].as_str().unwrap().contains("<br/>"));
+        }
+        page["motion"] = json!({"reveal": ["title"]});
+        let out = dir.join("roundtrip.pptx");
+        let result = write_pptx_package(&json!({"out_path": out, "deck": {"pages": [page]}}))
+            .expect("write imported page");
+        let qa = crate::slides::pptx_qa::inspect_pptx_package(out.to_str().unwrap(), Some(1));
+        let bytes = std::fs::read(&out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(qa["ok"], true, "{qa}");
+        let entry = parse_zip_directory(&bytes)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let raw = read_zip_entry(&bytes, &entry, entry.uncompressed_size).unwrap();
+        let slide = parse_xml_strict(&raw).unwrap();
+        for ns in [NS_P, NS_A] {
+            let body = slide.find_descendant(&clark(ns, "txBody")).unwrap();
+            let paragraphs = body.findall_direct(&clark(NS_A, "p"));
+            let lines: Vec<_> = paragraphs
+                .iter()
+                .map(|p| {
+                    let mut line = String::new();
+                    for child in &p.children {
+                        if child.tag == clark(NS_A, "br") {
+                            line.push('\n');
+                        } else if let Some(t) = child.find_direct(&clark(NS_A, "t")) {
+                            line.push_str(&t.text);
+                        }
+                    }
+                    line
+                })
+                .collect();
+            assert_eq!(lines, ["", "東京 R&D\n続き", "", "Next", ""], "{ns}");
+            assert_eq!(paragraphs[1].findall_direct(&clark(NS_A, "br")).len(), 1);
+        }
+        assert_eq!(result["motion"]["buildSteps"], 2);
+        let mut ranges = Vec::new();
+        slide.iter_tag(&clark(NS_P, "pRg"), &mut ranges);
+        let targets: BTreeSet<_> = ranges.iter().map(|r| r.get_attr("st").unwrap()).collect();
+        assert_eq!(targets, BTreeSet::from(["1", "3"]));
+    }
+
+    #[test]
     fn writes_qa_valid_package_and_roundtrips_through_import_and_geometry() {
         use super::super::import_pptx::{import_pptx, pptx_geometry, pptx_template_metadata};
         use super::super::ooxml::{

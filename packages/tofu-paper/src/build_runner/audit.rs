@@ -6,8 +6,9 @@
 //! with `\label` definitions. Advisory: a scan failure never changes the
 //! build verdict, and keys the engine log already reported are not repeated.
 
-use super::sources::{read_source, without_comments};
+use super::sources::read_source;
 use super::{Fault, Outcome};
+use crate::bib_citations::{citation_keys, strip_tex_comments};
 use regex::{Regex, RegexBuilder};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,17 +28,6 @@ fn bounded(pattern: &str) -> Regex {
         .dfa_size_limit(1 << 28)
         .build()
         .expect("regex")
-}
-
-fn cite_pattern() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        bounded(concat!(
-            r"\\(?:cite|citep|citet|citealt|citealp|citeauthor|citeyear|citeyearpar",
-            r"|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)",
-            r"\s*(?:\[[^\]]{0,200}\])*\s*\{([^}]{1,2000})\}"
-        ))
-    })
 }
 
 fn ref_pattern() -> &'static Regex {
@@ -196,15 +186,12 @@ pub(crate) fn audit_citations(
     let mut tex_pairs: Vec<(String, String)> = Vec::with_capacity(tex_paths.len());
     for path in &tex_paths {
         let raw = read(path)?;
-        let text = without_comments(&raw);
+        let text = strip_tex_comments(&raw);
         tex_pairs.push(((*path).clone(), raw));
-        for capture in cite_pattern().captures_iter(&text) {
-            let start = capture.get(0).map_or(0, |m| m.start());
-            for key in keys(&capture[1]) {
-                cites
-                    .entry(key)
-                    .or_insert_with(|| (path.to_string(), line_of(&text, start)));
-            }
+        for (key, line) in citation_keys(&text) {
+            cites
+                .entry(key.to_owned())
+                .or_insert_with(|| (path.to_string(), line as i64));
         }
         for capture in ref_pattern().captures_iter(&text) {
             let start = capture.get(0).map_or(0, |m| m.start());

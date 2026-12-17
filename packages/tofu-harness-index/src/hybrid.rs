@@ -396,6 +396,10 @@ impl HybridIndex {
         }
 
         let mut merged: HashMap<String, Accumulator> = HashMap::new();
+        // Both legs see the same snapshot and predicate. BM25 matches already live
+        // in `merged`. Keep rejected IDs (None) and vector-only matches (timestamp)
+        // just for this query, so each document is checked at most once.
+        let mut filter_cache: HashMap<String, Option<u64>> = HashMap::new();
         let mut doc_key_buf = self.bm25.doc_prefix();
         let doc_prefix_len = doc_key_buf.len();
 
@@ -430,9 +434,17 @@ impl HybridIndex {
                     );
                 }
             } else {
-                let bm25_hits =
-                    self.bm25
-                        .search_bm25_filtered_deferred(kv, text, &filter, candidate_limit)?;
+                let bm25_hits = self.bm25.search_bm25_filtered_deferred(
+                    kv,
+                    text,
+                    &filter,
+                    candidate_limit,
+                    |doc_id| {
+                        if is_dual {
+                            filter_cache.insert(doc_id, None);
+                        }
+                    },
+                )?;
                 for (idx, hit) in bm25_hits.into_iter().enumerate() {
                     let rank = idx + 1;
                     let (doc_loaded, namespace, metadata, created_at_ms) = match hit.loaded_doc {
@@ -463,27 +475,29 @@ impl HybridIndex {
         //    Uses O(1) binary header filtering when `!filter.is_empty()` and always defers
         //    full `LightDocMeta` decode to the final top-`query.limit` returned hits.
         if let Some(emb) = vec_query {
-            let mut filter_cache: HashMap<String, Option<(bool, u64)>> = HashMap::new();
             let vec_hits = if filter.is_empty() {
                 self.vector.search_vectors(kv, emb, candidate_limit)?
             } else {
                 self.vector
                     .search_vectors_filtered(kv, emb, candidate_limit, |doc_id| {
-                        let cached = match filter_cache.get(doc_id) {
-                            Some(&entry) => entry,
-                            None => {
-                                let entry = self.bm25.check_document_filter_scratch(
-                                    kv,
-                                    &mut doc_key_buf,
-                                    doc_prefix_len,
-                                    doc_id,
-                                    &filter,
-                                )?;
-                                filter_cache.insert(doc_id.to_string(), entry);
-                                entry
-                            }
-                        };
-                        Ok(matches!(cached, Some((true, _))))
+                        if let Some(created_at) = filter_cache.get(doc_id) {
+                            return Ok(created_at.is_some());
+                        }
+                        if merged.contains_key(doc_id) {
+                            return Ok(true);
+                        }
+                        let created_at = self
+                            .bm25
+                            .check_document_filter_scratch(
+                                kv,
+                                &mut doc_key_buf,
+                                doc_prefix_len,
+                                doc_id,
+                                &filter,
+                            )?
+                            .and_then(|(matched, ts)| matched.then_some(ts));
+                        filter_cache.insert(doc_id.to_owned(), created_at);
+                        Ok(created_at.is_some())
                     })?
             };
 
@@ -494,14 +508,7 @@ impl HybridIndex {
                     acc.vector_distance = Some(vhit.distance);
                     acc.vector_rank = Some(rank);
                 } else {
-                    let (has_created_at, created_at_ms) = if filter.is_empty() {
-                        (false, 0)
-                    } else {
-                        match filter_cache.get(&vhit.doc_id).copied().flatten() {
-                            Some((_, ts)) => (true, ts),
-                            None => (true, 0),
-                        }
-                    };
+                    let created_at = filter_cache.get(&vhit.doc_id).copied().flatten();
                     merged.insert(
                         vhit.doc_id,
                         Accumulator {
@@ -512,15 +519,16 @@ impl HybridIndex {
                             vector_rank: Some(rank),
                             matched_terms: Vec::new(),
                             doc_loaded: false,
-                            has_created_at,
+                            has_created_at: created_at.is_some(),
                             namespace: String::new(),
                             metadata: Value::Null,
-                            created_at_ms,
+                            created_at_ms: created_at.unwrap_or_default(),
                         },
                     );
                 }
             }
         }
+        drop(filter_cache);
 
         // 3. Reciprocal Rank Fusion + optional temporal recency boost.
         //    When `TemporalBoost` is active on an unfiltered query, reads `created_at_ms`

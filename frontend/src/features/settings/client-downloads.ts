@@ -188,7 +188,7 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string): string 
   }
   const page = clientLink(d.download_url);
   if (rejected.length || page) {
-    html.push('<details class="stg-desktop-blocked"><summary>',
+    html.push('<details class="stg-desktop-blocked"><summary class="ui-disclosure">',
       escapeHtml(t('settings.desktopBlocked')), '</summary>',
       ...rejected.map(r => '<div><code>' + escapeHtml(r.filename || '') + '</code> · ' +
         escapeHtml(t(r.legacy ? 'settings.desktopLegacy' : 'settings.desktopInvalid')) + '</div>'));

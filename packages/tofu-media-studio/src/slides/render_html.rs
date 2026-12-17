@@ -13,7 +13,7 @@ use super::pptd::{
     resolve_color, resolve_media, shared_value_max, table_rows, table_style, text_style,
     DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
-use super::richtext::has_rich_markup;
+use super::richtext::{has_rich_markup, plain_paragraphs};
 
 pub const ARROWHEAD_LENGTH: f64 = 8.0;
 
@@ -236,16 +236,9 @@ pub fn rich_html(raw: &str, theme: &Value) -> String {
     if has_rich_markup(&resolved) {
         return resolved;
     }
-    let ps: String = resolved
-        .split('\n')
-        .filter(|ln| !ln.trim().is_empty())
-        .map(|ln| format!("<p>{}</p>", html_escape(ln, true)))
-        .collect();
-    if ps.is_empty() {
-        format!("<p>{}</p>", html_escape(resolved.trim(), true))
-    } else {
-        ps
-    }
+    plain_paragraphs(&resolved)
+        .map(|line| format!("<p>{}</p>", html_escape(line, true)))
+        .collect()
 }
 
 fn lookup_canonical_font(raw: &str, font_map: &HashMap<String, String>) -> String {
@@ -1793,7 +1786,7 @@ html, body {{ width:{w}px; height:{h}px; overflow:hidden; }}\n\
 .page {{ position:relative; width:{w}px; height:{h}px;\n\
   overflow:hidden; font-family:\"MiSans\",\"PingFang SC\",\"Noto Sans CJK SC\",\"Microsoft YaHei\",system-ui,-apple-system,sans-serif; {bg} }}\n\
 .el {{ position:absolute; }}\n\
-p {{ margin:0; }}\n\
+p {{ margin:0; min-block-size:1lh; }}\n\
 ul, ol {{ margin:0; padding-left:1.2em; }}\n\
 a {{ color:inherit; }}\n\
 </style></head>\n\
@@ -1809,6 +1802,28 @@ a {{ color:inherit; }}\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_preserves_blank_paragraphs() {
+        assert_eq!(rich_html("A\n\nB", &Value::Null), "<p>A</p><p></p><p>B</p>");
+        assert_eq!(
+            rich_html("\r\nA & B\r\n  \r\n\r\n", &Value::Null),
+            "<p></p><p>A &amp; B</p><p>  </p><p></p><p></p>"
+        );
+        let rich = "<ul><li>One<br/>continued</li><li>Two</li></ul>\n<p></p><p>• Three</p>";
+        assert_eq!(rich_html(rich, &Value::Null), rich);
+
+        let page = json!({"elements": [
+            {"elementId": "box", "elementType": "text", "bounds": [0, 0, 200, 40],
+             "content": {"text": "A\n\nB", "fontSize": 20, "fit": "shrink"}},
+            {"elementId": "grid", "elementType": "table", "bounds": [0, 80, 200, 80],
+             "rows": [[{"text": "<p>A</p><p></p><p>B</p>"}]]}
+        ]});
+        let rendered = render_page_html(320, 200, "", &Value::Null, &page, &HashMap::new(), "", "");
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.contains("min-block-size:1lh"));
+        assert_eq!(html.matches("<p>A</p><p></p><p>B</p>").count(), 2);
+    }
 
     #[test]
     fn rich_html_escapes_plain_text_xss_and_resolves_theme_tokens() {

@@ -4037,7 +4037,8 @@ fn timer_tool_provider(
         let result = current_tool_result(messages);
         // The disabled and invalid cases deliberately provoke a refusal. Acknowledge
         // it explicitly so the model never treats a failure nudge as a new request.
-        let finish = || sse_text("Timer result reviewed.\n\n[END_TURN: done]") + &sse_finish("stop");
+        let finish =
+            || sse_text("Timer result reviewed.\n\n[END_TURN: done]") + &sse_finish("stop");
         let Some((id, args)) = call() else {
             return send_timer_stream(&mut socket, finish());
         };
@@ -4048,27 +4049,46 @@ fn timer_tool_provider(
         }
 
         let count = if let Some(result) = result {
-            let search = serde_json::from_str::<Value>(result["content"].as_str().unwrap_or_default());
-            match search.as_ref().ok().and_then(|page| page["items"].as_array()) {
+            let search =
+                serde_json::from_str::<Value>(result["content"].as_str().unwrap_or_default());
+            match search
+                .as_ref()
+                .ok()
+                .and_then(|page| page["items"].as_array())
+            {
                 Some(items) => Ok(items.iter().filter(|item| item["name"] == name).count()),
                 None => Err(format!("invalid search_tools response: {result}")),
             }
         } else {
-            let visible = |tool: &str| body["tools"].as_array().into_iter().flatten()
-                .filter(|spec| spec["function"]["name"] == tool).count();
+            let visible = |tool: &str| {
+                body["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|spec| spec["function"]["name"] == tool)
+                    .count()
+            };
             if visible("search_tools") > 0 {
                 if visible(name) != 0 {
-                    reported.send(Err(format!("{name} must be deferred behind search_tools"))).unwrap();
+                    reported
+                        .send(Err(format!("{name} must be deferred behind search_tools")))
+                        .unwrap();
                 }
-                let search = sse_tool_call(&format!("discover-{id}"), "search_tools",
-                    &json!({"query":name}).to_string()) + &sse_finish("tool_calls");
+                let search = sse_tool_call(
+                    &format!("discover-{id}"),
+                    "search_tools",
+                    &json!({"query":name}).to_string(),
+                ) + &sse_finish("tool_calls");
                 return send_timer_stream(&mut socket, search);
             }
             Ok(visible(name))
         };
         // Even when hidden, attempt the call to exercise the execution gate.
         reported.send(count).unwrap();
-        send_timer_stream(&mut socket, sse_tool_call(&id, name, &args.to_string()) + &sse_finish("tool_calls"));
+        send_timer_stream(
+            &mut socket,
+            sse_tool_call(&id, name, &args.to_string()) + &sse_finish("tool_calls"),
+        );
     });
     (provider, advertised)
 }
@@ -4088,18 +4108,33 @@ fn expect_timer_tool_turn(
             .unwrap_or_else(|error| panic!("{label} read failed: {error:?}"));
         for count in advertised.try_iter() {
             let count = count.unwrap_or_else(|error| panic!("{label}: {error}"));
-            assert!(observed.replace(count).is_none(), "{label} repeated a timer call: {}", row["projection"]["toolRounds"]);
+            assert!(
+                observed.replace(count).is_none(),
+                "{label} repeated a timer call: {}",
+                row["projection"]["toolRounds"]
+            );
         }
         match row["status"].as_str() {
             Some("pending" | "running") => None,
             Some("completed") => Some(row),
-            _ => panic!("{label} ended with {}: {}", row["status"], row["settlement"]),
+            _ => panic!(
+                "{label} ended with {}: {}",
+                row["status"], row["settlement"]
+            ),
         }
     });
-    assert_eq!(observed, Some(usize::from(enabled)), "{label} tool visibility");
-    row["projection"]["toolRounds"].as_array().and_then(|rounds| rounds.last())
-        .unwrap_or_else(|| panic!("{label} missing timer tool result")).clone()
+    assert_eq!(
+        observed,
+        Some(usize::from(enabled)),
+        "{label} tool visibility"
+    );
+    row["projection"]["toolRounds"]
+        .as_array()
+        .and_then(|rounds| rounds.last())
+        .unwrap_or_else(|| panic!("{label} missing timer tool result"))
+        .clone()
 }
+
 #[test]
 fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     let root = unique_test_dir("timer-manage-tool");
@@ -4127,7 +4162,10 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
         .unwrap();
 
     let (provider, advertised) = timer_tool_provider("timer_manage", || {
-        Some(("timer-cancel".into(), json!({"action":"cancel","timer_id":"managed-timer"})))
+        Some((
+            "timer-cancel".into(),
+            json!({"action":"cancel","timer_id":"managed-timer"}),
+        ))
     });
     let child = ResidentChild::spawn(
         &storage_cfg,
@@ -4153,9 +4191,14 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
             config,
             suffix,
         );
-        let result = expect_timer_tool_turn(&client, "timer-manage", &turn, suffix, &advertised, enabled);
+        let result =
+            expect_timer_tool_turn(&client, "timer-manage", &turn, suffix, &advertised, enabled);
         assert_eq!(result["toolName"], "timer_manage", "{result}");
-        assert_eq!(result["status"], if enabled { "done" } else { "rejected" }, "{result}");
+        assert_eq!(
+            result["status"],
+            if enabled { "done" } else { "rejected" },
+            "{result}"
+        );
         let row = client
             .query("timer.get", timer.as_object(), None, None)
             .unwrap();

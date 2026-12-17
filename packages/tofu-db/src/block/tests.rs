@@ -1196,6 +1196,41 @@ fn segment_holding(
     reference
 }
 
+#[test]
+fn a_hint_read_never_overwrites_a_newer_location_learned_during_verification() {
+    let (vfs, store) = race_store();
+    let payload = b"same bytes, two verified locations";
+    let id = BlockId::for_payload(payload);
+    let first = segment_holding(&store, 1, payload);
+    let second = segment_holding(&store, 2, payload);
+    let manifest = PayloadManifest::new(vec![first, second]).unwrap();
+    store
+        .read_hints
+        .write()
+        .unwrap()
+        .remember(id, first.segment_id);
+    store.save_read_hints().unwrap();
+    let reopened = Arc::new(BlockStore::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
+    reopened
+        .install_recovery_payload_manifest(manifest.clone())
+        .unwrap();
+    let updating = Arc::clone(&reopened);
+    let path =
+        Path::new("/data/payload-segments").join(format!("{}.pseg", first.segment_id.simple()));
+    vfs.arm_before_metadata(path, move || {
+        updating
+            .read_hints
+            .write()
+            .unwrap()
+            .remember(id, second.segment_id);
+    });
+    assert_eq!(reopened.get_from_read_hint(id).unwrap(), payload);
+    assert_eq!(
+        reopened.read_hints.read().unwrap().candidate(id, &manifest),
+        Some(second)
+    );
+}
+
 /// Read order for a block that is both loose and packed while the catalog
 /// holding it stays installed (docs/TOFUDB_ONLINE_GC.md, "Redundant loose
 /// copies of catalogued blocks"). Under a covering filter every read path

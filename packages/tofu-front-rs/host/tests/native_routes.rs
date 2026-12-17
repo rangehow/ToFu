@@ -1720,6 +1720,52 @@ async fn conversation_sync_snapshot_emits_private_no_store_cache_control() {
     assert_eq!(sync.json()["heartbeatIntervalMs"], 15000);
 }
 
+#[tokio::test]
+async fn conversation_error_responses_emit_private_no_store_cache_control() {
+    let store = MockApiStore::new();
+    store.push_turn_page(
+        1,
+        "conv-1",
+        Ok(json!({
+            "stale": true,
+            "syncSequence": 5
+        })),
+    );
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+    let auth = &[("Authorization", "Bearer tofu_live_owner1")];
+
+    for path in [
+        "/api/v4/conversations/conv-1/turns/history",
+        "/api/v4/conversations/conv-1/turns/rounds",
+    ] {
+        let bad = send(server.addr, "GET", path, auth).await;
+        assert_eq!(bad.status, 400, "path={path}");
+        assert_eq!(
+            bad.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store"),
+            "path={path}"
+        );
+    }
+
+    let stale = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/turns/history?laneId=main&syncSeq=10",
+        auth,
+    )
+    .await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(
+        stale.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
+}
+
 fn unique_scratch_dir(label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -118,8 +118,9 @@ starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Setting
 `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority. The installer
 skips local engine preparation and initialization, then uses `tofu ctl start`
-and the runtime healthcheck to verify launch. Startup validates and attaches
-to the supplied connection.
+and the runtime healthcheck to verify launch. The manager waits for a local
+storage lease only when starting a local authority. Startup still checks the
+application instance lock and validates the supplied external connection.
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 

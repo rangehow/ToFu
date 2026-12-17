@@ -32,9 +32,10 @@
 //!   `POST /api/translate/pptx`, `GET /api/translate/pptx/download/{filename}`
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{open_regular_nofollow, read_regular_nofollow_bounded};
 use crate::routes::deflate::crc32_ieee;
 use crate::routes::multipart::{extract_zip_entry, parse_multipart, parse_zip_directory};
-use crate::routes::paper_pipeline::inspect_pdf_bytes;
+use crate::routes::paper_pipeline::{inspect_pdf_bytes, MAX_PDF_DOWNLOAD_BYTES};
 use crate::routes::uploads::persist_and_register_vlm_task;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
@@ -57,6 +58,56 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tofu_knowledge_studio::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
+
+fn write_new_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
+        );
+    }
+    let mut file = opts.open(path)?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn probe_response_asset_content_type(
+    file: &std::path::Path,
+    asset_id: &str,
+) -> Option<&'static str> {
+    let mut ct = guess_mime_type(asset_id);
+    let need_sniff = ct == "application/octet-stream";
+    let probe_path = file.to_path_buf();
+    let sniffed_opt = crate::spawn_blocking(move || -> Option<Option<&'static str>> {
+        use std::io::Read as _;
+
+        let opened = open_regular_nofollow(&probe_path).ok()?;
+        if !need_sniff {
+            return Some(None);
+        }
+        let mut head = Vec::with_capacity(16);
+        let _ = opened.take(16).read_to_end(&mut head);
+        Some(tofu_tasks::message_builder::sniff_image_mime_from_bytes(
+            &head,
+        ))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if let Some(sniffed) = sniffed_opt {
+        ct = sniffed;
+    }
+    Some(ct)
+}
 
 const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -1777,7 +1828,7 @@ pub(crate) async fn handle(
         let len = img_bytes.len();
         let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(&target, &img_bytes)?;
+            write_new_private_file(&target, &img_bytes)?;
             Ok(())
         })
         .await;
@@ -1900,9 +1951,11 @@ pub(crate) async fn handle(
                 ));
             }
             let p = routes.uploads_dir().join("papers").join(&fname);
-            let bytes = crate::spawn_blocking(move || std::fs::read(&p).unwrap_or_default())
-                .await
-                .unwrap_or_default();
+            let bytes = crate::spawn_blocking(move || {
+                read_regular_nofollow_bounded(&p, MAX_PDF_DOWNLOAD_BYTES).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             (fname, bytes)
         };
         let (pages, text) = if pdf_bytes.starts_with(b"%PDF-") {
@@ -2453,27 +2506,13 @@ pub(crate) async fn handle(
                     .join(owner_id.to_string())
                     .join("assets")
                     .join(&asset_id);
-                if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
+                let Some(ct) = probe_response_asset_content_type(&file, &asset_id).await else {
                     return Some(plain_json_error(
                         method,
                         StatusCode::NOT_FOUND,
                         "Response asset not found",
                     ));
-                }
-                let mut ct = guess_mime_type(&asset_id);
-                if ct == "application/octet-stream" {
-                    if let Ok(mut f) = tokio::fs::File::open(&file).await {
-                        use tokio::io::AsyncReadExt as _;
-                        let mut head = [0u8; 16];
-                        if let Ok(n) = f.read(&mut head).await {
-                            if let Some(sniffed) =
-                                tofu_tasks::message_builder::sniff_image_mime_from_bytes(&head[..n])
-                            {
-                                ct = sniffed;
-                            }
-                        }
-                    }
-                }
+                };
                 return Some(
                     serve_conditional_file(
                         method,
@@ -2549,7 +2588,7 @@ pub(crate) async fn handle(
         let data = fp.data.clone();
         let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(&target, &data)?;
+            write_new_private_file(&target, &data)?;
             let _ = update_json_file_atomic::<_, (), String>(
                 &index_path,
                 json!({}),
@@ -3176,5 +3215,193 @@ mod tests {
             .get(CACHE_CONTROL)
             .and_then(|v| v.to_str().ok());
         assert_eq!(cache_control, Some("no-store"));
+    }
+
+    #[tokio::test]
+    async fn non_v4_pdf_asset_and_private_writes_enforce_nofollow_create_new_and_bounds() {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let uploads_dir = tmp.path().join("uploads");
+        let papers_dir = uploads_dir.join("papers");
+        let assets_dir = data_dir.join("knowledge-files/7/assets");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&papers_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let routes = test_routes()
+            .with_data_dir(&data_dir)
+            .with_uploads_dir(&uploads_dir);
+        let owner = bridge_principal(7, Some("default"));
+        let other = bridge_principal(8, Some("default"));
+        let mut json_hdr = HeaderMap::new();
+        json_hdr.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        // 1. /api/pdf/vlm-parse filename read: regular PDF parses; symlink, oversize, and FIFO yield 0 pages.
+        let sample_pdf = b"%PDF-1.4\n1 0 obj<</Type/Page>>endobj\n";
+        std::fs::write(papers_dir.join("ok.pdf"), sample_pdf).unwrap();
+        let outside_pdf = outside.join("secret.pdf");
+        std::fs::write(&outside_pdf, sample_pdf).unwrap();
+        let big_pdf = papers_dir.join("big.pdf");
+        {
+            let mut f = std::fs::File::create(&big_pdf).unwrap();
+            f.write_all(sample_pdf).unwrap();
+            f.set_len(crate::routes::paper_pipeline::MAX_PDF_DOWNLOAD_BYTES as u64 + 1)
+                .unwrap();
+        }
+        let call_vlm = |fname: &str| {
+            let routes = Arc::clone(&routes);
+            let owner = owner.clone();
+            let hdr = json_hdr.clone();
+            let body = serde_json::to_vec(&json!({ "filename": fname })).unwrap();
+            async move {
+                let resp = handle(
+                    &routes,
+                    &Method::POST,
+                    "/api/pdf/vlm-parse",
+                    None,
+                    &hdr,
+                    &body,
+                    Some(&owner),
+                    "req-vlm",
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let raw = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&raw).unwrap()
+            }
+        };
+        assert_eq!(call_vlm("ok.pdf").await["pages"], json!(1));
+        assert_eq!(call_vlm("missing.pdf").await["pages"], json!(0));
+        assert_eq!(call_vlm("big.pdf").await["pages"], json!(0));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_pdf, papers_dir.join("link.pdf")).unwrap();
+            assert_eq!(call_vlm("link.pdf").await["pages"], json!(0));
+
+            let fifo_pdf = papers_dir.join("pipe.pdf");
+            crate::test_fs_helpers::make_fifo(&fifo_pdf);
+            let res = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_pdf,
+                false,
+                "vlm-parse FIFO",
+                call_vlm("pipe.pdf"),
+            )
+            .await;
+            assert_eq!(res["pages"], json!(0));
+        }
+
+        // 2. response-assets magic sniffing & owner scoping: regular extensionless PNG sniffed; symlink & FIFO rejected.
+        let png_bytes = b"\x89PNG\r\n\x1a\n0000IHDR";
+        let ok_asset = assets_dir.join("imgblob");
+        std::fs::write(&ok_asset, png_bytes).unwrap();
+        assert_eq!(
+            probe_response_asset_content_type(&ok_asset, "imgblob").await,
+            Some("image/png")
+        );
+        assert_eq!(
+            probe_response_asset_content_type(&assets_dir.join("absent"), "absent").await,
+            None
+        );
+        let resp_other = handle(
+            &routes,
+            &Method::GET,
+            "/api/response-assets/imgblob",
+            None,
+            &HeaderMap::new(),
+            b"",
+            Some(&other),
+            "req-asset-other",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_other.status(), StatusCode::NOT_FOUND);
+        let resp_owner = handle(
+            &routes,
+            &Method::GET,
+            "/api/response-assets/imgblob",
+            None,
+            &HeaderMap::new(),
+            b"",
+            Some(&owner),
+            "req-asset-owner",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_owner.status(), StatusCode::OK);
+        assert_eq!(
+            resp_owner
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_asset = assets_dir.join("linkblob");
+            std::os::unix::fs::symlink(&ok_asset, &link_asset).unwrap();
+            assert_eq!(
+                probe_response_asset_content_type(&link_asset, "linkblob").await,
+                None
+            );
+            let fifo_asset = assets_dir.join("pipeblob");
+            crate::test_fs_helpers::make_fifo(&fifo_asset);
+            let got = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_asset,
+                false,
+                "probe_response_asset_content_type FIFO",
+                probe_response_asset_content_type(&fifo_asset, "pipeblob"),
+            )
+            .await;
+            assert_eq!(got, None);
+        }
+
+        // 3. write_new_private_file: create_new rejects collisions & symlinks; mode is 0o600 on Unix.
+        let fresh = tmp.path().join("fresh.bin");
+        write_new_private_file(&fresh, b"hello").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"hello");
+        assert!(write_new_private_file(&fresh, b"overwrite").is_err());
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(&fresh)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let victim = outside.join("victim.bin");
+            std::fs::write(&victim, b"keep").unwrap();
+            let live = tmp.path().join("live_link.bin");
+            std::os::unix::fs::symlink(&victim, &live).unwrap();
+            assert!(write_new_private_file(&live, b"evil").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+            let missing_target = outside.join("dangling_target.bin");
+            let dangling = tmp.path().join("dangling_link.bin");
+            std::os::unix::fs::symlink(&missing_target, &dangling).unwrap();
+            assert!(write_new_private_file(&dangling, b"evil").is_err());
+            assert!(!missing_target.exists());
+
+            let fifo_out = tmp.path().join("fifo_out.bin");
+            crate::test_fs_helpers::make_fifo(&fifo_out);
+            let fifo_for_thread = fifo_out.clone();
+            let res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_out,
+                true,
+                "write_new_private_file FIFO",
+                move || write_new_private_file(&fifo_for_thread, b"evil").is_err(),
+            );
+            assert!(res);
+        }
     }
 }

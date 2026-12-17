@@ -24,6 +24,7 @@
 //! - `POST /api/paper/upload` (multipart PDF ingest)
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, SharedTaskExecutionPort};
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response,
@@ -753,6 +754,21 @@ pub(crate) fn inspect_pdf_bytes(bytes: &[u8]) -> (usize, String) {
     tofu_paper::pdf_text::extract_pdf_text(bytes)
 }
 
+fn write_private_paper_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite non-regular paper file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    tofu_core_utils::json_store::write_private_bytes_atomic(path, bytes)
+}
+
 /// Extract embedded JPEG (`FFD8FF..FFD9`) images from a PDF byte stream.
 fn extract_embedded_jpegs(bytes: &[u8], out_dir: &Path, phash: &str) -> Vec<Value> {
     let mut images = Vec::new();
@@ -771,7 +787,7 @@ fn extract_embedded_jpegs(bytes: &[u8], out_dir: &Path, phash: &str) -> Vec<Valu
                 if slice.len() >= 1024 {
                     let fname = format!("fig_{seq:03}.jpg");
                     let path = out_dir.join(&fname);
-                    if std::fs::write(&path, slice).is_ok() {
+                    if write_private_paper_file(&path, slice).is_ok() {
                         images.push(json!({
                             "filename": fname,
                             "url": format!("/api/paper/images/{phash}/{fname}"),
@@ -907,7 +923,7 @@ async fn ingest_pdf_bytes_into_library(
     let (pages, text, images) =
         crate::spawn_blocking(move || -> std::io::Result<(usize, String, Vec<Value>)> {
             std::fs::create_dir_all(&pdir)?;
-            std::fs::write(&pdf_path, &pdf_bytes)?;
+            write_private_paper_file(&pdf_path, &pdf_bytes)?;
             let (pages, text) = inspect_pdf_bytes(&pdf_bytes);
             let images = extract_embedded_jpegs(&pdf_bytes, &img_dir, &phash_clone);
             Ok((pages, text, images))
@@ -1922,14 +1938,6 @@ pub(crate) async fn handle(
                 ));
             }
             let pdf_path = papers_dir(routes).join(filename);
-            if !pdf_path.is_file() {
-                return Some(v4_not_found(
-                    method,
-                    "Paper PDF not found",
-                    path,
-                    request_id,
-                ));
-            }
             let phash = obj
                 .get("paper_hash")
                 .and_then(Value::as_str)
@@ -1945,8 +1953,8 @@ pub(crate) async fn handle(
                 });
             let out_dir = paper_images_dir(routes, &phash);
             let phash_clone = phash.clone();
-            let res = crate::spawn_blocking(move || -> std::io::Result<Vec<Value>> {
-                let bytes = std::fs::read(&pdf_path)?;
+            let res = crate::spawn_blocking(move || -> Result<Vec<Value>, BoundedReadError> {
+                let bytes = read_regular_nofollow_bounded(&pdf_path, MAX_PDF_DOWNLOAD_BYTES)?;
                 Ok(extract_embedded_jpegs(&bytes, &out_dir, &phash_clone))
             })
             .await;
@@ -1957,7 +1965,26 @@ pub(crate) async fn handle(
                     &json!({ "paper_hash": phash, "images": images, "count": images.len() }),
                     request_id,
                 )),
-                Ok(Err(e)) => Some(v4_internal_error(method, &e.to_string(), path, request_id)),
+                Ok(Err(
+                    BoundedReadError::NotFound
+                    | BoundedReadError::Symlink
+                    | BoundedReadError::NotRegularFile,
+                )) => Some(v4_not_found(
+                    method,
+                    "Paper PDF not found",
+                    path,
+                    request_id,
+                )),
+                Ok(Err(BoundedReadError::TooLarge { limit })) => Some(v4_status_problem(
+                    method,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("Paper PDF exceeds {limit}-byte limit"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(BoundedReadError::Io(e))) => {
+                    Some(v4_internal_error(method, &e.to_string(), path, request_id))
+                }
                 Err(e) => Some(v4_internal_error(method, &e.to_string(), path, request_id)),
             }
         }
@@ -1984,19 +2011,12 @@ pub(crate) async fn handle(
                 ));
             }
             let pdf_path = papers_dir(routes).join(filename);
-            if !pdf_path.is_file() {
-                return Some(v4_not_found(
-                    method,
-                    "Paper PDF not found",
-                    path,
-                    request_id,
-                ));
-            }
-            let res = crate::spawn_blocking(move || -> std::io::Result<(usize, String)> {
-                let bytes = std::fs::read(&pdf_path)?;
-                Ok(inspect_pdf_bytes(&bytes))
-            })
-            .await;
+            let res =
+                crate::spawn_blocking(move || -> Result<(usize, String), BoundedReadError> {
+                    let bytes = read_regular_nofollow_bounded(&pdf_path, MAX_PDF_DOWNLOAD_BYTES)?;
+                    Ok(inspect_pdf_bytes(&bytes))
+                })
+                .await;
             match res {
                 Ok(Ok((pages, text))) => Some(v4_json_response(
                     method,
@@ -2010,7 +2030,26 @@ pub(crate) async fn handle(
                     }),
                     request_id,
                 )),
-                Ok(Err(e)) => Some(v4_internal_error(method, &e.to_string(), path, request_id)),
+                Ok(Err(
+                    BoundedReadError::NotFound
+                    | BoundedReadError::Symlink
+                    | BoundedReadError::NotRegularFile,
+                )) => Some(v4_not_found(
+                    method,
+                    "Paper PDF not found",
+                    path,
+                    request_id,
+                )),
+                Ok(Err(BoundedReadError::TooLarge { limit })) => Some(v4_status_problem(
+                    method,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("Paper PDF exceeds {limit}-byte limit"),
+                    path,
+                    request_id,
+                )),
+                Ok(Err(BoundedReadError::Io(e))) => {
+                    Some(v4_internal_error(method, &e.to_string(), path, request_id))
+                }
                 Err(e) => Some(v4_internal_error(method, &e.to_string(), path, request_id)),
             }
         }
@@ -2808,5 +2847,140 @@ mod tests {
         assert_eq!(id_a, id_a_reordered);
         assert_ne!(id_a, id_b);
         assert!(id_a.starts_with("paper-task:7:task-1:1700000000000:"));
+    }
+
+    #[tokio::test]
+    async fn paper_pipeline_pdf_reads_and_private_writes_reject_symlink_fifo_and_oversize() {
+        use http::header::CONTENT_TYPE;
+        use http::HeaderValue;
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let uploads_dir = tmp.path().join("uploads");
+        let pdf_dir = uploads_dir.join("papers");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(StubPaperStore { bound_tenant: None }))
+            .with_data_dir(&data_dir)
+            .with_uploads_dir(&uploads_dir);
+        let principal = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let mut hdr = HeaderMap::new();
+        hdr.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        let sample_pdf = b"%PDF-1.4\n1 0 obj<</Type/Page>>endobj\n";
+        std::fs::write(pdf_dir.join("ok.pdf"), sample_pdf).unwrap();
+        let outside_pdf = outside.join("outside.pdf");
+        std::fs::write(&outside_pdf, sample_pdf).unwrap();
+        let big_pdf = pdf_dir.join("big.pdf");
+        {
+            let mut f = std::fs::File::create(&big_pdf).unwrap();
+            f.write_all(sample_pdf).unwrap();
+            f.set_len(MAX_PDF_DOWNLOAD_BYTES as u64 + 1).unwrap();
+        }
+
+        let call = |endpoint: &'static str, fname: &str| {
+            let routes = Arc::clone(&routes);
+            let hdr = hdr.clone();
+            let principal = principal.clone();
+            let body = serde_json::to_vec(&json!({ "filename": fname })).unwrap();
+            async move {
+                handle(
+                    &routes,
+                    &Method::POST,
+                    endpoint,
+                    &hdr,
+                    &body,
+                    Some(&principal),
+                    "req-pp",
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+
+        for ep in ["/api/v4/paper/reparse", "/api/v4/paper/extract-images"] {
+            assert_eq!(call(ep, "ok.pdf").await, StatusCode::OK, "{ep}");
+            assert_eq!(call(ep, "missing.pdf").await, StatusCode::NOT_FOUND, "{ep}");
+            assert_eq!(
+                call(ep, "big.pdf").await,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{ep}"
+            );
+        }
+
+        // write_private_paper_file supports creating & overwriting regular files.
+        let out_file = tmp.path().join("fig.jpg");
+        write_private_paper_file(&out_file, b"v1").unwrap();
+        write_private_paper_file(&out_file, b"v2").unwrap();
+        assert_eq!(std::fs::read(&out_file).unwrap(), b"v2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(&out_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+
+            std::os::unix::fs::symlink(&outside_pdf, pdf_dir.join("link.pdf")).unwrap();
+            let fifo_pdf = pdf_dir.join("pipe.pdf");
+            crate::test_fs_helpers::make_fifo(&fifo_pdf);
+            for ep in ["/api/v4/paper/reparse", "/api/v4/paper/extract-images"] {
+                assert_eq!(call(ep, "link.pdf").await, StatusCode::NOT_FOUND, "{ep}");
+                let status = crate::test_fs_helpers::run_async_no_fifo_block(
+                    &fifo_pdf,
+                    false,
+                    ep,
+                    call(ep, "pipe.pdf"),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{ep}");
+            }
+
+            let victim = outside.join("victim.jpg");
+            std::fs::write(&victim, b"keep").unwrap();
+            let live = tmp.path().join("live.jpg");
+            std::os::unix::fs::symlink(&victim, &live).unwrap();
+            assert!(write_private_paper_file(&live, b"evil").is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+            let missing = outside.join("dangling.jpg");
+            let dangling = tmp.path().join("dangling.jpg");
+            std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+            assert!(write_private_paper_file(&dangling, b"evil").is_err());
+            assert!(!missing.exists());
+
+            let fifo_out = tmp.path().join("out.jpg");
+            crate::test_fs_helpers::make_fifo(&fifo_out);
+            let fo = fifo_out.clone();
+            let rejected = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_out,
+                true,
+                "write_private_paper_file FIFO",
+                move || write_private_paper_file(&fo, b"evil").is_err(),
+            );
+            assert!(rejected);
+
+            // extract_embedded_jpegs refuses to overwrite a symlinked fig_001.jpg.
+            let img_dir = tmp.path().join("extract_out");
+            std::fs::create_dir_all(&img_dir).unwrap();
+            let fig_victim = outside.join("fig_victim.jpg");
+            std::fs::write(&fig_victim, b"keep-fig").unwrap();
+            std::os::unix::fs::symlink(&fig_victim, img_dir.join("fig_001.jpg")).unwrap();
+            let mut fake_pdf = Vec::from(&b"%PDF-1.4\n\xff\xd8\xff"[..]);
+            fake_pdf.resize(fake_pdf.len() + 1200, 0x11);
+            fake_pdf.extend_from_slice(&[0xff, 0xd9]);
+            let extracted = extract_embedded_jpegs(&fake_pdf, &img_dir, "abcdef0123456789");
+            assert!(extracted.is_empty());
+            assert_eq!(std::fs::read(&fig_victim).unwrap(), b"keep-fig");
+        }
     }
 }

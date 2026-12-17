@@ -147,7 +147,9 @@ impl LifecycleManager {
     // ── storage lease ──────────────────────────────────────────────────
 
     pub(super) fn active_storage_lease(&self, s: &Inner) -> Object {
-        lockstatus::read_storage_lease_status(&self.storage_data_dir(s))
+        self.local_storage_lease_directory(s)
+            .map(|directory| lockstatus::read_storage_lease_status(&directory))
+            .unwrap_or_default()
     }
 
     pub(super) fn storage_lease_blocks_worker(&self, lease: &Object) -> bool {
@@ -156,7 +158,9 @@ impl LifecycleManager {
 
     /// Let a just-stopped worker's child sidecar release its OS lease.
     pub(super) fn wait_for_stopped_sidecar_release(&self, s: &Inner) -> Object {
-        self.wait_for_stopped_sidecar_release_at(&self.storage_data_dir(s))
+        self.local_storage_lease_directory(s)
+            .map(|directory| self.wait_for_stopped_sidecar_release_at(&directory))
+            .unwrap_or_default()
     }
 
     pub(super) fn wait_for_stopped_sidecar_release_at(&self, data_dir: &Path) -> Object {

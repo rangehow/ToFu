@@ -9,6 +9,9 @@
 //! and the optional composition seam [`RequestGate`]. No tokio worker count is
 //! sized here; the runtime is created by the caller.
 
+use crate::routes::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+};
 use bytes::Bytes;
 use http::header::{
     HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, SET_COOKIE,
@@ -156,7 +159,10 @@ fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socke
         manifest_path: &Path,
         cache: &std::sync::RwLock<Cache>,
     ) -> Option<String> {
-        let Ok(meta) = std::fs::metadata(manifest_path) else {
+        let Some(meta) = std::fs::symlink_metadata(manifest_path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+        else {
             let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
             guard.signature = None;
             guard.build_id = None;
@@ -169,17 +175,18 @@ fn build_id_provider_for_static_root(static_root: PathBuf) -> crate::push::socke
                 return guard.build_id.clone();
             }
         }
-        let parsed = std::fs::read_to_string(manifest_path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|root| {
-                root.get("frontend/src/main.ts")
-                    .and_then(|entry| entry.get("file"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|file| file.rsplit('/').next())
-                    .filter(|name| name.starts_with("main-") && name.ends_with(".js"))
-                    .map(str::to_owned)
-            });
+        let parsed =
+            read_regular_nofollow_to_string_bounded(manifest_path, MAX_NATIVE_JSON_BODY_BYTES)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|root| {
+                    root.get("frontend/src/main.ts")
+                        .and_then(|entry| entry.get("file"))
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|file| file.rsplit('/').next())
+                        .filter(|name| name.starts_with("main-") && name.ends_with(".js"))
+                        .map(str::to_owned)
+                });
         let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
         guard.signature = sig;
         guard.build_id = parsed.clone();
@@ -1021,7 +1028,13 @@ impl FrontHost {
         // `<!-- TOFU_APP_ASSETS -->` (Vite graph, boot config, pushOriginProof,
         // crash reporting headers, and auth gate). Only serve a pre-rendered
         // static file directly; otherwise proxy to the application shell owner.
-        let sample = tokio::fs::read(&self.index_file).await.ok()?;
+        let index_file = self.index_file.clone();
+        let sample = spawn_blocking(move || {
+            read_regular_nofollow_bounded(&index_file, MAX_NATIVE_JSON_BODY_BYTES)
+        })
+        .await
+        .ok()?
+        .ok()?;
         if sample
             .windows(INDEX_TEMPLATE_MARKER.len())
             .any(|window| window == INDEX_TEMPLATE_MARKER)
@@ -2003,5 +2016,192 @@ mod tests {
         assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
         assert!(upgraded.headers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lib_manifest_and_index_reads_reject_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Valid manifest works; oversized manifest returns None.
+        let valid_root = tmp.path().join("valid");
+        std::fs::create_dir_all(valid_root.join("vite")).unwrap();
+        let valid_manifest = valid_root.join("vite/manifest.json");
+        std::fs::write(
+            &valid_manifest,
+            r#"{"frontend/src/main.ts":{"file":"assets/main-Good1234.js"}}"#,
+        )
+        .unwrap();
+        let provider = build_id_provider_for_static_root(valid_root);
+        assert_eq!(provider().as_deref(), Some("main-Good1234.js"));
+
+        let big_root = tmp.path().join("big");
+        std::fs::create_dir_all(big_root.join("vite")).unwrap();
+        let prefix = r#"{"pad":""#;
+        let suffix = r#"","frontend/src/main.ts":{"file":"assets/main-Huge1234.js"}}"#;
+        let pad = "a".repeat(MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(
+            big_root.join("vite/manifest.json"),
+            format!("{prefix}{pad}{suffix}"),
+        )
+        .unwrap();
+        assert_eq!(build_id_provider_for_static_root(big_root)(), None);
+
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("link");
+            std::fs::create_dir_all(link_root.join("vite")).unwrap();
+            std::os::unix::fs::symlink(&valid_manifest, link_root.join("vite/manifest.json"))
+                .unwrap();
+            assert_eq!(build_id_provider_for_static_root(link_root)(), None);
+
+            let fifo_root = tmp.path().join("fifo");
+            std::fs::create_dir_all(fifo_root.join("vite")).unwrap();
+            let fifo = fifo_root.join("vite/manifest.json");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let got = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "build_id_provider_for_static_root",
+                move || build_id_provider_for_static_root(fifo_root)(),
+            );
+            assert_eq!(got, None);
+        }
+
+        // serve_index_file: pre-rendered small index returns 200; oversized, symlink, and FIFO return None.
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ok_index = tmp.path().join("ok.html");
+        std::fs::write(&ok_index, "<!doctype html><p>static</p>").unwrap();
+        let host_ok = FrontHost::new(Config {
+            listen: addr,
+            static_root: tmp.path().to_path_buf(),
+            index_file: ok_index.clone(),
+        })
+        .unwrap();
+        let resp = host_ok
+            .serve_index_file(&Method::GET, &HeaderMap::new())
+            .await
+            .expect("small pre-rendered index served");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let big_index = tmp.path().join("big.html");
+        let mut big_html = "<!doctype html>".to_owned();
+        big_html.push_str(&" ".repeat(MAX_NATIVE_JSON_BODY_BYTES + 1 - big_html.len()));
+        std::fs::write(&big_index, big_html).unwrap();
+        let host_big = FrontHost::new(Config {
+            listen: addr,
+            static_root: tmp.path().to_path_buf(),
+            index_file: big_index,
+        })
+        .unwrap();
+        assert!(host_big
+            .serve_index_file(&Method::GET, &HeaderMap::new())
+            .await
+            .is_none());
+
+        #[cfg(unix)]
+        {
+            let link_index = tmp.path().join("link.html");
+            std::os::unix::fs::symlink(&ok_index, &link_index).unwrap();
+            let host_link = FrontHost::new(Config {
+                listen: addr,
+                static_root: tmp.path().to_path_buf(),
+                index_file: link_index,
+            })
+            .unwrap();
+            assert!(host_link
+                .serve_index_file(&Method::GET, &HeaderMap::new())
+                .await
+                .is_none());
+
+            let fifo_index = tmp.path().join("fifo.html");
+            crate::test_fs_helpers::make_fifo(&fifo_index);
+            let host_fifo = FrontHost::new(Config {
+                listen: addr,
+                static_root: tmp.path().to_path_buf(),
+                index_file: fifo_index.clone(),
+            })
+            .unwrap();
+            let res = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_index,
+                false,
+                "FrontHost::serve_index_file",
+                host_fifo.serve_index_file(&Method::GET, &HeaderMap::new()),
+            )
+            .await;
+            assert!(res.is_none());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod test_fs_helpers {
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    pub(crate) fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    pub(crate) fn unblock_fifo(fifo: &Path, unblock_writer: bool) {
+        let flag = if unblock_writer {
+            rustix::fs::OFlags::RDONLY
+        } else {
+            rustix::fs::OFlags::WRONLY
+        };
+        let _ = rustix::fs::open(
+            fifo,
+            flag | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+    }
+
+    pub(crate) fn run_sync_no_fifo_block<T, F>(
+        fifo: &Path,
+        unblock_writer: bool,
+        label: &str,
+        f: F,
+    ) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                unblock_fifo(fifo, unblock_writer);
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    pub(crate) async fn run_async_no_fifo_block<T, F>(
+        fifo: &Path,
+        unblock_writer: bool,
+        label: &str,
+        fut: F,
+    ) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                unblock_fifo(fifo, unblock_writer);
+                panic!("{label} blocked on FIFO");
+            }
+        }
     }
 }

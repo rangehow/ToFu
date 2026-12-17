@@ -14,6 +14,8 @@
 //! Authority: `src/licensing/`, `contracts/commercial_entitlements_v1.schema.json`,
 //! `docs/COMMERCIALIZATION.md`. Zero Python backend code in this domain.
 
+mod afdian;
+
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -199,40 +201,11 @@ pub(crate) async fn handle(
 fn plans_catalog() -> &'static Value {
     static CATALOG: OnceLock<Value> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        json!([
-            {
-                "tier": "community",
-                "priceUsdMonthly": 0,
-                "priceUsdYearly": 0,
-                "priceCnyMonthly": 0,
-                "priceCnyYearly": 0,
-                "maxDevices": 1,
-                "seats": 1,
-                "recommended": false
-            },
-            {
-                "tier": "pro",
-                "priceUsdMonthly": 19,
-                "priceUsdYearly": 149,
-                "priceCnyMonthly": 39,
-                "priceCnyYearly": 299,
-                "earlyBirdUsd": 99,
-                "earlyBirdCny": 199,
-                "maxDevices": 5,
-                "seats": 1,
-                "recommended": true
-            },
-            {
-                "tier": "lab",
-                "priceUsdMonthly": null,
-                "priceUsdYearly": 2900,
-                "priceCnyMonthly": null,
-                "priceCnyYearly": 19800,
-                "maxDevices": null,
-                "seats": 25,
-                "recommended": false
-            }
-        ])
+        let mut catalog: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/commercial_offers_v1.json"
+        ))
+        .expect("compiled offer catalog");
+        catalog["plans"].take()
     })
 }
 
@@ -805,6 +778,14 @@ fn map_admin_error(
             path,
             request_id,
         ),
+        AdminError::DuplicateOrder => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "license_order_already_issued",
+            &error.to_string(),
+            path,
+            request_id,
+        ),
         AdminError::InvalidInput(msg) => v4_bad_request(method, &msg, path, request_id),
         AdminError::Crypto(msg) => v4_internal_error(method, &msg, path, request_id),
         AdminError::Store(err) => map_store_error(method, path, request_id, err),
@@ -880,68 +861,40 @@ async fn handle_admin_mint(
     if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
         return denied;
     }
-    let parsed = match parse_json_body(
-        body,
-        headers,
-        true,
-        true,
-        Some(&[
-            "tier",
-            "owner_prefix",
-            "display_name",
-            "billing_email",
-            "seats",
-            "max_devices",
-            "days",
-            "grace_days",
-            "order_ref",
-            "note",
-            "count",
-        ]),
-    ) {
+    let parsed = match parse_json_body(body, headers, true, true, None) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let tier_str = match require_str(&parsed, "tier", Some(32)) {
-        Ok(v) => v,
-        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
-    };
-    let Ok(tier) = CommercialTier::from_str(&tier_str) else {
-        return v4_bad_request(
-            method,
-            &format!("Unknown tier: {tier_str}"),
-            path,
-            request_id,
-        );
-    };
-    let opt_str = |k: &str| {
-        parsed
-            .get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let opt_u32 = |k: &str| {
-        parsed
-            .get(k)
-            .and_then(Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-    };
-    let opt_u64 = |k: &str| parsed.get(k).and_then(Value::as_u64);
-
-    let req = AdminMintRequest {
-        tier,
-        owner_prefix: opt_str("owner_prefix").unwrap_or_else(|| "customer".to_owned()),
-        display_name: opt_str("display_name"),
-        billing_email: opt_str("billing_email"),
-        seats: opt_u32("seats"),
-        max_devices: opt_u32("max_devices"),
-        days: opt_u64("days"),
-        grace_days: opt_u64("grace_days"),
-        order_ref: opt_str("order_ref"),
-        note: opt_str("note"),
-        count: opt_u64("count").map(|n| n as usize),
+    let req = if let Some(number) = parsed.get("afdian_order") {
+        if parsed.len() != 1 {
+            return v4_bad_request(
+                method,
+                "Afdian orders do not accept license overrides",
+                path,
+                request_id,
+            );
+        }
+        match afdian::lookup(routes, number.as_str().unwrap_or_default()).await {
+            Ok(req) => req,
+            Err((status, code, message)) => {
+                return v4_problem_with_code(method, status, code, message, path, request_id)
+            }
+        }
+    } else {
+        if parsed.contains_key("payment_source") || parsed.values().any(Value::is_null) {
+            return v4_bad_request(method, "invalid license order fields", path, request_id);
+        }
+        match serde_json::from_value::<AdminMintRequest>(Value::Object(parsed)) {
+            Ok(req) => req,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "invalid license or payment parameters",
+                    path,
+                    request_id,
+                )
+            }
+        }
     };
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
@@ -1421,6 +1374,9 @@ mod tests {
         assert_eq!(read_json(del).await["data"]["tier"], "community");
 
         // 9. Admin console routes enforce admin scope (403 for non-admin) and run full zero-code mint -> activate -> revoke flow
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(&dir)
+            .with_license_store(Arc::new(LicenseStore::new(&dir, vec![])));
         let mut non_admin = owner_ctx(9);
         non_admin.via_open_mode = false;
         non_admin.scopes.clear();
@@ -1439,6 +1395,44 @@ mod tests {
             .unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
+        let blocked = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/mint",
+                None,
+                &HeaderMap::new(),
+                Bytes::from_static(br#"{"afdian_order":"123"}"#),
+                Some(&non_admin),
+                "blocked",
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        for (request, status) in [
+            (
+                json!({"afdian_order":"123","tier":"lab"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (json!({"afdian_order":"1,2"}), StatusCode::BAD_REQUEST),
+            (
+                json!({"afdian_order":"123"}),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/licensing/admin/mint",
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::from(request.to_string()),
+                    Some(&p1),
+                    "verify",
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
         let init_resp = routes
             .handle(
                 &Method::POST,
@@ -1462,6 +1456,8 @@ mod tests {
                     serde_json::to_vec(&json!({
                         "tier": "lab",
                         "owner_prefix": "tsinghua_nlp",
+                        "order_ref": "LAB-01",
+                        "payment": {"currency":"CNY", "amount_minor":1980000,"cost_minor":20000},
                         "display_name": "NLP Lab",
                         "seats": 25,
                         "days": 365,
@@ -1484,6 +1480,55 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+
+        assert_eq!(
+            mint_json["data"]["minted"][0]["payment"]["amount_minor"],
+            1980000
+        );
+        for (body, expected) in [
+            (json!({"order_ref":" LAB-01 "}), StatusCode::CONFLICT),
+            (json!({"order_ref":123}), StatusCode::BAD_REQUEST),
+            (
+                json!({"payment":{"currency":"USD","amount_minor":9900}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"order_ref":"NEW","payment":{"currency":"CNY","amount_minor":0}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"order_ref":"NEW","payment":{"currency":"CNY","amount_minor":199.99}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"order_ref":"NEW","payment":{"currency":"EUR","amount_minor":199}}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"order_ref":"NEW","payment":{"currency":"CNY","amount_minor":19900},"count":2}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"order_ref":"NEW","days":-1}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let mut request = body;
+            request["tier"] = json!("lab");
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/licensing/admin/mint",
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::from(request.to_string()),
+                    Some(&p1),
+                    "mint-validation",
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{request}");
+        }
 
         // Owner activates the UI-minted token immediately
         let act_lab = routes

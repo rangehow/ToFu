@@ -1,9 +1,227 @@
 //! Bounded runtime health table and failure classification, ported from
 //! `packages/tofu-model-routing/src`.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const CREDENTIAL_SOURCE_UNAVAILABLE: &str = "credential_source_unavailable";
+
+/// Deterministically classify an HTTP error as upstream quota/plan/balance
+/// exhaustion (monthly/weekly/daily/token-plan quota exhausted, free-tier
+/// exhausted, billing hard limit, or depleted credit balance) as opposed to a
+/// short-lived per-minute/per-second burst rate limit.
+///
+/// Single authority shared by `tofu-core-rs` (`provider_wire`, `fallback`) and
+/// `tofu-front-host` (`compat_llm`).
+pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
+    if status == 402 {
+        return true;
+    }
+    if !matches!(status, 429 | 403) {
+        return false;
+    }
+    let trimmed = detail.trim();
+    let mut is_resource_exhausted_status = false;
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let check_codes = |obj: &Map<String, Value>, resource_ex: &mut bool| -> bool {
+            for key in ["code", "type", "error_code", "status"] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+                    let lower = raw.trim().to_ascii_lowercase();
+                    if lower == "resource_exhausted" {
+                        *resource_ex = true;
+                        continue;
+                    }
+                    if matches!(
+                        lower.as_str(),
+                        "insufficient_quota"
+                            | "quota_exhausted"
+                            | "quota_exceeded"
+                            | "billing_hard_limit_reached"
+                            | "usage_limit_reached"
+                            | "usage_limit_exceeded"
+                            | "token_plan_exhausted"
+                            | "allocation_quota_exceeded"
+                            | "allocation_quota"
+                            | "insufficient_balance"
+                            | "insufficient_credits"
+                            | "out_of_credits"
+                            | "credit_limit_exceeded"
+                            | "credit_balance_too_low"
+                            | "payment_required"
+                            | "plan_limit_reached"
+                            | "plan_limit_exceeded"
+                            | "daily_limit_exceeded"
+                            | "daily_limit_reached"
+                            | "weekly_limit_exceeded"
+                            | "weekly_limit_reached"
+                            | "monthly_limit_exceeded"
+                            | "monthly_limit_reached"
+                            | "free_tier_exhausted"
+                            | "free_quota_exhausted"
+                            | "spend_limit_reached"
+                            | "spending_limit_reached"
+                            | "budget_exceeded"
+                            | "account_deactivated"
+                            | "billing_not_active"
+                            | "arrearage"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        if let Some(root) = parsed.as_object() {
+            if check_codes(root, &mut is_resource_exhausted_status) {
+                return true;
+            }
+            if let Some(err) = root.get("error").and_then(Value::as_object) {
+                if check_codes(err, &mut is_resource_exhausted_status) {
+                    return true;
+                }
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_depletion_word = lower.contains("exhaust")
+        || lower.contains("exceed")
+        || lower.contains("limit")
+        || lower.contains("deplet")
+        || lower.contains("insufficient")
+        || lower.contains("used up")
+        || lower.contains("reached");
+    let has_reset_phrase = lower.contains("will reset at")
+        || lower.contains("resets at")
+        || lower.contains("reset at")
+        || lower.contains("resets in")
+        || lower.contains("reset in");
+    let is_short_window_burst = lower.contains("per minute")
+        || lower.contains("per second")
+        || lower.contains("perminute")
+        || lower.contains("persecond")
+        || lower.contains("rpm")
+        || lower.contains("tpm");
+
+    if is_resource_exhausted_status && !is_short_window_burst && has_depletion_word {
+        return true;
+    }
+
+    if lower.contains("insufficient_quota")
+        || lower.contains("quota_exhausted")
+        || lower.contains("quota_exceeded")
+        || lower.contains("quota exceeded")
+        || lower.contains("quota has been exhausted")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("exceeded the quota")
+        || lower.contains("exceeded quota")
+        || lower.contains("quota limit")
+        || lower.contains("quota depleted")
+        || lower.contains("out of quota")
+        || lower.contains("no quota")
+        || lower.contains("free quota")
+        || lower.contains("account quota")
+        || lower.contains("allocationquota")
+        || lower.contains("allocation_quota")
+        || lower.contains("billing_hard_limit")
+        || lower.contains("billing limit")
+        || lower.contains("billing detail")
+        || lower.contains("plan and billing")
+        || lower.contains("billing not active")
+        || lower.contains("payment required")
+        || lower.contains("payment_required")
+        || lower.contains("account is in arrears")
+        || lower.contains("arrearage")
+        || lower.contains("overdue")
+        || lower.contains("credit balance is too low")
+        || lower.contains("insufficient_balance")
+        || lower.contains("insufficient balance")
+        || lower.contains("balance is too low")
+        || lower.contains("balance is insufficient")
+        || lower.contains("zero balance")
+        || lower.contains("negative balance")
+        || lower.contains("insufficient_credit")
+        || lower.contains("insufficient credit")
+        || lower.contains("out of credits")
+        || lower.contains("no credits")
+        || lower.contains("credit exhausted")
+        || lower.contains("credits exhausted")
+        || lower.contains("credit limit")
+        || lower.contains("add credits")
+        || lower.contains("purchase credits")
+        || lower.contains("top up")
+        || lower.contains("plan limit")
+        || lower.contains("plan quota")
+        || lower.contains("usage limit")
+        || lower.contains("usage_limit")
+        || lower.contains("usage cap")
+        || lower.contains("spend limit")
+        || lower.contains("spending limit")
+        || lower.contains("budget exceeded")
+        || lower.contains("hard limit")
+        || lower.contains("tokens per day")
+        || lower.contains("requests per day")
+        || lower.contains("per day limit")
+        || lower.contains("perday")
+        || lower.contains("rpd limit")
+        || lower.contains("tpd limit")
+        || lower.contains("daily limit")
+        || lower.contains("weekly limit")
+        || lower.contains("monthly limit")
+        || lower.contains("exhausted your capacity")
+        || lower.contains("capacity has been exhausted")
+        || ((lower.contains("token-plan")
+            || lower.contains("token plan")
+            || lower.contains("coding-plan")
+            || lower.contains("coding plan"))
+            && has_depletion_word)
+        || ((lower.contains("monthly quota")
+            || lower.contains("weekly quota")
+            || lower.contains("daily quota")
+            || lower.contains("hourly quota")
+            || lower.contains("5-hour")
+            || lower.contains("5 hour"))
+            && has_depletion_word)
+        || ((lower.contains("free tier")
+            || lower.contains("free_tier")
+            || lower.contains("free-tier")
+            || lower.contains("free pool")
+            || lower.contains("free_pool")
+            || lower.contains("free-pool"))
+            && (has_depletion_word || lower.contains("not available")))
+        || ((lower.contains("quota") || lower.contains("plan")) && has_reset_phrase)
+    {
+        return true;
+    }
+
+    // Standard Chinese upstream quota/balance exhaustion messages.
+    [
+        "余额不足",
+        "账户余额",
+        "额度不足",
+        "额度已用尽",
+        "额度已耗尽",
+        "额度耗尽",
+        "额度用完",
+        "超出额度",
+        "配额不足",
+        "配额已用尽",
+        "配额已耗尽",
+        "配额耗尽",
+        "配额用完",
+        "超出配额",
+        "资源包已用尽",
+        "资源包已耗尽",
+        "资源包耗尽",
+        "资源包不足",
+        "免费额度",
+        "欠费",
+        "套餐已用尽",
+        "套餐额度",
+        "用量已达上限",
+        "达到上限",
+    ]
+    .iter()
+    .any(|needle| trimmed.contains(needle))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HealthTarget {
@@ -546,5 +764,73 @@ mod tests {
         let expired_snap = table.snapshot(10, 300.0);
         assert_eq!(expired_snap["count"], 0);
         assert_eq!(expired_snap["pruned"], 64);
+    }
+
+    #[test]
+    fn quota_exhaustion_classifier_covers_token_plan_free_pool_and_chinese_while_preserving_bursts()
+    {
+        for (status, body) in [
+            (402, "Payment Required"),
+            (
+                429,
+                r#"{"error":{"code":"insufficient_quota","message":"Your token plan usage limit has been reached"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"message":"Your free-tier daily quota of requests per day has been exceeded"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"message":"Your coding plan weekly limit is reached"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity on this model"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"message":"Insufficient balance, please top up your account"}}"#,
+            ),
+            (
+                403,
+                r#"{"error":{"code":"Arrearage","message":"Access denied, account overdue"}}"#,
+            ),
+            (429, r#"{"error":{"message":"当前账户余额不足，请充值"}}"#),
+            (429, r#"{"error":{"message":"本月免费额度已耗尽"}}"#),
+            (429, r#"{"error":{"message":"配额不足，请升级套餐"}}"#),
+        ] {
+            assert!(
+                is_quota_exhausted_http_error(status, body),
+                "expected quota exhaustion for ({status}, {body})"
+            );
+        }
+
+        for (status, body) in [
+            (
+                429,
+                r#"{"error":{"message":"Rate limit reached: too many requests per minute","type":"rate_limit_error"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#,
+            ),
+            (429, "rate limit"),
+            (429, "API HTTP error"),
+            (
+                429,
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"GenerateContentInputTokensPerModelPerMinute exceeded"}}"#,
+            ),
+            (500, "insufficient_quota"),
+            (529, r#"{"error":{"type":"overloaded_error"}}"#),
+        ] {
+            assert!(
+                !is_quota_exhausted_http_error(status, body),
+                "expected non-quota for ({status}, {body})"
+            );
+        }
     }
 }

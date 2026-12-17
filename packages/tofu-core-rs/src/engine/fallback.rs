@@ -256,6 +256,85 @@ pub fn model_fallback_receipt(rows: &[LedgerRow], accepted_model: &str) -> serde
     })
 }
 
+/// One recorded failover hop (same-model source switch or cross-model switch)
+/// for structured review receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackTransition {
+    pub from_model: String,
+    pub from_provider: String,
+    pub to_model: String,
+    pub to_provider: String,
+    pub reason: String,
+}
+
+/// Enriched review-visible fallback receipt preserving all fields of
+/// [`model_fallback_receipt`] and attaching explicit `(fromModel, fromProvider,
+/// toModel, toProvider, reason)` transition records when supplied (including
+/// same-model cross-source failover hops).
+pub fn model_fallback_receipt_with_sources(
+    rows: &[LedgerRow],
+    accepted_model: &str,
+    transitions: &[FallbackTransition],
+) -> serde_json::Value {
+    let mut receipt = model_fallback_receipt(rows, accepted_model);
+    if transitions.is_empty() {
+        return receipt;
+    }
+    let transition_rows: Vec<serde_json::Value> = transitions
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "fromModel": t.from_model,
+                "fromProvider": t.from_provider,
+                "toModel": t.to_model,
+                "toProvider": t.to_provider,
+                "reason": t.reason,
+            })
+        })
+        .collect();
+    if let Some(obj) = receipt.as_object_mut() {
+        if obj.is_empty() {
+            let primary = accepted_model.trim();
+            if !primary.is_empty() {
+                obj.insert(
+                    "primaryModel".to_owned(),
+                    serde_json::Value::String(primary.to_owned()),
+                );
+            }
+        }
+        let has_availability = transitions
+            .iter()
+            .any(|t| matches!(t.reason.as_str(), "quota" | "ratelimit" | "overloaded"));
+        if has_availability {
+            let hops: Vec<String> = transitions
+                .iter()
+                .map(|t| {
+                    let from = if t.from_provider.is_empty() {
+                        t.from_model.clone()
+                    } else {
+                        format!("{} ({})", t.from_model, t.from_provider)
+                    };
+                    let to = if t.to_provider.is_empty() {
+                        t.to_model.clone()
+                    } else {
+                        format!("{} ({})", t.to_model, t.to_provider)
+                    };
+                    format!("{from} -> {to} [{}]", t.reason)
+                })
+                .collect();
+            obj.insert(
+                "notice".to_owned(),
+                serde_json::Value::String(format!("Automatic failover: {}.", hops.join("; "))),
+            );
+        }
+        obj.insert(
+            "transitions".to_owned(),
+            serde_json::Value::Array(transition_rows),
+        );
+    }
+    receipt
+}
+
 /// Live fallback state of one Attempt. Mirrors `task['_fallback_model']`,
 /// `task['_fallback_from']`, `task['_fallback_kind']`,
 /// `task['_refused_history_length']` / `task['_refused_history_digest']` — all
@@ -433,6 +512,37 @@ impl FallbackState {
     /// transient retry, never a content filter; `HttpError` 402/429 are
     /// routing/quota failures and never stamp a refusal.
     pub fn on_outcome(&mut self, round: u32, outcome: &ProviderOutcome) -> FallbackDecision {
+        self.on_outcome_with_selector(round, outcome, |remaining, current, _kind| {
+            remaining
+                .iter()
+                .position(|m| !m.is_empty() && m.as_str() != current)
+        })
+    }
+
+    /// Number of same-model transient 429 retries already consumed on the
+    /// currently active fallback model.
+    pub fn fallback_429_attempts(&self) -> u32 {
+        self.fallback_429_attempts
+    }
+
+    /// Whether cross-model fallback is explicitly disabled for this attempt.
+    pub fn is_fallback_disabled(&self) -> bool {
+        self.fallback_disabled
+    }
+
+    /// Same contract as [`Self::on_outcome`], accepting a caller selector over
+    /// the remaining untried fallback chain slice so runtime callers can skip
+    /// currently cooling-down models and jump straight to a healthy model on a
+    /// different upstream provider (returning `None` when none remain eligible).
+    pub fn on_outcome_with_selector<F>(
+        &mut self,
+        round: u32,
+        outcome: &ProviderOutcome,
+        mut pick_next: F,
+    ) -> FallbackDecision
+    where
+        F: FnMut(&[String], &str, &str) -> Option<usize>,
+    {
         match outcome {
             ProviderOutcome::ContentFilter { .. } => {
                 self.empty_stop_retries = 0;
@@ -472,13 +582,15 @@ impl FallbackState {
                 let kind = http_error_kind(*status, detail);
                 let dispatched = self.model_at_dispatch();
                 let on_fallback = dispatched != self.primary && !self.fallback.is_empty();
+                let next_selected =
+                    self.select_next_fallback_idx(&dispatched, kind, &mut pick_next);
                 if on_fallback {
                     // `_retry._fallback_max_429_attempts`: only transient burst
                     // 429s (never quota exhaustion) stay bounded on the same
-                    // fallback model when no further model remains in the chain.
+                    // fallback model when no further eligible model remains.
                     if *status == 429
                         && kind != "quota"
-                        && self.peek_next_fallback(&dispatched).is_none()
+                        && next_selected.is_none()
                         && self.fallback_429_attempts < self.fallback_429_max
                     {
                         self.fallback_429_attempts += 1;
@@ -487,20 +599,22 @@ impl FallbackState {
                             backoff_s: auto_turn_backoff_seconds(self.fallback_429_attempts),
                         };
                     }
-                    if let Some(next_model) = self.advance_fallback(&dispatched) {
-                        self.active_model = next_model.clone();
-                        self.active_kind = Some(kind.to_string());
-                        self.fallback_429_attempts = 0;
-                        return FallbackDecision::RetryOnFallback {
-                            event: Box::new(switch_event(
-                                &dispatched,
-                                &next_model,
-                                kind,
-                                &fallback_reason(kind, detail),
-                            )),
-                            billing_label: format!("R{}", round + 1),
-                            discard_partial: false,
-                        };
+                    if let Some(rel_idx) = next_selected {
+                        if let Some(next_model) = self.take_fallback_at(rel_idx) {
+                            self.active_model = next_model.clone();
+                            self.active_kind = Some(kind.to_string());
+                            self.fallback_429_attempts = 0;
+                            return FallbackDecision::RetryOnFallback {
+                                event: Box::new(switch_event(
+                                    &dispatched,
+                                    &next_model,
+                                    kind,
+                                    &fallback_reason(kind, detail),
+                                )),
+                                billing_label: format!("R{}", round + 1),
+                                discard_partial: false,
+                            };
+                        }
                     }
                     return FallbackDecision::Fail {
                         kind: FailureKind::ProviderError {
@@ -527,7 +641,8 @@ impl FallbackState {
                         discard_partial: true,
                     };
                 }
-                let Some(next_model) = self.advance_fallback(&dispatched) else {
+                let Some(next_model) = next_selected.and_then(|idx| self.take_fallback_at(idx))
+                else {
                     return FallbackDecision::Fail {
                         kind: FailureKind::ProviderError {
                             kind: kind.to_string(),
@@ -553,7 +668,9 @@ impl FallbackState {
             ProviderOutcome::Dropped { detail, .. } => {
                 self.empty_stop_retries = 0;
                 let dispatched = self.model_at_dispatch();
-                if let Some(next_model) = self.advance_fallback(&dispatched) {
+                let next_selected =
+                    self.select_next_fallback_idx(&dispatched, "network", &mut pick_next);
+                if let Some(next_model) = next_selected.and_then(|idx| self.take_fallback_at(idx)) {
                     self.active_model = next_model.clone();
                     self.active_kind = Some("network".to_string());
                     return FallbackDecision::RetryOnFallback {
@@ -689,29 +806,35 @@ impl FallbackState {
             && self.fallback != self.model_at_dispatch()
     }
 
-    fn peek_next_fallback(&self, current: &str) -> Option<&str> {
-        if self.fallback_disabled {
+    fn select_next_fallback_idx<F>(
+        &self,
+        current: &str,
+        kind: &str,
+        pick_next: &mut F,
+    ) -> Option<usize>
+    where
+        F: FnMut(&[String], &str, &str) -> Option<usize>,
+    {
+        if self.fallback_disabled || self.next_fallback_idx >= self.fallback_chain.len() {
             return None;
         }
-        self.fallback_chain[self.next_fallback_idx..]
-            .iter()
-            .map(String::as_str)
-            .find(|m| !m.is_empty() && *m != current)
+        let remaining = &self.fallback_chain[self.next_fallback_idx..];
+        let rel_idx = pick_next(remaining, current, kind)?;
+        let candidate = remaining.get(rel_idx)?;
+        (!candidate.is_empty() && candidate.as_str() != current).then_some(rel_idx)
     }
 
-    fn advance_fallback(&mut self, current: &str) -> Option<String> {
-        if self.fallback_disabled {
+    fn take_fallback_at(&mut self, rel_idx: usize) -> Option<String> {
+        let abs_idx = self.next_fallback_idx.checked_add(rel_idx)?;
+        if abs_idx >= self.fallback_chain.len() {
             return None;
         }
-        while self.next_fallback_idx < self.fallback_chain.len() {
-            let candidate = self.fallback_chain[self.next_fallback_idx].clone();
-            self.next_fallback_idx += 1;
-            if !candidate.is_empty() && candidate != current {
-                self.fallback = candidate.clone();
-                return Some(candidate);
-            }
-        }
-        None
+        let candidate = self.fallback_chain.remove(abs_idx);
+        self.fallback_chain
+            .insert(self.next_fallback_idx, candidate.clone());
+        self.next_fallback_idx += 1;
+        self.fallback = candidate.clone();
+        Some(candidate)
     }
 
     /// The model the current outcome was dispatched on: the return probe is
@@ -756,7 +879,7 @@ fn fallback_reason(kind: &str, detail: &str) -> String {
 }
 
 /// `lib.error_envelope` kinds the fallback path stamps for HTTP failures.
-fn http_error_kind(status: u16, detail: &str) -> &'static str {
+pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
     if super::provider_wire::is_quota_exhausted_http_error(status, detail) {
         return "quota";
     }
@@ -1405,5 +1528,37 @@ mod refusal_skip_tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn fallback_receipt_with_sources_records_provider_transitions_and_availability_notice() {
+        let rows = vec![LedgerRow {
+            round: 1,
+            model: "deepseek-v4.1-flash".into(),
+            tag: "R1".into(),
+            response_authoring: true,
+        }];
+        let transitions = vec![FallbackTransition {
+            from_model: "deepseek-v4.1-flash".into(),
+            from_provider: "bailian_token_plan".into(),
+            to_model: "deepseek-v4.1-flash".into(),
+            to_provider: "opencode_go".into(),
+            reason: "quota".into(),
+        }];
+        let receipt =
+            model_fallback_receipt_with_sources(&rows, "deepseek-v4.1-flash", &transitions);
+        assert_eq!(receipt["transitions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            receipt["transitions"][0]["fromProvider"],
+            "bailian_token_plan"
+        );
+        assert_eq!(receipt["transitions"][0]["toProvider"], "opencode_go");
+        assert_eq!(receipt["transitions"][0]["reason"], "quota");
+        let notice = receipt["notice"].as_str().unwrap();
+        assert!(
+            notice.contains("bailian_token_plan") && notice.contains("opencode_go"),
+            "{notice}"
+        );
+        assert!(!notice.contains("content_filter"), "{notice}");
     }
 }

@@ -969,6 +969,8 @@ pub(super) struct ResidentRouteContext {
     pub(super) scheduled_quote: Option<scheduled_compaction::Quote>,
     pub(super) model_routing_authority: Option<Value>,
     pub(super) fallback_models: Vec<String>,
+    pub(super) model_providers: HashMap<String, Vec<String>>,
+    pub(super) model_capabilities: HashMap<String, Vec<String>>,
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -1021,6 +1023,10 @@ pub(super) fn build_provider_with_routing_store(
         .cloned();
     let mut reasoning = super::super::tools::surface::resolve_reasoning_config(attempt_config);
 
+    let fallback_disabled = attempt_config
+        .get("disableModelFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
     let mut context = ResidentRouteContext::default();
     let known_window = |routes: &[super::super::provider_routing::ResolvedProviderRoute]| {
@@ -1082,8 +1088,11 @@ pub(super) fn build_provider_with_routing_store(
             ..WireEndpointTarget::default()
         };
         routes.insert(model.to_owned(), vec![make_target(model)]);
-        if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-            routes.insert(fb.to_owned(), vec![make_target(fb)]);
+        if !fallback_disabled {
+            if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+                routes.insert(fb.to_owned(), vec![make_target(fb)]);
+                context.fallback_models.push(fb.to_owned());
+            }
         }
     } else {
         // Production storage-backed resolution from owner's `tofu.model-routing/v2`,
@@ -1103,11 +1112,82 @@ pub(super) fn build_provider_with_routing_store(
         )
         .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
-        let resolved_list = resolver
+        let mut resolved_list = resolver
             .resolve_all(&primary_lookup)
             .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
         context.model_routing_authority =
             cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
+        // When a caller (such as the Web chat picker) pins `offeringId` for the
+        // user's preferred source of a confirmed canonical model, keep that
+        // selected offering first at index 0 and append all remaining
+        // authorized sibling sources of the SAME canonical model behind it so
+        // 429/quota exhaustion can fail over immediately in 0 ms across sources
+        // (even when `disableModelFallback: true`).
+        if primary_lookup.offering_id.is_some() && primary_lookup.deployment_id.is_none() {
+            let pinned_is_pending = primary_lookup.offering_id.as_deref().is_some_and(|oid| {
+                context
+                    .model_routing_authority
+                    .as_ref()
+                    .and_then(|doc| doc.get("offerings"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|offs| {
+                        offs.iter().any(|o| {
+                            o.get("offering_id").and_then(Value::as_str) == Some(oid)
+                                && o.get("identity_state").and_then(Value::as_str)
+                                    == Some("pending_identity")
+                        })
+                    })
+            });
+            if !pinned_is_pending {
+                let canonical_model = resolved_list
+                    .first()
+                    .map(|r| r.logical_model_id.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(model)
+                    .to_owned();
+                let canonical_creator = primary_lookup.creator_id.clone().or_else(|| {
+                    resolved_list
+                        .first()
+                        .map(|r| r.creator_id.clone())
+                        .filter(|s| !s.is_empty())
+                });
+                let sibling_lookup = RouteLookup {
+                    offering_id: None,
+                    deployment_id: None,
+                    model_id: canonical_model,
+                    creator_id: canonical_creator,
+                    ..primary_lookup.clone()
+                };
+                if let Ok(siblings) = resolver.resolve_all(&sibling_lookup) {
+                    let mut seen_keys: HashSet<String> = resolved_list
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{}|{}|{}|{}|{}",
+                                r.dialect.to_protocol().name(),
+                                r.base_url.trim_end_matches('/'),
+                                r.wire_model_id,
+                                r.credential_id,
+                                r.account_id
+                            )
+                        })
+                        .collect();
+                    for sibling in siblings {
+                        let key = format!(
+                            "{}|{}|{}|{}|{}",
+                            sibling.dialect.to_protocol().name(),
+                            sibling.base_url.trim_end_matches('/'),
+                            sibling.wire_model_id,
+                            sibling.credential_id,
+                            sibling.account_id
+                        );
+                        if seen_keys.insert(key) {
+                            resolved_list.push(sibling);
+                        }
+                    }
+                }
+            }
+        }
         context.window = known_window(&resolved_list);
         let config_max = attempt_config
             .get("maxTokens")
@@ -1144,35 +1224,41 @@ pub(super) fn build_provider_with_routing_store(
                 target
             })
             .collect();
+        let primary_provider_id = primary_targets
+            .first()
+            .map(|t| t.provider_id.clone())
+            .unwrap_or_default();
         routes.insert(model.to_owned(), primary_targets);
-        if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-            let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
-            if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
-                if !fb_list.is_empty() {
-                    context.window = context
-                        .window
-                        .zip(known_window(&fb_list))
-                        .map(|(a, b)| a.min(b));
-                }
-                let fb_targets: Vec<WireEndpointTarget> = fb_list
-                    .into_iter()
-                    .map(|fb_resolved| {
-                        WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens)
-                    })
-                    .collect();
-                if !fb_targets.is_empty() {
-                    routes.insert(fb.to_owned(), fb_targets);
-                    context.fallback_models.push(fb.to_owned());
+        if !fallback_disabled {
+            if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+                let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
+                if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                    if !fb_list.is_empty() {
+                        context.window = context
+                            .window
+                            .zip(known_window(&fb_list))
+                            .map(|(a, b)| a.min(b));
+                    }
+                    let mut fb_targets: Vec<WireEndpointTarget> = fb_list
+                        .into_iter()
+                        .map(|fb_resolved| {
+                            WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens)
+                        })
+                        .collect();
+                    if !primary_provider_id.is_empty() {
+                        fb_targets
+                            .sort_by_key(|t| usize::from(t.provider_id == primary_provider_id));
+                    }
+                    if !fb_targets.is_empty() {
+                        routes.insert(fb.to_owned(), fb_targets);
+                        context.fallback_models.push(fb.to_owned());
+                    }
                 }
             }
         }
-        // Hydrate durable SupplyHealthLedger quota resets into the circuit breaker
-        // and compile healthy cross-model failover candidates so an exhausted
-        // token-plan never stalls coordinators, watchdogs, workers, or turns.
-        let fallback_disabled = attempt_config
-            .get("disableModelFallback")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // Hydrate durable SupplyHealthLedger quota resets AND live in-memory
+        // credential cooldowns into the circuit breaker and `routing_health`,
+        // keeping sibling OAuth accounts sharing one `credential_id` isolated.
         let supply_ledger = if ctx.owner_user_id > 0 {
             super::super::tools::resource_brief::load_supply_health(&ctx.client, ctx.owner_user_id)
         } else {
@@ -1185,39 +1271,30 @@ pub(super) fn build_provider_with_routing_store(
             if rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
                     if until_ms > now_ms && supply_id.starts_with("cred:") {
-                        ctx.circuit_breaker.hydrate_quota_exhausted(
+                        let detail = rec.detail.as_deref().unwrap_or("");
+                        ctx.circuit_breaker
+                            .hydrate_quota_exhausted(supply_id, until_ms, detail);
+                        record_credential_supply_unavailable(
+                            &mut routing_health,
                             supply_id,
                             until_ms,
-                            rec.detail.as_deref().unwrap_or(""),
+                            now_s,
+                            detail,
                         );
-                        let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
-                        if parts.len() >= 3 && !parts[2].is_empty() {
-                            routing_health.record_unavailable_until(
-                                tofu_model_routing::health::HealthTarget::new(
-                                    "credential",
-                                    parts[2],
-                                    "",
-                                ),
-                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
-                                (until_ms as f64) / 1000.0,
-                                now_s,
-                            );
-                        }
-                        if parts.len() == 4 && !parts[3].is_empty() && !parts[1].is_empty() {
-                            routing_health.record_unavailable_until(
-                                tofu_model_routing::health::HealthTarget::new(
-                                    "subscription_account",
-                                    parts[3],
-                                    parts[1],
-                                ),
-                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
-                                (until_ms as f64) / 1000.0,
-                                now_s,
-                            );
-                        }
                     }
                 }
             }
+        }
+        for (supply_id, until_ms, _is_quota, detail) in
+            ctx.circuit_breaker.active_credential_cooldowns()
+        {
+            record_credential_supply_unavailable(
+                &mut routing_health,
+                &supply_id,
+                until_ms,
+                now_s,
+                &detail,
+            );
         }
         // Also reflect any in-memory exhausted targets for `model` into `routing_health`.
         if let Some(primary_list) = routes.get(model) {
@@ -1225,28 +1302,14 @@ pub(super) fn build_provider_with_routing_store(
                 if let Some((reset_ms, detail)) =
                     ctx.circuit_breaker.target_quota_exhausted_until(target)
                 {
-                    if !target.credential_id.is_empty() {
-                        routing_health.record_unavailable_until(
-                            tofu_model_routing::health::HealthTarget::new(
-                                "credential",
-                                &target.credential_id,
-                                "",
-                            ),
-                            detail.as_deref().unwrap_or("insufficient_quota"),
-                            (reset_ms as f64) / 1000.0,
+                    let supply_id = target.credential_scope_key();
+                    if !supply_id.is_empty() {
+                        record_credential_supply_unavailable(
+                            &mut routing_health,
+                            &supply_id,
+                            reset_ms,
                             now_s,
-                        );
-                    }
-                    if !target.account_id.is_empty() && !target.provider_id.is_empty() {
-                        routing_health.record_unavailable_until(
-                            tofu_model_routing::health::HealthTarget::new(
-                                "subscription_account",
-                                &target.account_id,
-                                &target.provider_id,
-                            ),
                             detail.as_deref().unwrap_or("insufficient_quota"),
-                            (reset_ms as f64) / 1000.0,
-                            now_s,
                         );
                     }
                 }
@@ -1288,10 +1351,40 @@ pub(super) fn build_provider_with_routing_store(
                     let failed_sel = tofu_model_routing::domain::NativeModelSelection {
                         model: primary_ref.clone(),
                         provider_offering: None,
-                        preferred_provider_id: String::new(),
+                        preferred_provider_id: primary_provider_id.clone(),
                     };
+                    let mut required_capabilities = vec!["text".to_owned()];
+                    if let Some(raw_msgs) = attempt_config.get("messages").and_then(Value::as_array)
+                    {
+                        let has_img = raw_msgs.iter().any(|m| {
+                            !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
+                                && (m
+                                    .get("images")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                    || m.get("_ownedImageRefs")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|a| !a.is_empty()))
+                        });
+                        if has_img {
+                            required_capabilities.push("vision".to_owned());
+                        }
+                        let has_vid = raw_msgs.iter().any(|m| {
+                            !m.get("_isMeta").and_then(Value::as_bool).unwrap_or(false)
+                                && (m
+                                    .get("videos")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                    || m.get("_ownedVideoRefs")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|a| !a.is_empty()))
+                        });
+                        if has_vid {
+                            required_capabilities.push("video".to_owned());
+                        }
+                    }
                     let opts = tofu_model_routing::traversal::CompileOptions {
-                        required_capabilities: vec!["text".to_owned()],
+                        required_capabilities,
                         now: now_s,
                         ..Default::default()
                     };
@@ -1305,6 +1398,15 @@ pub(super) fn build_provider_with_routing_store(
                             primary_is_cheap,
                         )
                     {
+                        const CHAT_EXCLUDED_CAPS: &[&str] = &[
+                            "audio_gen",
+                            "embedding",
+                            "image_gen",
+                            "reranking",
+                            "transcription",
+                            "tts",
+                            "video_gen",
+                        ];
                         let mut seen_models: std::collections::HashSet<String> =
                             std::collections::HashSet::new();
                         seen_models.insert(model.to_owned());
@@ -1312,22 +1414,64 @@ pub(super) fn build_provider_with_routing_store(
                             seen_models.insert(existing.clone());
                         }
                         for cand in ranked {
-                            let Some(cand_model_id) = cand
-                                .model
-                                .as_ref()
-                                .and_then(|m| m.get("model_id"))
+                            let proto = cand
+                                .connection
+                                .get("protocol")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if super::super::provider_routing::ProviderDialect::parse(proto)
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            let model_kind = cand
+                                .offering
+                                .get("model_kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !model_kind.is_empty() && model_kind != "chat" {
+                                continue;
+                            }
+                            let Some(cand_model_obj) = cand.model.as_ref() else {
+                                continue;
+                            };
+                            let Some(cand_model_id) = cand_model_obj
+                                .get("model_id")
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             else {
                                 continue;
                             };
+                            let cand_caps: Vec<String> = cand_model_obj
+                                .get("capabilities")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if cand_caps
+                                .iter()
+                                .any(|c| CHAT_EXCLUDED_CAPS.contains(&c.as_str()))
+                            {
+                                continue;
+                            }
                             if !seen_models.insert(cand_model_id.to_owned()) {
                                 continue;
                             }
-                            let fb_lookup =
+                            let mut fb_lookup =
                                 RouteLookup::for_model(ctx.owner_user_id, cand_model_id);
+                            if let Some(cid) = cand_model_obj
+                                .get("creator_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                fb_lookup.creator_id = Some(cid.to_owned());
+                            }
                             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
-                                let fb_targets: Vec<WireEndpointTarget> = fb_list
+                                let mut fb_targets: Vec<WireEndpointTarget> = fb_list
                                     .into_iter()
                                     .map(|fb_resolved| {
                                         let mut target = WireEndpointTarget::from_resolved(
@@ -1344,10 +1488,45 @@ pub(super) fn build_provider_with_routing_store(
                                             != super::super::provider_wire::CircuitState::Open
                                     })
                                     .collect();
+                                if !primary_provider_id.is_empty() {
+                                    fb_targets.sort_by_key(|t| {
+                                        usize::from(t.provider_id == primary_provider_id)
+                                    });
+                                }
                                 if !fb_targets.is_empty() {
+                                    if !cand_caps.is_empty() {
+                                        context
+                                            .model_capabilities
+                                            .insert(cand_model_id.to_owned(), cand_caps);
+                                    }
                                     routes.insert(cand_model_id.to_owned(), fb_targets);
                                     context.fallback_models.push(cand_model_id.to_owned());
                                 }
+                            }
+                        }
+                    }
+                    // Record capabilities for explicit `fallback_model` and primary
+                    // when not already captured above.
+                    for mname in std::iter::once(model.to_owned())
+                        .chain(context.fallback_models.iter().cloned())
+                    {
+                        if context.model_capabilities.contains_key(&mname) {
+                            continue;
+                        }
+                        if let Some(caps) = compiled_auth
+                            .models
+                            .iter()
+                            .find(|(mref, _)| mref.model_id == mname)
+                            .and_then(|(_, m)| m.get("capabilities"))
+                            .and_then(Value::as_array)
+                        {
+                            let list: Vec<String> = caps
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            if !list.is_empty() {
+                                context.model_capabilities.insert(mname, list);
                             }
                         }
                     }
@@ -1391,6 +1570,19 @@ pub(super) fn build_provider_with_routing_store(
     {
         wire_extras.insert("_extended_cache_ttl".to_owned(), Value::Bool(true));
     }
+    for (mname, targets) in &routes {
+        let mut providers = Vec::new();
+        for target in targets {
+            let pid = target.provider_id.trim();
+            if !pid.is_empty() && !providers.iter().any(|existing: &String| existing == pid) {
+                providers.push(pid.to_owned());
+            }
+        }
+        if !providers.is_empty() {
+            context.model_providers.insert(mname.clone(), providers);
+        }
+    }
+
     let wire_extras = (!wire_extras.is_empty()).then_some(wire_extras);
 
     Ok((
@@ -1411,6 +1603,45 @@ pub(super) fn build_provider_with_routing_store(
         },
         context,
     ))
+}
+
+fn record_credential_supply_unavailable(
+    health: &mut tofu_model_routing::health::HealthTable,
+    supply_id: &str,
+    until_ms: u64,
+    now_s: f64,
+    detail: &str,
+) {
+    let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
+    let provider = parts.get(1).copied().unwrap_or("");
+    let cred_id = parts.get(2).copied().unwrap_or("");
+    let acct_id = parts.get(3).copied().unwrap_or("");
+    let is_multi_account_oauth = provider.starts_with("oauth_") && !acct_id.is_empty();
+    let reason = if detail.is_empty() {
+        "insufficient_quota"
+    } else {
+        detail
+    };
+    if !cred_id.is_empty() && !is_multi_account_oauth {
+        health.record_unavailable_until(
+            tofu_model_routing::health::HealthTarget::new("credential", cred_id, ""),
+            reason,
+            (until_ms as f64) / 1000.0,
+            now_s,
+        );
+    }
+    if !acct_id.is_empty() && !provider.is_empty() {
+        health.record_unavailable_until(
+            tofu_model_routing::health::HealthTarget::new(
+                "subscription_account",
+                acct_id,
+                provider,
+            ),
+            reason,
+            (until_ms as f64) / 1000.0,
+            now_s,
+        );
+    }
 }
 
 pub(super) fn finish_worker_job(
@@ -2001,5 +2232,60 @@ mod attended_usage_tests {
             );
             assert_eq!(attended_checkpoint_usage(&events), None);
         }
+    }
+
+    #[test]
+    fn oauth_multi_account_supply_cooldown_does_not_poison_shared_credential() {
+        let now_s = 1_800_000_000.0;
+        let until_ms = 1_800_003_600_000u64;
+        let mut health = tofu_model_routing::health::HealthTable::new(1024, 3600.0);
+        record_credential_supply_unavailable(
+            &mut health,
+            "cred:oauth_codex:cred-shared:acct-A",
+            until_ms,
+            now_s,
+            "usage_limit_reached",
+        );
+        assert!(health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new(
+                "subscription_account",
+                "acct-A",
+                "oauth_codex"
+            ),
+            now_s,
+        ));
+        assert!(!health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new("credential", "cred-shared", ""),
+            now_s,
+        ));
+        assert!(!health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new(
+                "subscription_account",
+                "acct-B",
+                "oauth_codex"
+            ),
+            now_s,
+        ));
+
+        // Token-plan credential marks both credential and account scopes.
+        record_credential_supply_unavailable(
+            &mut health,
+            "cred:bailian_token_plan:cred-tp:bailian_token_plan:cred-tp",
+            until_ms,
+            now_s,
+            "insufficient_quota",
+        );
+        assert!(health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new("credential", "cred-tp", ""),
+            now_s,
+        ));
+        assert!(health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new(
+                "subscription_account",
+                "bailian_token_plan:cred-tp",
+                "bailian_token_plan"
+            ),
+            now_s,
+        ));
     }
 }

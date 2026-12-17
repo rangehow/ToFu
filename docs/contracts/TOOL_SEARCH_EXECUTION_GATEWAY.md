@@ -71,19 +71,19 @@ handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结
 
 JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有界证据交给模型。无依赖的调用使用 `calls[]` 或 `await tools.parallel(calls)`；需要模型逐步理解结果的任务可以直接调用工具。遇到无法确定的语义决策时，`tools.observe(reason, data)` 立即结束整个程序（包括嵌套循环和回调），返回判断原因及证据，后续调用不执行。它是成功交回模型，不是异常重试，也不保留隐式续执行栈；下一程序使用已有证据，不能重复先前副作用。
 
-`tools.value(receipt)` 检查 `status === "done"` 且 `output_truncated === false`，返回解析后的 JSON 或普通文本。失败、缺失或截断的输出会自动交回模型，不能进入下游调用。需要有意恢复失败时，仍可直接检查原始回执。程序记录实际调用阶段、显式并行阶段、内部交付字节及最终结果字节；这些计数不等于已验证的模型往返、token、费用或延迟收益。
+本地 Rust 执行器的 `tools.invoke(name, args)` 遇到子调用失败会终止整个程序，包括 `try/catch` 内的调用。独立、可选的查询用 `tools.call`，先检查回执的 `status === "ok"`，再用 `await tools.value(receipt)` 解码 JSON 或普通文本。失败回执的 `status` 为 `"error"`，`output` 保留错误信息。查询失败意味着证据未知，不能推断结果为空。程序记录截断次数，使用结果时仍需检查来源的截断及分页标志。
 
 `catalog.search({query, namespace?, limit?, cursor?})` 使用 `search_tools` 的参数契约；也接受位置参数 `catalog.search(query, namespace="", limit=8, cursor="")`。对象形式不可混用额外位置参数；未知字段、错误类型、空查询和越界参数返回带重试提示的解释器错误，不能把对象字符串化后继续检索。目录查询不计为真实子工具调用；已知精确工具名和 schema 时不必先搜索。
 
-`tools.call(name, arguments)` 返回回执而非裸业务对象：成功为 `status: "done"` 和 `output`，失败提供 `error`；`output_truncated` 表示内部结果是否不完整。JSON 文本通过 `JSON.parse(receipt.output)` 读取，不对普通文本盲目解析。以下示意使用已知 schema 的两个测试工具，在一次 `execute` 程序中完成两步依赖：
+以下示例在一次 `execute` 程序中完成两步依赖。第一步失败或记录不完整时，程序返回已有证据。
 
 ```js
 const first = await tools.call("lookup_record", {key: "example"});
-if (first.status != "done" || first.output_truncated) return first;
-const record = JSON.parse(first.output);
+if (first.status !== "ok") return first;
+const record = await tools.value(first);
+if (record.truncated || !record.id) return {incomplete: true};
 const second = await tools.call("read_details", {record_id: record.id});
-if (second.status != "done" || second.output_truncated) return second;
-return JSON.parse(second.output);
+return second.status === "ok" ? await tools.value(second) : second;
 ```
 
 搜索结果的 `ptc_eligible` 仅描述 hosted OpenAI PTC 的审核资格，不是本地 JavaScript 的权限开关；本地执行仍逐子调用校验任务目录、schema、权限与审批。
@@ -443,12 +443,24 @@ This follows [Anthropic's workload boundaries](https://www.anthropic.com/enginee
 [execution-side result filtering](https://www.anthropic.com/engineering/code-execution-with-mcp),
 and [Cloudflare's composition and control flow guidance](https://developers.cloudflare.com/agents/tools/codemode/).
 
-## Isolated full JavaScript adapter
+## Local Rust program execution
+
+`ProductionToolPort` runs `engine/tools/ptc_runtime.rs` in `tofu-core-rs`. Its JavaScript subset is the active execution path. The full JavaScript adapter design below describes a different execution model.
+
+**Problem.** Local grouping could silently discard a nested array update. Re-evaluating a computed member to write it back could repeat a tool call. A later failure could hide which earlier calls had already completed.
+
+**Decision.** Evaluate each target and key once in source order. Write through existing object and array paths and reject unsupported destinations. Bind declaration lists left to right and reuse destructuring in callbacks. The VM supports ordered scalar-key `Set` operations and UTC date arithmetic from explicit ISO dates, offset timestamps or epoch milliseconds. Use `Array.from(set)`, `date.getTime()` or `date.toISOString()` at JSON boundaries. Object identity, arbitrary aliasing and wall-clock access are outside this subset.
+
+An error after successful children adds only their names and call IDs to `completedCalls`. The existing failed receipts remain available. Check effects before resuming. There is no automatic retry. Successful programs retain the compact result projection. Queued child lifecycle and program progress events for one parent can share an ordered commit. A parent change, an empty queue or any other event flushes the group. File preparation, effect intents and settlements retain separate acknowledgements.
+
+**Alternatives.** Rewriting guest code, swallowing failed invocations or replaying a whole program could change its side effects. Waiting to fill a batch can deadlock a producer waiting for acknowledgement. Exercise `ptc_workflow_` and `queued_gateway_events_` in the owning crate's unit tests.
+
+## Historical full JavaScript adapter design
 **Problem:** Additive exposure can remain unused or receive copied literals; complete API documents cannot fit large catalogs. Model observation and exact schema discovery must remain available without a predetermined call sequence. **Decision:** `tools.programmaticExposure='code_api'` is an explicit local experiment, frozen with the task's first orchestration decision. Its program description carries `tools.invoke` overloads and exact argument/declared decoded-result schemas for small wire catalogs. Only equal descriptions, arguments and results share one definition with every exact name retained; parameters and constraints are never merged. Large catalogs carry a bounded exact-name/purpose index, with explicit listed/total counts; unlisted methods remain searchable. `catalog.search` full-name lookups preserve complete schemas or return `arguments_schema_too_large`. Discovery and invocation may share one program. Both keep controls; execution still uses the complete task-owned catalog and its ordinary permission/schema/ approval gates. Optional `ToolContractV2.decoded_result_schema` describes successful local `tools.invoke` values; exact discovery preserves it and direct wire projects it into description text. It is producer documentation, not validation, freshness or coverage; absent outputs stay unknown. MCP structured-content schemas and hosted text envelopes are never inferred as decoded contracts. The compiler adds no cache or worker; full documents allow 64 methods/32 KiB metadata. Decoded-result schemas allow 32 KiB each within existing catalog bounds. One 1,200-token inline target (`CODE_API_INLINE_TARGET_TOKENS`) chooses complete documentation versus discovery and sizes the discovery index; it is not a schema limit, so fixed action text above it still compiles discovery with an empty index instead of reverting to additive exposure, which would carry the same text plus every direct schema. Index summaries use at most 120 characters per entry and 32 KiB of encoded metadata. Invalid/hosted/ambiguous catalogs, undiscoverably large schemas and required native schemas (`tool_choice`) retain additive exposure, with explicit reasons and effective exposure. Batch tier retains its recovery surface; default exposure remains additive. **Alternatives considered:** guessing fields from samples or MCP envelopes invents return guarantees; more prose left dataflow unchanged; aliases weaken identities; changing exposure breaks cache stability. Generated documents change no authority or call sequence; grouping avoids duplicate definitions. The projection records documentation mode, schema groups, index coverage and tokens. Code-only adoption is constrained and cannot be reported as a voluntary choice. Compare complete answers/source reads, child calls, model rounds, total tokens and latency; a program invocation alone is not a win. This follows the API pattern in the [Cloudflare Code Mode documentation](https://developers.cloudflare.com/agents/model-context-protocol/codemode/).
 
 **Problem:** The retired hand-written ToolScript subset rejected familiar JavaScript syntax and adds authoring friction before any measured program benefit. **Decision:** `packages/tofu-core-rs/src/tools_catalog/` supplies a separately verified async-function-body engine in a fresh Wasmtime Store and pinned QuickJS-NG WASM reactor. `tools.invoke(name,args)` yields decoded complete evidence; `tools.call` yields receipts, `tools.value` unwraps them, and `Promise.all` sibling calls enter one existing parallel batch callback after the VM yields. The callback ports must still be bound to the owning task gateway; the engine grants no independent catalog or execution authority. Batch preflight rejects the entire group before dispatch if any name, schema, or authority check fails. It returns one receipt per input in the original order: invalid inputs keep their typed error; valid siblings receive `batch_rejected` with the first rejection as `cause`. Attempts count toward the program quota, successes remain zero, and unwrapping hands the actual rejection and progress back to the model. A shortened error-only list is not a valid callback result. Independently settled execution failures still retain any successful sibling receipts; preflight rejection never dispatches those siblings. **Alternative considered:** executing valid siblings despite a preflight error would change existing effect authority; reporting `invalid_result` hides the repairable name/schema error. Both are rejected. `program_contract` is the shared evidence, handoff, search-input and bounds owner for the JavaScript runtime. Host terminal signals belong to one instance and escape guest `try/catch/finally` after returning from WASM; they never pass through Wasmtime's process-global callback-exception slot. The private guest bridge preserves original receipt identity and mutations for gateway witness checks; spread/JSON copies do not gain canonical provenance. Guest dynamic evaluation has only the same bounded JS capabilities. There is no module loader, filesystem, process, inherited descriptor, environment, timer or direct network capability.
 
-This adapter is the sole local JavaScript runtime for the `execute` program lane
+This design specified one local JavaScript runtime for the `execute` program lane
 and already-admitted `execute_program.code` / `execute_tools.program` calls. The model-facing
 schema describes an async JavaScript function body and requires awaiting tool
 evidence before reading it; standard syntax includes destructuring, classes and

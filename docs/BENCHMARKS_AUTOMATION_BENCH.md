@@ -109,14 +109,38 @@ At `reasoning_effort = "high"`, `deepseek-v4.1-flash` generates `116.9K–144.6K
 
 ---
 
-## 4. Honest Autopsy & Next-Wave Chassis Items (Outside Track 1 File Scope)
+## 4. Failure analysis and subsequent runtime changes
 
 1. **Why `tofu` closed and beat `pi 1.10.0` on peak tokens (`22.2K` vs `22.8K`), cost (`$0.0525` vs `$0.0532`), and SaaS error rate (`1.38%` vs `2.54%`) on `muse-ember-1.1` (`max`)**:
    - Eliminating raw `childCalls` leakage inside JS PTC `execute`, replacing raw JSON Schema search dumps with compact deduplicated TypeScript signatures, adding single-call MCP server inventory browsing + batch `describe`, pruning unrequested desktop/coding tools from pure headless MCP catalogs, and switching intermediate progress events to ordered FIFO `emit_live_async` cut total prompt tokens by **-63.1%**, mean peak prompt tokens by **-47.3%**, `search_tools` calls by **-58.6%**, cost by **-35.5%**, and latency by **-32.6%**.
    - On `deepseek-v4.1-flash` (`low`), pure headless MCP catalog hygiene doubled pass rate (`2/12` → `4/12`) and tripled mean partial credit (`16.67%` → `50.39%`), including solving `hr.goal_setting_cascade` (`14/14` PASS 1.00) where `pi` scored `0/14`, while maintaining higher KV-cache hit rate (`89.35%` vs `87.39%`), lower SaaS error rate (`8.57%` vs `10.86%`), and 100.0% guardrail compliance (`255/255`).
-2. **Remaining gaps uncovered empirically (files outside Wave 6 Track 1 boundaries, ready for follow-up)**:
+2. **Remaining gaps in Wave 6**
    - **Computed names in JavaScript programs**. The Muse final-clean run contains `tools[...]` in the argument previews of 9 of 116 `execute` calls across 9 tasks. The DeepSeek low final-clean run contains none in 234 previews, and only one preview contains `console.log`. Previews are partial. These counts measure exposure, not avoidable turns or failures. The runtime now dispatches a computed name on the actual `tools` receiver through the [same tool bridge](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md) as a dot call. A model retry after a failed lookup can repeat earlier writes, so the VM resolves the key once before evaluating the arguments. The existing child policy, receipts and result filtering still apply. The scorecards above predate this change. Recheck the behavior with `cargo test --locked --offline -p tofu-core-rs --lib ptc_computed` and `cargo test --locked --offline -p tofu-core-rs --test context_cleanliness_headless search_tools_and_ptc`.
-   - **Durable SQLite `tool_effect` latency under heavy disk load (`packages/tofu-sql-authority/` & `scripts/bench_automation_bench.mjs`)**: `tofu` persists durable write-ahead `tool_effect` intents via `tofu-sql-authority` on every mutating MCP call (and `bench_automation_bench.mjs` leaves `annotations.readOnlyHint` unset, so all read-only SaaS calls take the durable write-ahead path), whereas `pi --no-session` performs zero disk fsyncs. Under high host disk load (`/proc/loadavg` `18–40` during `deepseek-v4.1-flash`), SQLite commits cost 10–30s/task, pushing `tofu` over the `300s` timeout right as final writes ran (e.g. `finance.xero_bill_cap_v2` `8/9` at `301.0s`, `marketing.duplicate_lead_merge` `34/48` at `300.7s`). Setting `PRAGMA synchronous = NORMAL` in WAL mode for ephemeral sandboxes and/or supporting in-memory/TofuDB session storage will close the remaining wall-clock latency gap on `deepseek-v4.1-flash`.
+   - **Deadline pressure.** MCP calls lacking a trusted read-only hint retain durable effect barriers. The Wave 6 DeepSeek low trace averaged 279.28 seconds per task, including 247.61 seconds summed over model requests counted at grading time. Unfinished requests may appear in the wire log after grading. The remaining time includes tool execution, scheduling and storage. These traces cannot isolate SQLite commit time.
+
+### 4.1 What failed on the 24 clean ToFu tasks
+
+Muse passed 7/12 with 92.75% mean partial credit. Four of the five misses lost two positive assertions each. Xero missed a bill and a related condition, goal setting included the wrong spreadsheet row, and the offer and Zendesk summaries each missed two labelled values. The HelpScout transfer met 16/21 positive assertions and broke four guardrails. Tool success alone cannot certify the selected records or totals.
+
+DeepSeek low passed 4/12 by final state and 3/12 before timeout. Nine tasks timed out, five with zero positive assertions satisfied. Pi passed 8/12 by final state and 6/12 before timeout. The grader inspects the state left at the deadline, so a timed-out task may count as solved. Both measures matter.
+
+The 24 inspected conversations contain 305 JavaScript programs. Fifteen of 29 failed child-invocation programs contained `catch` in the source. This does not establish that the failures were safe to ignore. A separate six attempts called `.catch` on an unsupported receiver and dispatched no child. The [local execution contract](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#local-rust-program-execution) explains optional lookup receipts, progress after errors and batching without weakening write barriers.
+
+### 4.2 Offline replay of the same programs
+
+The Rust parser at `034c8057e` rejected five of 305 programs at a comma. All 305 now parse. For an independent execution comparison, a read-only host supplied historical child outputs only when the call position, tool name (including exact short names) and JSON arguments matched. Runs needing catalog results, missing receipts or different call sequences were excluded. No external tool was dispatched.
+
+| Result on both matching traces | Programs |
+|---|---:|
+| Completed with identical returned value | 219 |
+| Completed with corrected returned value | 1 |
+| Error to completion | 6 |
+| Error on both | 39 |
+| Excluded from execution comparison | 40 |
+
+In the changed successful program, nested pushes previously produced two empty calendar groups from 32 events. Independent grouping verified 7 and 25 events, 6 and 20 active, and the five same-day gaps in minutes (0, 150, 30, 30, 20). The six newly completed programs used declaration lists, date operations or scalar sets. Multiple programs belong to the same task. These counts measure runtime behavior and cannot be added to the task pass rate.
+
+Repeat the portable regression checks with `cargo test --locked --offline -p tofu-core-rs --lib ptc_workflow_` and `cargo test --locked --offline -p tofu-core-rs --lib queued_gateway_events_`. Full replay requires the original inspection exports from `tofu inspect-conversation` with `--json --full --tools --no-logs`.
 
 ---
 

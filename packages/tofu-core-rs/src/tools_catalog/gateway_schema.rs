@@ -215,7 +215,7 @@ pub fn execute_program_schema() -> Value {
 /// Full JavaScript Programmatic Tool Calling (PTC) host API manual, disclosed
 /// on demand (e.g., via `search_tools` / explicit PTC disclosure) rather than
 /// eagerly pasted into every Turn's Round-0 wire `execute` tool description.
-pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/processes/network; external effects use tools.*. Only what you return enters context, so filter/join/count in JS (never console.log). Discovery inside JS: await catalog.search({namespace}) lists all tool names in an MCP server; await catalog.search(\"query\") or catalog.search({query, namespace}) returns compact TypeScript signatures; await catalog.search({describe: \"a, b\"}) or catalog.search([\"a\", \"b\"]) describes exact tools with arg notes. Invocation: await tools.invoke(name, args) accepts exact or unambiguous short MCP tool names and throws on failure; await tools.call(name, args) returns a receipt ({status, output}) decoded via await tools.value(receipt); Promise.all([...]), tools.parallel(calls), and tools.callMany(calls, execution) batch sibling calls; tools.keep(value), tools.observe(reason, data) (ends program), tools.parseJSON(text) (BigInt-safe). programInput is metadata, NOT a global. Limits: 32 KiB source, 16 calls/searches/keeps, 1 MiB result. Not a shell executor.";
+pub const PTC_PROGRAM_MANUAL: &str = "In JavaScript, no imports/timers/files/processes/network; external effects use tools.*. Only what you return enters context, so filter/join/count in JS (never console.log). Discovery inside JS: await catalog.search({namespace}) lists all tool names in an MCP server; await catalog.search(\"query\") or catalog.search({query, namespace}) returns compact TypeScript signatures; await catalog.search({describe: \"a, b\"}) or catalog.search([\"a\", \"b\"]) describes exact tools with arg notes. Invocation: await tools.invoke(name, args) accepts exact or unambiguous short MCP tool names and stops the program on failure, even in try/catch. For optional independent lookups use const r=await tools.call(name,args); check r.status === 'ok' before await tools.value(r). Keep errors distinct from empty results. Verify prior effects before resuming; Promise.all([...]), tools.parallel(calls), and tools.callMany(calls, execution) batch sibling calls; tools.keep(value), tools.observe(reason, data) (ends program), tools.parseJSON(text) (BigInt-safe). programInput is metadata, NOT a global. Limits: 32 KiB source, 16 calls/searches/keeps, 1 MiB result. Not a shell executor.";
 
 pub fn execute_schema(include_program: bool) -> Value {
     let mut action = execute_tools_schema(false);
@@ -233,7 +233,7 @@ pub fn execute_schema(include_program: bool) -> Value {
                     "type": "string",
                     "minLength": 1,
                     "description": if include_program {
-                        "An async JS body (filter/count in JS: catalog.search, tools.invoke/parallel; return JSON) or JSON batch."
+                        "Async JS body or JSON batch. Filter locally. Derive totals from verified outcomes. Return JSON."
                     } else {
                         "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
                     },
@@ -241,7 +241,7 @@ pub fn execute_schema(include_program: bool) -> Value {
             );
         }
         let description = if include_program {
-            "Execute via async JS in input (preferred for filtering/counting — only return enters context: await catalog.search({namespace}|q|[names]), await tools.invoke(name,args)) or calls ([{name,arguments}]). search_tools(query=\"execute\") for JS API."
+            "JS input or calls. await catalog.search(q). await tools.invoke(name,args) stops on failure even in try/catch. Optional: const r=await tools.call(name,args); return r.status==='ok'?await tools.value(r):r.output. API: search_tools(query=\"execute\")."
         } else {
             "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
         };

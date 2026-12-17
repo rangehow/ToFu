@@ -3678,15 +3678,18 @@ mod tests {
         let index = projection.lock().unwrap();
         create_searchable_conversation(&database, "drainneedle");
         let blocked = wait_for(&observer, |metrics| metrics.rounds > idle.rounds);
-        {
+        let trigger = {
             // Above the soft drain threshold, below every commit-path trigger.
             let mut guard = database.lock().unwrap();
             for record in 0..5_000_u32 {
                 put_overlay_record(&mut guard, record);
             }
-        }
-        let trigger = database.lock().unwrap().entity_overlay_soft_trigger();
-        assert!(trigger.needs_drain());
+            // Once this guard drops, a successful background slice can
+            // already have brought the overlay below the threshold.
+            let trigger = guard.entity_overlay_soft_trigger();
+            assert!(trigger.needs_drain());
+            trigger
+        };
         // The starvation invariant is that the drain keeps publishing slices
         // while the scope round is still blocked. How many slices a mount's
         // measured publication latency lets it publish is drain throughput,
@@ -3700,18 +3703,15 @@ mod tests {
             "the scope round was still in progress"
         );
         drop(index);
+        scheduler.stop_and_join().unwrap();
+        // The test now owns the remaining drain exclusively.
+        let mut guard = database.lock().unwrap();
         while trigger.needs_drain() {
             assert!(
-                database
-                    .lock()
-                    .unwrap()
-                    .merge_entity_overlay_for_test()
-                    .unwrap(),
+                guard.merge_entity_overlay_for_test().unwrap(),
                 "the overlay drain made no progress"
             );
         }
-        scheduler.stop_and_join().unwrap();
-        let guard = database.lock().unwrap();
         for record in [0_u32, 4_999] {
             assert_eq!(
                 get_overlay_record(&guard, record),

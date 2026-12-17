@@ -242,6 +242,11 @@ async function loadDomainInto(
   domainsSet.add(domain);
 }
 
+/** Synchronous renderers can reuse a warm domain without deferring the paint. */
+export function isI18nDomainLoaded(domain: I18nDomain): boolean {
+  return loadedDomains.get(_i18nLang)?.has(domain) ?? false;
+}
+
 /**
  * Load one or more lazy i18n domains for the active language on demand.
  * Safe to run in parallel with lazy feature `import(...)` calls: coalesced
@@ -348,8 +353,7 @@ function lookupMessage(key: string): string | undefined {
   const value = messages[key];
   if (value === undefined) {
     const domain = domainForKey(key);
-    const activeLoaded = loadedDomains.get(_i18nLang);
-    if (domain && !activeLoaded?.has(domain)) {
+    if (domain && !isI18nDomainLoaded(domain)) {
       const requestedLanguage = _i18nLang;
       const failureKey = `${requestedLanguage}:${domain}`;
       if (failedDomains.has(failureKey)) {

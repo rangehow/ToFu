@@ -86,6 +86,21 @@ fn run_pdflatex_cmd(
     (true, last_log)
 }
 
+fn finish_reference_layout(mut typeset: impl FnMut(usize) -> (bool, String)) -> (bool, String) {
+    // BibTeX citations can shift a column break on the cross-reference pass.
+    // lineno renders with the previous pass's column map while writing a new one.
+    let stale = |log: &str| log.contains("Package lineno Warning: Line number reference failed");
+    let result = typeset(2);
+    if !result.0 || !stale(&result.1) {
+        return result;
+    }
+    let (ok, log) = typeset(1);
+    if ok && stale(&log) {
+        return (false, format!("! Review line numbers did not stabilize. Check column breaks before publishing.\n{log}"));
+    }
+    (ok, log)
+}
+
 fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
     let ok = Command::new("pdftoppm")
         .args(["-png", "-r", &dpi.to_string(), "-singlefile"])
@@ -1362,8 +1377,8 @@ fn run_paper_compile(
             .output();
     }
 
-    // Final 2 passes resolve all citations, `\ref`/`\eqref`, and `\FloatBarrier\label{tofu-pipeline-body-end}`.
-    let (ok_final, log_final) = run_pdflatex_cmd(&build_dir, main_file, engine, 2);
+    let (ok_final, log_final) =
+        finish_reference_layout(|passes| run_pdflatex_cmd(&build_dir, main_file, engine, passes));
     if !ok_final {
         let err_lines: Vec<&str> = log_final
             .lines()
@@ -2036,6 +2051,21 @@ mod tests {
         assert_eq!(tex.matches("Same input").count(), 1);
         assert!(tex.contains(r"\linewidth"));
         std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn paper_studio_consumes_the_line_number_map_before_publishing() {
+        let stale = "Package lineno Warning: Line number reference failed, re-run to get it right.";
+        let mut passes = [(true, stale.to_string()), (true, "stable".to_string())].into_iter();
+        assert_eq!(
+            finish_reference_layout(|_| passes.next().unwrap()),
+            (true, "stable".to_string())
+        );
+        let mut stable = [(true, "stable".to_string())].into_iter();
+        assert!(finish_reference_layout(|_| stable.next().unwrap()).0);
+        let mut failure = [(false, stale.to_string())].into_iter();
+        assert!(!finish_reference_layout(|_| failure.next().unwrap()).0);
+        assert!(!finish_reference_layout(|_| (true, stale.to_string())).0);
     }
 
     #[test]

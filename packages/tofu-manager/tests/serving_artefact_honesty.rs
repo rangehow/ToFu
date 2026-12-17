@@ -463,9 +463,10 @@ fn the_published_bytes_from_another_path_stay_verified_and_say_so() {
 #[test]
 fn a_supervisor_that_answers_nothing_does_not_fall_back_to_the_record() {
     let (root, _, _) = fixture("unreachable");
-    // Bind and immediately drop: the port is free, so nothing answers.
-    let port = free_port();
-    let url = format!("http://127.0.0.1:{port}");
+    // Reserve the endpoint so a concurrent supervisor cannot answer this probe.
+    let offline = tokio::net::TcpSocket::new_v4().unwrap();
+    offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", offline.local_addr().unwrap());
 
     let (verdict, code) = show_json(&show_arguments(&root, &url));
     assert_eq!(verdict["trust"], "unverified", "{verdict}");

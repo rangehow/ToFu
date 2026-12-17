@@ -141,6 +141,82 @@ fn history_slice_hash_matches_block_identity_at_chunk_edges() {
 }
 
 #[test]
+fn scan_batches_only_verified_siblings_in_frames_already_being_read() {
+    use crate::history_payload::{Catalog, PayloadLocation, RoutingRoot};
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlockStore::initialize(directory.path()).unwrap();
+    let source: Vec<_> = (0..V2_CHUNK_BYTES * 2).map(|n| (n % 251) as u8).collect();
+    let source_id = store.put_loose(&source).unwrap();
+    let offsets = [0, 4096, 8192, V2_CHUNK_BYTES - 1, V2_CHUNK_BYTES + 1];
+    let ids = offsets.map(|offset| BlockId::for_payload(&source[offset..offset + 4096]));
+    let mut entries = BTreeMap::new();
+    for (id, offset) in ids.into_iter().zip(offsets) {
+        entries.insert(
+            id,
+            PayloadLocation {
+                source: source_id,
+                source_bytes: source.len() as u32,
+                offset: offset as u32,
+                length: 4096,
+            },
+        );
+    }
+    let bad_id = BlockId([0; 32]);
+    entries.insert(bad_id, entries[&ids[2]]);
+    let sources = BTreeSet::from([source_id]);
+    let root = RoutingRoot::default()
+        .append(&store, &entries, &sources)
+        .unwrap();
+    *store.history_payloads.write().unwrap() = Some(Arc::new(Catalog { root, sources }));
+    let siblings = [ids[1], ids[2], ids[3], ids[4], bad_id];
+    // Until the first ordinary read verifies the routing page there is
+    // nothing to batch. Discovery alone must never fetch a routing page.
+    assert!(store.history_batch(siblings).is_empty());
+    store.get_shared(ids[0]).unwrap();
+    let bad_batch = store.history_batch(siblings);
+    assert_eq!(
+        store
+            .get_shared_scan(bad_id, &bad_batch)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(!store.cache_contains_for_test(ids[2]));
+    let batch = store.history_batch(siblings);
+    assert!(!batch.is_empty());
+    assert_eq!(
+        *store.get_shared_scan(ids[1], &batch).unwrap(),
+        source[4096..8192]
+    );
+    assert!(store.cache_contains_for_test(ids[2]));
+    assert!(!store.cache_contains_for_test(ids[3]));
+    assert!(!store.cache_contains_for_test(ids[4]));
+    assert!(!store.cache_contains_for_test(bad_id));
+    assert_eq!(*store.get_shared(ids[2]).unwrap(), source[8192..12288]);
+    assert_eq!(
+        store.get_shared(bad_id).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // A warmed chunk must not be used for siblings after its source changed.
+    for id in siblings {
+        store.evict_cached_block(id);
+    }
+    store.get_shared(ids[2]).unwrap();
+    store.evict_cached_block(ids[2]);
+    let batch = store.history_batch(siblings);
+    let path = store.path(source_id);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[V2_HEADER_BYTES + 1] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    assert_eq!(
+        store.get_shared_scan(ids[1], &batch).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(!store.cache_contains_for_test(ids[2]));
+}
+
+#[test]
 fn interleaved_history_chunks_share_the_byte_budget_and_recheck_the_source() {
     let directory = tempfile::tempdir().unwrap();
     let store = BlockStore::initialize(directory.path()).unwrap();
@@ -215,6 +291,41 @@ fn interleaved_history_chunks_share_the_byte_budget_and_recheck_the_source() {
     assert_eq!(read(0).unwrap(), source[..4096]);
     assert!(first_chunk().is_none());
     assert_eq!(store.cache.read().unwrap().resident_bytes, 0);
+}
+
+#[test]
+fn loose_encoding_preserves_every_frame_and_falls_back_on_expansion() {
+    // Exercise a full incompressible frame, a compressible one and a short
+    // tail. The first frame may expand even when the block as a whole wins.
+    let mut noise = vec![0; V2_CHUNK_BYTES];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    let mut mixed = noise.clone();
+    mixed.resize(V2_CHUNK_BYTES * 2, 0);
+    mixed.extend_from_slice(b"partial frame");
+    for (payload, version) in [(&mixed, COMPRESSED_BLOCK_VERSION), (&noise, FORMAT_VERSION)] {
+        let id = BlockId::for_payload(payload);
+        let mut expected = MAGIC.to_vec();
+        expected.extend_from_slice(&version.to_le_bytes());
+        expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        if version == FORMAT_VERSION {
+            expected.extend_from_slice(payload);
+        } else {
+            let count = payload.len().div_ceil(V2_CHUNK_BYTES);
+            expected.extend_from_slice(&(count as u32).to_le_bytes());
+            let mut ends = Vec::new();
+            let mut encoder = zstd::bulk::Compressor::new(1).unwrap();
+            for frame in payload.chunks(V2_CHUNK_BYTES) {
+                expected.extend_from_slice(&encoder.compress(frame).unwrap());
+                ends.push((expected.len() - V2_HEADER_BYTES) as u32);
+            }
+            for end in ends {
+                expected.extend_from_slice(&end.to_le_bytes());
+            }
+        }
+        expected.extend_from_slice(&crc32c::crc32c(&expected).to_le_bytes());
+        expected.extend_from_slice(&id.0);
+        assert_eq!(encoded_block(id, payload).unwrap(), expected);
+    }
 }
 
 #[test]

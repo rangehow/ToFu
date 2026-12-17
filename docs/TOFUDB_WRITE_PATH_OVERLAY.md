@@ -140,6 +140,12 @@ root/WAL format remains sufficient and older readers replay the same suffix.
 
 ### Embedded append batches
 
+Each put or delete uses one write-set entry to reserve the change in
+snapshot ownership, replace any staged value and update the admission
+size and delete count. The size keeps the existing extra four-byte
+allowance per delete. A failed reservation leaves those counters and the
+write set unchanged. Commit and room checks read the counters directly.
+
 For ordered, disjoint inserts an overlay delta and its later materialized
 pages can keep two copies of every value in retained history. Simply
 inserting into the current rightmost leaf also carries its existing values
@@ -157,6 +163,18 @@ of internal pages. Before staging new leaves it verifies the level and
 lower bound of every rightmost child against its parent, using the same
 witness check as the reachability walk. Left sibling separators are
 copied only after the batch proves it splits a leaf.
+
+The append decision can skip a trial compression when the raw delta proves
+that dictionary-free Zstd cannot fit a page. Under
+[RFC 8878](https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1.1.2),
+a match needs at least three bytes. A byte whose two adjacent pairs both
+occur for the first time must be a literal. A group of 24 distinct such
+literals needs at least 96 bits with a single Huffman codebook. Splitting
+a group at a block boundary saves at most one bit per symbol because a
+one-bit prefix can select between the two codebooks. The 24-bit block
+header pays for that possible saving. Each boundary can split only one
+group. Any ambiguous input still uses the regular compressor. An overlap
+or any other reason to defer also preserves the original WAL encoding.
 
 This path requires an empty overlay, no live drain driver and no directory
 root, staged references or structural changes. Smaller encoded deltas,

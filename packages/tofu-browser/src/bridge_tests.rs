@@ -579,3 +579,104 @@ fn bridge_recovers_gracefully_when_state_mutex_is_poisoned() {
     bridge.close();
     assert_eq!(bridge.status(7), Err(PollError::Unavailable));
 }
+
+#[test]
+fn load_object_and_authorize_reject_symlinks_non_regular_files_and_oversized_configs() {
+    let dir = TempConfigDir::new();
+    let access_path = dir.0.join("browser_access.json");
+    let server_path = dir.0.join("server_config.json");
+    let bridge = BrowserBridge::with_headless_executable(dir.0.clone(), None);
+    let dev = Device {
+        owner: 7,
+        id: "device-a".into(),
+        profile: "work".into(),
+    };
+    let read_access = CommandAccess {
+        read_urls: vec!["https://example.test/".into()],
+        write_url: None,
+    };
+
+    // Missing config keeps NotFound -> empty object semantics.
+    assert_eq!(load_object(&access_path).unwrap(), json!({}));
+
+    // Exact MAX_POLL_BODY_BYTES JSON object is accepted.
+    let mut exact = vec![b' '; MAX_POLL_BODY_BYTES];
+    exact[0] = b'{';
+    exact[MAX_POLL_BODY_BYTES - 1] = b'}';
+    fs::write(&access_path, &exact).unwrap();
+    assert_eq!(load_object(&access_path).unwrap(), json!({}));
+    assert!(bridge.read_allowed(7, "https://example.test/"));
+
+    // Oversized (MAX_POLL_BODY_BYTES + 1) browser_access.json fails closed.
+    let mut oversized = vec![b' '; MAX_POLL_BODY_BYTES + 1];
+    oversized[0] = b'{';
+    oversized[MAX_POLL_BODY_BYTES] = b'}';
+    fs::write(&access_path, &oversized).unwrap();
+    match load_object(&access_path) {
+        Err(CommandError::Refused(msg)) => assert_eq!(msg, "Browser policy cannot be verified."),
+        other => panic!("expected Refused for oversized browser_access.json, got {other:?}"),
+    }
+    assert!(!bridge.read_allowed(7, "https://example.test/"));
+    assert!(matches!(
+        bridge.authorize(&dev, "list_tabs", &read_access),
+        Err(CommandError::Refused(_))
+    ));
+    fs::remove_file(&access_path).unwrap();
+
+    // Oversized server_config.json fails closed with OPERATOR_BAN_REFUSAL for active commands.
+    fs::write(&server_path, &oversized).unwrap();
+    match bridge.authorize(&dev, "page_click", &CommandAccess::default()) {
+        Err(CommandError::Refused(msg)) => assert_eq!(msg, OPERATOR_BAN_REFUSAL),
+        other => {
+            panic!("expected OPERATOR_BAN_REFUSAL for oversized server_config.json, got {other:?}")
+        }
+    }
+    fs::remove_file(&server_path).unwrap();
+
+    // Directory (non-regular file) fails closed.
+    fs::create_dir(&access_path).unwrap();
+    assert!(matches!(
+        load_object(&access_path),
+        Err(CommandError::Refused(_))
+    ));
+    fs::remove_dir(&access_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let target = dir.0.join("real-policy.json");
+        fs::write(&target, b"{}").unwrap();
+
+        // Symlinked browser_access.json fails closed.
+        symlink(&target, &access_path).unwrap();
+        assert!(matches!(
+            load_object(&access_path),
+            Err(CommandError::Refused(_))
+        ));
+        assert!(!bridge.read_allowed(7, "https://example.test/"));
+        assert!(matches!(
+            bridge.authorize(&dev, "list_tabs", &read_access),
+            Err(CommandError::Refused(_))
+        ));
+        fs::remove_file(&access_path).unwrap();
+
+        // Symlinked server_config.json fails closed for active commands.
+        symlink(&target, &server_path).unwrap();
+        match bridge.authorize(&dev, "page_click", &CommandAccess::default()) {
+            Err(CommandError::Refused(msg)) => assert_eq!(msg, OPERATOR_BAN_REFUSAL),
+            other => panic!(
+                "expected OPERATOR_BAN_REFUSAL for symlinked server_config.json, got {other:?}"
+            ),
+        }
+        fs::remove_file(&server_path).unwrap();
+
+        // Dangling symlink fails closed (never treated as NotFound).
+        symlink(dir.0.join("missing.json"), &access_path).unwrap();
+        assert!(matches!(
+            load_object(&access_path),
+            Err(CommandError::Refused(_))
+        ));
+        fs::remove_file(&access_path).unwrap();
+    }
+}

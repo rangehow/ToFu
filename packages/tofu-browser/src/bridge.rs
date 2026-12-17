@@ -2,6 +2,7 @@
 //! authenticated owner, device and profile. No command or page data is stored.
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -351,16 +352,38 @@ fn wire_text(value: &Value, max: usize) -> Option<&str> {
 }
 
 fn load_object(path: &Path) -> Result<Value, CommandError> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| CommandError::Refused("Browser policy cannot be verified.".into())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(_) => Err(CommandError::Refused(
-            "Browser policy cannot be verified.".into(),
-        )),
+    let refused = || CommandError::Refused("Browser policy cannot be verified.".into());
+    // Atomic `O_NOFOLLOW | O_NONBLOCK` without `unsafe` is deferred until
+    // `rustix` is added to `tofu-browser`.
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => return Err(refused()),
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(refused());
     }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(_) => return Err(refused()),
+    };
+    let meta = file.metadata().map_err(|_| refused())?;
+    let max_bytes = MAX_POLL_BODY_BYTES as u64;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(refused());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused())?;
+    if bytes.len() > MAX_POLL_BODY_BYTES {
+        return Err(refused());
+    }
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(refused)
 }
 
 impl BrowserBridge {

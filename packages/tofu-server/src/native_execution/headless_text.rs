@@ -476,10 +476,9 @@ fn direct_loopback_client() -> Result<reqwest::Client, TaskExecutionFailure> {
 impl NativeExecution {
     pub(super) fn execute_headless_text_impl(
         &self,
-        _owner_user_id: i64,
+        owner_user_id: i64,
         mut request: HeadlessTextRequest,
     ) -> HeadlessTextFuture<'_> {
-        let network = self.outbound_network();
         Box::pin(async move {
             if request.cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Ok(None);
@@ -515,7 +514,21 @@ impl NativeExecution {
                     })?,
                 }
             } else {
-                let Some(network) = network else {
+                if self
+                    .compaction_storage
+                    .as_ref()
+                    .is_some_and(|(storage, _)| {
+                        u64::try_from(owner_user_id).ok() != Some(storage.owner_id())
+                    })
+                {
+                    return Err(TaskExecutionFailure::new(
+                        StatusCode::FORBIDDEN,
+                        "headless_text_network_owner_mismatch",
+                        "Headless text network owner mismatch",
+                        "The provider network belongs to another owner.",
+                    ));
+                }
+                let Some(network) = self.outbound_network() else {
                     return Err(TaskExecutionFailure::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "headless_text_network_unavailable",
@@ -523,7 +536,7 @@ impl NativeExecution {
                         "The native outbound network binding is unavailable.",
                     ));
                 };
-                let client = network.exact_client(None);
+                let client = network.exact_client(Some("subscription".into()));
                 let send_fut = client.send(&url, |http_client| {
                     http_client
                         .post(&url)

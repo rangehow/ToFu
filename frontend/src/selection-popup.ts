@@ -126,13 +126,16 @@ export function createSelectionPopup(options: SelectionPopupOptions) {
     const rects = Array.from(range.getClientRects()).filter(rect => rect.bottom >= top && rect.top <= top + height);
     const selection = window.getSelection();
     const backwards = selection?.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
-    const rect = (backwards ? rects[0] : rects.at(-1)) ?? range.getBoundingClientRect();
+    const fallbackBounds = rects.length === 0 ? range.getBoundingClientRect() : null;
+    const rect = (backwards ? rects[0] : rects.at(-1)) ?? fallbackBounds!;
     if (rect.bottom < top || rect.top > top + height) { hide(); return; }
     const box = popup.getBoundingClientRect();
-    popup.style.left = `${Math.max(left + gap, Math.min(rect.left + rect.width / 2 - box.width / 2, left + width - box.width - gap))}px`;
-    const selectionBounds = range.getBoundingClientRect();
+    const selectionBounds = fallbackBounds ?? range.getBoundingClientRect();
+    const nextLeft = `${Math.max(left + gap, Math.min(rect.left + rect.width / 2 - box.width / 2, left + width - box.width - gap))}px`;
     const above = selectionBounds.top - box.height - gap;
-    popup.style.top = `${Math.max(top + gap, Math.min(above >= top + gap ? above : selectionBounds.bottom + gap, top + height - box.height - gap))}px`;
+    const nextTop = `${Math.max(top + gap, Math.min(above >= top + gap ? above : selectionBounds.bottom + gap, top + height - box.height - gap))}px`;
+    if (popup.style.left !== nextLeft) popup.style.left = nextLeft;
+    if (popup.style.top !== nextTop) popup.style.top = nextTop;
   }
   function refresh() {
     frame = 0;

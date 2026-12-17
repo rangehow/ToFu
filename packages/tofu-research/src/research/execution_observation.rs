@@ -251,16 +251,16 @@ pub fn receipt_execution_status(receipt: &Value, remote: bool) -> ResearchResult
     if status != "done" {
         return Ok("planned".to_string());
     }
-    let observed = receipt
-        .get("result_excerpt")
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     if let Some(execution) = receipt.get("execution_observation") {
         if !execution.is_null() {
             let norm = normalize_execution_observation(execution)?;
             return Ok(norm["state"].as_str().unwrap_or("planned").to_string());
         }
     }
+    let observed = receipt
+        .get("result_excerpt")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     if let Some(ref obs) = observed {
         if let Some(legacy) = extract_execution_observation(obs) {
             return Ok(legacy["state"].as_str().unwrap_or("planned").to_string());

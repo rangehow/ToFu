@@ -195,7 +195,9 @@ Problem: a consistent paired measurement can still self-report support when its 
 
 Problem: interface validation alone leaves API and direct worker dispatch free to run an experiment with no numerical criterion. Decision: new experiment actions validate the saved rule at task admission, before allocating a task or worker, and again on the exact revision before history preparation, tool epoch construction or model execution. Queued edits therefore cannot change the frozen criterion. Missing/invalid rules produce a visible error without inventing values; stale revisions and owner cancellation keep their existing behavior. Acknowledged dedup retries return their original task without another dispatch. Legacy workspaces/observations remain readable and other actions remain available; launching another experiment requires a new frozen rule. The existing single-call draft exposes the same schema to propose grounded values or omit unknown choices, never creating authority by itself. Alternatives: browser-only checks can be bypassed; runtime-only checks waste task allocation; guessing a rule lets observed results dictate a favorable threshold.
 
-Archive audit versions 0, 1, 2 and 3 fail closed under verifier version 4. The next workspace save replays committed pages under the current verifier and publishes the recomputed aggregate through CAS without changing original pages or dropping old counterevidence. Verifier version also binds the scientific manuscript snapshot, so old status-only manuscripts cannot remain ready or published-current after the policy changes. Alternatives: another model's confidence label was rejected because it does not recompute measurements; trusting old cached success was rejected because it bypasses the upgraded checks. No model, worker, queue, store or resident cache is added. Baseline verifier v3 on a 32-run synthetic corpus audited 100 times with allocation tracing averaged 10.29 ms per audit and peaked at 13,502 traced Python bytes. This measures consistency checking, not experimental throughput.
+The observation audit version also binds the scientific manuscript snapshot.
+An upgrade invalidates cached success until the evidence is rechecked under
+the current rules. See [numeric receipt consistency at experiment settlement](#numeric-receipt-consistency-at-experiment-settlement).
 
 Problem: a claim could select only supporting receipts while the same frozen hypothesis/protocol also had current decisive refutations (or vice versa). Decision: conflicting completed, receipt-backed outcomes contest claims and block manuscript readiness even when each individual audit is verified. The scientific snapshot binds uncited decisive counterevidence too, so an older manuscript cannot remain current; regenerating text cannot resolve the contradiction. Stale, incomplete, unreceipted and inconclusive runs never invent a decisive conflict. Consistent refutations still admit scoped negative-result manuscripts. Selecting only the claim's cited outcomes was rejected because it permits cherry-picked science; resolve the tested scope through the existing protocol/review path instead.
 
@@ -1576,11 +1578,34 @@ persistent record or execution authority is added.
 
 ### Numeric receipt consistency at experiment settlement
 
-An outcome label could previously survive settlement even when the measured
-values contradicted it. The experiment record action now uses the same
-`ScientificReceiptReducer` as the decision gates. With a frozen numeric rule,
-a receipt containing measurements must pass the audit even if its outcome
-label is missing. Missing labels can no longer hide counterevidence behind
-another receipt. The run may have completed while the scientific conclusion
-remains inconclusive. A consistent refutation stays a refutation. Audit
-version 8 invalidates prior aggregate status under the existing replay rules.
+The experiment action and decision gates use `ScientificReceiptReducer`.
+With a frozen numeric rule, every completed measurement must agree with its
+outcome label. A missing label invalidates the verdict. A failed attempt that
+reports a measurement or outcome also makes the run inconclusive, even after
+a successful retry. Keeping only successful attempts would select results by
+execution status. Failed attempts grant no evidence or artifact references.
+Setup failures without scientific results allow an ordinary retry.
+
+Audit version 9 applies the closed objects in the
+[`scientificObservations` contract](../contracts/research_program_v1.schema.json)
+to generated and directly reported comparisons. Extra fields inside a
+measurement could otherwise hide excluded seeds or tuning on the test split.
+Job metadata outside the observation remains valid. This checks what was
+reported. Undisclosed failed trials and actual holdout use still require
+independent verification.
+
+Rounding integer budgets to binary64 can collapse unequal budgets. The audit
+compares integer quantities exactly across systems and against the frozen
+scope. Equivalent values such as `10` and `10.0` match. For paired integer
+scores, subtraction precedes floating-point conversion so a large common
+offset cannot change the measured effect or its standard error. Integer
+differences, mixed pair operands and rule parameters must convert losslessly
+when used in binary64 arithmetic.
+
+Older archive aggregates count as inconclusive until replay. Runs with all
+receipts inline are reduced from those receipts on review. A run with a
+nonempty receipt-page head requires a digest-bound `receipt_evidence` summary
+from the current audit. Older summaries remain readable and retain their
+place in the evidence history. Revalidation requires replaying the complete
+receipt chain and any necessary originals through the reducer with the frozen
+protocol. The inline tail alone cannot establish a result for a paged run.

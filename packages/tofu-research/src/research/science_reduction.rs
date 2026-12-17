@@ -3,7 +3,10 @@
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{as_exact_i64, canonical_digest, is_hex64};
-use crate::research::observation_audit::{decode_observation_json, verify_observations, CHECKS};
+use crate::research::execution_observation::receipt_execution_status;
+use crate::research::observation_audit::{
+    decode_observation_json, verify_observations, AUDIT_VERSION, CHECKS,
+};
 use crate::research::program::{dependency_digests, normalize_run_evidence};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -42,9 +45,21 @@ impl ScientificReceiptReducer {
         }
     }
 
-    /// Observe one receipt; `loaded_original` supplies the resolved original payload
-    /// when `receipt.observation_incomplete` is true (fetched via Python `original_loader` if any).
+    /// Replay a retained receipt with its original payload when the excerpt was incomplete.
     pub fn observe(&mut self, receipt: &Value, loaded_original: Option<&Value>) {
+        let Ok(state) = receipt_execution_status(receipt, false) else {
+            self.valid_outcomes = false;
+            return;
+        };
+        self.observe_execution(receipt, &state, loaded_original);
+    }
+
+    pub(super) fn observe_execution(
+        &mut self,
+        receipt: &Value,
+        state: &str,
+        loaded_original: Option<&Value>,
+    ) {
         let Some(robj) = receipt.as_object() else {
             return;
         };
@@ -53,10 +68,9 @@ impl ScientificReceiptReducer {
             .get("result_digest")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if status != "done" || rdig.is_empty() {
+        if rdig.is_empty() || !matches!(state, "completed" | "failed") {
             return;
         }
-        self.observed_receipts += 1;
 
         let raw = robj
             .get("observation_excerpt")
@@ -66,29 +80,41 @@ impl ScientificReceiptReducer {
             .unwrap_or("");
         let marked =
             raw.contains("\"scientific_observations\"") || raw.contains("\"scientific_outcome\"");
+        let incomplete = robj.get("observation_incomplete").and_then(Value::as_bool) == Some(true);
+        let failed = state == "failed";
+        if failed {
+            // Setup diagnostics may quote field names. Only structured output
+            // or the capture-time incomplete marker can carry a measurement.
+            if !self.numeric_rule || (!incomplete && !raw.trim_start().starts_with(['{', '['])) {
+                return;
+            }
+        } else if status == "done" {
+            self.observed_receipts += 1;
+        } else {
+            return;
+        }
 
-        let payload: Value =
-            if robj.get("observation_incomplete").and_then(Value::as_bool) == Some(true) {
-                match loaded_original {
-                    Some(v) if v.is_object() => v.clone(),
-                    _ => {
+        let payload: Value = if incomplete {
+            match loaded_original {
+                Some(v) if v.is_object() => v.clone(),
+                _ => {
+                    self.valid_outcomes = false;
+                    self.valid_numeric = false;
+                    return;
+                }
+            }
+        } else {
+            match decode_observation_json(raw) {
+                Ok(v) => v,
+                Err(_) => {
+                    if marked {
                         self.valid_outcomes = false;
                         self.valid_numeric = false;
-                        return;
                     }
+                    return;
                 }
-            } else {
-                match decode_observation_json(raw) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        if marked {
-                            self.valid_outcomes = false;
-                            self.valid_numeric = false;
-                        }
-                        return;
-                    }
-                }
-            };
+            }
+        };
 
         let Some(pobj) = payload.as_object() else {
             if marked {
@@ -107,6 +133,13 @@ impl ScientificReceiptReducer {
         }
 
         let explicit = pobj.contains_key("scientific_outcome");
+        let has_measurement = explicit || pobj.contains_key("scientific_observations");
+        if failed {
+            // A failed trial grants no evidence. Its measurement still prevents
+            // a verdict from selecting only the successful retry.
+            self.valid_numeric &= !has_measurement;
+            return;
+        }
         if explicit {
             match pobj.get("scientific_outcome").and_then(Value::as_str) {
                 Some(o @ ("supported" | "refuted" | "inconclusive")) => {
@@ -120,8 +153,7 @@ impl ScientificReceiptReducer {
 
         let audit = pobj.get("scientific_audit").and_then(Value::as_object);
         // A measurement cannot disappear from a frozen decision by omitting its label.
-        let needs_numeric =
-            self.numeric_rule && (explicit || pobj.contains_key("scientific_observations"));
+        let needs_numeric = self.numeric_rule && has_measurement;
         let mut refs = self.refs.clone();
         if self.receipt_refs {
             if let Some(ar) = robj.get("artifact_ref").and_then(Value::as_str) {
@@ -203,6 +235,7 @@ impl ScientificReceiptReducer {
             );
         }
         json!({
+            "audit_version": AUDIT_VERSION,
             "scientific_outcome": self.reported_outcome(),
             "outcome_consistent": consistent,
             "observed_receipts": self.observed_receipts,
@@ -251,7 +284,7 @@ pub fn normalize_receipt_evidence(value: &Value) -> ResearchResult<Value> {
             "Invalid Research complete receipt evidence",
         ));
     };
-    let expected_keys: HashSet<&str> = [
+    let mut expected_keys: HashSet<&str> = [
         "version",
         "run_digest",
         "scientific_outcome",
@@ -262,6 +295,14 @@ pub fn normalize_receipt_evidence(value: &Value) -> ResearchResult<Value> {
     ]
     .into_iter()
     .collect();
+    if let Some(version) = obj.get("audit_version") {
+        if !as_exact_i64(version).is_some_and(|v| (0..=AUDIT_VERSION).contains(&v)) {
+            return Err(ResearchError::value_error(
+                "Invalid Research complete receipt evidence",
+            ));
+        }
+        expected_keys.insert("audit_version");
+    }
     let keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
     if keys != expected_keys {
         return Err(ResearchError::value_error(
@@ -357,6 +398,105 @@ pub fn bound_receipt_evidence(run: &Value, protocol: Option<&Value>) -> Option<V
 mod tests {
     use super::*;
     use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+
+    #[test]
+    fn audit_v9_paged_summaries_require_current_verification_but_stay_readable() {
+        use crate::research::decisions::{authoritative, effective_outcome, manuscript_audit};
+
+        let (protocol, _, receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let deps = dependency_digests(&json!({"protocol": protocol})).unwrap();
+        let mut run = json!({
+            "id":"run-1", "execution_status":"completed", "validity":"current",
+            "protocol_digest":deps.protocol_digest, "artifact_ref":"r1",
+            "scientific_outcome":"supported", "tool_receipts":[receipt],
+        });
+        let outcome = |run: &Value| effective_outcome(run, Some(&protocol));
+        assert_eq!(outcome(&run), "supported");
+        let archived = run["tool_receipts"].take();
+        run["tool_receipts"] = json!([]);
+        run["receipt_history"] = json!({"head":"a".repeat(64),"count":1});
+        let mut verified = reduce_scientific_receipts(
+            archived.as_array().unwrap(),
+            "supported",
+            protocol.clone(),
+            vec!["r1".into()],
+            None,
+        );
+        verified["version"] = json!(1);
+        verified["run_digest"] = json!(receipt_evidence_digest(&run).unwrap());
+        let mut legacy = verified.clone();
+        legacy.as_object_mut().unwrap().remove("audit_version");
+        run["receipt_evidence"] = legacy;
+        assert!(authoritative(&run));
+        assert_eq!(outcome(&run), "inconclusive");
+        let audit = manuscript_audit(std::slice::from_ref(&run), &[], None, Some(&protocol));
+        assert!(audit["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["ok"] == false));
+        run["receipt_evidence"]["audit_version"] = json!(8);
+        assert!(authoritative(&run));
+        assert_eq!(outcome(&run), "inconclusive");
+        assert_eq!(verified["audit_version"], AUDIT_VERSION);
+        run["receipt_evidence"] = verified;
+        assert_eq!(outcome(&run), "supported");
+        run["receipt_evidence"]["audit_version"] = json!(AUDIT_VERSION + 1);
+        assert!(!authoritative(&run));
+    }
+
+    #[test]
+    fn audit_v9_only_completed_executions_can_supply_support_or_references() {
+        let (protocol, _, mut receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        for state in ["running", "queued", "failed"] {
+            receipt["execution_observation"] = json!({"state":state});
+            let mut reducer = ScientificReceiptReducer::new(protocol.clone(), vec![], true);
+            reducer.observe(&receipt, None);
+            assert_eq!(reducer.observed_receipts, 0);
+            assert_eq!(reducer.reported_outcome(), "inconclusive");
+            assert!(!reducer.verified_audit);
+        }
+    }
+
+    #[test]
+    fn audit_v9_raw_measurements_cannot_hide_exclusions_in_closed_objects() {
+        let (protocol, mut payload, mut receipt) =
+            sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        payload["job"] = json!({"state":"completed","id":"job-1"});
+        let reduce = |receipt: &Value| {
+            reduce_scientific_receipts(
+                std::slice::from_ref(receipt),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            )
+        };
+        receipt["result_excerpt"] = json!(payload.to_string());
+        assert_eq!(reduce(&receipt)["outcome_consistent"], true);
+        for (path, key, value) in [
+            ("/samples", "failed_seeds", json!([2])),
+            ("/comparison/method", "tuning_partition", json!("test")),
+            ("/comparison/baseline", "extra_budget", json!(100)),
+            ("/comparison", "excluded_baseline", json!("stronger")),
+            ("", "excluded_runs", json!(1)),
+        ] {
+            let mut invalid = payload.clone();
+            invalid["scientific_observations"]
+                .pointer_mut(path)
+                .unwrap()[key] = value;
+            receipt["observation_excerpt"] = json!(invalid.to_string());
+            let report = reduce(&receipt);
+            assert_eq!(report["scientific_outcome"], "inconclusive", "{key}");
+            assert_eq!(report["outcome_consistent"], false);
+            for check in CHECKS {
+                assert_eq!(report["checks"][check], false, "{key}");
+            }
+        }
+    }
+
     #[test]
     fn numeric_protocol_cannot_silently_drop_an_unlabelled_measurement() {
         let (protocol, _, good) =

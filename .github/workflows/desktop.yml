@@ -6,12 +6,20 @@ name: desktop
 # `scripts/stage_native_bundle.sh`.
 on:
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'scripts/build_desktop_bundle.sh'
+      - 'scripts/stage_native_bundle.sh'
+      - 'desktop/**'
+      - 'packages/tofu-cli/src/desktop_launcher*.rs'
+      - 'VERSION'
     tags:
       - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -49,6 +57,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust target
         run: |
@@ -64,10 +74,10 @@ jobs:
 
       - name: Build LTO multicall binaries and desktop bundle
         env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
-          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
-          APPLE_NOTARY_APP_PASSWORD: ${{ secrets.APPLE_NOTARY_APP_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_NOTARY_APPLE_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APPLE_ID || '' }}
+          APPLE_NOTARY_TEAM_ID: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_TEAM_ID || '' }}
+          APPLE_NOTARY_APP_PASSWORD: ${{ runner.os == 'macOS' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.APPLE_NOTARY_APP_PASSWORD || '' }}
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
@@ -203,16 +213,29 @@ jobs:
         with:
           name: desktop-${{ matrix.asset_os }}-${{ matrix.asset_arch }}
           path: dist/${{ steps.collect.outputs.asset }}*
+          if-no-files-found: error
 
-      - name: Publish the desktop asset
-        if: github.ref_type == 'tag'
+  publish:
+    if: github.ref_type == 'tag'
+    needs: desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the verified desktop assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="v${{ steps.collect.outputs.version }}"
+          tag="$GITHUB_REF_NAME"
           if ! gh release view "${tag}" >/dev/null 2>&1; then
-            gh release create "${tag}" --title "Tofu ${{ steps.collect.outputs.version }}" \
-              --notes "Native Tofu ${{ steps.collect.outputs.version }} desktop bundle." || true
+            gh release create "${tag}" --verify-tag --title "Tofu ${tag#v}" \
+              --notes "Native Tofu ${tag#v} desktop bundles." || gh release view "${tag}" >/dev/null
           fi
-          gh release upload "${tag}" dist/${{ steps.collect.outputs.asset }}* --clobber
+          gh release upload "${tag}" dist/Tofu-* --clobber

@@ -28,13 +28,46 @@ pub(super) fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {
 
 pub(super) fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> {
     let manifest_path = dist_dir.join("manifest.json");
-    let Ok(raw) = fs::read_to_string(manifest_path) else {
-        return Map::new();
+    let mut manifest = match fs::read_to_string(&manifest_path) {
+        Ok(raw) => match serde_json::from_str::<Map<String, Value>>(&raw) {
+            Ok(manifest) => manifest,
+            Err(_) => return Map::new(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !manifest_path.is_symlink() => {
+            Map::new()
+        }
+        Err(_) => return Map::new(),
     };
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(obj)) => obj,
-        _ => Map::new(),
+    // The native builder publishes one adjacent attestation per bundle. Only
+    // discover these inside the operator's distribution directory. A manifest
+    // entry (including a quarantine or pinned release digest) always wins.
+    if let Ok(files) = fs::read_dir(dist_dir) {
+        let Some(artifacts) = manifest
+            .entry("artifacts")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        else {
+            return manifest;
+        };
+        for file in files.flatten() {
+            let Ok(name) = file.file_name().into_string() else {
+                continue;
+            };
+            let Some(bundle) = name.strip_suffix(".attestation.json") else {
+                continue;
+            };
+            if artifacts.contains_key(bundle)
+                || !is_safe_dist_artifact_name(bundle)
+                || !file.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                continue;
+            }
+            if let Some(entry) = distribution::builder_attestation(&file.path(), bundle) {
+                artifacts.insert(bundle.to_owned(), entry);
+            }
+        }
     }
+    manifest
 }
 
 fn build_execution_note(os: &str) -> &'static str {
@@ -591,10 +624,11 @@ pub(super) async fn handle_desktop_status(
         "windows" => "windows",
         "macos" => "macos",
         "linux" => "linux",
+        "all" => "all",
         _ => {
             return Some(v4_bad_request(
                 method,
-                "os must be windows, macos or linux",
+                "os must be windows, macos, linux or all",
                 path,
                 request_id,
             ))

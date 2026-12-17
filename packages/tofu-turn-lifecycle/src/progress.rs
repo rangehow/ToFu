@@ -13,12 +13,15 @@ use crate::text::{collapse_ws, is_truthy, py_json_dumps, py_repr_str, sha256_hex
 const PLAN_STATUSES: &[&str] = &["pending", "in_progress", "completed"];
 const REASON_STATUSES: &[&str] = &["pending", "cancelled"];
 const OPEN_TASK_STATUSES: &[&str] = &["pending", "in_progress"];
+// These phases cannot sustain a live dispatch or dependency wait. An orphaned
+// assignment can resume, so only the current read treats it as inactive.
 const DEAD_DEPENDENCY_PHASES: &[&str] = &[
     "awaiting_review",
     "awaiting_delivery",
     "delivered",
     "held",
     "ended",
+    "orphaned",
 ];
 
 const NON_ACTION_WORDS: &[&str] = &[
@@ -1595,6 +1598,44 @@ mod tests {
         let (run_ids, settled) = idle_evidence_inputs(&head, &work_ev, None);
         assert_eq!(run_ids, vec!["a-live".to_owned()]);
         assert_eq!(settled.get("a-done").map(String::as_str), Some("delivered"));
+    }
+
+    #[test]
+    fn orphaned_worker_exposes_idle_dispatch_and_dependency_until_recovery() {
+        let tasks = [
+            json!({"title": "Build", "status": "pending",
+                "blocker": {"kind": "active_dispatch", "assignmentId": "worker"}}),
+            json!({"title": "Test", "status": "pending",
+                "blocker": {"kind": "blocked_by_dependency", "assignmentId": "worker", "revision": 3}}),
+            json!({"title": "Docs", "status": "pending",
+                "blocker": {"kind": "active_dispatch", "assignmentId": "other"}}),
+        ];
+        let keys = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+        for phase in ["active", "orphaned", "queued", "unknown"] {
+            let state = crate::mailbox_progress_ops::finalize_progress_read_state(&json!({
+                "stable": true, "evidence_allowed": true,
+                "head": {"board": {"tasks": tasks}}, "task_keys": keys,
+                "work_evidence": {"requestId": "request", "rows": [
+                    {"assignmentId": "worker", "phase": phase, "taskKeys": [keys[0]]},
+                    {"assignmentId": "other", "phase": "active", "taskKeys": [keys[2]]}
+                ]},
+                "projected_rows": [
+                    {"taskKey": keys[0], "status": "pending", "assignmentId": "worker", "phase": phase},
+                    {"taskKey": keys[1], "status": "pending", "phase": "waiting"},
+                    {"taskKey": keys[2], "status": "pending", "assignmentId": "other", "phase": "active"}
+                ]
+            }));
+            let phases = HashMap::from([("worker".to_owned(), phase.to_owned())]);
+            let wait =
+                classify_pending_wait_kind(&tasks[1], None, None, Some(&phases), Some("waiting"));
+            if phase == "orphaned" {
+                assert_eq!(state["idleTaskKeys"], json!([keys[0], keys[1]]));
+                assert_eq!(wait, PendingWaitKind::ReadyToDispatch);
+            } else {
+                assert_eq!(state["idleTaskKeys"], json!([]), "{phase}");
+                assert_eq!(wait, PendingWaitKind::Dependency, "{phase}");
+            }
+        }
     }
 
     #[test]

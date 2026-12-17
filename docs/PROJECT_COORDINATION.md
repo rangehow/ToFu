@@ -177,6 +177,11 @@ point at a board row, but it cannot create a second progress ledger. The
 browser reads the board projection; the Coordinator writes through the
 dispatch service.
 
+When Worker evidence shows an orphaned assignment, the progress read flags
+pending tasks assigned to it or waiting on it as idle. A queued or active
+Worker clears those flags on the next read. The board keeps the same task
+keys, assignment IDs and dependency revisions throughout.
+
 ### Commitments on the task board (owner request 2026-11-08)
 
 A commitment is a durable board obligation with an owner, a due/attention

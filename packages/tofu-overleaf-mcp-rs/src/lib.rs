@@ -503,44 +503,98 @@ fn create_build_dir() -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
-            let _ = std::fs::remove_dir(&dir);
-            return Err(error);
-        }
-    }
     Ok(dir)
 }
 
-fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "artifact path must be a regular file",
-        ));
-    }
-    let file = std::fs::File::open(path)?;
-    let opened = file.metadata()?;
-    if !opened.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "artifact path must be a regular file",
-        ));
-    }
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let file = std::fs::File::from(fd);
+        if !file.metadata()?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "artifact file changed while opening",
+                "path must be a regular file",
             ));
         }
+        Ok(file)
     }
-    Ok(file)
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path must be a regular file",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path must be a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+pub(crate) fn create_new_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+pub(crate) fn write_file_atomic_private(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path must include a file name",
+        ));
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temp_path = path.with_file_name(tmp_name);
+    let mut file = create_new_private_file(&temp_path)?;
+    let write_result = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn valid_pdf(path: &std::path::Path) -> bool {
@@ -875,5 +929,83 @@ mod tests {
         assert!(!valid_symlink, "valid_pdf must reject symlink");
         assert!(artifact_symlink.is_err(), "artifact() must reject symlink");
         assert!(read_symlink.is_err(), "read_artifact() must reject symlink");
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn make_fifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn run_nonblocking<T: Send + 'static>(
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|err| panic!("{label} blocked or panicked: {err}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_accepts_regular_and_rejects_symlink_fifo_and_dir() {
+        use std::os::unix::fs::symlink;
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-overleaf-open-reg-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = Guard(dir.clone());
+
+        let empty = dir.join("empty.txt");
+        std::fs::write(&empty, b"").unwrap();
+        let mut empty_buf = Vec::new();
+        open_regular_file(&empty)
+            .unwrap()
+            .read_to_end(&mut empty_buf)
+            .unwrap();
+        assert!(empty_buf.is_empty());
+
+        let regular = dir.join("regular.txt");
+        std::fs::write(&regular, b"hello").unwrap();
+        let mut reg_buf = Vec::new();
+        open_regular_file(&regular)
+            .unwrap()
+            .read_to_end(&mut reg_buf)
+            .unwrap();
+        assert_eq!(reg_buf, b"hello");
+
+        let link = dir.join("link.txt");
+        symlink(&regular, &link).unwrap();
+        assert!(open_regular_file(&link).is_err());
+
+        let dangling = dir.join("dangling.txt");
+        symlink(dir.join("missing.txt"), &dangling).unwrap();
+        assert!(open_regular_file(&dangling).is_err());
+
+        let subdir = dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(open_regular_file(&subdir).is_err());
+
+        let fifo = dir.join("pipe");
+        make_fifo(&fifo);
+        let fifo_result =
+            run_nonblocking("open_regular_file(fifo)", move || open_regular_file(&fifo));
+        assert!(fifo_result.is_err());
     }
 }

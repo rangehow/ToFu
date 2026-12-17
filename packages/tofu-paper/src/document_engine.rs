@@ -1130,8 +1130,12 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
                             right_words += 1;
                         }
                     }
+                    // ACL's two-column review class numbers the outer edge
+                    // of each column. Numbers crossing the text boundary
+                    // still count as overflow.
                     let is_review_lineno = is_acl_review
-                        && w.x_max <= margin_left_pt + 2.0
+                        && (w.x_max <= margin_left_pt + 2.0
+                            || (two_column && w.x_min >= pg.width_pt - margin_right_pt - 2.0))
                         && w.text.chars().all(|c| c.is_ascii_digit());
                     if !is_review_lineno {
                         if w.x_max > pg.width_pt - margin_right_pt + 4.0 {
@@ -1586,6 +1590,31 @@ Ours & Stable & 91.2 \\
         assert_eq!(stalled["strictly_improved"], false);
         assert_eq!(stalled["accepted"], false);
         assert_eq!(stalled["round"], 2);
+    }
+
+    #[test]
+    fn acl_review_numbers_belong_in_both_outer_margins() {
+        let xml = r#"<doc><page width="600" height="810">
+        <line><word xMin="10" yMin="80" xMax="26" yMax="90">001</word></line>
+        <line><word xMin="575" yMin="100" xMax="590" yMax="110">045</word></line>
+        <line><word xMin="525" yMin="120" xMax="570" yMax="130">1000</word></line>
+        </page></doc>"#;
+        for (is_acl_review, expected) in [(true, 1), (false, 3)] {
+            let report = audit_pdf_visual_geometry(
+                xml,
+                PdfVisualMode::ManuscriptPage {
+                    two_column: true,
+                    margin_left_pt: 65.,
+                    margin_right_pt: 65.,
+                    is_acl_review,
+                },
+            );
+            assert_eq!(
+                report["margin_overflows"].as_array().unwrap().len(),
+                expected,
+                "{report}"
+            );
+        }
     }
 
     #[test]

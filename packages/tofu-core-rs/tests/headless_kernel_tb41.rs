@@ -398,104 +398,50 @@ fn pty_interactive_python_repl_retains_state_and_handles_ctrl_c() {
     let ws = unique_ws("pty-python");
     let port = ProductionToolPort::new(ws.clone(), 7, "t-pty-py", None, None);
 
-    // Launch real interactive `python3 -i` inside a named PTY session.
-    let ToolRun::Finished { output, is_error } = call_tool(
-        &port,
-        "py-1",
-        "run_command",
-        json!({
-            "session_id": "pyrepl",
-            "pty": true,
-            "command": "python3 -i"
-        }),
-    ) else {
-        panic!("expected Finished");
+    let repl = |id: &str, mut args: Value| {
+        args["session_id"] = json!("pyrepl");
+        let ToolRun::Finished { output, is_error } = call_tool(&port, id, "run_command", args)
+        else {
+            panic!("expected Finished");
+        };
+        assert!(!is_error, "{output}");
+        output
     };
-    assert!(!is_error, "{output}");
-    assert!(
-        output.contains(">>>") || output.contains("Python"),
-        "expected interactive Python banner/prompt, got: {output}"
-    );
 
-    // Define state inside the REPL.
-    let ToolRun::Finished { output, is_error } = call_tool(
-        &port,
+    // A named PTY may deliver only the shell echo on launch. The banner and
+    // prompt can arrive with the first result, so check the combined transcript.
+    let mut startup = repl("py-1", json!({"pty": true, "command": "python3 -i"}));
+    let calculation = repl(
         "py-2",
-        "run_command",
-        json!({
-            "session_id": "pyrepl",
-            "stdin": "answer = 21 * 2\nprint('CALC=' + str(answer))\n"
-        }),
-    ) else {
-        panic!("expected Finished");
-    };
-    assert!(!is_error, "{output}");
+        json!({"stdin": "answer = 21 * 2\nprint('CALC=' + str(answer))\n"}),
+    );
+    startup.push_str(&calculation);
     assert!(
-        output.contains("CALC=42"),
-        "expected CALC=42, got: {output}"
+        startup.contains(">>>") || startup.contains("Python"),
+        "expected interactive Python banner/prompt, got: {startup}"
+    );
+    assert!(
+        calculation.contains("CALC=42"),
+        "expected CALC=42, got: {calculation}"
     );
 
-    // Start an infinite loop, then interrupt it with raw Ctrl-C (`\x03`).
-    let ToolRun::Finished { is_error, output } = call_tool(
-        &port,
+    // Interrupt a running loop via the controlling terminal, then use the same variable.
+    repl(
         "py-3",
-        "run_command",
-        json!({
-            "session_id": "pyrepl",
-            "stdin": "while True:\n    pass\n\n",
-            "wait_ms": 300
-        }),
-    ) else {
-        panic!("expected Finished");
-    };
-    assert!(!is_error, "{output}");
-
-    let ToolRun::Finished { output, is_error } = call_tool(
-        &port,
-        "py-4",
-        "run_command",
-        json!({
-            "session_id": "pyrepl",
-            "stdin": "\x03"
-        }),
-    ) else {
-        panic!("expected Finished");
-    };
-    assert!(!is_error, "{output}");
-    assert!(
-        output.contains("KeyboardInterrupt"),
-        "Ctrl-C (\\x03) on real controlling PTY must deliver SIGINT to python3 -i, got: {output}"
+        json!({"stdin": "while True:\n    pass\n\n", "wait_ms": 300}),
     );
-
-    // Verify REPL variable `answer` survived Ctrl-C!
-    let ToolRun::Finished { output, is_error } = call_tool(
-        &port,
-        "py-5",
-        "run_command",
-        json!({
-            "session_id": "pyrepl",
-            "stdin": "print('ALIVE=' + str(answer))\n"
-        }),
-    ) else {
-        panic!("expected Finished");
-    };
-    assert!(!is_error, "{output}");
+    let interrupt = repl("py-4", json!({"stdin": "\x03"}));
     assert!(
-        output.contains("ALIVE=42"),
-        "REPL state must remain intact after Ctrl-C, got: {output}"
+        interrupt.contains("KeyboardInterrupt"),
+        "Ctrl-C must deliver SIGINT to the REPL, got: {interrupt}"
     );
-
-    // Close cleanly.
-    let ToolRun::Finished { output, is_error } = call_tool(
-        &port,
-        "py-6",
-        "run_command",
-        json!({"session_id": "pyrepl", "close": true}),
-    ) else {
-        panic!("expected Finished");
-    };
-    assert!(!is_error, "{output}");
-    assert!(output.contains("closed"), "{output}");
+    let resumed = repl("py-5", json!({"stdin": "print('ALIVE=' + str(answer))\n"}));
+    assert!(
+        resumed.contains("ALIVE=42"),
+        "REPL state must remain intact after Ctrl-C, got: {resumed}"
+    );
+    let closed = repl("py-6", json!({"close": true}));
+    assert!(closed.contains("closed"), "{closed}");
 
     let _ = fs::remove_dir_all(&ws);
 }

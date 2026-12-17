@@ -140,16 +140,42 @@ pub(super) async fn opencode_runtime_catalog(
     }))
 }
 
+fn antigravity_routing_boundary(
+    owner_user_id: i64,
+    principal: Option<&AuthContext>,
+) -> Map<String, Value> {
+    let tenant_id = tenant_id_str(principal);
+    super::model_routing::model_routing_boundary(owner_user_id, &tenant_id)
+}
+
 /// Project the existing personal CLI binding and its reconstructible catalog for the composer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn antigravity_runtime_catalog(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
 ) -> Option<Value> {
+    antigravity_runtime_catalog_with_doc(routes, principal, None).await
+}
+
+/// Like [`antigravity_runtime_catalog`], reusing a caller-loaded `model_routing.get`
+/// row when provided so composite reads avoid a duplicate storage query.
+pub(super) async fn antigravity_runtime_catalog_with_doc(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    preloaded_routing: Option<&Value>,
+) -> Option<Value> {
     let ctx =
         principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
-    let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
-    let routing = routes.query("model_routing.get", boundary).await.ok()?;
-    tofu_oauth::antigravity::verified_account(&routing)?;
+    let loaded: Value;
+    let routing = match preloaded_routing {
+        Some(row) => row,
+        None => {
+            let boundary = antigravity_routing_boundary(ctx.owner_user_id?, Some(ctx));
+            loaded = routes.query("model_routing.get", boundary).await.ok()?;
+            &loaded
+        }
+    };
+    tofu_oauth::antigravity::verified_account(routing)?;
     let available = antigravity_turn_ready(routes).await;
 
     let models = read_cached_antigravity_models(&routes.data_dir()).await;
@@ -769,6 +795,67 @@ async fn sync_one_cached_local_cli_catalog(
     }
 }
 
+struct CapturedModelRoutingSlot {
+    owner_id: i64,
+    row: Option<Value>,
+}
+
+tokio::task_local! {
+    static CAPTURED_MODEL_ROUTING_ROW: Arc<Mutex<CapturedModelRoutingSlot>>;
+}
+
+fn minimal_routing_snapshot(row: &Value) -> Value {
+    if row.is_null() {
+        return Value::Null;
+    }
+    let mut doc = Map::new();
+    if let Some(offerings) = row.pointer("/document/offerings") {
+        doc.insert("offerings".to_owned(), offerings.clone());
+    }
+    if let Some(accounts) = row.pointer("/document/subscription_accounts") {
+        doc.insert("subscription_accounts".to_owned(), accounts.clone());
+    }
+    json!({ "document": Value::Object(doc) })
+}
+
+fn record_captured_model_routing_row(principal: Option<&AuthContext>, row: &Value) {
+    let Some(owner_id) = principal.and_then(|ctx| ctx.owner_user_id) else {
+        return;
+    };
+    let _ = CAPTURED_MODEL_ROUTING_ROW.try_with(|slot| {
+        let mut guard = slot.lock().unwrap_or_else(|poison| poison.into_inner());
+        if guard.owner_id == owner_id {
+            guard.row = Some(minimal_routing_snapshot(row));
+        }
+    });
+}
+
+/// Run `fut` while capturing the raw `offerings` / `subscription_accounts` snapshot
+/// flowing through [`sync_cached_local_cli_catalogs`] for `owner_id`, allowing
+/// composite callers such as `GET /api/v4/bootstrap` to reuse the already-loaded
+/// `model_routing.get` row without issuing a second storage read.
+pub(super) async fn with_captured_model_routing_row<F>(
+    owner_id: i64,
+    fut: F,
+) -> (F::Output, Option<Value>)
+where
+    F: Future,
+{
+    let slot = Arc::new(Mutex::new(CapturedModelRoutingSlot {
+        owner_id,
+        row: None,
+    }));
+    let output = CAPTURED_MODEL_ROUTING_ROW
+        .scope(Arc::clone(&slot), fut)
+        .await;
+    let captured = slot
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .row
+        .take();
+    (output, captured)
+}
+
 /// Lazily reconcile already-cached disk CLI catalogs (`opencode_u1.json` and
 /// `antigravity_u1.json`) into the owner's `model-routing/v2` authority without
 /// ever spawning a CLI subprocess on read endpoints.
@@ -778,6 +865,16 @@ async fn sync_one_cached_local_cli_catalog(
 /// opencode_cache_stamp, antigravity_cache_stamp, last_seen_revision, ...)`
 /// so unchanged reads skip disk reads, JSON parsing, and normalization.
 pub(super) async fn sync_cached_local_cli_catalogs(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    stored_row: Value,
+) -> Value {
+    let row = sync_cached_local_cli_catalogs_inner(routes, principal, stored_row).await;
+    record_captured_model_routing_row(principal, &row);
+    row
+}
+
+async fn sync_cached_local_cli_catalogs_inner(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     mut stored_row: Value,
@@ -1304,4 +1401,187 @@ pub(crate) async fn handle(
         &json!({"pinned": pinned}),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_mode::AuthModeState;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::collections::BTreeSet;
+
+    struct RecordingRoutingStore {
+        calls: Mutex<Vec<(i64, String)>>,
+        row: Value,
+    }
+
+    impl ApiStoragePort for RecordingRoutingStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "model_routing.get" {
+                let owner = payload
+                    .get("owner_user_id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tenant = payload
+                    .get("tenant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.calls.lock().unwrap().push((owner, tenant));
+                return Ok(self.row.clone());
+            }
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn admin_principal(owner_user_id: i64, tenant_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            key_id: "k".into(),
+            name: "admin".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_user_id),
+            account_user_id: String::new(),
+            tenant_id: tenant_id.map(str::to_owned),
+        }
+    }
+
+    fn verified_antigravity_row() -> Value {
+        let bound = tofu_oauth::accounts::accounts_bind_local_cli(
+            &[],
+            "antigravity",
+            "test-oauth-ag-subject",
+            4_102_444_800.0,
+        )
+        .unwrap();
+        json!({
+            "revision": 1,
+            "document": {
+                "subscription_accounts": bound["rows"],
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn antigravity_runtime_catalog_rejects_tenant_and_reads_personal_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecordingRoutingStore {
+            calls: Mutex::new(Vec::new()),
+            row: verified_antigravity_row(),
+        });
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(tmp.path())
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::Private,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+
+        // Tenant-scoped admin must never query host-personal model_routing (tenant_id "").
+        let tenant_admin = admin_principal(PERSONAL_USER_ID, Some("tenant-x"));
+        assert!(antigravity_runtime_catalog(&routes, Some(&tenant_admin))
+            .await
+            .is_none());
+        assert!(store.calls.lock().unwrap().is_empty());
+
+        // Personal admin reads once with tenant_id "".
+        let personal_admin = admin_principal(PERSONAL_USER_ID, None);
+        let catalog = antigravity_runtime_catalog(&routes, Some(&personal_admin)).await;
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                *store.calls.lock().unwrap(),
+                vec![(PERSONAL_USER_ID, String::new())]
+            );
+            assert_eq!(catalog.unwrap()["subscription"], "antigravity");
+        }
+        #[cfg(not(unix))]
+        let _ = catalog;
+
+        // Preloaded routing row avoids a second model_routing.get and preserves gating.
+        store.calls.lock().unwrap().clear();
+        let row = verified_antigravity_row();
+        let preloaded =
+            antigravity_runtime_catalog_with_doc(&routes, Some(&personal_admin), Some(&row)).await;
+        assert!(store.calls.lock().unwrap().is_empty());
+        #[cfg(unix)]
+        assert_eq!(preloaded.unwrap()["subscription"], "antigravity");
+        #[cfg(not(unix))]
+        let _ = preloaded;
+
+        assert!(antigravity_runtime_catalog_with_doc(
+            &routes,
+            Some(&personal_admin),
+            Some(&Value::Null),
+        )
+        .await
+        .is_none());
+        assert!(
+            antigravity_runtime_catalog_with_doc(&routes, Some(&tenant_admin), Some(&row))
+                .await
+                .is_none()
+        );
+        assert!(store.calls.lock().unwrap().is_empty());
+
+        let multi_routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(tmp.path())
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::MultiUser,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+        assert!(antigravity_runtime_catalog_with_doc(
+            &multi_routes,
+            Some(&personal_admin),
+            Some(&row),
+        )
+        .await
+        .is_none());
+
+        // Boundary builder propagates trimmed tenant_id rather than hardcoding "".
+        let trimmed_tenant = admin_principal(7, Some("  tenant-x  "));
+        let boundary = antigravity_routing_boundary(7, Some(&trimmed_tenant));
+        assert_eq!(boundary.get("owner_user_id"), Some(&json!(7)));
+        assert_eq!(boundary.get("tenant_id"), Some(&json!("tenant-x")));
+        let personal_boundary = antigravity_routing_boundary(7, Some(&personal_admin));
+        assert_eq!(personal_boundary.get("tenant_id"), Some(&json!("")));
+
+        // Task-local snapshot capture filters by owner_id and retains only offerings/accounts.
+        let full_row = json!({
+            "revision": 3,
+            "document": {
+                "offerings": [{"wire_model_id": "m1", "context_window": 4096}],
+                "subscription_accounts": row["document"]["subscription_accounts"],
+                "credentials": [{"secret_reference": "vault:secret"}],
+            }
+        });
+        let other_owner = admin_principal(99, None);
+        let (_, captured) = with_captured_model_routing_row(PERSONAL_USER_ID, async {
+            let _ =
+                sync_cached_local_cli_catalogs(&routes, Some(&other_owner), full_row.clone()).await;
+            sync_cached_local_cli_catalogs(&routes, Some(&personal_admin), full_row).await
+        })
+        .await;
+        let captured = captured.unwrap();
+        assert_eq!(captured["document"]["offerings"][0]["wire_model_id"], "m1");
+        assert!(captured["document"]["subscription_accounts"].is_array());
+        assert!(captured["document"].get("credentials").is_none());
+    }
 }

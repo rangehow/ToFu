@@ -2642,7 +2642,10 @@ fn git_changed_files_since_ignores_transient_vite_restore_and_old_dirs() {
         "frontend/src/main.ts".to_owned(),
         "static/.vite-other-123/keep.txt".to_owned(),
     ];
-    assert_eq!(git_changed_files_since(root, Some(&head)).unwrap(), expected);
+    assert_eq!(
+        git_changed_files_since(root, Some(&head)).unwrap(),
+        expected
+    );
     assert_eq!(git_changed_files_since(root, None).unwrap(), expected);
 
     // Confirm the repository .gitignore ignores both transient sibling globs.

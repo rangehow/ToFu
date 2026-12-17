@@ -13,10 +13,12 @@ pub mod tokenize;
 pub mod xml_lite;
 
 use crate::error::{StudioError, StudioResult};
+use crate::skills::installer::open_regular_file_nofollow;
 use base64::Engine as _;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// Streaming binary source backed either by an open temp file (`call_with_bytes`
 /// handoff above 1 MiB) or an in-memory decoded slice. Keeps 200+ MiB archives
@@ -63,7 +65,7 @@ pub fn open_payload_source(
 ) -> StudioResult<ByteSource> {
     if let Some(p) = payload.get(path_key).and_then(Value::as_str) {
         if !p.is_empty() {
-            let file = File::open(p)
+            let (file, _meta) = open_regular_file_nofollow(Path::new(p))
                 .map_err(|e| StudioError::os_error(format!("failed to open {p}: {e}")))?;
             return Ok(ByteSource::File(file));
         }
@@ -77,4 +79,40 @@ pub fn open_payload_source(
     Err(StudioError::value_error(format!(
         "missing required {path_key} or {b64_key}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[test]
+    fn open_payload_source_reads_regular_file_and_rejects_symlink() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("tofu-know-src-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("payload.bin");
+        fs::write(&target, b"hello-payload").unwrap();
+
+        let mut src = open_payload_source(&json!({"path": target}), "path", "bytes_b64").unwrap();
+        assert_eq!(src.read_prefix(5).unwrap(), b"hello");
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("payload-link.bin");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = match open_payload_source(&json!({"path": link}), "path", "bytes_b64") {
+                Ok(_) => panic!("expected symlink payload path to be rejected"),
+                Err(e) => e,
+            };
+            assert_eq!(err.error_type, "OSError");
+            assert!(err.message.contains("failed to open"));
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -161,7 +161,7 @@ pub fn walk_validated_files(
     Ok(out)
 }
 
-fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
+pub(crate) fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
     #[cfg(unix)]
     let file = {
         let fd = open_fd(
@@ -193,7 +193,10 @@ fn open_regular_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
     Ok((file, meta))
 }
 
-fn read_bounded_bytes<R: Read>(reader: R, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_bounded_bytes<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> io::Result<Option<Vec<u8>>> {
     let mut raw = Vec::new();
     reader
         .take(max_bytes.saturating_add(1))

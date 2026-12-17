@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
@@ -87,12 +87,13 @@ fn run_git_clean(
         ]);
     }
     cmd.args(args);
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    let out = cmd
-        .output()
-        .map_err(|e| ProjectError::os(format!("failed to run git: {e}")))?;
+    let out = crate::git_lanes_engine::git_output_with_input_bounded(
+        &mut cmd,
+        None,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|e| ProjectError::os(format!("failed to run git: {e}")))?;
     Ok(CmdOut {
         code: out.status.code().unwrap_or(1),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),

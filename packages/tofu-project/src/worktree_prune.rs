@@ -41,7 +41,7 @@ use crate::error::{ProjectError, ProjectResult};
 const SPARE_PREFIX: &str = ".spare-";
 const REMOVING_PREFIX: &str = ".removing-";
 /// `PATH_MAX` bound for reading a Git `.git` `gitdir:` or `commondir` pointer file.
-const MAX_GIT_POINTER_BYTES: u64 = 4096;
+pub(crate) const MAX_GIT_POINTER_BYTES: u64 = 4096;
 /// Structural nesting limit for `data/worktrees/swarm/**/.git` and
 /// `data/integration/worktrees/**/.git` (e.g. `<repo-hash>/<user>/<worker>/.git`).
 const NESTED_WORKTREE_SCAN_DEPTH: usize = 4;
@@ -141,8 +141,13 @@ fn run_git(
             cmd.env(k, v);
         }
     }
-    cmd.output()
-        .map_err(|err| format!("failed to run git {:?}: {err}", args))
+    crate::git_lanes_engine::git_output_with_input_bounded(
+        &mut cmd,
+        None,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+    )
+    .map_err(|err| format!("failed to run git {:?}: {err}", args))
 }
 
 /// Parse `git worktree list --porcelain -z` output.
@@ -1156,7 +1161,13 @@ fn batch_unmerged_commits(
             input.push(b'\n');
         }
     }
-    let out = crate::git_lanes_engine::git_output_with_input(&mut cmd, Some(&input)).ok()?;
+    let out = crate::git_lanes_engine::git_output_with_input_bounded(
+        &mut cmd,
+        Some(&input),
+        crate::git_lanes_engine::METADATA_SUBPROCESS_TIMEOUT,
+        crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

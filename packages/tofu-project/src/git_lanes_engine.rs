@@ -9,11 +9,12 @@ use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
 pub(crate) use integration::linear_checkpoint;
@@ -161,6 +162,257 @@ pub fn git_output_with_input(
         }
         Ok(output)
     })
+}
+
+/// Reuses `topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS` (180 s) as the
+/// liveness deadline for bounded local metadata subprocesses.
+pub(crate) const METADATA_SUBPROCESS_TIMEOUT: Duration =
+    Duration::from_millis(crate::topology_tracker::DEFAULT_WORKER_LEASE_TTL_MS.unsigned_abs());
+/// Reuses `tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES` (8 MiB)
+/// as the per-stream retained-byte cap for bounded local subprocesses.
+pub(crate) const METADATA_SUBPROCESS_MAX_OUTPUT_BYTES: usize =
+    tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+/// Matches `SUBPROCESS_POLL_INTERVAL` in `tofu-paper` and `tofu-front-rs/host`.
+pub(crate) const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Options controlling [`git_output_with_input_bounded_opts`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundedSubprocessOptions {
+    pub(crate) timeout: Duration,
+    pub(crate) max_output_bytes: usize,
+    /// When `true`, return [`io::ErrorKind::InvalidData`] if stdout exceeds
+    /// `max_output_bytes` so machine-parsed output is never misparsed.
+    /// Stderr truncation is always drained and never fails the call.
+    pub(crate) fail_on_stdout_truncate: bool,
+    /// When `true`, redirect stdout to [`Stdio::null`] instead of piping it.
+    pub(crate) discard_stdout: bool,
+}
+
+/// Read `reader` to EOF while retaining at most `max_bytes` bytes. Excess bytes
+/// are drained so a verbose child never deadlocks on a full pipe buffer or dies
+/// from `SIGPIPE`. Returns `(retained, truncated)`.
+pub(crate) fn read_pipe_bounded_and_drain<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    // Matches `std::io::DEFAULT_BUF_SIZE` and `tofu-paper`'s bounded pipe reader.
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = count.min(remaining);
+                    out.extend_from_slice(&buf[..take]);
+                    if count > take {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+    name: &str,
+) -> io::Result<Option<mpsc::Receiver<(Vec<u8>, bool)>>> {
+    let Some(pipe) = pipe else {
+        return Ok(None);
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = tx.send(read_pipe_bounded_and_drain(pipe, max_bytes));
+        })?;
+    Ok(Some(rx))
+}
+
+fn recv_pipe_worker<T>(
+    rx: mpsc::Receiver<T>,
+    deadline: Option<Instant>,
+    timeout: Duration,
+    stream: &str,
+) -> io::Result<T> {
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .max(SUBPROCESS_POLL_INTERVAL);
+            rx.recv_timeout(remaining).map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "subprocess {stream} remained open after {}ms timeout",
+                        timeout.as_millis()
+                    ),
+                ),
+                mpsc::RecvTimeoutError::Disconnected => {
+                    io::Error::other(format!("subprocess {stream} worker panicked"))
+                }
+            })
+        }
+        None => rx
+            .recv()
+            .map_err(|_| io::Error::other(format!("subprocess {stream} worker panicked"))),
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `cmd` with a wall-clock timeout, bounded concurrent stdout/stderr
+/// draining, and optional stdin streaming using detached I/O worker threads so
+/// leaked grandchildren holding pipes open cannot block timeout return.
+pub(crate) fn git_output_with_input_bounded_opts(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    opts: BoundedSubprocessOptions,
+) -> io::Result<Output> {
+    let input_data = input.filter(|bytes| !bytes.is_empty());
+    if input_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    if opts.discard_stdout {
+        cmd.stdout(Stdio::null());
+    } else {
+        cmd.stdout(Stdio::piped());
+    }
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout_rx = match spawn_bounded_pipe_reader(
+        child.stdout.take(),
+        opts.max_output_bytes,
+        "tofu-subproc-out",
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            kill_and_reap(&mut child);
+            return Err(err);
+        }
+    };
+    let stderr_rx = match spawn_bounded_pipe_reader(
+        child.stderr.take(),
+        opts.max_output_bytes,
+        "tofu-subproc-err",
+    ) {
+        Ok(rx) => rx,
+        Err(err) => {
+            kill_and_reap(&mut child);
+            return Err(err);
+        }
+    };
+    let stdin_rx = if let Some(data) = input_data {
+        let Some(mut stdin) = child.stdin.take() else {
+            kill_and_reap(&mut child);
+            return Err(io::Error::other("missing piped stdin"));
+        };
+        let owned = data.to_vec();
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Err(err) = std::thread::Builder::new()
+            .name("tofu-subproc-in".to_owned())
+            .spawn(move || {
+                let _ = tx.send(stdin.write_all(&owned));
+            })
+        {
+            kill_and_reap(&mut child);
+            return Err(err);
+        }
+        Some(rx)
+    } else {
+        None
+    };
+
+    let deadline = Instant::now().checked_add(opts.timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        // Drop channel receivers without joining so a leaked
+                        // grandchild holding stdio open cannot stall return.
+                        kill_and_reap(&mut child);
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("subprocess timed out after {}ms", opts.timeout.as_millis()),
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
+                }
+                None => std::thread::sleep(SUBPROCESS_POLL_INTERVAL),
+            },
+            Err(err) => {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+        }
+    };
+
+    let (stdout, stdout_truncated) = match stdout_rx {
+        Some(rx) => recv_pipe_worker(rx, deadline, opts.timeout, "stdout")?,
+        None => (Vec::new(), false),
+    };
+    let (stderr, _stderr_truncated) = match stderr_rx {
+        Some(rx) => recv_pipe_worker(rx, deadline, opts.timeout, "stderr")?,
+        None => (Vec::new(), false),
+    };
+    if let Some(rx) = stdin_rx {
+        // On early refusal preserve the child's diagnostic even if stdin broke,
+        // matching `git_output_with_input`.
+        if status.success() {
+            recv_pipe_worker(rx, deadline, opts.timeout, "stdin")??;
+        }
+    }
+    if opts.fail_on_stdout_truncate && stdout_truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("subprocess stdout exceeded {} bytes", opts.max_output_bytes),
+        ));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Bounded variant of [`git_output_with_input`] that caps retained stdout and
+/// stderr at `max_output_bytes` each (draining excess to EOF), kills and reaps
+/// the child after `timeout`, and fails closed with [`io::ErrorKind::InvalidData`]
+/// when stdout exceeds `max_output_bytes` (stderr truncation is drained only).
+pub fn git_output_with_input_bounded(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> io::Result<Output> {
+    git_output_with_input_bounded_opts(
+        cmd,
+        input,
+        BoundedSubprocessOptions {
+            timeout,
+            max_output_bytes,
+            fail_on_stdout_truncate: true,
+            discard_stdout: false,
+        },
+    )
 }
 
 fn run_git_cmd(
@@ -3777,5 +4029,183 @@ mod tests {
             fs::read_to_string(recycled_path.join("seed.txt")).unwrap(),
             "seed\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_output_with_input_bounded_rejects_oversized_stdout_and_drains_when_allowed() {
+        let dir = TempDirGuard::new("lanes-bounded-out-").unwrap();
+        let cap = 4096usize;
+
+        let marker_fail = dir.path().join("marker-fail");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"head -c 262144 /dev/zero && printf ok > "$1""#,
+            "_",
+            marker_fail.to_str().unwrap(),
+        ]);
+        let err = git_output_with_input_bounded(&mut cmd, None, Duration::from_secs(5), cap)
+            .expect_err("oversized stdout must fail closed by default");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&marker_fail).unwrap(), "ok");
+
+        let marker_allow = dir.path().join("marker-allow");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"head -c 262144 /dev/zero && printf ok > "$1""#,
+            "_",
+            marker_allow.to_str().unwrap(),
+        ]);
+        let out = git_output_with_input_bounded_opts(
+            &mut cmd,
+            None,
+            BoundedSubprocessOptions {
+                timeout: Duration::from_secs(5),
+                max_output_bytes: cap,
+                fail_on_stdout_truncate: false,
+                discard_stdout: false,
+            },
+        )
+        .expect("oversized stdout must drain and succeed when allowed");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), cap);
+        assert!(out.stdout.iter().all(|&b| b == 0));
+        assert_eq!(fs::read_to_string(&marker_allow).unwrap(), "ok");
+
+        let marker_discard = dir.path().join("marker-discard");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"head -c 262144 /dev/zero && head -c 262144 /dev/zero >&2 && printf ok > "$1""#,
+            "_",
+            marker_discard.to_str().unwrap(),
+        ]);
+        let out = git_output_with_input_bounded_opts(
+            &mut cmd,
+            None,
+            BoundedSubprocessOptions {
+                timeout: Duration::from_secs(5),
+                max_output_bytes: cap,
+                fail_on_stdout_truncate: false,
+                discard_stdout: true,
+            },
+        )
+        .expect("discard_stdout must null stdout and cap drained stderr");
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr.len(), cap);
+        assert_eq!(fs::read_to_string(&marker_discard).unwrap(), "ok");
+
+        // Exact cap passes; oversized stderr does not trigger stdout truncation failure.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "head -c 4096 /dev/zero && head -c 262144 /dev/zero >&2",
+        ]);
+        let out = git_output_with_input_bounded(&mut cmd, None, Duration::from_secs(5), cap)
+            .expect("exact stdout cap and verbose stderr must succeed");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), cap);
+        assert_eq!(out.stderr.len(), cap);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_output_with_input_bounded_times_out_promptly_with_grandchild_holding_stdout() {
+        let dir = TempDirGuard::new("lanes-bounded-timeout-").unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"sleep 3 & echo "$!" > "$1"; exec sleep 3"#,
+            "_",
+            pid_file.to_str().unwrap(),
+        ]);
+        let cleanup_pid = |path: &Path| {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let pid = raw.trim();
+                if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                    let _ = Command::new("kill")
+                        .args(["-9", pid])
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        };
+        let started = Instant::now();
+        let result =
+            git_output_with_input_bounded(&mut cmd, None, Duration::from_millis(150), 4096);
+        let elapsed = started.elapsed();
+        cleanup_pid(&pid_file);
+        let err = result.expect_err("hung child must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must not block on grandchild stdout, took {elapsed:?}"
+        );
+
+        // Even if the direct child exits 0 immediately, a grandchild holding
+        // stdout open must still time out promptly instead of blocking.
+        let pid_file_exit = dir.path().join("grandchild-exit.pid");
+        let mut exit_cmd = Command::new("/bin/sh");
+        exit_cmd.args([
+            "-c",
+            r#"sleep 3 & echo "$!" > "$1"; echo hi"#,
+            "_",
+            pid_file_exit.to_str().unwrap(),
+        ]);
+        let started_exit = Instant::now();
+        let exit_res =
+            git_output_with_input_bounded(&mut exit_cmd, None, Duration::from_millis(150), 4096);
+        let elapsed_exit = started_exit.elapsed();
+        cleanup_pid(&pid_file_exit);
+        assert_eq!(
+            exit_res
+                .expect_err("leaked grandchild stdout must time out")
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(
+            elapsed_exit < Duration::from_secs(2),
+            "post-exit grandchild pipe timeout took {elapsed_exit:?}"
+        );
+
+        let mut ok_cmd = Command::new("true");
+        let out = git_output_with_input_bounded(&mut ok_cmd, None, Duration::MAX, 4096)
+            .expect("Duration::MAX must not overflow deadline");
+        assert!(out.status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_output_with_input_bounded_echoes_large_stdin_and_preserves_broken_pipe() {
+        let payload = vec![b'k'; 300 * 1024];
+        let mut cat_cmd = Command::new("cat");
+        let out = git_output_with_input_bounded(
+            &mut cat_cmd,
+            Some(&payload),
+            Duration::from_secs(5),
+            512 * 1024,
+        )
+        .expect("large stdin echoed within cap must not deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, payload);
+
+        let big = vec![b'b'; 512 * 1024];
+        let mut true_cmd = Command::new("true");
+        let err =
+            git_output_with_input_bounded(&mut true_cmd, Some(&big), Duration::from_secs(5), 4096)
+                .expect_err("exit-zero broken pipe must surface BrokenPipe");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", "echo refused >&2; exit 7"]);
+        let out =
+            git_output_with_input_bounded(&mut fail_cmd, Some(&big), Duration::from_secs(5), 4096)
+                .expect("non-zero exit with broken pipe must preserve diagnostic");
+        assert_eq!(out.status.code(), Some(7));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refused"));
     }
 }

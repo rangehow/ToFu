@@ -61,7 +61,7 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
 
     let phase = Arc::new(AtomicUsize::new(0));
     let provider_phase = Arc::clone(&phase);
-    let (provider, calls) = timer_tool_provider("timer_create", move || {
+    let (provider, advertised) = timer_tool_provider("timer_create", move || {
         let phase = provider_phase.load(Ordering::Acquire);
         let code = match (phase, workspace_predicate) {
             (4, _) => return None,
@@ -154,14 +154,36 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         };
         let attempt = &pair["attempt"];
         let turn_id = attempt["turnId"].as_str().unwrap();
-        let result = expect_timer_tool_turn(&client, target, turn_id, label, &calls, enabled);
+        let result = expect_timer_tool_turn(&client, target, turn_id, label, &advertised, enabled);
         assert_eq!(result["toolName"], "timer_create", "{result}");
-        assert_eq!(
-            result["status"],
-            if count == 0 { "rejected" } else { "done" },
-            "{result}"
-        );
-        assert_eq!(read_timers().as_array().unwrap().len(), count, "{label}");
+        let timers = read_timers();
+        let timers = timers.as_array().unwrap();
+        assert_eq!(timers.len(), count, "{label}: {result}");
+        if count == 0 {
+            assert_eq!(result["status"], "rejected", "{label}: {result}");
+            assert_eq!(
+                result["rejection"]["kind"], "refused_before_entry",
+                "{label}: {result}"
+            );
+        } else {
+            assert_eq!(result["status"], "done", "{label}: {result}");
+            let receipt: Value =
+                serde_json::from_str(result["toolContent"].as_str().unwrap()).unwrap();
+            let timer = timers
+                .iter()
+                .find(|timer| timer["conv_id"] == target)
+                .unwrap();
+            assert_eq!(receipt["timer_id"], timer["id"]);
+            assert_eq!(receipt["status"], "active");
+            assert_eq!(
+                receipt["readiness"],
+                if workspace_predicate {
+                    "manual"
+                } else {
+                    "scheduled"
+                }
+            );
+        }
         if label == "valid" {
             source = Some(attempt.clone());
         }

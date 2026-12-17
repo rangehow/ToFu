@@ -4122,6 +4122,7 @@ fn expect_timer_tool_turn(
         .unwrap_or_else(|| panic!("{label} missing timer tool result"))
         .clone()
 }
+
 #[test]
 fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     let root = unique_test_dir("timer-manage-tool");

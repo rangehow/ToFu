@@ -41,9 +41,9 @@ function mountedFixture(catalog?: {
   fabric: FabricSnapshot; create: NonNullable<DevicesStore['client']['createResourceChange']>;
   confirm?: NonNullable<DevicesStore['client']['confirmResourceChange']>;
   preflight?: NonNullable<DevicesStore['client']['resourceWorkspaceMove']>;
-}) {
+}, nodes: FleetSources['nodes'] = { state: 'ok', value: [] }) {
   const sources: FleetSources = {
-    nodes: { state: 'ok', value: [] }, permissions: { state: 'absent' }, defaults: { state: 'absent' },
+    nodes, permissions: { state: 'absent' }, defaults: { state: 'absent' },
     waits: { state: 'ok', value: [] }, home: { state: 'ok', value: { host: 'synthetic-home' } },
     browsers: { state: 'ok', value: [
       { client_id: 'owner-work', name: 'Chrome', profile: 'Work', capabilities: ['read'], last_poll: 1 },
@@ -90,6 +90,28 @@ function mountedFixture(catalog?: {
     window.dispatchEvent(new HashChangeEvent('hashchange'));
   } };
 }
+
+it('replaces a paired device drawer with its exact confirmation route and returns to the list', async () => {
+  const fixture = mountedFixture(undefined, { state: 'ok', value: [{
+    node_id: 'pending-fixture', name: 'Pending fixture', online: false,
+    state: 'pending', kind: 'server', fingerprint: 'F1F2-1234', tiers: {}, credential: null,
+  }] });
+  try {
+    window.location.hash = '#/devices/node%3Apending-fixture';
+    await vi.waitFor(() => expect(document.querySelector('dialog.devices-drawer-shell[open]')).not.toBeNull());
+    document.querySelector<HTMLButtonElement>('[data-device-recovery-action]')!.click();
+    expect(window.location.hash).toBe('#/devices/add/pending-fixture');
+    await vi.waitFor(() => {
+      expect(document.querySelector('dialog.devices-drawer-shell[open]')).toBeNull();
+      expect(document.querySelector('dialog[open]')?.textContent).toContain('F1F2-1234');
+    });
+    document.querySelector<HTMLDialogElement>('dialog[open]')!.close();
+    await vi.waitFor(() => expect(window.location.hash).toBe('#/devices'));
+    expect(fixture.mutation).not.toHaveBeenCalled();
+  } finally {
+    fixture.restore();
+  }
+});
 
 it('creates one catalog draft, opens it without reading it again, and retires late drafts', async () => {
   const review: ResourceChange = { id: 'rch-' + 'a'.repeat(32), state: 'awaiting_confirmation',

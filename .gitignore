@@ -108,6 +108,7 @@
 # visible so a clean clone can run the documented frontend/release commands.
 /scripts/*
 !/scripts/build_desktop_bundle.sh
+!/scripts/linux_desktop_arch.mjs
 !/scripts/stage_native_bundle.sh
 !/scripts/package_release.sh
 !/scripts/gen_package_manifests.sh

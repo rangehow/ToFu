@@ -518,58 +518,110 @@ pub(super) fn read_paper_source_bytes(
     let canon_root = std::fs::canonicalize(root).map_err(|_| {
         PaperBuildErr::new("source_path", "Source must exist inside the project root")
     })?;
-    let canon_target = std::fs::canonicalize(target).map_err(|_| {
-        PaperBuildErr::new("source_path", "Source must exist inside the project root")
-    })?;
-    if !canon_target.starts_with(&canon_root) {
+    let rel = target
+        .strip_prefix(&canon_root)
+        .or_else(|_| target.strip_prefix(root))
+        .map_err(|_| {
+            PaperBuildErr::new("source_path", "Source must exist inside the project root")
+        })?;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PaperBuildErr::new(
+                    "source_path",
+                    "Source must exist inside the project root",
+                ));
+            }
+        }
+    }
+    let Some((leaf, parents)) = segments.split_last() else {
         return Err(PaperBuildErr::new(
             "source_path",
-            "Source must exist inside the project root",
+            "Paper inputs must be regular files",
         ));
-    }
-    let rel = canon_target.strip_prefix(&canon_root).map_err(|_| {
-        PaperBuildErr::new("source_path", "Source must exist inside the project root")
-    })?;
-    let mut cur = canon_root.clone();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
+    };
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut dir = open(&canon_root, dir_flags, Mode::empty()).map_err(|_| {
+            PaperBuildErr::new("source_path", "Source must exist inside the project root")
+        })?;
+        for seg in parents {
+            dir = openat(&dir, *seg, dir_flags, Mode::empty()).map_err(|_| {
+                PaperBuildErr::new("source_path", "Cannot read paper source safely")
+            })?;
+        }
+        let fd = openat(&dir, *leaf, file_flags, Mode::empty())
+            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let mut cur = canon_root;
+        for seg in parents {
             cur.push(seg);
             let meta = std::fs::symlink_metadata(&cur).map_err(|_| {
                 PaperBuildErr::new("source_path", "Cannot read paper source safely")
             })?;
-            if meta.file_type().is_symlink() {
+            if !meta.file_type().is_dir() {
                 return Err(PaperBuildErr::new(
                     "source_path",
                     "Cannot read paper source safely",
                 ));
             }
         }
-    }
-    let meta = std::fs::symlink_metadata(&canon_target)
+        cur.push(leaf);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
+        if !meta.file_type().is_file() {
+            return Err(PaperBuildErr::new(
+                "source_path",
+                if meta.file_type().is_symlink() {
+                    "Cannot read paper source safely"
+                } else {
+                    "Paper inputs must be regular files"
+                },
+            ));
+        }
+        std::fs::File::open(&cur)
+            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?
+    };
+    let meta = file
+        .metadata()
         .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
-    if !meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err(PaperBuildErr::new(
             "source_path",
             "Paper inputs must be regular files",
         ));
     }
+    let mut data = Vec::new();
     if let Some(lim) = byte_limit {
-        if meta.len() > lim as u64 {
+        let lim_u64 = u64::try_from(lim).unwrap_or(u64::MAX);
+        if meta.len() > lim_u64 {
             return Err(PaperBuildErr::new(
                 "source_limit",
                 "Paper input exceeds the file byte limit",
             ));
         }
-    }
-    let data = std::fs::read(&canon_target)
-        .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
-    if let Some(lim) = byte_limit {
+        file.take(lim_u64.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
         if data.len() > lim {
             return Err(PaperBuildErr::new(
                 "source_limit",
                 "Paper input exceeds the file byte limit",
             ));
         }
+    } else {
+        file.read_to_end(&mut data)
+            .map_err(|_| PaperBuildErr::new("source_path", "Cannot read paper source safely"))?;
     }
     Ok(data)
 }
@@ -1377,5 +1429,62 @@ pub(super) async fn handle_document_reading(
     {
         Ok(res) => v4_json_response(method, StatusCode::OK, &res, request_id),
         Err(err) => storage_build_failure_response(method, &err, path, request_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_paper_source_bytes_rejects_symlinks_and_oversized_sparse_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let real = root.join("main.tex");
+        std::fs::write(&real, b"hello world").unwrap();
+        let ext = outside.join("secret.tex");
+        std::fs::write(&ext, b"secret").unwrap();
+
+        assert_eq!(
+            read_paper_source_bytes(&root, &real, Some(11)).unwrap(),
+            b"hello world"
+        );
+        let exact_err = read_paper_source_bytes(&root, &real, Some(10)).unwrap_err();
+        assert_eq!(exact_err.code, "source_limit");
+
+        let dir_err = read_paper_source_bytes(&root, &sub, Some(1024)).unwrap_err();
+        assert_eq!(dir_err.code, "source_path");
+
+        let sparse = root.join("huge.pdf");
+        let sparse_file = std::fs::File::create(&sparse).unwrap();
+        sparse_file.set_len(1024 * 1024 * 1024).unwrap();
+        let sparse_err = read_paper_source_bytes(&root, &sparse, Some(1024)).unwrap_err();
+        assert_eq!(sparse_err.code, "source_limit");
+
+        #[cfg(unix)]
+        {
+            let intra_link = root.join("intra.tex");
+            std::os::unix::fs::symlink(&real, &intra_link).unwrap();
+            let err = read_paper_source_bytes(&root, &intra_link, Some(1024)).unwrap_err();
+            assert_eq!(err.code, "source_path");
+
+            let outer_link = root.join("outer.tex");
+            std::os::unix::fs::symlink(&ext, &outer_link).unwrap();
+            let err = read_paper_source_bytes(&root, &outer_link, Some(1024)).unwrap_err();
+            assert_eq!(err.code, "source_path");
+
+            let dir_link = root.join("linked_dir");
+            std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
+            let nested = sub.join("nested.tex");
+            std::fs::write(&nested, b"nested").unwrap();
+            let err = read_paper_source_bytes(&root, &dir_link.join("nested.tex"), Some(1024))
+                .unwrap_err();
+            assert_eq!(err.code, "source_path");
+        }
     }
 }

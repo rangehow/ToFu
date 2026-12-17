@@ -32,8 +32,9 @@ use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     guess_mime_type, now_millis, now_seconds, parse_json_body, percent_decode_segment,
     percent_encode_component, random_hex, raw_json_response, require_owner_id,
-    serve_conditional_file, sha256_hex, tenant_id_str, v4_bad_request, v4_internal_error,
-    v4_json_response, v4_not_found, v4_status_problem, v4_unauthorized, NativeRoutes,
+    serve_conditional_file, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
+    v4_internal_error, v4_json_response, v4_not_found, v4_status_problem, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use bytes::Bytes;
@@ -49,7 +50,7 @@ use tokio::sync::mpsc;
 pub(super) mod podcast;
 
 const MAX_ARXIV_XML_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PDF_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PDF_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const ARXIV_API_BASE: &str = "https://export.arxiv.org/api/query";
 
 /// Durable paper pipeline task record stored in Storage V2 (`paper.pipeline.task.v1`)
@@ -176,6 +177,19 @@ fn paper_task_record_key(owner_id: i64, task_id: &str) -> String {
     format!("{owner_id}:{task_id}")
 }
 
+fn paper_task_command_id(
+    owner_id: i64,
+    task_id: &str,
+    timestamp_ms: i64,
+    payload: &Map<String, Value>,
+) -> String {
+    let canonical = serde_json::to_string(&sort_json_value(&Value::Object(payload.clone())))
+        .unwrap_or_default();
+    let full_hex = sha256_hex(canonical.as_bytes());
+    let digest = full_hex.get(..16).unwrap_or(&full_hex);
+    format!("paper-task:{owner_id}:{task_id}:{timestamp_ms}:{digest}")
+}
+
 pub(super) async fn persist_paper_task(routes: &NativeRoutes, rec: &PaperTaskRecord) {
     let Ok(value) = serde_json::to_value(rec) else {
         return;
@@ -191,12 +205,7 @@ pub(super) async fn persist_paper_task(routes: &NativeRoutes, rec: &PaperTaskRec
     );
     payload.insert("user_id".to_owned(), Value::from(rec.owner_user_id));
     payload.insert("value".to_owned(), value);
-    let cmd_id = format!(
-        "paper-task:{}:{}:{}",
-        rec.owner_user_id,
-        rec.task_id,
-        now_millis()
-    );
+    let cmd_id = paper_task_command_id(rec.owner_user_id, &rec.task_id, now_millis(), &payload);
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
@@ -1345,6 +1354,17 @@ fn arxiv_api_base() -> String {
     ARXIV_API_BASE.to_owned()
 }
 
+fn paper_media_tenant_matches(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+    let tenant = tenant_id_str(principal);
+    if tenant.is_empty() {
+        return true;
+    }
+    routes
+        .store
+        .bound_tofudb_tenant()
+        .is_some_and(|bound_tenant| tenant == bound_tenant.to_string())
+}
+
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1359,6 +1379,17 @@ pub(crate) async fn handle(
         if let Some(rest) = path.strip_prefix("/api/paper/images/") {
             if let Some((raw_hash, raw_fname)) = rest.split_once('/') {
                 if !raw_fname.contains('/') {
+                    let Some(_owner_id) = require_owner_id(principal) else {
+                        return Some(v4_unauthorized(method, path, request_id));
+                    };
+                    if !paper_media_tenant_matches(routes, principal) {
+                        return Some(v4_not_found(
+                            method,
+                            "Paper image not found",
+                            path,
+                            request_id,
+                        ));
+                    }
                     let phash = percent_decode_segment(raw_hash).unwrap_or_default();
                     let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                     if !is_safe_segment(&phash) || !is_safe_segment(&fname) {
@@ -1369,8 +1400,25 @@ pub(crate) async fn handle(
                             request_id,
                         ));
                     }
-                    let native = paper_images_dir(routes, &phash).join(&fname);
-                    let file = if native.is_file() {
+                    // TODO(enterprise): `data/paper_images/{phash}` and legacy
+                    // `uploads/papers/images/{phash}` remain flat shared
+                    // directories without a unified owner index across uploads,
+                    // `extract-images`, and cached reports; scope directories
+                    // and lookup records by `(tenant_id, owner_user_id)` before
+                    // enabling multi-user deployments.
+                    let images_root = routes.data_dir().join("paper_images");
+                    let native_dir = paper_images_dir(routes, &phash);
+                    let native = native_dir.join(&fname);
+                    let native_ok = tokio::fs::symlink_metadata(&images_root)
+                        .await
+                        .is_ok_and(|m| m.file_type().is_dir())
+                        && tokio::fs::symlink_metadata(&native_dir)
+                            .await
+                            .is_ok_and(|m| m.file_type().is_dir())
+                        && tokio::fs::symlink_metadata(&native)
+                            .await
+                            .is_ok_and(|m| m.file_type().is_file());
+                    let file = if native_ok {
                         native
                     } else if let Some(legacy) =
                         super::paper::legacy_cached_report_image(routes, &phash, &fname)
@@ -1391,7 +1439,7 @@ pub(crate) async fn handle(
                             headers,
                             &file,
                             ct,
-                            "public, max-age=86400",
+                            "private, no-store",
                             &[],
                             "Paper image not found",
                             path,
@@ -1404,6 +1452,17 @@ pub(crate) async fn handle(
         }
         if let Some(raw_fname) = path.strip_prefix("/api/paper/pdf/") {
             if !raw_fname.contains('/') {
+                let Some(_owner_id) = require_owner_id(principal) else {
+                    return Some(v4_unauthorized(method, path, request_id));
+                };
+                if !paper_media_tenant_matches(routes, principal) {
+                    return Some(v4_not_found(
+                        method,
+                        "Paper PDF not found",
+                        path,
+                        request_id,
+                    ));
+                }
                 let fname = percent_decode_segment(raw_fname).unwrap_or_default();
                 if !is_safe_segment(&fname) {
                     return Some(v4_bad_request(
@@ -1413,8 +1472,16 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                let file = papers_dir(routes).join(&fname);
-                if !file.is_file() {
+                // TODO(enterprise): `uploads/papers/{fname}` remains a flat
+                // shared directory without a filename-indexed ownership table;
+                // scope directories and lookup records by
+                // `(tenant_id, owner_user_id)` before enabling multi-user
+                // deployments.
+                let dir = papers_dir(routes);
+                if !tokio::fs::symlink_metadata(&dir)
+                    .await
+                    .is_ok_and(|m| m.file_type().is_dir())
+                {
                     return Some(v4_not_found(
                         method,
                         "Paper PDF not found",
@@ -1422,13 +1489,14 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
+                let file = dir.join(&fname);
                 return Some(
                     serve_conditional_file(
                         method,
                         headers,
                         &file,
                         "application/pdf",
-                        "private, max-age=3600",
+                        "private, no-store",
                         &[],
                         "Paper PDF not found",
                         path,
@@ -2499,5 +2567,177 @@ mod tests {
             extract_arxiv_id("2401.12345v2"),
             Some("2401.12345v2".to_owned())
         );
+    }
+
+    struct StubPaperStore {
+        bound_tenant: Option<u64>,
+    }
+
+    impl crate::routes::ApiStoragePort for StubPaperStore {
+        fn bound_tofudb_tenant(&self) -> Option<u64> {
+            self.bound_tenant
+        }
+
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_media_routes_enforce_auth_private_cache_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let uploads_dir = tmp.path().join("uploads");
+        let phash = "abcdef0123456789";
+        let img_dir = data_dir.join("paper_images").join(phash);
+        let pdf_dir = uploads_dir.join("papers");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::create_dir_all(&pdf_dir).unwrap();
+        let secret = tmp.path().join("secret.bin");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        std::fs::write(img_dir.join("fig_001.png"), b"\x89PNG\r\n\x1a\nok").unwrap();
+        std::fs::write(pdf_dir.join("sample.pdf"), b"%PDF-1.7\nbody").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, img_dir.join("link.png")).unwrap();
+            std::os::unix::fs::symlink(&secret, pdf_dir.join("link.pdf")).unwrap();
+            std::os::unix::fs::symlink(&img_dir, data_dir.join("paper_images").join("linkedhash"))
+                .unwrap();
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(StubPaperStore {
+            bound_tenant: Some(42),
+        }))
+        .with_data_dir(&data_dir)
+        .with_uploads_dir(&uploads_dir);
+        let headers = HeaderMap::new();
+        let open_principal = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let matching_tenant = crate::auth::tenant_principal_context(
+            "k-match",
+            "match",
+            std::collections::BTreeSet::from(["agents:paper".to_owned()]),
+            1,
+            "acct-1",
+            "42",
+        )
+        .unwrap();
+        let wrong_tenant = crate::auth::tenant_principal_context(
+            "k-wrong",
+            "wrong",
+            std::collections::BTreeSet::from(["agents:paper".to_owned()]),
+            1,
+            "acct-2",
+            "99",
+        )
+        .unwrap();
+
+        let img_path = format!("/api/paper/images/{phash}/fig_001.png");
+        let pdf_path = "/api/paper/pdf/sample.pdf";
+
+        // Missing principal fails closed with 401.
+        for path in [img_path.as_str(), pdf_path] {
+            let unauth = handle(&routes, &Method::GET, path, &headers, &[], None, "r1")
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        // Open-mode local principal and matching tenant receive private, no-store.
+        for principal in [&open_principal, &matching_tenant] {
+            for path in [img_path.as_str(), pdf_path] {
+                let resp = handle(
+                    &routes,
+                    &Method::GET,
+                    path,
+                    &headers,
+                    &[],
+                    Some(principal),
+                    "r2",
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{path}");
+                assert_eq!(
+                    resp.headers()
+                        .get(http::header::CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("private, no-store"),
+                    "{path}"
+                );
+            }
+        }
+
+        // Mismatched tenant fails closed with 404.
+        for path in [img_path.as_str(), pdf_path] {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                path,
+                &headers,
+                &[],
+                Some(&wrong_tenant),
+                "r3",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // Symlinked image, symlinked image directory, and symlinked PDF are rejected with 404.
+        #[cfg(unix)]
+        for path in [
+            format!("/api/paper/images/{phash}/link.png"),
+            "/api/paper/images/linkedhash/fig_001.png".to_owned(),
+            "/api/paper/pdf/link.pdf".to_owned(),
+        ] {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                &path,
+                &headers,
+                &[],
+                Some(&open_principal),
+                "r4",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[test]
+    fn paper_task_command_id_distinguishes_same_ms_payloads_and_is_canonical() {
+        let mut a = Map::new();
+        a.insert("status".to_owned(), json!("running"));
+        a.insert("progress".to_owned(), json!(0.2));
+
+        let mut a_reordered = Map::new();
+        a_reordered.insert("progress".to_owned(), json!(0.2));
+        a_reordered.insert("status".to_owned(), json!("running"));
+
+        let mut b = Map::new();
+        b.insert("status".to_owned(), json!("running"));
+        b.insert("progress".to_owned(), json!(0.8));
+
+        let id_a = paper_task_command_id(7, "task-1", 1_700_000_000_000, &a);
+        let id_a_reordered = paper_task_command_id(7, "task-1", 1_700_000_000_000, &a_reordered);
+        let id_b = paper_task_command_id(7, "task-1", 1_700_000_000_000, &b);
+
+        assert_eq!(id_a, id_a_reordered);
+        assert_ne!(id_a, id_b);
+        assert!(id_a.starts_with("paper-task:7:task-1:1700000000000:"));
     }
 }

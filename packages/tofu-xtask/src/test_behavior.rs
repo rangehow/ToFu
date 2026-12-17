@@ -157,17 +157,6 @@ pub(crate) struct BehaviorPlan {
 }
 
 impl BehaviorPlan {
-    // Deletions still affect owners and their dependent gates. Only drop
-    // direct invocations of vanished files, never a required indirect test.
-    fn retain_checkout_targets(&mut self, root: &Path) {
-        let runnable = |path: &String| {
-            self.changed_files.binary_search(path).is_err()
-                || !matches!(root.join(path).try_exists(), Ok(false))
-        };
-        self.shell_syntax_checks.retain(runnable);
-        self.node_tests.retain(runnable);
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         !self.full_workspace
             && self.rust_packages.is_empty()
@@ -338,12 +327,18 @@ fn normalize_rel_path(path: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn plan_behavior(
+fn plan_sources(
     graph: &WorkspaceGraph,
     changed_files: &[String],
     transitive_dependents: bool,
     direct_only: bool,
+    checkout: Option<&Path>,
 ) -> BehaviorPlan {
+    // Only direct invocations from Git can disappear. A dependent gate must
+    // still run (and fail if missing) even when its test was also deleted.
+    let present = |path: &str| {
+        !checkout.is_some_and(|root| matches!(root.join(path).try_exists(), Ok(false)))
+    };
     // Explicit CLI paths are normalized at parsing time. Git paths are literal.
     let mut plan = BehaviorPlan {
         changed_files: changed_files
@@ -545,14 +540,16 @@ pub(crate) fn plan_behavior(
         if (path.starts_with("tests/") || path.starts_with("frontend/unit/"))
             && (path.ends_with(".test.cjs") || path.ends_with(".test.mjs"))
         {
-            plan.node_tests.insert(path.clone());
-            reasons.insert(format!("{path} -> node --test {path}"));
+            if present(path) {
+                plan.node_tests.insert(path.clone());
+                reasons.insert(format!("{path} -> node --test {path}"));
+            }
             continue;
         }
 
         // 7. Deployment, restart, and frontend build/check scripts.
         if path.starts_with("scripts/") {
-            if path.ends_with(".sh") {
+            if path.ends_with(".sh") && present(path) {
                 plan.shell_syntax_checks.insert(path.clone());
             }
             if path.contains("deploy_")
@@ -847,15 +844,13 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     } else {
         detect_changed_files(root, opts.base.as_deref())?
     };
-    let mut plan = plan_behavior(
+    let plan = plan_sources(
         &graph,
         &changed,
         opts.transitive_dependents,
         opts.direct_only,
+        opts.files.is_empty().then_some(root),
     );
-    if opts.files.is_empty() {
-        plan.retain_checkout_targets(root);
-    }
 
     if opts.json {
         println!(
@@ -961,11 +956,19 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
         }
 
         if !node_tests.is_empty() {
-            let mut n_args = vec!["--test".to_owned()];
-            n_args.extend(node_tests);
-            handles.push(
-                scope.spawn(move || run_subprocess(root, "frontend:node-tests", "node", &n_args)),
-            );
+            handles.push(scope.spawn(move || {
+                // Node can succeed when one of several explicit patterns is absent.
+                for path in &node_tests {
+                    if !root.join(path).is_file() {
+                        return Err(format!(
+                            "frontend:node-tests: required test missing: {path}"
+                        ));
+                    }
+                }
+                let mut args = vec!["--test".to_owned()];
+                args.extend(node_tests);
+                run_subprocess(root, "frontend:node-tests", "node", &args)
+            }));
         }
 
         if !shell_checks.is_empty() {
@@ -1048,6 +1051,15 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_behavior(
+        graph: &WorkspaceGraph,
+        files: &[String],
+        transitive: bool,
+        direct: bool,
+    ) -> BehaviorPlan {
+        plan_sources(graph, files, transitive, direct, None)
+    }
 
     fn sample_graph() -> WorkspaceGraph {
         WorkspaceGraph::from_crates(vec![
@@ -1463,10 +1475,10 @@ mod tests {
             "scripts/new.sh".into(),
             "tests/old.test.cjs".into(),
             "tests/new.test.cjs".into(),
+            "tests/vite_asset_publication.test.cjs".into(),
             "vite.config.mjs".into(),
         ];
-        let mut plan = plan_behavior(&sample_graph(), &files, false, false);
-        plan.retain_checkout_targets(root);
+        let plan = plan_sources(&sample_graph(), &files, false, false, Some(root));
         assert_eq!(
             plan.shell_syntax_checks,
             BTreeSet::from(["scripts/new.sh".into()])

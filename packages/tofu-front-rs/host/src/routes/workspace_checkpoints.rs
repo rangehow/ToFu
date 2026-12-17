@@ -1520,10 +1520,10 @@ async fn resolve_owned_conversation_workspace(
             if let Some(verified) = crate::routes::conversations_ext::verify_managed_owner_workspace(
                 routes, principal, &settings, owner_u64, conv_id,
             ) {
-                let canon = fs::canonicalize(&verified).map_err(|_| {
+                let canon = tokio::fs::canonicalize(&verified).await.map_err(|_| {
                     AuthzFailure::BadRequest("Managed conversation workspace is unavailable".into())
                 })?;
-                if !canon.is_dir() {
+                if !tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir()) {
                     return Err(AuthzFailure::BadRequest(
                         "Managed conversation workspace is not a directory".into(),
                     ));
@@ -1546,10 +1546,10 @@ async fn resolve_owned_conversation_workspace(
             "Conversation workspace path must be absolute".into(),
         ));
     }
-    let canon = fs::canonicalize(ws_path).map_err(|_| {
+    let canon = tokio::fs::canonicalize(ws_path).await.map_err(|_| {
         AuthzFailure::BadRequest("Conversation workspace directory does not exist".into())
     })?;
-    if !canon.is_dir() {
+    if !tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir()) {
         return Err(AuthzFailure::BadRequest(
             "Conversation workspace path is not a directory".into(),
         ));
@@ -1564,7 +1564,9 @@ async fn resolve_owned_conversation_workspace(
     // Multi-tenant enterprise isolation: when a request principal carries a
     // tenant_id, refuse arbitrary host paths outside that tenant's runtime root.
     if !req_tenant.is_empty() {
-        let data_root = fs::canonicalize(routes.data_dir()).unwrap_or_else(|_| routes.data_dir());
+        let data_root = tokio::fs::canonicalize(routes.data_dir())
+            .await
+            .unwrap_or_else(|_| routes.data_dir());
         let tenant_root = data_root
             .join("conversation-tenants")
             .join(sha256_hex(req_tenant.as_bytes()));

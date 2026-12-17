@@ -12,7 +12,7 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
+    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -455,6 +455,21 @@ pub(crate) fn load_packs(routes: &NativeRoutes) -> Vec<LoadedSitePack> {
         &routes.project_root(),
         &routes.config_dir(),
     )
+}
+
+async fn load_packs_async(routes: &NativeRoutes) -> Option<Vec<LoadedSitePack>> {
+    let data_dir = routes.data_dir();
+    let project_root = routes.project_root();
+    let config_dir = routes.config_dir();
+    match crate::spawn_blocking(move || load_packs_from(&data_dir, &project_root, &config_dir))
+        .await
+    {
+        Ok(packs) => Some(packs),
+        Err(err) => {
+            eprintln!("[site_packs] load_packs task failed: {err}");
+            None
+        }
+    }
 }
 
 fn load_packs_from(data_dir: &Path, project_root: &Path, config_dir: &Path) -> Vec<LoadedSitePack> {
@@ -1314,7 +1329,15 @@ pub async fn handle(
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
         }
-        let packs: Vec<Value> = load_packs(routes).into_iter().map(|p| p.to_row()).collect();
+        let Some(loaded) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
+        let packs: Vec<Value> = loaded.into_iter().map(|p| p.to_row()).collect();
         let count = packs.len();
         return Some(v4_conditional_read_response(
             method,
@@ -1344,7 +1367,15 @@ pub async fn handle(
             Ok(id) => id,
             Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
         };
-        let before = load_packs(routes).into_iter().find(|p| p.id == pack_id);
+        let Some(before_packs) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
+        let before = before_packs.into_iter().find(|p| p.id == pack_id);
         let overridden = before.as_ref().is_some_and(|p| p.layer != "user");
         let target = routes
             .config_dir()
@@ -1363,7 +1394,15 @@ pub async fn handle(
                 request_id,
             ));
         }
-        let installed = load_packs(routes)
+        let Some(after_packs) = load_packs_async(routes).await else {
+            return Some(v4_internal_error(
+                method,
+                "Failed to load site packs",
+                path,
+                request_id,
+            ));
+        };
+        let installed = after_packs
             .into_iter()
             .find(|p| p.id == pack_id)
             .map(|p| p.to_row())
@@ -1406,7 +1445,10 @@ pub async fn handle(
                     .config_dir()
                     .join("site_packs")
                     .join(format!("{pack_id}.json"));
-                if !target.is_file() {
+                if !tokio::fs::metadata(&target)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+                {
                     return Some(v4_not_found(
                         method,
                         &format!("no user-tier site pack: {pack_id}"),
@@ -1414,7 +1456,7 @@ pub async fn handle(
                         request_id,
                     ));
                 }
-                if let Err(err) = std::fs::remove_file(&target) {
+                if let Err(err) = tokio::fs::remove_file(&target).await {
                     return Some(v4_bad_request(
                         method,
                         &format!("could not delete pack: {err}"),
@@ -1422,7 +1464,15 @@ pub async fn handle(
                         request_id,
                     ));
                 }
-                let restored = load_packs(routes)
+                let Some(after_packs) = load_packs_async(routes).await else {
+                    return Some(v4_internal_error(
+                        method,
+                        "Failed to load site packs",
+                        path,
+                        request_id,
+                    ));
+                };
+                let restored = after_packs
                     .into_iter()
                     .find(|p| p.id == pack_id)
                     .map(|p| p.to_row());
@@ -1571,5 +1621,26 @@ mod tests {
             .status(),
             StatusCode::NOT_FOUND
         );
+        // Admin can delete an existing user-tier site pack via async fs and blocking pack reload.
+        let user_dir = routes.config_dir().join("site_packs");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let demo_path = user_dir.join("demo.json");
+        std::fs::write(&demo_path, b"{}").unwrap();
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&open),
+                "r6"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+        assert!(!demo_path.exists());
     }
 }

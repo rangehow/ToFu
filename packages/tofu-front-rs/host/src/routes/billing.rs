@@ -916,7 +916,7 @@ async fn tenant_user_exists(
     Ok(raw.as_object().is_some_and(|o| !o.is_empty()))
 }
 
-async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool {
+pub(super) async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool {
     if let Ok(raw) = std::env::var("TOFU_RELAY_BILLING") {
         if !raw.is_empty() {
             return matches!(
@@ -1477,21 +1477,7 @@ async fn handle_put_pricing(
     )
 }
 
-pub(super) fn read_default_margin(data_dir: &Path) -> f64 {
-    let pricing_path = data_dir.join("config").join("pricing.json");
-    if let Ok(text) = std::fs::read_to_string(&pricing_path) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
-            if let Some(m) = obj.get("default_margin").and_then(Value::as_f64) {
-                if m.is_finite() && (0.0..=100.0).contains(&m) {
-                    return m;
-                }
-            }
-        }
-    }
-    0.0
-}
-
-async fn read_default_margin_async(data_dir: std::path::PathBuf) -> f64 {
+pub(super) async fn read_default_margin_async(data_dir: std::path::PathBuf) -> f64 {
     let pricing_path = data_dir.join("config").join("pricing.json");
     if let Ok(text) = tokio::fs::read_to_string(&pricing_path).await {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {

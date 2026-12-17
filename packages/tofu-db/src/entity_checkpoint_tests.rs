@@ -57,6 +57,31 @@ fn open_durable(vfs: &DeterministicVfs) -> EntityDatabase {
 }
 
 #[test]
+fn checkpoint_publishes_the_synced_tip_and_manifest_in_one_generation() {
+    let (vfs, mut db) = fixture();
+    for changed in [false, true] {
+        if changed {
+            change(&mut db);
+        }
+        db.merge_overlay_fully().unwrap();
+        let before = db.writer_engine().unwrap().state().clone();
+        let sequence = db.checkpoint().unwrap();
+        let after = db.writer_engine().unwrap().state();
+        assert_eq!(after.generation, before.generation + 1);
+        assert_eq!(
+            after.active_log_generation,
+            before.active_log_generation + 1
+        );
+        assert_eq!(sequence, before.durable_sequence);
+        assert_eq!(after.checkpoint_hash, before.root_hash);
+        assert_eq!(after.authority_state_root, before.authority_state_root);
+        let durable = open_durable(&vfs);
+        assert_eq!(durable.writer_engine().unwrap().state(), after);
+        check(&durable, changed);
+    }
+}
+
+#[test]
 fn checkpoint_indexes_the_only_page_copy_and_replays_only_the_suffix() {
     let (vfs, mut db) = fixture();
     let old = db.begin_read(4, 7).unwrap();

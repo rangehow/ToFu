@@ -63,17 +63,20 @@ build-native: ## Build production Rust binaries into target/release/ with multic
 		-p tofu-sql-authority --bin tofu-sql-authority \
 		-p tofu-server --bin tofu-server \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
-		-p tofu-node --bin tofu-node
+		-p tofu-node --bin tofu-node \
+		-p tofu-resource-fabric --bin tofu-fabric
 	@set -eu; \
 	dir="$${CARGO_TARGET_DIR:-target}/release"; \
-	for alias in tofu-engine tofu-mcp-host tofu-project-cli; do \
-		if [ ! "$$dir/tofu-server" -ef "$$dir/$$alias" ]; then \
-			ln -f "$$dir/tofu-server" "$$dir/$$alias.tmp.$$$$" && mv -f "$$dir/$$alias.tmp.$$$$" "$$dir/$$alias"; \
+	suffix=""; \
+	if [ -f "$$dir/tofu-server.exe" ]; then suffix=".exe"; fi; \
+	for alias in tofu-engine tofu-mcp-host tofu-project-cli tofu-manager; do \
+		case "$$alias" in tofu-manager) target=tofu ;; *) target=tofu-server ;; esac; \
+		src="$$dir/$$target$$suffix"; dst="$$dir/$$alias$$suffix"; \
+		if [ ! "$$src" -ef "$$dst" ]; then \
+			ln -f "$$src" "$$dst.tmp.$$$$"; \
+			mv -f "$$dst.tmp.$$$$" "$$dst"; \
 		fi; \
-	done; \
-	if [ ! "$$dir/tofu" -ef "$$dir/tofu-manager" ]; then \
-		ln -f "$$dir/tofu" "$$dir/tofu-manager.tmp.$$$$" && mv -f "$$dir/tofu-manager.tmp.$$$$" "$$dir/tofu-manager"; \
-	fi
+	done
 
 build-dist: ## Build LTO-optimized multicall distribution binaries into target/dist/
 	$(CARGO) build --locked --profile dist \
@@ -82,7 +85,8 @@ build-dist: ## Build LTO-optimized multicall distribution binaries into target/d
 		-p tofu-sql-authority --bin tofu-sql-authority \
 		-p tofu-server --bin tofu-server \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
-		-p tofu-node --bin tofu-node
+		-p tofu-node --bin tofu-node \
+		-p tofu-resource-fabric --bin tofu-fabric
 
 build-portable-cli: ## Build & verify 100% static x86_64-unknown-linux-musl `tofu` binary (zero GLIBC)
 	@$(XTASK_RUN) build-musl --bin tofu $(MUSL_ARGS)

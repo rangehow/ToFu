@@ -200,9 +200,35 @@ retain pacing wait count/time and foreground drain unpaces, verified by
 `background_pack::tests::rotation_drain_interrupts_only_adaptive_pacing_and_stop_interrupts_both`.
 
 The maintenance soft threshold remains 4,096 pending entries or half the
-launch-probed byte budget. Without a live drain driver the foreground hard
-backstop performs one chunk per tripped commit; with one, commits merge
-nothing (below).
+launch-probed byte budget. With a live drain driver, commits only signal
+pressure. Without a driver a tripped commit stages one bounded chunk.
+
+### Foreground merge and delta publication
+
+An embedded writer previously synced a separate root record before syncing
+the caller's delta. A slow sync shrank the adaptive slice to one key, even
+when a single incoming batch added hundreds of keys. This paid two WAL
+appends per batch while the backlog grew.
+
+`EntityDatabase::stage_merge_if_needed` now prepares the older prefix
+after OCC validation. The same transaction envelope carries its page
+references, its authority root and the caller's `EntityOverlay` record.
+The root directory always retains a cursor for this path. Even when every
+previous position was consumed, the incoming delta is still pending. The
+direct and authority writers both include all referenced children. An
+abandoned preparation advances neither the root nor the durable sequence.
+After the engine commits, one query publication retires the prefix and
+installs the suffix under one overlay write lock. The pending indexes
+provide exact entry and byte totals without a second pass over the delta.
+Buffered visibility continues to follow the configured acknowledgement
+barrier. Standalone maintenance and full drains can still publish a
+complete root when no suffix remains.
+
+Deferring the entire merge until close would increase retained state
+and replay work. Relaxing sync would change the durability guarantee.
+The tests in `entity_overlay_tests.rs` cover both cursor outcomes,
+overwrites, deletes, older readers, conflicting transactions, abandoned
+preparation, torn writes and reopening across a checkpoint.
 
 Problem (2026-11-11): even with the drain polled, the commit-path backstop
 still merged inside commits: it fires at the hard levels and whenever the
@@ -268,10 +294,10 @@ shorten, not remove, the starvation. Verify
 `maintenance::tests::a_long_scope_round_never_starves_the_background_overlay_drain`.
 Targets start at 64 distinct keys and adapt between 1 and 2,048 based on
 the measured chunk latency; historical scanning separately stops at 2,048 positions.
-The backstop and the background drain keep separate targets: the backstop's
-measures its whole in-lock slice, the drain's only its publication hold, so
-slow in-lock page work no longer shrinks the off-lock slices (at 1,000 sessions
-the shared target held background slices near 356 keys). Growth also stops at
+The foreground target measures incremental staging work when sharing the
+caller’s append, and the full hold for a standalone merge. The background
+drain keeps a separate target measuring only its publication hold.
+Growth also stops at
 the entries whose measured page bytes would fill the 2 MiB carried-WAL envelope
 (`next_adaptive_merge_chunk_entries`): a slice past it is encoded, discarded and
 encoded again at half size, which was a fifth of the drain's encodes. The

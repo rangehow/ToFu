@@ -1247,3 +1247,166 @@ fn private_overlay_merge_retains_partial_key_cursor_and_empty_tail_case() {
         );
     }
 }
+
+fn pending_prefix(count: u16) -> (Arc<DeterministicVfs>, AuthorityDatabase) {
+    let (vfs, mut db) = overlay_authority();
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    for i in 0..count {
+        db.entity_put(
+            &mut tx,
+            entity_key("items", &i.to_be_bytes()),
+            vec![i as u8; 128],
+        )
+        .unwrap();
+    }
+    db.commit(tx).unwrap();
+    db.set_overlay_budget_for_test(1);
+    (vfs, db)
+}
+
+fn replace_and_delete(db: &mut AuthorityDatabase) -> io::Result<u64> {
+    let mut tx = db.begin(TENANT, OWNER)?;
+    db.entity_delete(&mut tx, entity_key("items", &0u16.to_be_bytes()))?;
+    db.entity_put(
+        &mut tx,
+        entity_key("items", &1u16.to_be_bytes()),
+        b"replaced".to_vec(),
+    )?;
+    db.entity_put(&mut tx, entity_key("items", b"new"), b"appended".to_vec())?;
+    db.commit(tx).map(|result| result.transaction_sequence)
+}
+
+#[test]
+fn foreground_merge_and_new_writes_share_one_durable_sequence() {
+    for count in [8, 256] {
+        let (vfs, mut db) = pending_prefix(count);
+        let before = scan_all(&db, "items");
+        let reader = db.build_read_replica().unwrap();
+        let mut conflict = db.begin(TENANT, OWNER).unwrap();
+        let key = entity_key("items", &1u16.to_be_bytes());
+        assert_eq!(
+            db.entity_get(&mut conflict, &key).unwrap(),
+            Some(vec![1; 128])
+        );
+        db.entity_put(&mut conflict, key, b"stale".to_vec())
+            .unwrap();
+        let head = db.engine_mut_for_test().state().durable_sequence;
+        let sequence = replace_and_delete(&mut db).unwrap();
+        assert_eq!(
+            sequence,
+            head + 1,
+            "a forced merge must share the caller's WAL append"
+        );
+        assert_eq!(scan_all(&reader, "items"), before);
+        assert_eq!(
+            db.commit(conflict).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let after = scan_all(&db, "items");
+        assert_eq!(after.len(), count as usize);
+        assert_eq!(after[0].1, b"replaced");
+        assert_eq!(after[1..after.len() - 1], before[2..]);
+        assert_eq!(after.last().unwrap().1, b"appended");
+        // Reopen from the synced WAL before Drop, then from retired history.
+        for checkpoint in [false, true] {
+            if checkpoint {
+                db.checkpoint_wal_window().unwrap();
+            }
+            let mut recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+            assert_eq!(scan_all(&recovered, "items"), after);
+            recovered.merge_entity_overlay_fully().unwrap();
+            assert_eq!(scan_all(&recovered, "items"), after);
+        }
+    }
+}
+
+#[test]
+fn foreground_merge_faults_never_publish_a_prefix_without_its_delta() {
+    let (vfs, mut db) = pending_prefix(96);
+    let before = scan_all(&db, "items");
+    let head = db.engine_mut_for_test().state().durable_sequence;
+    vfs.arm_fault(None).unwrap();
+    let committed = replace_and_delete(&mut db).unwrap();
+    let trace = vfs.trace().unwrap();
+    let after = scan_all(&db, "items");
+    assert_eq!(committed, head + 1);
+    assert!(trace.contains(&Operation::Write));
+    for (index, operation) in trace.iter().enumerate() {
+        let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
+        match operation {
+            Operation::Write => actions.push(FaultAction::ShortWrite(7)),
+            Operation::SyncData | Operation::SyncAll | Operation::SyncDirectory => {
+                actions.push(FaultAction::DropSync)
+            }
+            _ => {}
+        }
+        for action in actions {
+            let (vfs, mut db) = pending_prefix(96);
+            vfs.arm_fault(Some(FaultRule {
+                operation_number: index as u64 + 1,
+                action,
+            }))
+            .unwrap();
+            let attempt = replace_and_delete(&mut db);
+            let mut recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+            let recovered_sequence = recovered.engine_mut_for_test().state().durable_sequence;
+            let expected = if recovered_sequence == head {
+                assert!(attempt.is_err() || matches!(action, FaultAction::DropSync));
+                &before
+            } else {
+                assert_eq!(recovered_sequence, committed);
+                &after
+            };
+            assert_eq!(
+                &scan_all(&recovered, "items"),
+                expected,
+                "operation {index} {action:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn embedded_foreground_merge_preparation_can_be_discarded() {
+    use crate::entity::EntityDatabase;
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    let dir = Path::new("/db");
+    vfs.create_dir(dir).unwrap();
+    vfs.sync_directory(Path::new("/")).unwrap();
+    let mut db = EntityDatabase::initialize_with_vfs(dir, vfs.clone()).unwrap();
+    db.set_write_overlay_enabled(true);
+    db.set_overlay_budget_for_test(1);
+    let key = entity_key("items", b"a");
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"old".to_vec()).unwrap();
+    let head = db.commit(tx).unwrap();
+    let old = db.begin_read(TENANT, OWNER).unwrap();
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"discard".to_vec()).unwrap();
+    drop(db.prepare_commit(tx).unwrap());
+    assert_eq!(db.writer_engine().unwrap().state().durable_sequence, head);
+    assert!(db.overlay_has_entries().unwrap());
+    assert_eq!(
+        db.begin_read(TENANT, OWNER)
+            .unwrap()
+            .get(&db, &key)
+            .unwrap()
+            .unwrap(),
+        b"old"
+    );
+    let mut tx = db.begin(TENANT, OWNER).unwrap();
+    db.put(&mut tx, key.clone(), b"committed".to_vec()).unwrap();
+    assert_eq!(db.commit(tx).unwrap(), head + 1);
+    assert_eq!(old.get(&db, &key).unwrap().unwrap(), b"old");
+    let recovered =
+        EntityDatabase::open_with_vfs(dir, Arc::new(vfs.fork_durable().unwrap())).unwrap();
+    assert_eq!(
+        recovered
+            .begin_read(TENANT, OWNER)
+            .unwrap()
+            .get(&recovered, &key)
+            .unwrap()
+            .unwrap(),
+        b"committed"
+    );
+}

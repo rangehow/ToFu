@@ -300,23 +300,33 @@ development checkout with `cargo test --locked --offline --release -p tofu-proje
 **Problem.** Swarm and DAG workers use per-owner directories shared by
 multiple repositories. Looking for spares there scanned every sibling under
 the repository lock and could move another project's checkout. Reclaiming
-dangling links by name could also replace a sibling's path.
+dangling links by name could also replace a sibling's path. Git uses the
+checkout directory name to choose its registration ID. Repeating a branch
+slug across roots costs extra name probes. A path left registered after a
+move can cause Git to reject creation after it has already made the branch.
 
 **Decision.** Both callers use `git_lanes_engine::create_worker_lane`.
 Creation and retirement require the owner root itself to be a directory,
-with no symlink at that location. Under the repository lock the worker
-reserves a fresh directory with an atomic create, trying the next suffix
-only on a name collision. This protects equal names across independent
-repository locks. Git still creates the branch exclusively with
+with no symlink at that location. Each worker request gets a fresh
+`worker-<id>` directory name independent of the branch. Callers use the
+returned path or Git's registration to recover it. The name conveys no
+authority. Under the repository lock the worker reserves the directory
+with an atomic create, trying the next suffix only on a name collision.
+This protects equal names across independent repository locks. Git still
+creates the branch exclusively with
 `worktree add --no-checkout -b`. Failed registration can release an empty
 reservation only. Checkout population and dependency bridging stay outside
 the lock. The DAG branch guard still covers replay and cleanup.
 
 **Alternatives considered.** Filtering the spare inventory by repository
 would retain the directory scan and require proving ownership of each
-candidate. Only repository-specific lane pools support spare reuse.
+candidate. Only repository-specific lane pools support spare reuse and
+keep branch-based directory names. Forcing registration or deleting a ref
+on failure could invalidate another checkout or remove a competing branch.
 The `worker_registration_` tests in `tofu-core-rs` exercise peer worktrees,
 links, same-name concurrent registrations and duplicate rollback.
+`worker_registration_avoids_missing_registered_path` in `tofu-project`
+checks creation and retirement alongside a moved checkout.
 
 ### Retiring verified worker checkouts
 

@@ -167,6 +167,48 @@ mod tests {
     }
 
     #[test]
+    fn worker_registration_avoids_missing_registered_path() {
+        let tmp = TempDirGuard::new("worker-registration-").unwrap();
+        let project = tmp.path().join("project");
+        let root = tmp.path().join("workers");
+        let branch = "swarm/run/agent";
+        let old = root.join("swarm-run-agent");
+        let parked = tmp.path().join("parked");
+        let tip = create(&project, &old, "peer");
+        // A checkout moved outside Git still has a live administrative record.
+        fs::write(old.join("keep"), "peer data").unwrap();
+        fs::rename(&old, &parked).unwrap();
+        let inventory = || git(&project, &["worktree", "list", "--porcelain"]);
+        let before = inventory();
+        let worker = super::super::create_worker_lane(
+            project.to_str().unwrap(),
+            branch,
+            None,
+            root.to_str().unwrap(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let workspace = Path::new(worker["path"].as_str().unwrap());
+        assert!(!old.exists());
+        assert_eq!(git(workspace, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(workspace, &["branch", "--show-current"]), branch);
+        assert!(reclaim_worker_lane(
+            &project,
+            &root,
+            branch,
+            WorkerCleanup::Swarm {
+                workspace,
+                delete_branch: true,
+                force: false
+            }
+        )
+        .unwrap());
+        assert_eq!(inventory(), before);
+        assert_eq!(fs::read(parked.join("keep")).unwrap(), b"peer data");
+        assert!(git(&project, &["branch", "--list", branch]).is_empty());
+    }
+
+    #[test]
     fn verified_dag_cleanup_requires_exact_tip_and_preserves_saved_or_locked_work() {
         let tmp = TempDirGuard::new("dag-cleanup-").unwrap();
         let project = tmp.path().join("repo");

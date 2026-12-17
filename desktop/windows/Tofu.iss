@@ -16,7 +16,10 @@ SolidCompression=yes
 RestartApplications=no
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Wine can hide dotfiles from wildcard enumeration. The manager requires this
+; marker to recognize a prebuilt installation on first launch.
+Source: "{#StageDir}\.tofu-prebuilt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\*"; Excludes: ".tofu-prebuilt"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\Tofu"; Filename: "{app}\Tofu.exe"; WorkingDir: "{app}"

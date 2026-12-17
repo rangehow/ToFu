@@ -133,10 +133,12 @@ a later round cannot silently switch provider or owner.
 - Artifacts and file changes are projected from committed tool effects, not
   from an optimistic renderer state.
 
-When rebuilding an archived Turn, `tofu-tasks::segments` skips synthetic and
-non-object rows before grouping tool calls. Counting those rows can split a
-single model round, placing assistant text between its tools or shifting the
-occurrence ID on resume. Legacy block IDs still use original archive positions.
+When rebuilding an archived Turn, `tofu-tasks::segments`, TofuDB and the SQL
+authority skip synthetic and non-object rows before grouping tool calls.
+If the last batch has a live tool and no prose of its own, terminal thinking
+and text precede the entire batch. Skipped rows leave occurrence counts
+unchanged. Legacy block IDs still use original archive positions.
+The three paths share [archived Turn fixtures](../../tests/fixtures/archived_turn_segments.json).
 
 ## Structured and templated delegation
 

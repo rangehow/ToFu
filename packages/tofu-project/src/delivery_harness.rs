@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde_json::{json, Map, Value};
@@ -43,6 +43,10 @@ use crate::git_landing_engine::{
     bl_common_dir, bl_is_ancestor, cl_git, cl_rev, publication,
     queue::{LandingQueue, QueueLease},
     TempDirGuard,
+};
+use crate::git_lanes_engine::{
+    git_output_with_input_bounded_opts, BoundedSubprocessOptions,
+    METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
 };
 use crate::landing_source_pin::{self, SourcePin};
 use crate::radar_queue_core::mq_fingerprint;
@@ -148,7 +152,17 @@ impl SelfRebuildHooks for DefaultSelfRebuildHooks {
         }
         cmd.env(SELF_REBUILD_ENV_SENTINEL, "1");
         cmd.stdin(Stdio::null());
-        let output = cmd.output().map_err(|err| {
+        let output = git_output_with_input_bounded_opts(
+            &mut cmd,
+            None,
+            BoundedSubprocessOptions {
+                timeout: Duration::MAX,
+                max_output_bytes: METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+                fail_on_stdout_truncate: true,
+                discard_stdout: false,
+            },
+        )
+        .map_err(|err| {
             ProjectError::os(format!(
                 "failed to re-exec rebuilt binary {}: {err}",
                 binary.display()
@@ -1850,8 +1864,17 @@ fn run_shell_command(
         }
         cmd.env(k, v);
     }
-    let output = crate::git_lanes_engine::git_output_with_input(&mut cmd, stdin_bytes)
-        .map_err(|err| ProjectError::os(format!("failed to run command {command:?}: {err}")))?;
+    let output = git_output_with_input_bounded_opts(
+        &mut cmd,
+        stdin_bytes,
+        BoundedSubprocessOptions {
+            timeout: Duration::MAX,
+            max_output_bytes: METADATA_SUBPROCESS_MAX_OUTPUT_BYTES,
+            fail_on_stdout_truncate: false,
+            discard_stdout: false,
+        },
+    )
+    .map_err(|err| ProjectError::os(format!("failed to run command {command:?}: {err}")))?;
     Ok(ShellOutput {
         exit_code: output.status.code().unwrap_or(1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -2177,5 +2200,56 @@ mod tests {
             .expect("reexec sh -c cat");
         assert_eq!(res.exit_code, 0);
         assert!(res.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reexec_binary_rejects_oversized_stdout() {
+        let tmp = TestTempDir::new("tofu-dh-reexec-bound-").expect("tempdir");
+        let limit = crate::git_lanes_engine::METADATA_SUBPROCESS_MAX_OUTPUT_BYTES;
+        let exact = tmp.path().join("exact.txt");
+        fs::write(&exact, vec![b'a'; limit]).expect("write exact");
+        let over = tmp.path().join("over.txt");
+        fs::write(&over, vec![b'a'; limit + 1]).expect("write over");
+
+        let hooks = DefaultSelfRebuildHooks;
+        let ok = hooks
+            .reexec_binary(
+                Path::new("cat"),
+                &[exact.to_string_lossy().into_owned()],
+                &test_env(),
+            )
+            .expect("exact 8 MiB stdout must succeed");
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(ok.stdout.len(), limit);
+
+        let err = match hooks.reexec_binary(
+            Path::new("cat"),
+            &[over.to_string_lossy().into_owned()],
+            &test_env(),
+        ) {
+            Ok(res) => panic!(
+                "stdout > 8 MiB must fail (got exit_code={}, {} bytes)",
+                res.exit_code,
+                res.stdout.len()
+            ),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("exceeded"), "err: {err}");
+
+        let shell_out = run_shell_command(
+            tmp.path(),
+            "cat over.txt; echo tail-err >&2; exit 5",
+            &test_env(),
+            None,
+        )
+        .expect("run_shell_command must cap stdout without failing");
+        assert_eq!(shell_out.exit_code, 5);
+        assert_eq!(shell_out.stdout.len(), limit);
+        assert!(
+            shell_out.stderr.contains("tail-err"),
+            "stderr: {}",
+            shell_out.stderr
+        );
     }
 }

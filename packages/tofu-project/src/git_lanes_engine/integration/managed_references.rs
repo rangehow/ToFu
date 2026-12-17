@@ -9,12 +9,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 #[cfg(not(unix))]
 use std::fs;
-#[cfg(unix)]
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 pub struct ManagedReferences {
     root: PathBuf,
@@ -55,6 +55,25 @@ impl ManagedReferences {
         }
         Ok(())
     }
+}
+
+fn read_bounded_file(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    if file.metadata()?.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("managed reference manifest exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("managed reference manifest exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn managed_references(root: &Path) -> ProjectResult<Option<ManagedReferences>> {
@@ -131,7 +150,8 @@ pub fn managed_references(root: &Path) -> ProjectResult<Option<ManagedReferences
     if !file.metadata()?.is_file() {
         return Err(lane_err("Managed reference policy must be a regular file"));
     }
-    let manifest: Value = serde_json::from_reader(file)
+    let bytes = read_bounded_file(file, MAX_FRAME_BODY_BYTES as u64)?;
+    let manifest: Value = serde_json::from_slice(&bytes)
         .map_err(|_| lane_err("Invalid managed reference manifest"))?;
     if !validate_manifest(&manifest) {
         return Err(lane_err("Invalid managed reference manifest"));
@@ -160,4 +180,60 @@ pub fn managed_references(root: &Path) -> ProjectResult<Option<ManagedReferences
     };
     references.verify_root()?;
     Ok(Some(references))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+    use std::process::Command;
+
+    #[test]
+    fn managed_references_rejects_oversized_manifest() {
+        let dir = TempDirGuard::new("tofu-managed-bound-").unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let cfg = Command::new("git")
+            .args(["config", "--local", "tofu.managedRepository", "true"])
+            .current_dir(&root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap();
+        assert!(cfg.success());
+
+        let manifest_path = root.join(".git/tofu-managed.json");
+        let mut payload = br#"{"version":1,"shared":[],"skipped":[]}"#.to_vec();
+        payload.resize(MAX_FRAME_BODY_BYTES, b' ');
+        std::fs::write(&manifest_path, &payload).unwrap();
+        assert!(managed_references(&root).unwrap().is_some());
+
+        payload.push(b' ');
+        std::fs::write(&manifest_path, &payload).unwrap();
+        let err = match managed_references(&root) {
+            Ok(_) => panic!("oversized tofu-managed.json must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+        let io_err = read_bounded_file(
+            File::open(&manifest_path).unwrap(),
+            MAX_FRAME_BODY_BYTES as u64,
+        )
+        .unwrap_err();
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+    }
 }

@@ -1227,20 +1227,19 @@ mod tests {
             let mut caller = owner_ctx(1);
             caller.via_open_mode = synthetic;
             for _ in 0..2 {
-                for (method, op) in [
-                    (Method::GET, "overview"),
-                    (Method::HEAD, "overview"),
-                    (Method::POST, "init-key"),
-                    (Method::POST, "mint"),
-                    (Method::POST, "fulfillment"),
-                    (Method::POST, "revoke"),
-                    (Method::POST, "unrevoke"),
+                for (method, path) in [
+                    (Method::GET, "/api/v4/licensing/admin/overview"),
+                    (Method::HEAD, "/api/v4/licensing/admin/overview"),
+                    (Method::POST, "/api/v4/licensing/admin/init-key"),
+                    (Method::POST, "/api/v4/licensing/admin/mint"),
+                    (Method::POST, "/api/v4/licensing/admin/fulfillment"),
+                    (Method::POST, "/api/v4/licensing/admin/revoke"),
+                    (Method::POST, "/api/v4/licensing/admin/unrevoke"),
                 ] {
-                    let path = format!("/api/v4/licensing/admin/{op}");
                     let res = routes
                         .handle(
                             &method,
-                            &path,
+                            path,
                             None,
                             &HeaderMap::new(),
                             Bytes::new(),
@@ -1249,7 +1248,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                    assert_eq!(res.status(), StatusCode::FORBIDDEN, "{mode:?} {op}");
+                    assert_eq!(res.status(), StatusCode::FORBIDDEN, "{mode:?} {path}");
                     assert_eq!(res.headers()["cache-control"], "private, no-store");
                     if method != Method::HEAD {
                         assert_eq!(
@@ -2298,11 +2297,14 @@ mod tests {
         )
         .expect("write payments.json");
 
-        for op in ["revoke", "unrevoke"] {
+        for path in [
+            "/api/v4/licensing/admin/revoke",
+            "/api/v4/licensing/admin/unrevoke",
+        ] {
             let res = routes
                 .handle(
                     &Method::POST,
-                    &format!("/api/v4/licensing/admin/{op}"),
+                    path,
                     None,
                     &HeaderMap::new(),
                     Bytes::from(json!({"license_id": minted.license_id}).to_string()),

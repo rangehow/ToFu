@@ -60,6 +60,7 @@ mod bench;
 mod conversation_sync;
 mod docs_paths;
 mod events;
+mod git_changes;
 mod json;
 mod json_schema_ts;
 mod media_generation;

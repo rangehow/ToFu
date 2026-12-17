@@ -558,7 +558,6 @@ fn the_settlement_finds_the_restart_when_the_runtime_root_is_relocated() {
 
 #[test]
 fn cooperative_drain_waits_for_boundary_and_only_cancels_unmarked_attempts() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tofu_core_rs::engine::restart_drain::{drain_for_stop_with_grace, StopKind};
 
@@ -569,17 +568,18 @@ fn cooperative_drain_waits_for_boundary_and_only_cancels_unmarked_attempts() {
         .unwrap();
     let (cancel_b, handle_b) = spawn_running_attempt(&registry, "task-wedged");
 
-    let release_a = Arc::new(AtomicBool::new(false));
+    // Keep A live through escalation, then let both turns unwind before the report.
+    let (release_a, released) = std::sync::mpsc::channel();
+    let _on_escalation = cancel_b.on_cancel(move || {
+        let _ = release_a.send(());
+    });
     let reg_a = Arc::clone(&registry);
-    let rel_a = Arc::clone(&release_a);
     let handle_a = std::thread::spawn(move || {
         while !reg_a.is_quiescing() {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(reg_a.mark_resumable_boundary("task-cooperative", "attempt-task-cooperative"));
-        while !rel_a.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        released.recv().unwrap();
         drop(guard_a);
     });
 
@@ -592,6 +592,7 @@ fn cooperative_drain_waits_for_boundary_and_only_cancels_unmarked_attempts() {
     );
     assert_eq!(report.resumable, vec!["attempt-task-cooperative"]);
     assert_eq!(report.force_settled_attempts, vec!["attempt-task-wedged"]);
+    assert_eq!(report.still_running, 0, "{report:?}");
     assert!(
         cancel_a.reason().is_none(),
         "marked-resumable attempt must never be force-cancelled: {:?}",
@@ -599,8 +600,40 @@ fn cooperative_drain_waits_for_boundary_and_only_cancels_unmarked_attempts() {
     );
     assert_eq!(cancel_b.reason().as_deref(), Some(PLANNED_RESTART));
     assert_eq!(handle_b.join().unwrap().as_deref(), Some(PLANNED_RESTART));
-    release_a.store(true, Ordering::Release);
     handle_a.join().unwrap();
+}
+
+#[test]
+fn cooperative_boundary_does_not_end_unwind_while_the_guard_is_held() {
+    use tofu_core_rs::engine::restart_drain::{drain_for_stop_with_grace, StopKind};
+
+    let registry = ActiveTurnRegistry::new();
+    let cancel = CancelToken::new();
+    let guard = registry
+        .register(registration("task-yield", &cancel))
+        .unwrap();
+    // The shutdown hook can quiesce before the serving loop enters the drain.
+    // Hold the worker between its checkpoint and guard drop for the entire wait.
+    registry.begin_quiesce();
+    assert!(registry.mark_resumable_boundary("task-yield", "attempt-task-yield"));
+    let unwind_wait = Duration::from_millis(40);
+    let report = drain_for_stop_with_grace(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_secs(5),
+        unwind_wait,
+    );
+    assert!(
+        Duration::from_millis(report.waited_ms) >= unwind_wait,
+        "{report:?}"
+    );
+    assert_eq!(report.still_running, 1);
+    assert!(!report.clean());
+    assert_eq!(report.resumable, vec!["attempt-task-yield"]);
+    assert_eq!(report.force_settled, 0);
+    assert!(cancel.reason().is_none());
+    drop(guard);
 }
 
 #[test]

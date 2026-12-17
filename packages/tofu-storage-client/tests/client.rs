@@ -260,7 +260,7 @@ fn check_bad_terminator(daemon: &FakeDaemon, err: StorageError) {
 }
 
 #[test]
-fn bad_stream_terminator_is_a_terminal_protocol_error() {
+fn sync_preserves_bad_stream_terminator_as_a_terminal_protocol_error() {
     let daemon = FakeDaemon::start(|_, _| Action::Unfinished);
     let error = client(&daemon)
         .query("conversation.get", None, None, None)

@@ -2,6 +2,30 @@
 
 use super::*;
 
+const WRITER_TOKEN: &str = "tofu_live_integration_writer_fixture";
+const READER_TOKEN: &str = "tofu_live_integration_status_fixture";
+
+fn seed_integration_credentials(client: &StorageV2Client, sidecar: Option<&SqlSidecar>) {
+    for (id, token, scope) in [
+        ("integration-writer", WRITER_TOKEN, "chat"),
+        ("integration-status-reader", READER_TOKEN, "conversations"),
+    ] {
+        let credential = json!({
+            "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": id, "name": id,
+            "scopes": [scope], "prefix": "tofu_live_", "rate_limit_rpm": 0, "rate_limit_tpd": 0,
+            "created_at": now_unix_ms() as f64 / 1000.0,
+            "secret_hash": format!("{:x}", sha2::Sha256::digest(token)),
+        });
+        if let Some(sidecar) = sidecar {
+            sqlite_fixture_command(&sidecar.backend, "credential.create", id, credential);
+        } else {
+            client
+                .command("credential.create", credential.as_object(), Some(id), None)
+                .unwrap();
+        }
+    }
+}
+
 #[test]
 fn project_integration_status_reads_owned_rows_and_git_facts() {
     for sqlite in [false, true] {
@@ -58,34 +82,25 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         } else {
             sidecar.as_ref().unwrap().client(&storage)
         };
-        let seed = |operation: &str, command: &str, body: Value| {
-            if let Some(sidecar) = &sidecar {
-                sqlite_fixture_command(&sidecar.backend, operation, command, body);
-            } else {
-                client
-                    .command(operation, body.as_object(), Some(command), None)
-                    .unwrap();
-            }
-        };
         let now = now_unix_ms() as f64 / 1000.0;
-        let token = "tofu_live_integration_status_fixture";
-        seed(
-            "credential.create",
-            "integration-status-reader",
-            json!({
-                "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"integration-status-reader","name":"reader",
-                "scopes":["chat"],"prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now,
-                "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
-            }),
-        );
+        seed_integration_credentials(&client, sidecar.as_ref());
         let http = ComposedHttp::start(&root, &storage);
         let register = "POST";
         let register_path = "/api/v4/project/integration/register";
         let writer_body = json!({"path":checkout,"workId":"work-one","workspacePath":writer,"title":"First workspace"});
+        let denied = http.request(
+            register,
+            register_path,
+            READER_TOKEN,
+            Some(writer_body.clone()),
+            403,
+        );
+        assert_eq!(denied["code"], "permission_denied");
+        assert_eq!(denied["detail"], "Missing required scope: chat");
         let accepted = http.request(
             register,
             register_path,
-            token,
+            WRITER_TOKEN,
             Some(writer_body.clone()),
             200,
         );
@@ -94,7 +109,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         let mut canonical = writer_body.clone();
         canonical["workId"] = json!("canonical");
         canonical["workspacePath"] = json!(checkout);
-        http.request(register, register_path, token, Some(canonical), 400);
+        http.request(register, register_path, WRITER_TOKEN, Some(canonical), 400);
         let status_key = json!({"user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one"});
         let previous = client
             .query(
@@ -109,7 +124,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         let captured = http.request(
             "POST",
             checkpoint_path,
-            token,
+            WRITER_TOKEN,
             Some(checkpoint_body.clone()),
             200,
         );
@@ -130,7 +145,13 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             .unwrap_err();
         assert_eq!(changed.code, "database_conflict");
         assert_eq!(
-            http.request("POST", checkpoint_path, token, Some(checkpoint_body), 200)["data"],
+            http.request(
+                "POST",
+                checkpoint_path,
+                WRITER_TOKEN,
+                Some(checkpoint_body),
+                200
+            )["data"],
             captured["data"]
         );
         let marker = format!("{checkpoint}:writer-note.txt");
@@ -158,21 +179,19 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         let replay = http.request(
             register,
             register_path,
-            token,
+            WRITER_TOKEN,
             Some(writer_body.clone()),
             200,
         );
         assert_eq!(replay["data"]["state"], "checkpointed");
-        let response = http.request(
-            "GET",
-            &format!(
-                "/api/v4/project/integration/status?path={}",
-                checkout.display()
-            ),
-            token,
-            None,
-            200,
+        let status_path = format!(
+            "/api/v4/project/integration/status?path={}",
+            checkout.display()
         );
+        let denied = http.request("GET", &status_path, WRITER_TOKEN, None, 403);
+        assert_eq!(denied["code"], "permission_denied");
+        assert_eq!(denied["detail"], "Missing required scope: conversations");
+        let response = http.request("GET", &status_path, READER_TOKEN, None, 200);
         let view = &response["data"];
         assert_eq!(view["repo"]["dirty"]["untracked"], 1, "{response}");
         assert_eq!(view["repo"]["canonicalClean"], false);
@@ -187,13 +206,25 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         assert_eq!(view["workspaces"][0]["diffstat"]["totalFiles"], 1);
         let discard_path = "/api/v4/project/integration/discard";
         let retire = json!({"path":checkout,"workId":"work-one"});
-        let discarded = http.request("POST", discard_path, token, Some(retire.clone()), 200);
+        let discarded = http.request(
+            "POST",
+            discard_path,
+            WRITER_TOKEN,
+            Some(retire.clone()),
+            200,
+        );
         assert_eq!(discarded["data"]["state"], "discarded");
         assert_eq!(
-            http.request("POST", discard_path, token, Some(retire), 200)["data"],
+            http.request("POST", discard_path, WRITER_TOKEN, Some(retire), 200)["data"],
             discarded["data"]
         );
-        http.request(register, register_path, token, Some(writer_body), 409);
+        http.request(
+            register,
+            register_path,
+            WRITER_TOKEN,
+            Some(writer_body),
+            409,
+        );
         let missing = root.join("missing");
         let locked = root.join("locked");
         for directory in [&missing, &locked] {
@@ -216,7 +247,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             http.request(
                 "POST",
                 "/api/v4/project/integration/prune",
-                token,
+                WRITER_TOKEN,
                 Some(json!({"path":checkout})),
                 200,
             );
@@ -231,7 +262,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         );
         let create_path = "/api/v4/project/integration/create";
         let fresh = json!({"path":checkout,"workId":"fresh-writer","title":"New workspace"});
-        let created = http.request("POST", create_path, token, Some(fresh.clone()), 200);
+        let created = http.request("POST", create_path, WRITER_TOKEN, Some(fresh.clone()), 200);
         let created_path = Path::new(created["data"]["workspacePath"].as_str().unwrap());
         assert!(created_path.starts_with(root.join("data/integration/worktrees")));
         assert_eq!(created["data"]["baseSha"], candidate);
@@ -241,7 +272,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             "First candidate\n"
         );
         assert_eq!(
-            http.request("POST", create_path, token, Some(fresh), 200)["data"],
+            http.request("POST", create_path, WRITER_TOKEN, Some(fresh), 200)["data"],
             created["data"]
         );
 
@@ -264,7 +295,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         let recovered = http.request(
             "POST",
             create_path,
-            token,
+            WRITER_TOKEN,
             Some(json!({
                 "path":checkout,"workId":"recover-writer","title":"Recovered workspace",
             })),
@@ -336,37 +367,14 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
         } else {
             sidecar.as_ref().unwrap().client(&storage)
         };
-        let token = "tofu_live_integration_queue_fixture";
-        let credential = json!({
-            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"integration-queue","name":"integration",
-            "scopes":["chat"],"prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,
-            "created_at":now_unix_ms() as f64 / 1000.0,
-            "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
-        });
-        if let Some(sidecar) = &sidecar {
-            sqlite_fixture_command(
-                &sidecar.backend,
-                "credential.create",
-                "integration-queue-credential",
-                credential,
-            );
-        } else {
-            client
-                .command(
-                    "credential.create",
-                    credential.as_object(),
-                    Some("integration-queue-credential"),
-                    None,
-                )
-                .unwrap();
-        }
+        seed_integration_credentials(&client, sidecar.as_ref());
         let state = root.join("resident.json");
         let http = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
         let register_checker = |version: u64, argv: Value| {
             http.request(
                 "POST",
                 "/api/v4/project/brain/checkers/register",
-                token,
+                WRITER_TOKEN,
                 Some(json!({"path":source,"definition":{
                     "checkerId":"candidate-policy","version":version,"label":"Candidate policy",
                     "argv":argv,"cwd":".","pathGlobs":["*"],"timeoutMs":5000,"enabled":true,
@@ -378,7 +386,7 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
         http.request(
             "POST",
             "/api/v4/project/integration/register",
-            token,
+            WRITER_TOKEN,
             Some(json!({"path":source,"workId":"writer-1","workspacePath":writer})),
             200,
         );
@@ -388,7 +396,7 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             http.request_with_auth(
                 "POST",
                 &format!("/api/v4/project/integration/{action}"),
-                &format!("Authorization: Bearer {token}\r\nIdempotency-Key: {key}"),
+                &format!("Authorization: Bearer {WRITER_TOKEN}\r\nIdempotency-Key: {key}"),
                 Some(workspace.clone()),
                 &[200],
             )["data"]
@@ -454,7 +462,7 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
                 "/api/v4/project/integration/status?path={}",
                 source.display()
             ),
-            token,
+            READER_TOKEN,
             None,
             200,
         );
@@ -473,7 +481,7 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             http.request(
                 "POST",
                 "/api/v4/project/integration/promote",
-                token,
+                WRITER_TOKEN,
                 Some(json!({"path":source,"acknowledgeHeadDivergence":acknowledge})),
                 status,
             )
@@ -523,7 +531,7 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             http.request(
                 "POST",
                 "/api/v4/project/integration/reconcile-head",
-                token,
+                WRITER_TOKEN,
                 Some(json!({"path":source})),
                 status,
             )

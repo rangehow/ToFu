@@ -13,8 +13,10 @@
 //! optional curved anchor-following title typography, fade-in credit watermark, and
 //! cut-boundary cache eviction so memory stays bounded to one shot at a time.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -374,12 +376,65 @@ fn load_shot_source(
     }
 }
 
+#[derive(Clone, Copy)]
+struct FrameRate {
+    num: u64,
+    den: u64,
+}
+
+impl FrameRate {
+    /// Pick the closest rate accepted unchanged by FFmpeg's av_parse_video_rate.
+    /// Validated cutlists are at least 1 fps, so bounding the numerator also
+    /// bounds the denominator. Keep the full input precision for rates like 30000/1001.
+    fn from_fps(fps: f64) -> Self {
+        const AV_PARSE_VIDEO_RATE_MAX: u64 = 1_001_000;
+        let mut prev = Self { num: 0, den: 1 };
+        let mut rate = Self { num: 1, den: 0 };
+        let mut remaining = fps;
+        loop {
+            // Continued fractions. At the limit compare the last convergent
+            // with the largest intermediate fraction that still fits.
+            let whole = remaining.floor() as u64;
+            let step = whole.min((AV_PARSE_VIDEO_RATE_MAX - prev.num) / rate.num);
+            let next = Self {
+                num: prev.num + step * rate.num,
+                den: prev.den + step * rate.den,
+            };
+            if step < whole {
+                let error = |r: Self| (r.num as f64 / r.den as f64 - fps).abs();
+                return if error(rate) <= error(next) {
+                    rate
+                } else {
+                    next
+                };
+            }
+            if remaining.fract() == 0.0 {
+                return next;
+            }
+            prev = rate;
+            rate = next;
+            remaining = remaining.fract().recip();
+        }
+    }
+
+    fn first_frame_at_or_after(self, seconds: f64) -> usize {
+        // SRT has at most two hour digits and three fractional digits. Recover
+        // its integer milliseconds exactly before converting to the frame grid.
+        let millis = (seconds * 1000.0).round() as u64;
+        (millis * self.num).div_ceil(1000 * self.den) as usize
+    }
+
+    fn ffmpeg_arg(self) -> String {
+        format!("{}/{}", self.num, self.den)
+    }
+}
+
 struct PreRenderedOverlays {
     engine: &'static str,
     title_layer: Option<RgbaLayer>,
     credit_layer: Option<RgbaLayer>,
     lower_thirds: Vec<(LowerThirdSpec, RgbaLayer)>,
-    subtitle_cues: Vec<(f64, f64, RgbaLayer)>,
+    subtitle_cues: Vec<(Range<usize>, RgbaLayer)>,
 }
 
 impl PreRenderedOverlays {
@@ -398,10 +453,7 @@ impl PreRenderedOverlays {
     }
 }
 
-fn parse_subtitle_cues_from_file(path: &Path) -> Vec<(f64, f64, String)> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn parse_subtitle_cues(raw: &str, rate: FrameRate) -> Vec<(Range<usize>, String)> {
     let normalized = raw
         .lines()
         .filter(|line| !line.trim_start().starts_with("WEBVTT"))
@@ -418,12 +470,16 @@ fn parse_subtitle_cues_from_file(path: &Path) -> Vec<(f64, f64, String)> {
     entries
         .into_iter()
         .filter(|e| !e.text.trim().is_empty() && e.end > e.start)
-        .map(|e| (e.start, e.end, e.text.trim().to_owned()))
+        .map(|e| {
+            let frames = rate.first_frame_at_or_after(e.start)..rate.first_frame_at_or_after(e.end);
+            (frames, e.text.trim().to_owned())
+        })
         .collect()
 }
 
 fn prebuild_typography_overlays(
     cutlist: &CinemaCutList,
+    rate: FrameRate,
     locks: &BTreeMap<String, PlateLockRecord>,
     subtitle_path: Option<&Path>,
     rasterizer: Option<HtmlBatchRasterizer<'_>>,
@@ -440,7 +496,8 @@ fn prebuild_typography_overlays(
     let sub_cues = if cutlist.burn_subtitles {
         subtitle_path
             .filter(|p| p.is_file())
-            .map(parse_subtitle_cues_from_file)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|raw| parse_subtitle_cues(&raw, rate))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -456,7 +513,7 @@ fn prebuild_typography_overlays(
     let mut title_idx: Option<usize> = None;
     let mut credit_idx: Option<usize> = None;
     let mut lt_indices: Vec<(usize, LowerThirdSpec)> = Vec::new();
-    let mut sub_indices: Vec<(usize, f64, f64)> = Vec::new();
+    let mut sub_indices = Vec::new();
 
     if let Some(title) = cutlist.title_overlay.as_ref().filter(|_| want_title) {
         let mut cursor = 0usize;
@@ -503,9 +560,9 @@ fn prebuild_typography_overlays(
         batch.push((html, w as u32, h as u32, true));
     }
 
-    for (start_s, end_s, text) in &sub_cues {
-        let html = build_subtitle_cue_html(w, h, text);
-        sub_indices.push((batch.len(), *start_s, *end_s));
+    for (frames, text) in sub_cues {
+        let html = build_subtitle_cue_html(w, h, &text);
+        sub_indices.push((batch.len(), frames));
         batch.push((html, w as u32, h as u32, true));
     }
 
@@ -536,9 +593,9 @@ fn prebuild_typography_overlays(
         }
     }
     let mut subtitle_cues = Vec::new();
-    for (i, s, e) in sub_indices {
+    for (i, frames) in sub_indices {
         if let Some(layer) = pngs.get(i).and_then(|b| RgbaLayer::from_png_bytes(b).ok()) {
-            subtitle_cues.push((s, e, layer));
+            subtitle_cues.push((frames, layer));
         }
     }
 
@@ -552,7 +609,7 @@ fn prebuild_typography_overlays(
 }
 
 fn apply_prerendered_overlays(
-    frame: &mut RgbF32,
+    frame: &mut Cow<'_, RgbF32>,
     cutlist: &CinemaCutList,
     arc_model: &ShotArcModel,
     zoom_scale: f64,
@@ -573,10 +630,10 @@ fn apply_prerendered_overlays(
                 } else {
                     1.0
                 };
-                layer.composite_onto(frame, in_a.min(out_a));
+                layer.composite_onto(frame.to_mut(), in_a.min(out_a));
             } else {
                 let arc_fn = |x: f64| arc_model.y_at(x, zoom_scale, cutlist.target_x);
-                overlay_curved_title(frame, title, &arc_fn);
+                overlay_curved_title(frame.to_mut(), title, &arc_fn);
             }
         }
     }
@@ -595,17 +652,14 @@ fn apply_prerendered_overlays(
             } else {
                 1.0
             };
-            layer.composite_onto(frame, in_a.min(out_a));
+            layer.composite_onto(frame.to_mut(), in_a.min(out_a));
         }
     }
 
-    if !overlays.subtitle_cues.is_empty() {
-        let t_s = global_idx as f64 / cutlist.fps.max(1.0);
-        for (start_s, end_s, layer) in &overlays.subtitle_cues {
-            if t_s >= *start_s && t_s <= *end_s {
-                layer.composite_onto(frame, 1.0);
-                break;
-            }
+    for (frames, layer) in &overlays.subtitle_cues {
+        if frames.contains(&global_idx) {
+            layer.composite_onto(frame.to_mut(), 1.0);
+            break;
         }
     }
 
@@ -615,15 +669,15 @@ fn apply_prerendered_overlays(
             let t = (elapsed as f32 / credit.fade_in_frames.max(1) as f32).clamp(0.0, 1.0);
             let alpha = t * credit.opacity.clamp(0.0, 1.0);
             if let Some(layer) = &overlays.credit_layer {
-                layer.composite_onto(frame, alpha);
+                layer.composite_onto(frame.to_mut(), alpha);
             } else {
-                overlay_credit_watermark(frame, credit, global_idx);
+                overlay_credit_watermark(frame.to_mut(), credit, global_idx);
             }
         }
     }
 }
 
-fn render_single_shot_frame(
+fn render_single_shot_frame<'a>(
     source: &LoadedShotSource,
     shot: &CutShot,
     local_idx: usize,
@@ -632,7 +686,8 @@ fn render_single_shot_frame(
     arc_model: &ShotArcModel,
     has_lock: bool,
     overlays: &PreRenderedOverlays,
-) -> RgbF32 {
+    transition_tail: &'a mut Option<RgbF32>,
+) -> Cow<'a, RgbF32> {
     let w = cutlist.width;
     let h = cutlist.height;
     let zoom_scale = (shot.zoom_start_scale + shot.zoom_rate * local_idx as f64).max(0.5);
@@ -701,11 +756,23 @@ fn render_single_shot_frame(
         frame = apply_print_grade(&frame, cutlist.grade.soften, cutlist.grade.chroma_scale);
     }
 
+    let frame = apply_shot_transition(frame, transition_tail.as_ref(), shot, local_idx);
+    // Keep timed overlays out of the next shot's transition. Streaming borrows
+    // the clean tail unless an active overlay needs to paint on this frame.
+    let mut output = if local_idx + 1 == shot.frames {
+        Cow::Borrowed(transition_tail.insert(frame))
+    } else {
+        Cow::Owned(frame)
+    };
     apply_prerendered_overlays(
-        &mut frame, cutlist, arc_model, zoom_scale, global_idx, overlays,
+        &mut output,
+        cutlist,
+        arc_model,
+        zoom_scale,
+        global_idx,
+        overlays,
     );
-
-    frame
+    output
 }
 
 fn annotate_sheet_tile(
@@ -833,7 +900,9 @@ pub fn render_cutlist_frames(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(|s| resolve_rel(base_dir, s));
-    let overlays = prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), None);
+    let rate = FrameRate::from_fps(cutlist.fps);
+    let overlays =
+        prebuild_typography_overlays(cutlist, rate, locks, resolved_sub.as_deref(), None);
 
     let mut all_frames = Vec::with_capacity(cutlist.total_frames());
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
@@ -850,10 +919,8 @@ pub fn render_cutlist_frames(
         // Load shot source once and drop at cut boundary (strict memory eviction).
         let source = load_shot_source(shot, base_dir, ffmpeg, cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        let mut last_shot_frame: Option<RgbF32> = None;
-
         for local_idx in 0..shot.frames {
-            let raw_frame = render_single_shot_frame(
+            let frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -862,8 +929,8 @@ pub fn render_cutlist_frames(
                 &arc_model,
                 lock_rec.is_some(),
                 &overlays,
+                &mut prev_tail_frame,
             );
-            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -875,13 +942,9 @@ pub fn render_cutlist_frames(
                     lock_rec.is_some(),
                 ));
             }
-            if local_idx + 1 == shot.frames {
-                last_shot_frame = Some(frame.clone());
-            }
-            all_frames.push(frame);
+            all_frames.push(frame.into_owned());
             global_idx += 1;
         }
-        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
@@ -1154,11 +1217,12 @@ pub fn render_cutlist_video_with_rasterizer(
         _ => None,
     };
 
+    let rate = FrameRate::from_fps(cutlist.fps);
     let overlays =
-        prebuild_typography_overlays(cutlist, locks, resolved_sub.as_deref(), rasterizer);
+        prebuild_typography_overlays(cutlist, rate, locks, resolved_sub.as_deref(), rasterizer);
 
     let size_arg = format!("{}x{}", cutlist.width, cutlist.height);
-    let fps_arg = format!("{:.6}", cutlist.fps);
+    let fps_arg = rate.ffmpeg_arg();
     let dur_arg = format!("{expected_duration_s:.4}");
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -1231,10 +1295,8 @@ pub fn render_cutlist_video_with_rasterizer(
         let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
         let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
         let mid_local = shot.frames / 2;
-        let mut last_shot_frame: Option<RgbF32> = None;
-
         for local_idx in 0..shot.frames {
-            let raw_frame = render_single_shot_frame(
+            let frame = render_single_shot_frame(
                 &source,
                 shot,
                 local_idx,
@@ -1243,8 +1305,8 @@ pub fn render_cutlist_video_with_rasterizer(
                 &arc_model,
                 lock_rec.is_some(),
                 &overlays,
+                &mut prev_tail_frame,
             );
-            let frame = apply_shot_transition(raw_frame, prev_tail_frame.as_ref(), shot, local_idx);
             if sheet_out.is_some() && local_idx == mid_local {
                 sheet_tiles.push(annotate_sheet_tile(
                     &frame,
@@ -1258,12 +1320,8 @@ pub fn render_cutlist_video_with_rasterizer(
             }
             let raw = frame.to_raw_rgb24();
             stdin.write_all(&raw)?;
-            if local_idx + 1 == shot.frames {
-                last_shot_frame = Some(frame);
-            }
             global_idx += 1;
         }
-        prev_tail_frame = last_shot_frame;
         drop(source);
     }
 
@@ -1671,4 +1729,106 @@ pub fn render_ab_comparison_video(
         "height": h,
         "fps": fps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webvtt_and_ffmpeg_distinguish_ntsc_from_its_six_decimal_approximation() {
+        let ntsc = FrameRate::from_fps(30_000.0 / 1001.0);
+        let decimal = FrameRate::from_fps(29.970030);
+        assert_eq!(ntsc.ffmpeg_arg(), "30000/1001");
+        assert_eq!(decimal.ffmpeg_arg(), "979001/32666");
+
+        let cue = "WEBVTT\n\n00:00:01.001 --> 00:00:02.002\nCaption";
+        assert_eq!(parse_subtitle_cues(cue, ntsc)[0].0, 30..60);
+        assert_eq!(parse_subtitle_cues(cue, decimal)[0].0, 31..61);
+    }
+
+    #[test]
+    fn burned_subtitles_switch_on_the_cue_boundary_during_a_crossfade() {
+        assert_cue_switch(25.0, 41, "00:00:01,640", "00:00:01,720");
+        assert_cue_switch(23.6, 354, "00:00:15,000", "00:00:15,080");
+        assert_cue_switch(23.6, 355, "00:00:15,001", "00:00:15,085");
+        assert_cue_switch(30_000.0 / 1001.0, 30, "00:00:01,001", "00:00:01,060");
+        // FFmpeg can represent 23.123456 exactly but reduces 23.600001 to 118/5.
+        assert_cue_switch(23.123456, 361_304, "04:20:25,000", "04:20:25,080");
+        assert_cue_switch(23.600001, 354, "00:00:15,000", "00:00:15,080");
+    }
+
+    fn assert_cue_switch(fps: f64, cut: usize, boundary: &str, end: &str) {
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1, "fps": fps, "width": 2, "height": 2, "grade": {"enabled": false},
+            "burn_subtitles": true,
+            "shots": [
+                {"id": "a", "modality": "still", "source_path": "a.png", "frames": cut},
+                {"id": "b", "modality": "still", "source_path": "b.png", "frames": 4,
+                 "transition": "crossfade", "transition_frames": 2}
+            ]
+        }))
+        .unwrap();
+        let source = LoadedShotSource::SinglePlate(RgbF32::zeros(2, 2));
+        // The adjacent cues paint different pixels across the cut.
+        let cues = parse_subtitle_cues(
+            &format!("1\n00:00:00,000 --> {boundary}\nLeft\n\n2\n{boundary} --> {end}\nRight"),
+            FrameRate::from_fps(cutlist.fps),
+        );
+        assert_eq!(cues.len(), 2);
+        let pixel = |index: usize, rgba: [u8; 4]| {
+            let mut data = vec![0; 16];
+            data[index * 4..index * 4 + 4].copy_from_slice(&rgba);
+            RgbaLayer {
+                width: 2,
+                height: 2,
+                data,
+            }
+        };
+        let mut overlays = PreRenderedOverlays::empty();
+        overlays.subtitle_cues = vec![
+            (cues[0].0.clone(), pixel(0, [255, 0, 0, 255])),
+            (cues[1].0.clone(), pixel(1, [0, 255, 0, 255])),
+        ];
+        overlays.lower_thirds.push((
+            LowerThirdSpec {
+                title: "Outgoing".into(),
+                subtitle: None,
+                start_frame: cut - 1,
+                end_frame: cut,
+                accent_hex: None,
+            },
+            pixel(2, [0, 0, 255, 255]),
+        ));
+        let mut transition_tail = None;
+        let mut render = |shot: &CutShot, local, global| {
+            let arc = ShotArcModel::from_lock(None, &cutlist, shot);
+            render_single_shot_frame(
+                &source,
+                shot,
+                local,
+                global,
+                &cutlist,
+                &arc,
+                false,
+                &overlays,
+                &mut transition_tail,
+            )
+            .into_owned()
+        };
+        let tail = render(&cutlist.shots[0], cut - 1, cut - 1);
+        assert_eq!(tail.get(0, 0), [1.0, 0.0, 0.0]);
+        assert_eq!(tail.get(0, 1), [0.0, 0.0, 1.0]);
+        for local in 0..=2 {
+            let frame = render(&cutlist.shots[1], local, cut + local);
+            assert_eq!(
+                frame.get(0, 0),
+                [0.0; 3],
+                "expired cue at frame {} ({fps} fps)",
+                cut + local
+            );
+            assert_eq!(frame.get(1, 0)[1], if local < 2 { 1.0 } else { 0.0 });
+            assert_eq!(frame.get(0, 1), [0.0; 3], "expired lower third");
+        }
+    }
 }

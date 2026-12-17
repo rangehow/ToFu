@@ -143,6 +143,13 @@ a later round cannot silently switch provider or owner.
 - Artifacts and file changes are projected from committed tool effects, not
   from an optimistic renderer state.
 
+When rebuilding an archived Turn, `tofu-tasks::segments`, TofuDB and the SQL
+authority skip synthetic and non-object rows before grouping tool calls.
+If the last batch has a live tool and no prose of its own, terminal thinking
+and text precede the entire batch. Skipped rows leave occurrence counts
+unchanged. Legacy block IDs still use original archive positions.
+The three paths share [archived Turn fixtures](../../tests/fixtures/archived_turn_segments.json).
+
 ## Structured and templated delegation
 
 Sub-agent delegation is a typed spawn request: role, brief, model/tool policy,
@@ -215,6 +222,12 @@ every local range would make the rest of a log unreachable.
   `packages/tofu-core-rs/src/engine/context.rs` accounts for text, images,
   videos, reasoning blocks, and tool schemas without per-call heap churn.
 - Stop withdraws new work but lets the entered owner drain accepted evidence.
+- During a planned restart, a resumable checkpoint protects the attempt from
+  forced cancellation. The worker still has to settle and release its guard.
+  `restart_drain` waits for turns yielding during quiesce and cancelled turns
+  to unregister within the existing unwind window. A checkpoint that predates
+  quiesce permits immediate handoff. The report retains yielded attempt IDs
+  and counts every guard still registered at the end of the wait.
 - A late callback from a retired worker cannot finish a new carrier that
   reuses its id.
 - Content-filter settlement stays the error authority; the parent receives the
@@ -240,12 +253,20 @@ make test-server
 make test-contracts
 ```
 
-Focused case:
+The resident mock providers share a header for serving one SSE response
+per HTTP/1.1 connection. They send `Connection: close` so the next model round
+opens a fresh socket even if the previous peer's FIN has yet to arrive.
+
+For the scripted `process-recovery` crash cut, handing text to the streaming
+callback can precede its asynchronous storage commit. On a text-only cut the
+initial process emits `fault_ready` from the publication of the final committed
+byte. Tool announcements already drain preceding deltas. The SIGKILL test reads
+the durable Turn before starting the successor and then checks the full replay
+against the golden result. A sleep cannot establish this ordering.
 
 ```sh
-cargo test --locked --offline \
-  --manifest-path packages/tofu-core-rs/Cargo.toml \
-  --test engine_resident_serve <test_name>
+cargo test --locked --offline -p tofu-engine-e2e --test engine_resident_serve \
+  -- --test-threads=1 background handoff hands_off handed_off
 ```
 
 `make test-chaos` exercises real engine and storage process recovery. The

@@ -299,6 +299,7 @@ struct BarrierContext<'a> {
     store: &'a StorageV2DurableStore,
     projection: &'a LiveProjection,
     user_message: Message,
+    pending_cut_bytes: Mutex<Option<usize>>,
 }
 
 struct ProcessScriptedProvider<'a> {
@@ -427,6 +428,36 @@ impl<'a> ProcessScriptedProvider<'a> {
     }
 }
 
+// The session joins its delta writer before adopting the reply. Stop that
+// writer on publication of the last committed byte, even if it coalesced or
+// split the scripted chunks. A failed commit cannot signal fault_ready.
+impl EventSink for ProcessScriptedProvider<'_> {
+    fn publish(&self, event: &Value) {
+        let (Some(ctx), Some(index)) = (&self.barrier, self.crash_after_index) else {
+            return;
+        };
+        if event["type"] != "delta" {
+            return;
+        }
+        let Some(text) = event["content"].as_str() else {
+            return;
+        };
+        let mut pending = ctx
+            .pending_cut_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(remaining) = pending.as_mut() {
+            *remaining = remaining
+                .checked_sub(text.len())
+                .expect("unexpected cut delta");
+            if *remaining == 0 {
+                drop(pending);
+                self.block_at_barrier(index, &[]);
+            }
+        }
+    }
+}
+
 impl ProviderPort for ProcessScriptedProvider<'_> {
     fn stream(
         &self,
@@ -445,14 +476,6 @@ impl ProviderPort for ProcessScriptedProvider<'_> {
             match kind.as_str() {
                 "text" | "tool" => {
                     let text = text_field(&step, "text");
-                    for chunk in chunks(&text) {
-                        if cancel.is_cancelled() {
-                            return ProviderOutcome::Cancelled {
-                                partial_text: String::new(),
-                            };
-                        }
-                        on_item(StreamItem::Text(chunk));
-                    }
                     let tool_calls: Vec<ToolCall> = step
                         .get("calls")
                         .and_then(Value::as_array)
@@ -467,10 +490,30 @@ impl ProviderPort for ProcessScriptedProvider<'_> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let cut = self.crash_after_index == Some(index);
+                    // Tool announcements already drain prior deltas synchronously.
+                    let cut_on_publish = cut && tool_calls.is_empty() && !text.is_empty();
+                    if cut_on_publish {
+                        let ctx = self
+                            .barrier
+                            .as_ref()
+                            .expect("missing initial crash context");
+                        *ctx.pending_cut_bytes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(text.len());
+                    }
+                    for chunk in chunks(&text) {
+                        if cancel.is_cancelled() {
+                            return ProviderOutcome::Cancelled {
+                                partial_text: String::new(),
+                            };
+                        }
+                        on_item(StreamItem::Text(chunk));
+                    }
                     for call in &tool_calls {
                         on_item(StreamItem::ToolCall(call.clone()));
                     }
-                    if self.crash_after_index == Some(index) {
+                    if cut && !cut_on_publish {
                         self.block_at_barrier(index, &tool_calls);
                     }
                     let finish_reason = if tool_calls.is_empty() {
@@ -816,6 +859,7 @@ fn run_initial(
             store: &store,
             projection: &projection,
             user_message: user_message.clone(),
+            pending_cut_bytes: Mutex::new(None),
         }),
     };
     let tools = ScriptedTools::from_input(input);
@@ -838,7 +882,7 @@ fn run_initial(
             provider: &provider,
             tools: &tools,
             store: &store,
-            sink: &NullSink,
+            sink: &provider,
             redactor: &redactor,
             pause: &pause,
         },

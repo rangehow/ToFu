@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
@@ -8,8 +9,8 @@ use serde_json::json;
 
 use tofu_harness_index::{
     cosine_distance, dot_product, l2_norm, l2_squared, Bm25Index, DistanceMetric, HybridDoc,
-    HybridIndex, HybridQuery, IndexError, IndexScope, KvRead, KvWrite, MemKv, SearchFilter,
-    TemporalBoost, VectorIndex, EXACT_SCAN_THRESHOLD,
+    HybridIndex, HybridQuery, HybridReadCache, IndexError, IndexScope, KvEntry, KvRead, KvWrite,
+    MemKv, SearchFilter, TemporalBoost, VectorIndex, EXACT_SCAN_THRESHOLD,
 };
 
 fn random_unit_vec(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f32> {
@@ -614,6 +615,7 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
     let mut rng = ChaCha8Rng::seed_from_u64(0x9876_5432_10FE_DCBA);
     let dim = 32;
     let (_, vecs) = generate_clustered_vectors(&mut rng, 380, dim, 8, 0.2);
+    let doc_count = vecs.len();
 
     // Share ONE underlying KV store across two different tenants.
     let mut kv = MemKv::new();
@@ -651,7 +653,7 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
         )
         .unwrap();
 
-    // Selective filtered vector-only search on tenant_a (> 256 vectors -> HNSW filtered traversal!).
+    // Selective hybrid search on tenant_a (> 256 vectors -> HNSW filtered traversal).
     let mut filter_meta = BTreeMap::new();
     filter_meta.insert("priority".to_string(), json!("critical"));
 
@@ -665,7 +667,31 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
         temporal_boost: None,
     };
 
-    let a_hits = tenant_a.search(&kv, &query).unwrap();
+    struct CountDocReads<'a> {
+        kv: &'a MemKv,
+        prefix: Vec<u8>,
+        reads: Cell<usize>,
+    }
+
+    impl KvRead for CountDocReads<'_> {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+            if key.starts_with(&self.prefix) {
+                self.reads.set(self.reads.get() + 1);
+            }
+            self.kv.get(key)
+        }
+
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
+            self.kv.scan_prefix(prefix)
+        }
+    }
+
+    let counted = CountDocReads {
+        kv: &kv,
+        prefix: [tenant_a.scope().as_bytes(), b"/doc/"].concat(),
+        reads: Cell::new(0),
+    };
+    let a_hits = tenant_a.search(&counted, &query).unwrap();
     assert_eq!(
         a_hits.len(),
         10,
@@ -676,6 +702,23 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
         assert_eq!(hit.namespace, "vip");
         assert_eq!(hit.metadata["priority"], json!("critical"));
     }
+    // Every document matches the text, but too few pass to fill the candidate set.
+    // Filter each once across both legs, then hydrate only the final hits.
+    assert_eq!(counted.reads.replace(0), doc_count + a_hits.len());
+
+    let cache = HybridReadCache::new();
+    let root = kv.root_fingerprint();
+    assert_eq!(
+        tenant_a.search_cached(&kv, &cache, root, &query).unwrap(),
+        a_hits
+    );
+    assert_eq!(
+        tenant_a
+            .search_cached(&counted, &cache, root, &query)
+            .unwrap(),
+        a_hits
+    );
+    assert_eq!(counted.reads.get(), 0);
 
     // Tenant B only sees its own single doc, never tenant A's 380 docs.
     let b_hits = tenant_b.search(&kv, &query).unwrap();
@@ -691,6 +734,79 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
             .unwrap()
             .len()
             == 1
+    );
+}
+
+#[test]
+fn filtered_exact_scan_checks_unexamined_candidates_and_preserves_rrf_ties() {
+    let index = HybridIndex::cosine(IndexScope::for_tenant("acme", "filtered").unwrap());
+    let mut kv = MemKv::new();
+    let doc = |id: &str, embedding, allowed, created_at_ms| HybridDoc {
+        id: id.into(),
+        text: "shared".into(),
+        namespace: "notes".into(),
+        metadata: json!({"allowed": allowed}),
+        embedding,
+        created_at_ms,
+    };
+    let mut docs = vec![
+        doc("b", Some(vec![1.0, 0.0]), true, 0),
+        doc("a", Some(vec![0.8, 0.6]), true, 0),
+        doc("0", Some(vec![1.0, 0.0]), false, 100),
+        doc("y", Some(vec![1.0, 0.0]), false, 100),
+        doc("z", Some(vec![0.0, 1.0]), true, 100),
+    ];
+    // Fill the text candidate list before BM25 checks y or z. Both still need
+    // a predicate check in the vector scan, unlike the already rejected 0.
+    docs.extend((0..64).map(|i| doc(&format!("m{i}"), None, true, 0)));
+    index.upsert_batch(&mut kv, &docs).unwrap();
+
+    let mut query = HybridQuery::hybrid("shared", vec![1.0, 0.0], 3);
+    query.metadata_eq.insert("allowed".into(), json!(true));
+    query.temporal_boost = Some(TemporalBoost {
+        reference_time_ms: 100,
+        half_life_ms: 1,
+        weight: 3.0,
+    });
+    let cache = HybridReadCache::new();
+    let root = kv.root_fingerprint();
+    let hits = index.search(&kv, &query).unwrap();
+    assert_eq!(
+        index.search_cached(&kv, &cache, root, &query).unwrap(),
+        hits
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a", "b"]
+    );
+    assert_eq!(hits[0].bm25_rank, None);
+    assert_eq!(hits[0].vector_rank, Some(3));
+    assert_eq!(hits[1].score.to_bits(), hits[2].score.to_bits());
+
+    // The vector leg must still surface corrupt metadata outside the BM25 cutoff.
+    let mut corrupt = kv.fork();
+    corrupt
+        .put(b"t/acme/filtered/doc/y".to_vec(), b"{".to_vec())
+        .unwrap();
+    assert!(matches!(
+        index.search(&corrupt, &query),
+        Err(IndexError::Codec(_))
+    ));
+
+    // Changing the predicate on the same snapshot must reconsider prior rejections.
+    query.metadata_eq.insert("allowed".into(), json!(false));
+    let hits = index.search(&kv, &query).unwrap();
+    assert_eq!(
+        index.search_cached(&kv, &cache, root, &query).unwrap(),
+        hits
+    );
+    assert_eq!(
+        hits.iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "y"]
     );
 }
 

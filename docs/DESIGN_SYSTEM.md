@@ -19,6 +19,9 @@ The design system removes the vacuum instead of policing taste:
   fixed vocabulary — misalignment becomes unrepresentable.
 - **The UI kit** (`30-ui-kit.css` + `frontend/src/ui/`) provides one
   implementation per control, consumed through factories.
+  Native folds use `createDisclosureSummary` in DOM code (license details)
+  or `<summary class="ui-disclosure">` in markup (blocked downloads).
+  The shared chevron follows the native open state.
 - **The gallery** (designs/ui-gallery/ (retired to git history)) makes every control inspectable in
   all three themes at desktop and mobile widths, with structural and
   contrast proofs (`verify`, `capture`).
@@ -123,11 +126,6 @@ not application code.)
 Mounted surfaces pass their container's `ownerDocument` so controls remain in
 that DOM realm (including embedded views and isolated test documents); styling
 and native keyboard behavior are identical.
-
-For a native `<details>` control, use `createDisclosureSummary(doc, label)`
-in DOM code. Static summary markup uses the shared `ui-disclosure` class
-described in `frontend/src/ui/disclosure.ts`. The subscription ledger and
-blocked client downloads follow the same open and closed indicators.
 
 Shared buttons honor native `hidden`: author display rules must not restore
 invisible retry/reload actions to layout or the keyboard focus order.
@@ -396,12 +394,17 @@ The assistant byline, narration, process labels, localized **Answer** title and
 answer text share `--conversation-reading-inset`; the avatar occupies the gutter
 instead of shifting a separate grid column. For at least three direct Markdown
 headings the answer toolbar carries a bounded **On this page** menu (at most 32
-headings). Navigation focuses the actual
-current heading; replay retains menu focus. The first answer heading is 28px on
-desktop / 22px on phones, with 16px prose. The Answer title identifies settled
-authored content and never declares success. During generation every content block keeps
-the narration treatment, regardless of translation progress; only authoritative
-Turn settlement enables the answer title, hierarchy and bilingual disclosure.
+headings). When a rich card loads, the menu follows the prose sections on both
+sides of the card. Card titles and headings inside quotes stay out of the menu.
+Up and Down open the outline at either end and move between entries.
+Home and End jump to the first and last entries while the outline is open.
+Escape closes it and returns focus to the summary. Activating an entry
+focuses the current heading and replay retains menu focus.
+The first answer heading is 28px on desktop / 22px on phones, with 16px prose.
+The Answer title identifies settled authored content and never declares success.
+During generation every content block keeps the narration treatment,
+regardless of translation progress. Only authoritative Turn settlement enables
+the answer title, hierarchy and bilingual disclosure.
 
 **Grouped reply card (2026-10-31).** Problem (owner report): once calls were
 grouped, the panel still used the compact action grammar — one glyph-less

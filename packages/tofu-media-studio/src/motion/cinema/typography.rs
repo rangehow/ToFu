@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -47,12 +48,45 @@ impl RgbaLayer {
                     format!("invalid PNG layer: {e}"),
                 )
             })?
-            .to_rgba8();
+            .into_rgba8();
         Ok(Self {
             width: rgba.width() as usize,
             height: rgba.height() as usize,
             data: rgba.into_raw(),
         })
+    }
+
+    /// The compositor knows the canvas size for the lifetime of a cutlist.
+    /// Keep one contiguous span per painted row, including faint antialiased
+    /// edges and any transparent gaps between glyphs.
+    pub(super) fn prepare(self, width: usize, height: usize) -> PreparedLayer {
+        if self.width != width || self.height != height || width == 0 {
+            return PreparedLayer::Full(self);
+        }
+        let mut spans = Vec::new();
+        let mut bytes = 0;
+        for (y, row) in self.data.chunks_exact(width * 4).enumerate() {
+            let Some(left) = row.chunks_exact(4).position(|px| px[3] != 0) else {
+                continue;
+            };
+            let right = row
+                .chunks_exact(4)
+                .rposition(|px| px[3] != 0)
+                .unwrap_or(left);
+            let span = y * width + left..y * width + right + 1;
+            bytes += span.len() * 4;
+            spans.push(span);
+        }
+        // Dense overlays can cost more to index than to keep intact.
+        let spans = spans.into_boxed_slice();
+        if bytes + std::mem::size_of_val(&*spans) >= self.data.len() {
+            return PreparedLayer::Full(self);
+        }
+        let mut rgba = Vec::with_capacity(bytes);
+        for span in &spans {
+            rgba.extend_from_slice(&self.data[span.start * 4..span.end * 4]);
+        }
+        PreparedLayer::Rows { spans, rgba }
     }
 
     /// Composite this RGBA layer over `dst` with global `opacity` (`0.0..=1.0`).
@@ -63,21 +97,7 @@ impl RgbaLayer {
             return;
         }
         if self.width == dst.width && self.height == dst.height {
-            let n = dst.width * dst.height;
-            for i in 0..n {
-                let a = (self.data[i * 4 + 3] as f32 / 255.0) * op;
-                if a <= 1e-4 {
-                    continue;
-                }
-                let inv = 1.0 - a;
-                let sr = self.data[i * 4] as f32 / 255.0;
-                let sg = self.data[i * 4 + 1] as f32 / 255.0;
-                let sb = self.data[i * 4 + 2] as f32 / 255.0;
-                let base = i * 3;
-                dst.data[base] = dst.data[base] * inv + sr * a;
-                dst.data[base + 1] = dst.data[base + 1] * inv + sg * a;
-                dst.data[base + 2] = dst.data[base + 2] * inv + sb * a;
-            }
+            composite_rgba(&mut dst.data, &self.data, op);
             return;
         }
         let sx_ratio = self.width as f32 / dst.width as f32;
@@ -100,6 +120,48 @@ impl RgbaLayer {
                 dst.data[di + 1] = dst.data[di + 1] * inv + sg * a;
                 dst.data[di + 2] = dst.data[di + 2] * inv + sb * a;
             }
+        }
+    }
+}
+
+pub(super) enum PreparedLayer {
+    Full(RgbaLayer),
+    /// Linear pixel ranges in the canvas and their concatenated RGBA bytes.
+    Rows {
+        spans: Box<[Range<usize>]>,
+        rgba: Vec<u8>,
+    },
+}
+
+impl PreparedLayer {
+    pub(super) fn composite_onto(&self, dst: &mut RgbF32, opacity: f32) {
+        match self {
+            Self::Full(layer) => layer.composite_onto(dst, opacity),
+            Self::Rows { spans, rgba } => {
+                let op = opacity.clamp(0.0, 1.0);
+                if op <= 1e-4 {
+                    return;
+                }
+                let mut src = rgba.as_slice();
+                for span in spans {
+                    let (row, rest) = src.split_at(span.len() * 4);
+                    composite_rgba(&mut dst.data[span.start * 3..span.end * 3], row, op);
+                    src = rest;
+                }
+            }
+        }
+    }
+}
+
+fn composite_rgba(dst: &mut [f32], src: &[u8], opacity: f32) {
+    for (rgb, rgba) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+        let a = (rgba[3] as f32 / 255.0) * opacity;
+        if a <= 1e-4 {
+            continue;
+        }
+        let inv = 1.0 - a;
+        for c in 0..3 {
+            rgb[c] = rgb[c] * inv + (rgba[c] as f32 / 255.0) * a;
         }
     }
 }

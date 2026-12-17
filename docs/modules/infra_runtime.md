@@ -66,6 +66,10 @@ worker lets startup continue until the instance lock and readiness checks
 pass. A foreign listener or one whose owner remains unknown reports a
 conflict.
 
+A repeated start before the launched worker publishes its instance lock
+reuses the recorded port and data directory. The worker's launch arguments
+and environment stay in effect while startup finishes.
+
 ## Readiness liveness contract
 
 `/api/health` is a pure liveness/identity endpoint. `/api/ready` (and

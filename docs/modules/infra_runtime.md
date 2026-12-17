@@ -1390,7 +1390,10 @@ but no Python application process runs from this repository.
   count (with bounded `mpsc::Sender` queues reusing
   `TOFU_PUSH_EVENT_QUEUE_CAPACITY` and dropping overflow with structured
   warnings/counters) so zero-subscription webhook hosts keep `deliver_lazy`
-  allocation-free; `coalesce_stream_snapshots`
+  allocation-free. The host detaches the startup subscription read. Lifecycle
+  tests await that same task before checking unregister or invalidating an
+  owner so a second read cannot race the background load.
+  `coalesce_stream_snapshots`
   (`packages/tofu-front-rs/host/src/push/commit_batch.rs`) runs in linear O(N)
   time; `ConversationWakeBroker`
   (`packages/tofu-front-rs/host/src/conversation_sse.rs`) partitions state by

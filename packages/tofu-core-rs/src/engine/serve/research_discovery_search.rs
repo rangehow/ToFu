@@ -19,7 +19,7 @@ const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
 const SEARCH_LIMIT_PER_QUERY: usize = 40;
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),

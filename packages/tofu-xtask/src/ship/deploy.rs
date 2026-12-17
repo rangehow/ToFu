@@ -1,7 +1,8 @@
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -19,6 +20,210 @@ use super::publish::{
     prune_old_releases, prune_stale_frontend_assets, run_script_checked, ship_usage,
     ActivatedRelease,
 };
+
+pub(super) const SHIP_LOCK_REL_PATH: &str = "data/.ship.lock";
+
+/// Cross-process exclusive advisory lock guarding the full `tofu-xtask ship`
+/// lifecycle (from reading `HEAD` and live state through build, publish,
+/// restart, verification, rollback, and receipt updates).
+///
+/// The lock file is intentionally never unlinked on drop so queued waiters
+/// always contend on the same inode.
+#[derive(Debug)]
+pub(super) struct ShipLockGuard {
+    file: File,
+    path: PathBuf,
+    started_at_unix: u64,
+    checkout: String,
+}
+
+impl ShipLockGuard {
+    #[cfg(test)]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn acquire(root: &Path, head: Option<&str>) -> Result<Self, String> {
+        let lock_path = root.join(SHIP_LOCK_REL_PATH);
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create ship lock dir {}: {e}", parent.display()))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "ship lock {} is not a regular file",
+                    lock_path.display()
+                ));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("open ship lock {}: {e}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat ship lock {}: {e}", lock_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "ship lock {} is not a regular file",
+                lock_path.display()
+            ));
+        }
+
+        let contended = loop {
+            #[allow(clippy::incompatible_msrv)]
+            match file.try_lock() {
+                Ok(()) => break false,
+                Err(TryLockError::WouldBlock) => break true,
+                Err(TryLockError::Error(err)) if err.kind() == io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(TryLockError::Error(err)) => {
+                    return Err(format!("lock {}: {err}", lock_path.display()));
+                }
+            }
+        };
+
+        if contended {
+            let holder = read_lock_holder_summary(&mut file);
+            eprintln!("[ship] waiting for exclusive lock {SHIP_LOCK_REL_PATH} held by {holder}");
+            loop {
+                #[allow(clippy::incompatible_msrv)]
+                match file.lock() {
+                    Ok(()) => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("lock {}: {err}", lock_path.display())),
+                }
+            }
+        }
+
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let checkout = fs::canonicalize(root)
+            .unwrap_or_else(|_| root.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let mut guard = Self {
+            file,
+            path: lock_path,
+            started_at_unix,
+            checkout,
+        };
+        if let Err(err) = guard.write_metadata(head.unwrap_or("")) {
+            eprintln!("[ship] warning: failed to write {SHIP_LOCK_REL_PATH} metadata: {err}");
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn record_head(&mut self, head: &str) -> Result<(), String> {
+        self.write_metadata(head)
+    }
+
+    fn write_metadata(&mut self, head: &str) -> Result<(), String> {
+        let doc = json!({
+            "pid": std::process::id(),
+            "startedAtUnix": self.started_at_unix,
+            "head": head,
+            "checkout": self.checkout,
+        });
+        let payload = format!("{doc}\n");
+        self.file
+            .set_len(0)
+            .map_err(|e| format!("truncate {}: {e}", self.path.display()))?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("seek {}: {e}", self.path.display()))?;
+        self.file
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        self.file
+            .flush()
+            .map_err(|e| format!("flush {}: {e}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+impl Drop for ShipLockGuard {
+    fn drop(&mut self) {
+        #[allow(clippy::incompatible_msrv)]
+        let _ = self.file.unlock();
+    }
+}
+
+fn read_lock_holder_summary(file: &mut File) -> String {
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return "unknown holder".to_owned();
+    }
+    let mut raw = String::new();
+    if file.read_to_string(&mut raw).is_err() {
+        return "unknown holder".to_owned();
+    }
+    format_lock_holder_summary(&raw)
+}
+
+fn format_lock_holder_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown holder".to_owned();
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return "unknown holder (unparseable metadata)".to_owned();
+    };
+    let mut parts = Vec::new();
+    if let Some(pid) = map.get("pid").and_then(Value::as_u64) {
+        parts.push(format!("pid={pid}"));
+    }
+    if let Some(head) = map
+        .get("head")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let short: String = head.chars().take(12).collect();
+        parts.push(format!("head={short}"));
+    }
+    if let Some(started) = map.get("startedAtUnix").and_then(Value::as_u64) {
+        parts.push(format!("startedAtUnix={started}"));
+    }
+    if let Some(checkout) = map
+        .get("checkout")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("checkout={checkout}"));
+    }
+    if let Some(command) = map
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("command={command}"));
+    }
+    if parts.is_empty() {
+        "unknown holder".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub(super) fn acquire_ship_lock_if_needed(
+    root: &Path,
+    plan_only: bool,
+    head: Option<&str>,
+) -> Result<Option<ShipLockGuard>, String> {
+    if plan_only {
+        return Ok(None);
+    }
+    ShipLockGuard::acquire(root, head).map(Some)
+}
 
 pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let mut plan_only = false;
@@ -101,7 +306,17 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let supervisor_url = format!("http://127.0.0.1:{supervisor_port}");
     let total_started = Instant::now();
 
+    // Serialize mutating ships before reading HEAD, inspecting live state, or
+    // planning so queued callers observe the freshly deployed state. Dry-run
+    // `--plan` skips the lock and remains non-blocking.
+    let mut ship_lock = acquire_ship_lock_if_needed(root, plan_only, None)?;
+
     let head_at_start = git_head(root)?;
+    if let Some(guard) = ship_lock.as_mut() {
+        if let Err(err) = guard.record_head(&head_at_start) {
+            eprintln!("[ship] warning: failed to update {SHIP_LOCK_REL_PATH} metadata: {err}");
+        }
+    }
     let live = inspect_live(root, &server_url, &supervisor_url);
     let graph = load_workspace_graph(root)?;
     let changed_files = git_changed_files_since(root, live.running_revision.as_deref());

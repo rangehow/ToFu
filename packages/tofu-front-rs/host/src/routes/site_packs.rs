@@ -8,9 +8,11 @@
 //! `<data_dir>/config/site_packs/` (user).
 //! Also exports `pack_auth_catalog()` for `routes/auth_sources.rs`.
 
+use crate::auth::AuthContext;
 use crate::routes::{
-    is_strict_int, parse_json_body, percent_decode_segment, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found, NativeRoutes,
+    is_strict_int, parse_json_body, percent_decode_segment, require_owner_id,
+    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
+    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1305,9 +1307,13 @@ pub async fn handle(
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if path == "/api/v4/site-packs" && matches!(method, &Method::GET | &Method::HEAD) {
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
         let packs: Vec<Value> = load_packs(routes).into_iter().map(|p| p.to_row()).collect();
         let count = packs.len();
         return Some(v4_conditional_read_response(
@@ -1319,6 +1325,17 @@ pub async fn handle(
     }
 
     if path == "/api/v4/site-packs" && *method == Method::POST {
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
+        if !principal.is_some_and(|ctx| ctx.has_scope("admin")) {
+            return Some(v4_forbidden(
+                method,
+                "Admin scope required",
+                path,
+                request_id,
+            ));
+        }
         let data = match parse_json_body(body, headers, false, false, None) {
             Ok(m) => m,
             Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
@@ -1365,6 +1382,17 @@ pub async fn handle(
     if *method == Method::DELETE {
         if let Some(raw_id) = path.strip_prefix("/api/v4/site-packs/") {
             if !raw_id.is_empty() && !raw_id.contains('/') {
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
+                if !principal.is_some_and(|ctx| ctx.has_scope("admin")) {
+                    return Some(v4_forbidden(
+                        method,
+                        "Admin scope required",
+                        path,
+                        request_id,
+                    ));
+                }
                 let pack_id = percent_decode_segment(raw_id)?;
                 if !is_valid_pack_id(&pack_id) {
                     return Some(v4_not_found(
@@ -1412,4 +1440,136 @@ pub async fn handle(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{local_admin_context, AuthContext};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn principal(scopes: &[&str]) -> AuthContext {
+        AuthContext {
+            key_id: "k".into(),
+            name: "u".into(),
+            scopes: scopes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn site_packs_mutations_require_admin_while_get_stays_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let member = principal(&["capabilities", "chat"]);
+        let admin = principal(&["admin"]);
+        let open = local_admin_context();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/site-packs",
+                &HeaderMap::new(),
+                b"",
+                Some(&member),
+                "r1"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/site-packs",
+                &headers,
+                b"{}",
+                Some(&member),
+                "r2"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&member),
+                "r3"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        // Admin and open-mode principals pass the scope gate (reaching 400/404 validation).
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/site-packs",
+                &headers,
+                b"{}",
+                Some(&admin),
+                "r4"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            handle(
+                &routes,
+                &Method::DELETE,
+                "/api/v4/site-packs/demo",
+                &HeaderMap::new(),
+                b"",
+                Some(&open),
+                "r5"
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }

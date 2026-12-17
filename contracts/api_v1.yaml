@@ -13922,11 +13922,55 @@ paths:
                 $ref: '#/components/schemas/Problem'
       security: [{bearerAuth: []}]
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/licensing/workflows:
+    get:
+      operationId: licensing_workflows
+      tags: [licensing]
+      summary: Read the current subscriber workflows
+      description: |
+        Merchant-hosted, private, no-store. Requires an authenticated account,
+        a server-assigned paid order, an active issuer signature and no revocation.
+        Open mode and local license activation confer no access. No query parameters.
+        Returns 403 for an ineligible account and 404 when the service is disabled.
+      responses:
+        '200':
+          description: Latest workflow collection for the authenticated subscriber
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [revision, workflows]
+                    additionalProperties: false
+                    properties:
+                      revision: { type: string }
+                      workflows:
+                        type: array
+                        items:
+                          type: object
+                          required: [title, prompt]
+                          additionalProperties: false
+                          properties:
+                            title: { type: string }
+                            prompt: { type: string }
+                  meta: { type: object }
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/licensing/export-gate:
     post:
       operationId: licensing_export_gate
       tags: [licensing]
       summary: Evaluate and record a licensed export
+      description: The server selects the entitlement from the deliverable kind. If supplied, feature must match that kind.
       responses:
         '200':
           description: Success

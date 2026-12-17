@@ -531,7 +531,7 @@ fn dispatch_v4<'a>(
             routes, m, p, q, h, b, peer, auth, rid,
         ))),
         "scheduler" | "timer" => Some(Box::pin(scheduler::handle(routes, m, p, q, h, auth, rid))),
-        "site-packs" => Some(Box::pin(site_packs::handle(routes, m, p, h, b, rid))),
+        "site-packs" => Some(Box::pin(site_packs::handle(routes, m, p, h, b, auth, rid))),
         "skills" => Some(Box::pin(skills::handle(routes, m, p, q, h, b, auth, rid))),
         "slides" => Some(Box::pin(slides::handle(routes, m, p, q, h, b, auth, rid))),
         "swarm" => Some(Box::pin(swarm::handle(routes, m, p, q, h, auth, rid))),

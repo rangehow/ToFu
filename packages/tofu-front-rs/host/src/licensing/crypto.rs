@@ -154,7 +154,7 @@ pub fn verify_and_evaluate(
         Err(_) => return community_report(LicenseStatus::Malformed, fallback_subject),
     };
 
-    if payload.validate().is_err() {
+    if payload.validate().is_err() || payload.issued_at > now_unix {
         return community_report(LicenseStatus::Malformed, fallback_subject);
     }
 

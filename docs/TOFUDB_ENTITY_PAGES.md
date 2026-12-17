@@ -63,6 +63,11 @@ background sampler or durable namespace is added.
 
 ## Reading a stable view
 
+Physical forward and reverse scans share the same half-open interval,
+positive limit check and leaf accounting in `Tree::scan_ordered`. Only the
+visit order changes. Separate wrappers used to duplicate the walk setup
+and report different errors for the same invalid interval.
+
 When a range read built an intermediate vector of tree rows, it copied even
 the values hidden by newer writes. Ordinary pages now lend slices to a single
 ordered merge. Staged writes take precedence over the pinned overlay, which

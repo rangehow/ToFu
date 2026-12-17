@@ -243,13 +243,13 @@ impl LicenseStore {
         &self,
         owner_user_id: &str,
         tenant_id: Option<&str>,
-        feature: CommercialFeature,
         kind: DeliverableKind,
         title: &str,
         pages: Option<u32>,
         now_unix: u64,
     ) -> Result<ExportGateEvaluation, StoreError> {
         let owner = validate_owner_id(owner_user_id)?;
+        let feature = kind.default_feature();
         let (snap, decision) = self.check_feature(owner, tenant_id, feature, now_unix)?;
         let clean_title = sanitize_title(title);
 
@@ -425,7 +425,6 @@ mod tests {
             .evaluate_export_gate(
                 "1",
                 None,
-                CommercialFeature::PdfRelayoutFullExport,
                 DeliverableKind::PdfTranslation,
                 "Attention Is All You Need (ZH)",
                 Some(15),
@@ -471,7 +470,6 @@ mod tests {
             .evaluate_export_gate(
                 "1",
                 None,
-                CommercialFeature::SlidesMorphCleanExport,
                 DeliverableKind::SlidesPptx,
                 "NeurIPS Oral Deck",
                 Some(24),

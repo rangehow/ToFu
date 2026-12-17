@@ -4930,7 +4930,11 @@ pub fn run_source_checks_dir(payload: &Value) -> PaperResult<Value> {
 
 /// Op: `build_pdf_size_page_row`
 pub fn build_pdf_size_page_row(payload: &Value) -> PaperResult<Value> {
-    let data_len = payload.get("data_len").and_then(Value::as_u64).unwrap_or(0);
+    let data_len = payload
+        .get("data_len")
+        .and_then(Value::as_u64)
+        .or_else(|| payload.get("size_bytes").and_then(Value::as_u64))
+        .unwrap_or(0);
     let receipt_pdf_size = payload
         .get("receipt")
         .and_then(|r| r.get("artifacts"))
@@ -5053,6 +5057,80 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(row["message"], "PDF 1.00 MiB, 8 pages (build abcdef012345)");
+    }
+
+    #[test]
+    fn build_pdf_size_page_row_accepts_data_len_and_size_bytes_with_precedence() {
+        let from_size_bytes = build_pdf_size_page_row(&json!({
+            "size_bytes": 1_572_864,
+            "pages": 4,
+            "build_id": "1234567890ab",
+        }))
+        .expect("build row from size_bytes");
+        assert_eq!(from_size_bytes["code"], "pdf_size_pages");
+        assert_eq!(
+            from_size_bytes["message"],
+            "PDF 1.50 MiB, 4 pages (build 1234567890ab)"
+        );
+
+        let from_data_len = build_pdf_size_page_row(&json!({
+            "data_len": 2_621_440,
+            "pages": 6,
+            "build_id": "fedcba987654",
+        }))
+        .expect("build row from data_len");
+        assert_eq!(
+            from_data_len["message"],
+            "PDF 2.50 MiB, 6 pages (build fedcba987654)"
+        );
+
+        let both_present = build_pdf_size_page_row(&json!({
+            "data_len": 2_097_152,
+            "size_bytes": 5_242_880,
+            "pages": 10,
+            "build_id": "aaaa",
+        }))
+        .expect("build row with data_len precedence");
+        assert_eq!(
+            both_present["message"],
+            "PDF 2.00 MiB, 10 pages (build aaaa)"
+        );
+
+        let explicit_zero_data_len = build_pdf_size_page_row(&json!({
+            "data_len": 0,
+            "size_bytes": 524_288,
+            "pages": 1,
+            "build_id": "dddd",
+        }))
+        .expect("build row with explicit zero data_len");
+        assert_eq!(
+            explicit_zero_data_len["message"],
+            "PDF 0.00 MiB, 1 pages (build dddd)"
+        );
+
+        let null_data_len_falls_back = build_pdf_size_page_row(&json!({
+            "data_len": Value::Null,
+            "size_bytes": 524_288,
+            "pages": 1,
+            "build_id": "bbbb",
+        }))
+        .expect("build row when data_len is null");
+        assert_eq!(
+            null_data_len_falls_back["message"],
+            "PDF 0.50 MiB, 1 pages (build bbbb)"
+        );
+
+        let receipt_still_wins = build_pdf_size_page_row(&json!({
+            "receipt": {"artifacts": [{"name": "document.pdf", "size_bytes": 3_145_728}]},
+            "size_bytes": 524_288,
+            "pages": 3,
+            "build_id": "cccc",
+        }))
+        .expect("build row when receipt is present");
+        assert_eq!(
+            receipt_still_wins["message"],
+            "PDF 3.00 MiB, 3 pages (build cccc)"
+        );
     }
 
     #[test]

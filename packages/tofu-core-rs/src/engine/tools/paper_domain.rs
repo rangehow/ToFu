@@ -792,7 +792,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                             pdf_pages = pg.as_i64();
                         }
                         if let Ok(size_row) = tofu_paper::tex_diagnostics::build_pdf_size_page_row(
-                            &json!({"size_bytes": size_bytes, "pages": pdf_pages}),
+                            &json!({"data_len": size_bytes, "pages": pdf_pages}),
                         ) {
                             if !size_row.is_null() {
                                 pdf_rows.push(size_row);
@@ -2588,5 +2588,40 @@ mod tests {
                 .contains("binary not found"),
             "unexpected missing row: {rows:?}"
         );
+    }
+
+    #[test]
+    fn paper_check_reports_nonzero_pdf_size_mib() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        std::fs::write(ws.path().join("main.tex"), SAMPLE_TEX).expect("write main.tex");
+
+        let pdf_size: u64 = 1_572_864; // 1.50 MiB
+        let pdf_path = ws.path().join("main.pdf");
+        {
+            let mut f = std::fs::File::create(&pdf_path).expect("create main.pdf");
+            f.write_all(b"%PDF-1.4\n/Type /Pages /Type /Page /Type /Page\n%%EOF\n")
+                .expect("write pdf bytes");
+            f.set_len(pdf_size).expect("set pdf len");
+        }
+
+        let checked = dispatch_paper(
+            "paper_check",
+            &json!({
+                "workspace": ws.path().to_string_lossy(),
+                "path": "main.tex",
+                "scope": "pdf",
+            }),
+        )
+        .expect("paper_check(scope=pdf) should succeed");
+        assert_eq!(checked["pdf_pages"], json!(2));
+
+        let size_row = checked["pdf_rows"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r.get("code").and_then(Value::as_str) == Some("pdf_size_pages"))
+            })
+            .expect("pdf_size_pages row must be present");
+        assert_eq!(size_row["message"], json!("PDF 1.50 MiB, 2 pages (build )"));
     }
 }

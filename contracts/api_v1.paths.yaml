@@ -4353,8 +4353,17 @@ paths:
       summary: Read-only aggregated first-screen workspace bootstrap payload
       description: Aggregates identity, durable UI language, auth mode, server config,
         model routing, folders, conversation catalog header, and pending resume state
-        into one conditional-GET round-trip.
-      parameters: []
+        into one conditional-GET round-trip. Pass `exclude=modelRouting` to skip the
+        model-routing handler and return a null `modelRouting` field without degrading
+        `ready.storageReady`; unknown section names return `400`.
+      parameters:
+      - name: exclude
+        in: query
+        required: false
+        description: Optional comma-separated list of allowlisted bootstrap sections
+          to omit (`modelRouting`). Empty or absent returns the full payload.
+        schema:
+          type: string
       responses:
         '200':
           description: OK
@@ -4365,6 +4374,12 @@ paths:
                 additionalProperties: true
         '304':
           description: Not Modified
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '401':
           description: Unauthorized
           content:

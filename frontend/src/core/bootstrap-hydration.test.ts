@@ -64,4 +64,30 @@ describe('bootstrap-hydration', () => {
     expect(await consumeBootstrapSection('serverConfig')).toBeUndefined();
     expect(await consumeBootstrapSection('folders')).toBeUndefined();
   });
+
+  it('resolves excluded sections immediately to undefined without waiting for in-flight bootstrap', async () => {
+    let resolveBootstrap!: (val: WorkspaceBootstrapPayload | null) => void;
+    startWorkspaceBootstrap(
+      () =>
+        new Promise<WorkspaceBootstrapPayload | null>((resolve) => {
+          resolveBootstrap = resolve;
+        }),
+      { exclude: ['modelRouting'] },
+    );
+
+    // Must settle immediately to undefined while bootstrap is still pending.
+    const excluded = await Promise.race([
+      consumeBootstrapSection('modelRouting'),
+      Promise.resolve().then(() => 'still-pending' as const),
+    ]);
+    expect(excluded).toBeUndefined();
+
+    // Non-excluded sections still hydrate normally from the same in-flight bootstrap.
+    const configRead = consumeBootstrapSection('serverConfig');
+    resolveBootstrap({ serverConfig: { version: 1 }, modelRouting: null });
+    expect(await configRead).toEqual({ version: 1 });
+
+    // Subsequent reads of excluded sections after settlement remain undefined.
+    expect(await consumeBootstrapSection('modelRouting')).toBeUndefined();
+  });
 });

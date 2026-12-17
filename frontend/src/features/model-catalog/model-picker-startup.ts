@@ -15,6 +15,8 @@ export interface ModelPickerStartupPorts<Config, Routing> {
   onBootReady(callback: () => void): () => void;
   isActive?(): boolean;
   onActivityChange?(callback: () => void): () => void;
+  isRoutingActive?(): boolean;
+  onRoutingActivityChange?(callback: () => void): () => void;
   probeBootReady?(): Promise<boolean>;
   scheduleRetry?(callback: () => void, delayMs: number): unknown;
   cancelRetry?(handle: unknown): void;
@@ -41,17 +43,25 @@ export function createModelPickerStartup<Config, Routing>(
   load(): Promise<void>;
   refreshConfig(): Promise<void>;
   adoptRouting(routing: Routing): boolean;
+  ensureRouting(): Promise<void>;
   recover(options?: { refreshIfLoaded?: boolean }): void;
   destroy(): void;
 } {
   let disposed = false;
   let inFlight: Promise<void> | null = null;
   let controller: AbortController | null = null;
+  let inFlightIncludesRouting = false;
   let waitingForRecovery = false;
   let waitingForBootReady = false;
   let bootReadyDuringRequest = false;
   let loaded = false;
   let readyDuringRequest = false;
+  let fullRefreshRequestedDuringRequest = false;
+  let routingDeferred = false;
+  let routingLoaded = false;
+  let routingWakePending = false;
+  let forceRoutingPending = false;
+  let pendingRoutingOnly = false;
   let retryAttempt = 0;
   let retryTimer: unknown = null;
   let bootProbeUsed = false;
@@ -63,6 +73,7 @@ export function createModelPickerStartup<Config, Routing>(
   let configGeneration = 0;
   let latestConfigRead: { generation: number; promise: Promise<void> } | null = null;
   const isActive = () => ports.isActive?.() !== false;
+  const isRoutingActive = () => ports.isRoutingActive?.() !== false;
   const schedule = ports.scheduleRetry ?? ((callback, delayMs) => setTimeout(callback, delayMs));
   const cancel = ports.cancelRetry ?? (handle => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
@@ -107,6 +118,15 @@ export function createModelPickerStartup<Config, Routing>(
     if (revision !== undefined && acceptedRevision !== undefined && revision < acceptedRevision) return false;
     routingGeneration++;
     if (revision !== undefined) acceptedRevision = revision;
+    routingLoaded = true;
+    routingDeferred = false;
+    routingWakePending = false;
+    forceRoutingPending = false;
+    if (pendingRoutingOnly) {
+      waitingForRecovery = false;
+      pendingRoutingOnly = false;
+      cancelScheduledRetry();
+    }
     pendingRouting = { value: routing };
     projectAcceptedRouting();
     return true;
@@ -121,10 +141,25 @@ export function createModelPickerStartup<Config, Routing>(
   function recover(options?: { refreshIfLoaded?: boolean }): void {
     if (disposed || !isActive()) return;
     const refreshIfLoaded = options?.refreshIfLoaded !== false;
+    const shouldWakeDeferredRouting = routingDeferred && (isRoutingActive() || forceRoutingPending);
     if (inFlight) {
-      if (waitingForRecovery || refreshIfLoaded) readyDuringRequest = true;
-    } else if (waitingForRecovery || (loaded && refreshIfLoaded)) {
-      void load();
+      if (waitingForRecovery || refreshIfLoaded) {
+        readyDuringRequest = true;
+        if (refreshIfLoaded) fullRefreshRequestedDuringRequest = true;
+      }
+      if (shouldWakeDeferredRouting && !inFlightIncludesRouting) {
+        routingWakePending = true;
+      }
+    } else if (waitingForRecovery) {
+      void runLoad({
+        resetBudget: true,
+        forceRouting: forceRoutingPending,
+        routingOnly: pendingRoutingOnly && configApplied && !refreshIfLoaded,
+      });
+    } else if (loaded && refreshIfLoaded) {
+      void runLoad({ resetBudget: true, forceRouting: false, routingOnly: false });
+    } else if (shouldWakeDeferredRouting) {
+      void runLoad({ resetBudget: true, forceRouting: forceRoutingPending, routingOnly: configApplied });
     }
   }
   const offBootReady = ports.onBootReady(() => {
@@ -139,27 +174,74 @@ export function createModelPickerStartup<Config, Routing>(
     if (!isActive()) cancelScheduledRetry();
     else recover({ refreshIfLoaded: false });
   });
+  const offRoutingActivity = ports.onRoutingActivityChange?.(() => {
+    if (!isRoutingActive()) {
+      if (pendingRoutingOnly && !forceRoutingPending) {
+        cancelScheduledRetry();
+        waitingForRecovery = false;
+        pendingRoutingOnly = false;
+        routingDeferred = !routingLoaded;
+      }
+      return;
+    }
+    if (disposed || !isActive()) return;
+    if (inFlight) {
+      if (!inFlightIncludesRouting && routingDeferred) routingWakePending = true;
+    } else if (routingDeferred) {
+      void runLoad({ resetBudget: true, forceRouting: false, routingOnly: configApplied });
+    } else if (waitingForRecovery) {
+      void runLoad({
+        resetBudget: false,
+        forceRouting: false,
+        routingOnly: pendingRoutingOnly && configApplied,
+      });
+    }
+  });
 
-  function load(resetBudget = true): Promise<void> {
+  function runLoad(options: {
+    resetBudget: boolean;
+    forceRouting: boolean;
+    routingOnly: boolean;
+  }): Promise<void> {
+    const { resetBudget, forceRouting, routingOnly } = options;
     if (disposed) return Promise.resolve();
     if (inFlight) return inFlight;
     cancelScheduledRetry();
     if (resetBudget) retryAttempt = 0;
+    const includeRouting = routingOnly || forceRouting || isRoutingActive();
     if (!isActive()) {
       waitingForRecovery = true;
+      pendingRoutingOnly = routingOnly;
+      if (forceRouting) forceRoutingPending = true;
+      if (!includeRouting) routingDeferred = true;
       return Promise.resolve();
     }
+    const skipConfig = routingOnly && configApplied;
     readyDuringRequest = false;
+    fullRefreshRequestedDuringRequest = false;
     bootReadyDuringRequest = false;
     waitingForBootReady = false;
+    pendingRoutingOnly = skipConfig;
+    inFlightIncludesRouting = includeRouting;
+    if (forceRouting) forceRoutingPending = true;
+    if (includeRouting) {
+      routingDeferred = false;
+      routingWakePending = false;
+    } else {
+      routingDeferred = true;
+    }
     controller = new AbortController();
     const signal = controller.signal;
     const routingAtStart = routingGeneration;
-    const initialConfig = readConfig(signal);
-    inFlight = Promise.allSettled([initialConfig.promise, read(ports.loadRouting, signal)]).then(async results => {
+    const initialConfig = skipConfig ? null : readConfig(signal);
+    const configPromise: Promise<void> = initialConfig ? initialConfig.promise : Promise.resolve();
+    const routingPromise: Promise<Routing | undefined> = includeRouting
+      ? read(ports.loadRouting, signal)
+      : Promise.resolve(undefined);
+    inFlight = Promise.allSettled([configPromise, routingPromise]).then(async results => {
       // A post-save config refresh can supersede startup while its routing
       // read is pending. Join the current policy before painting that catalog.
-      let configRead = initialConfig;
+      let configRead = initialConfig ?? latestConfigRead;
       let configResult = results[0];
       while (!disposed && latestConfigRead && configRead !== latestConfigRead) {
         configRead = latestConfigRead;
@@ -167,7 +249,7 @@ export function createModelPickerStartup<Config, Routing>(
       }
       if (disposed) return;
       const routing = results[1];
-      const currentRoutingRead = routingAtStart === routingGeneration;
+      const currentRoutingRead = includeRouting && routingAtStart === routingGeneration;
       const failed = [configResult, ...(currentRoutingRead ? [routing] : [])]
         .filter(result => result.status === 'rejected');
       if (failed.length) {
@@ -175,7 +257,14 @@ export function createModelPickerStartup<Config, Routing>(
           ?? failed.find(result => !isTransient(result.reason)) ?? failed[0];
         waitingForBootReady = failure.reason?.code === 'server_boot_failed';
         waitingForRecovery = isTransient(failure.reason);
-        if (!waitingForRecovery) pendingRouting = null;
+        if (!waitingForRecovery) {
+          if (pendingRouting) routingLoaded = false;
+          pendingRouting = null;
+          pendingRoutingOnly = false;
+          forceRoutingPending = false;
+          routingDeferred = false;
+          routingWakePending = false;
+        }
         if (configResult.status === 'rejected' && [401, 403].includes(configResult.reason?.status)) {
           configApplied = false;
         }
@@ -187,6 +276,11 @@ export function createModelPickerStartup<Config, Routing>(
         }
         // Permanent failures cannot be revived by unrelated availability events.
         if (!waitingForRecovery) loaded = false;
+        if (waitingForRecovery && skipConfig && !forceRoutingPending && !isRoutingActive()) {
+          waitingForRecovery = false;
+          pendingRoutingOnly = false;
+          routingDeferred = !routingLoaded;
+        }
         if (!isBootGateError(failure.reason)) ports.showFailure(failure.reason);
         if (isBootGateError(failure.reason) && !bootProbeUsed && ports.probeBootReady) {
           bootProbeUsed = true;
@@ -196,19 +290,29 @@ export function createModelPickerStartup<Config, Routing>(
         }
         return;
       }
-      if (routing.status === 'fulfilled') {
-        const revision = revisionOf(routing.value);
+      if (includeRouting && routing.status === 'fulfilled') {
+        const revision = revisionOf(routing.value as Routing);
         if (currentRoutingRead || (revision !== undefined
             && acceptedRevision !== undefined && revision > acceptedRevision)) {
-          adoptRouting(routing.value);
+          adoptRouting(routing.value as Routing);
         }
       }
+      if (includeRouting) {
+        forceRoutingPending = false;
+        routingWakePending = false;
+      }
+      pendingRoutingOnly = false;
       waitingForRecovery = false;
       loaded = true;
       retryAttempt = 0;
       bootProbeUsed = false;
     }).catch(error => {
       pendingRouting = null;
+      routingLoaded = false;
+      routingDeferred = false;
+      routingWakePending = false;
+      forceRoutingPending = false;
+      pendingRoutingOnly = false;
       waitingForRecovery = false;
       waitingForBootReady = false;
       loaded = false;
@@ -216,18 +320,51 @@ export function createModelPickerStartup<Config, Routing>(
     }).finally(() => {
       inFlight = null;
       controller = null;
-      if (disposed || !waitingForRecovery || !isActive()) return;
-      if (readyDuringRequest) {
-        void load(false);
-      } else if (retryAttempt < 6) {
-        const delayMs = Math.min(1000 * 2 ** retryAttempt++, 30_000);
-        retryTimer = schedule(() => {
-          retryTimer = null;
-          void load(false);
-        }, delayMs);
+      inFlightIncludesRouting = false;
+      if (disposed || !isActive()) return;
+      if (waitingForRecovery) {
+        if (readyDuringRequest) {
+          void runLoad({
+            resetBudget: false,
+            forceRouting: forceRoutingPending,
+            routingOnly: pendingRoutingOnly && configApplied && !fullRefreshRequestedDuringRequest,
+          });
+        } else if (retryAttempt < 6) {
+          const delayMs = Math.min(1000 * 2 ** retryAttempt++, 30_000);
+          retryTimer = schedule(() => {
+            retryTimer = null;
+            void runLoad({
+              resetBudget: false,
+              forceRouting: forceRoutingPending,
+              routingOnly: pendingRoutingOnly && configApplied,
+            });
+          }, delayMs);
+        }
+        return;
+      }
+      if (routingWakePending && routingDeferred && (forceRoutingPending || isRoutingActive())) {
+        const force = forceRoutingPending;
+        routingWakePending = false;
+        void runLoad({ resetBudget: true, forceRouting: force, routingOnly: configApplied });
       }
     });
     return inFlight;
+  }
+
+  function load(): Promise<void> {
+    return runLoad({ resetBudget: true, forceRouting: false, routingOnly: false });
+  }
+
+  function ensureRouting(): Promise<void> {
+    if (disposed || (routingLoaded && !routingDeferred)) return Promise.resolve();
+    if (inFlight) {
+      if (inFlightIncludesRouting) return inFlight;
+      routingDeferred = true;
+      routingWakePending = true;
+      forceRoutingPending = true;
+      return inFlight.then(() => inFlight ?? undefined);
+    }
+    return runLoad({ resetBudget: true, forceRouting: true, routingOnly: configApplied });
   }
 
   /* Settings Save already committed the routing authority, so only the misc
@@ -256,17 +393,23 @@ export function createModelPickerStartup<Config, Routing>(
     load,
     refreshConfig,
     adoptRouting,
+    ensureRouting,
     recover,
     destroy() {
       if (disposed) return;
       disposed = true;
       latestConfigRead = null;
       pendingRouting = null;
+      routingDeferred = false;
+      routingWakePending = false;
+      forceRoutingPending = false;
+      pendingRoutingOnly = false;
       controller?.abort();
       refreshController?.abort();
       cancelScheduledRetry();
       offBootReady();
       offActivity?.();
+      offRoutingActivity?.();
     },
   };
 }

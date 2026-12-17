@@ -1136,7 +1136,6 @@ function _resetToolsToDefaults() {
   _applyFlowUI('');
   _applyImageGenToolUI(false);
   _applyImageGenUI(false);
-  if (typeof _applyCinemaModeUI === 'function') _applyCinemaModeUI(false);
   /* Human Guidance was never reset here, so a new chat silently inherited it
    * from whatever conversation came before — and since entering Plan mode
    * force-enables it (setAgentMode('plan') → _applyHumanGuidanceUI(true)),

@@ -554,14 +554,25 @@ impl RemoteAccessSupervisor {
                         return false;
                     }
                 }
-                let sock = sock_opt
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| tailscale_socket_path(data_dir));
-                let serve_result = match find_binary(data_dir, "tailscale") {
-                    Some(ts_bin) => {
+                let sock = match sock_opt {
+                    Some(sock) => Ok(sock.to_path_buf()),
+                    None => tailscale_socket_path(data_dir, false),
+                };
+                let serve_result = match (sock, find_binary(data_dir, "tailscale")) {
+                    (Err(err), _) => Err(TailscaleServeError {
+                        code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
+                        detail: format!(
+                            "Tailscale control socket directory is unavailable or unsafe: {err}"
+                        ),
+                        log_line: format!(
+                            "[tofu] Refusing unsafe Tailscale control socket path: {err}"
+                        ),
+                        enable_url: None,
+                    }),
+                    (Ok(sock), Some(ts_bin)) => {
                         configure_userspace_tailscale_serve(&ts_bin, &sock, local_port).await
                     }
-                    None => Err(TailscaleServeError {
+                    (Ok(_), None) => Err(TailscaleServeError {
                         code: ERROR_CODE_TAILSCALE_SERVE_FAILED,
                         detail: format!(
                             "Tailscale CLI binary was not found to forward port {local_port} in userspace mode."
@@ -1310,7 +1321,23 @@ impl RemoteAccessSupervisor {
                 if self.lifecycle_superseded(my_epoch) {
                     return Ok(self.stop_locked().await);
                 }
-                let sock_path = tailscale_socket_path(&data_dir);
+                let sock_path = tailscale_socket_path(&data_dir, true).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "tunnel_runtime_file_failed",
+                        format!("Failed to prepare Tailscale socket dir: {e}"),
+                    )
+                })?;
+                if tokio::fs::symlink_metadata(&sock_path)
+                    .await
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "tunnel_runtime_file_failed",
+                        "Refusing symlink at Tailscale control socket path.".to_owned(),
+                    ));
+                }
                 let _ = tokio::fs::remove_file(&sock_path).await;
 
                 let mut daemon_cmd = Command::new(&tsd_bin);
@@ -2181,15 +2208,116 @@ fn binary_status(data_dir: &Path, name: &str, auto_install: bool) -> BinaryStatu
     }
 }
 
-fn tailscale_socket_path(data_dir: &Path) -> PathBuf {
-    let preferred = data_dir.join("runtime").join("tailscale").join("ts.sock");
-    // Unix domain socket sun_path limit is 108 bytes on Linux (104 on macOS).
-    if preferred.as_os_str().len() < 96 {
-        preferred
-    } else {
-        let tag = &sha256_hex(preferred.to_string_lossy().as_bytes())[..12];
-        std::env::temp_dir().join(format!("tofu-ts-{tag}.sock"))
+// Unix domain socket `sun_path` limit is 108 bytes on Linux (104 on macOS).
+const TAILSCALE_SOCKET_PATH_MAX_BYTES: usize = 96;
+
+#[cfg(unix)]
+fn verify_private_unix_dir(
+    path: &Path,
+    expected_uid: u32,
+    require_rwx: bool,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+    let st = fstat(&fd).map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "socket directory is not a directory",
+        ));
     }
+    if st.st_uid != expected_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "socket directory is not owned by the current user",
+        ));
+    }
+    let mode_ok = if require_rwx {
+        st.st_mode & 0o777 == 0o700
+    } else {
+        st.st_mode & 0o077 == 0
+    };
+    if !mode_ok {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "socket directory must be mode 0700",
+        ));
+    }
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(unix)]
+fn ensure_private_unix_dir(path: &Path, expected_uid: u32, create: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if !create {
+        verify_private_unix_dir(path, expected_uid, true)?;
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let created = match builder.create(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => return Err(err),
+    };
+    let file = verify_private_unix_dir(path, expected_uid, !created)?;
+    if created {
+        file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        verify_private_unix_dir(path, expected_uid, true)?;
+    }
+    Ok(())
+}
+
+fn tailscale_socket_path_with_env(
+    data_dir: &Path,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+    create: bool,
+) -> std::io::Result<PathBuf> {
+    let preferred = data_dir.join("runtime").join("tailscale").join("ts.sock");
+    if preferred.as_os_str().len() < TAILSCALE_SOCKET_PATH_MAX_BYTES {
+        return Ok(preferred);
+    }
+    let tag = &sha256_hex(preferred.to_string_lossy().as_bytes())[..12];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let uid = rustix::process::getuid().as_raw();
+        if let Some(raw_xdg) = xdg_runtime_dir.filter(|raw| !raw.is_empty()) {
+            let xdg_path = Path::new(raw_xdg);
+            if xdg_path.is_absolute() && verify_private_unix_dir(xdg_path, uid, true).is_ok() {
+                let xdg_sock = xdg_path.join(format!("tofu-ts-{tag}.sock"));
+                if xdg_sock.as_os_str().as_bytes().len() < TAILSCALE_SOCKET_PATH_MAX_BYTES {
+                    return Ok(xdg_sock);
+                }
+            }
+        }
+        let dir = temp_dir.join(format!("tofu-ts-{uid}-{tag}"));
+        let sock = dir.join("ts.sock");
+        if sock.as_os_str().as_bytes().len() >= TAILSCALE_SOCKET_PATH_MAX_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Tailscale fallback socket path exceeds Unix sun_path budget",
+            ));
+        }
+        ensure_private_unix_dir(&dir, uid, create)?;
+        Ok(sock)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (xdg_runtime_dir, create);
+        Ok(temp_dir.join(format!("tofu-ts-{tag}.sock")))
+    }
+}
+
+fn tailscale_socket_path(data_dir: &Path, create: bool) -> std::io::Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    tailscale_socket_path_with_env(data_dir, xdg.as_deref(), &std::env::temp_dir(), create)
 }
 
 #[derive(Debug)]
@@ -2382,12 +2510,16 @@ async fn probe_tailscale(data_dir: &Path, local_port: u16) -> TailscaleProbe {
     }
 
     // 2. Check ToFu's managed rootless userspace tailscaled socket if present.
-    let managed_sock = tailscale_socket_path(data_dir);
-    if managed_sock.exists() {
-        if let Some(managed) =
-            probe_tailscale_with_socket(&bin, Some(&managed_sock), local_port, true).await
-        {
-            return managed;
+    if let Ok(managed_sock) = tailscale_socket_path(data_dir, false) {
+        let present = tokio::fs::symlink_metadata(&managed_sock)
+            .await
+            .is_ok_and(|meta| !meta.file_type().is_symlink());
+        if present {
+            if let Some(managed) =
+                probe_tailscale_with_socket(&bin, Some(&managed_sock), local_port, true).await
+            {
+                return managed;
+            }
         }
     }
 
@@ -4510,5 +4642,103 @@ mod tests {
             is_usable_lan_ip(parse("::ffff:127.0.0.1")),
             is_usable_lan_ip(parse("::ffff:1.1.1.1"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tailscale_fallback_socket_uses_private_uid_scoped_dir() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let long_data_dir = temp.path().join("a".repeat(96));
+        let uid = rustix::process::getuid().as_raw();
+
+        // 1. Short preferred path stays unchanged without creating fallback dirs.
+        let short_data = Path::new("/tmp/short");
+        assert_eq!(
+            tailscale_socket_path(short_data, false).expect("short path"),
+            short_data.join("runtime").join("tailscale").join("ts.sock")
+        );
+
+        // 2. Read-only lookup (create = false) fails closed without creating the fallback dir.
+        assert!(tailscale_socket_path_with_env(&long_data_dir, None, temp.path(), false).is_err());
+
+        // 3. Verified 0o700 XDG_RUNTIME_DIR is preferred when within the 96-byte budget.
+        let xdg = tempfile::tempdir_in("/tmp").expect("xdg");
+        std::fs::set_permissions(xdg.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod xdg");
+        let xdg_sock = tailscale_socket_path_with_env(
+            &long_data_dir,
+            Some(xdg.path().as_os_str()),
+            temp.path(),
+            true,
+        )
+        .expect("xdg socket");
+        assert_eq!(xdg_sock.parent(), Some(xdg.path()));
+        assert!(xdg_sock.as_os_str().as_bytes().len() < TAILSCALE_SOCKET_PATH_MAX_BYTES);
+
+        // 4. Unsafe 0o755 or symlink XDG_RUNTIME_DIR is skipped in favor of a 0o700 UID-scoped temp subdir.
+        let wide_xdg = tempfile::tempdir_in("/tmp").expect("wide xdg");
+        std::fs::set_permissions(wide_xdg.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wide xdg");
+        let xdg_link_parent = tempfile::tempdir_in("/tmp").expect("xdg link parent");
+        let xdg_link = xdg_link_parent.path().join("xdg-link");
+        symlink(xdg.path(), &xdg_link).expect("symlink xdg");
+        let sock_from_link = tailscale_socket_path_with_env(
+            &long_data_dir,
+            Some(xdg_link.as_os_str()),
+            temp.path(),
+            true,
+        )
+        .expect("fallback socket when xdg is symlink");
+        assert_ne!(sock_from_link.parent(), Some(xdg_link.as_path()));
+        let sock = tailscale_socket_path_with_env(
+            &long_data_dir,
+            Some(wide_xdg.path().as_os_str()),
+            temp.path(),
+            true,
+        )
+        .expect("fallback socket");
+        let parent = sock.parent().expect("socket parent");
+        let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert_eq!(sock.file_name().and_then(|n| n.to_str()), Some("ts.sock"));
+        assert!(sock.as_os_str().as_bytes().len() < TAILSCALE_SOCKET_PATH_MAX_BYTES);
+        assert_ne!(parent, temp.path());
+        assert!(
+            parent_name.starts_with(&format!("tofu-ts-{uid}-")),
+            "expected UID-scoped fallback dir, got {}",
+            sock.display()
+        );
+        let meta = std::fs::symlink_metadata(parent).expect("parent exists");
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        // 5. Existing 0o755 fallback subdir is refused and never chmodded.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wide fallback");
+        assert!(tailscale_socket_path_with_env(&long_data_dir, None, temp.path(), true).is_err());
+        assert_eq!(
+            std::fs::symlink_metadata(parent)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // 6. Existing symlink fallback subdir is refused.
+        let target = temp.path().join("real");
+        std::fs::create_dir(&target).expect("mkdir target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod target");
+        std::fs::remove_dir(parent).expect("rmdir fallback");
+        symlink(&target, parent).expect("symlink fallback");
+        assert!(tailscale_socket_path_with_env(&long_data_dir, None, temp.path(), true).is_err());
+
+        // 7. Oversized temp_dir exceeding the 96-byte sun_path budget fails closed.
+        let deep_temp = temp.path().join("b".repeat(80));
+        assert!(tailscale_socket_path_with_env(&long_data_dir, None, &deep_temp, true).is_err());
+        assert!(!deep_temp.exists());
     }
 }

@@ -296,6 +296,12 @@ function makePaperOverview(manuscripts: PaperManuscriptOverview[] = [makeManuscr
   };
 }
 
+function renderGuide(): void {
+  const fragment = document.createDocumentFragment();
+  renderProjectFastReadGuide(fragment, { onRerender: renderGuide, onSwitchManuscript() {}, onRefreshed() {} });
+  document.body.replaceChildren(fragment);
+}
+
 function mockProjectFetch(handler: (url: string, init?: RequestInit) => Promise<Response>) {
   const spy = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -426,6 +432,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
   afterEach(() => {
     delete registry.pdfjsLib;
+    delete registry.Api;
     vi.unstubAllGlobals();
     clearPaperProjectOverviewCaches();
     resetProjectPaperBridgeMemory();
@@ -548,7 +555,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(showcase.el.querySelector<HTMLAnchorElement>('[data-action="open-paper-pdf"]')?.href)
       .toContain('/api/v4/paper/project-asset');
 
-    // Click step 5 (Open Review / Check Items) -> routes to 'checks' sub-tab at page 4, line 55
+    // A reading handoff must not unexpectedly open a source file.
+    expect(showcase.el.querySelectorAll('.pps-guide-reading .pps-guide-step')).toHaveLength(3);
+    expect(showcase.el.querySelectorAll('.pps-guide-revision .pps-guide-step')).toHaveLength(2);
     const step5 = showcase.el.querySelector<HTMLButtonElement>('.pps-guide-step[data-step-id="open_review_items"]');
     step5?.click();
     expect(dispatches).toHaveLength(1);
@@ -556,12 +565,12 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
       projectPath: overview.project_path,
       manuscriptId: 'ms-main',
       page: 4,
-      sourceFile: 'paper/sections/method.tex',
-      line: 55,
       stepId: 'open_review_items',
       guideView: 'checks',
       tab: 'overview',
     });
+
+    expect(dispatches[0]?.sourceFile).toBeUndefined();
 
     // Switch to Figures tab -> click first figure thumbnail -> routes to 'figures' sub-tab at page 3
     showcase.el.querySelector<HTMLButtonElement>('.pps-tab[data-showcase-tab="figures"]')?.click();
@@ -572,8 +581,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
       manuscriptId: 'ms-main',
       page: 3,
       guideView: 'figures',
-      sourceFile: 'paper/sections/method.tex',
-      line: 42,
+      sourceFile: undefined,
     });
 
     // Multi-paper switcher rail switches cleanly to ms2 (source_only -> hides PDF link)
@@ -594,6 +602,99 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     showcase.destroy();
     expect(showcase.el.isConnected).toBe(false);
     expect(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).not.toThrow();
+  });
+
+  it('translates guide prose without losing math or sending code, and restores the original', async () => {
+    const ms = makeManuscript();
+    ms.reading_guide[0]!.summary = 'We compare $\\frac{x}{y}$ and \\(x^2\\).';
+    ms.reading_guide[1]!.summary = 'We test $$a+b$$ and \\[x_i\\].';
+    ms.reading_guide[2] = { ...ms.reading_guide[2]!, status: 'empty', summary: '', bullets: [], line: null };
+    const run = vi.fn(async ({ text }: { text: string }) => ({
+      _ok: true, translated: text.replaceAll(/<\/?nt>/g, '').replace('We compare', '我们比较').replace('We test', '测试'),
+    }));
+    registry.Api = { translate: { run } };
+    setActiveProjectPaper(makePaperOverview([ms]));
+    renderGuide();
+    await vi.waitFor(() => expect(document.querySelector('.pfr-step-desc')?.textContent).toContain('我们比较'));
+    expect(run).toHaveBeenCalledTimes(1);
+    const request = run.mock.calls[0]![0];
+    expect(request).toMatchObject({ targetLang: 'zh', sourceLang: 'auto' });
+    expect(request.text).toContain('Overview of the sparse routing architecture');
+    expect(request.text).not.toContain('method.tex');
+    expect(request.text).not.toContain('frac');
+    await vi.waitFor(() => expect(document.querySelectorAll('.pfr-step-desc .katex')).toHaveLength(4));
+    expect(document.querySelectorAll('.pfr-step-desc .katex-display')).toHaveLength(2);
+    expect(document.querySelector('[data-step-id="results_and_tables"] button')).toBeNull();
+    document.querySelector<HTMLButtonElement>('[data-guide-language="original"]')!.click();
+    expect(document.querySelector('.pfr-step-desc')?.textContent).toContain('We compare');
+    document.querySelector<HTMLButtonElement>('[data-guide-language="translation"]')!.click();
+    expect(document.querySelector('.pfr-step-desc')?.textContent).toContain('我们比较');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the source on invalid translation and isolates late results from a replacement manuscript', async () => {
+    const old = makeManuscript();
+    const next = makeManuscript({ id: 'second', title: 'Second manuscript' });
+    let finish!: () => void;
+    const run = vi.fn()
+      .mockResolvedValueOnce({ _ok: true, translated: '⟦2⟧顺序⟦1⟧错误' })
+      .mockImplementationOnce(({ text }: {text: string}) => new Promise(resolve => {
+        finish = () => resolve({ _ok: true, translated: text.replaceAll(/<\/?nt>/g, '').replace(old.title, '旧稿') });
+      }))
+      .mockImplementation(async ({ text }: {text: string}) => ({
+        _ok: true, translated: text.replaceAll(/<\/?nt>/g, '').replace(next.title, '第二篇论文')
+          .replace('Introduction', '引言').replace('Overview of the sparse routing architecture', '路由概览'),
+      }));
+    registry.Api = { translate: { run } };
+    setActiveProjectPaper(makePaperOverview([old, next]));
+    renderGuide();
+    await flushMicrotasks();
+    expect(document.querySelector('.pfr-title')?.textContent).toBe(old.title);
+    expect(document.querySelector('[role="status"]')?.textContent).toBe(t('paper.fastRead.translationFailed'));
+    document.querySelector<HTMLButtonElement>('.paper-guide-language button:last-child')!.click();
+    await Promise.resolve();
+    selectActiveProjectManuscript(next.id);
+    renderGuide();
+    expect(run.mock.calls[1]![1].signal.aborted).toBe(true);
+    finish();
+    await flushMicrotasks();
+    expect(document.querySelector('.pfr-title')?.textContent).toBe('第二篇论文');
+    document.querySelector<HTMLButtonElement>('[data-subtab="outline"]')!.click();
+    await flushMicrotasks();
+    expect(document.querySelector('.pfr-outline-title')?.textContent).toContain('引言');
+    const search = document.querySelector<HTMLInputElement>('.pfr-search-input')!;
+    search.value = '引言';
+    search.dispatchEvent(new Event('input'));
+    expect(document.querySelectorAll('.pfr-outline-item:not([hidden])')).toHaveLength(1);
+    document.querySelector<HTMLButtonElement>('[data-subtab="figures"]')!.click();
+    await flushMicrotasks();
+    expect(document.querySelector('.pfr-gallery-caption')?.textContent).toContain('路由概览');
+  });
+
+  it('ignores a late source response, supports retry and identifies obsolete lines', async ({ onTestFinished }) => {
+    let finish!: (value: string) => void;
+    const load = vi.spyOn(overviewClient, 'fetchProjectPaperSourceText')
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('Only one line.\n');
+    onTestFinished(() => load.mockRestore());
+    setActiveProjectPaper(makePaperOverview());
+    renderGuide();
+    const buttons = document.querySelectorAll<HTMLButtonElement>('button[data-source-file]');
+    buttons[0]!.click();
+    buttons[1]!.click();
+    expect(load.mock.calls[0]![2]?.aborted).toBe(true);
+    finish('Unrelated file');
+    await flushMicrotasks();
+    expect(document.querySelectorAll('.pfr-source-drawer')).toHaveLength(1);
+    expect(document.querySelector('.pfr-source-code')?.textContent).toContain(t('paper.fastRead.sourceFailed'));
+    document.querySelector<HTMLButtonElement>('.pfr-source-notice button')!.click();
+    await flushMicrotasks();
+    expect(document.querySelector('.pfr-source-notice')?.textContent).toBe(t('paper.fastRead.lineMissing', { line: 2 }));
+    expect(document.querySelector('.pfr-source-code [data-highlight]')).toBeNull();
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(document.querySelector('.pfr-source-drawer')).toBeNull();
+    expect(document.activeElement).toBe(buttons[1]);
   });
 
   it('renders Paper Mode Fast-Read Guide across roadmap, outline, figures filter, checks, and inline LaTeX source inspector', async () => {
@@ -653,12 +754,19 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(sourceLines[1]?.dataset.highlight).toBe('true');
     expect(container.querySelector('.pfr-source-code')?.textContent).toContain('sparse block router');
 
+    expect(sourceDrawer?.closest('.pfr-step-card')?.getAttribute('data-step-id')).toBe('method_and_figures');
+    sourceDrawer?.querySelector('button')?.click();
+    expect(container.querySelector('.pfr-source-drawer')).toBeNull();
+    expect(document.activeElement?.textContent).toContain('method.tex:2');
     // Switch to Outline sub-tab
     container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="outline"]')?.click();
     expect(container.querySelectorAll('.pfr-outline-btn').length).toBe(3);
+    container.querySelector<HTMLButtonElement>('.pfr-outline-item [data-source-file]')?.click();
+    expect(container.querySelector('.pfr-outline-item .pfr-source-drawer')).not.toBeNull();
 
     // Switch to Figures & Tables sub-tab: figures render as gallery cards, tables render as compact rows
     container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="figures"]')?.click();
+    expect(container.querySelector('.pfr-source-drawer')).toBeNull();
     expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(2);
     expect(container.querySelectorAll('.pfr-table-row').length).toBe(1);
     const tablesBtn = container.querySelector<HTMLButtonElement>('.pfr-filter-btn[data-filter="table"]');
@@ -822,7 +930,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(formatPaperProse('table[t] Hit rate with q \\{0.1, 0.5\\} and t=7\\, \\(x\\).')).toBe(
       'Hit rate with q {0.1, 0.5} and t=7 x.',
     );
-    expect(isInspectableSourceFile('paper3/acl2027/')).toBe(false);
+    for (const file of ['paper3/acl2027/', 'paper/review.md', '../main.tex', 'paper/local.sty', '/main.tex']) {
+      expect(isInspectableSourceFile(file)).toBe(false);
+    }
     expect(isInspectableSourceFile('paper/sections/intro.tex')).toBe(true);
 
     const step = presentGuideStep({
@@ -839,7 +949,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
       asset_urls: [],
       status: 'ready',
     });
-    expect(step.summary).toBe('We report a negative result (1.000).');
+    expect(step.summary).toBe('We report a negative result ($1.000$).');
     expect(step.bullets).toEqual(['Distinct second claim.']);
 
     const infoOnlyReview = presentGuideStep({

@@ -1391,13 +1391,21 @@ pub(super) async fn handle_compact_conversation(
     };
     let conversation = conv_id.to_owned();
     let execution_tenant = tenant.clone();
-    let billing = principal
+    let billing = if let Some(principal) = principal
         .filter(|principal| !principal.via_open_mode && !principal.account_user_id.is_empty())
-        .filter(|_| crate::routes::billing::billing_enabled(&routes.data_dir()))
-        .map(|principal| crate::routes::execution::CompactionBilling {
-            wallet: principal.account_user_id.clone(),
-            margin: crate::routes::billing::read_default_margin(&routes.data_dir()),
-        });
+    {
+        let data_dir = routes.data_dir();
+        if crate::routes::billing::billing_enabled_async(data_dir.clone()).await {
+            Some(crate::routes::execution::CompactionBilling {
+                wallet: principal.account_user_id.clone(),
+                margin: crate::routes::billing::read_default_margin_async(data_dir).await,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let result = crate::spawn_blocking(move || {
         execution.compact_idle_conversation(
             owner_id,

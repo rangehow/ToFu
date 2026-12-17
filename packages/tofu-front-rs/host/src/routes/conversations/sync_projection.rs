@@ -39,7 +39,7 @@ async fn build_bounded_page_sync_fallback(
     conv_id: &str,
     initial_limit: i64,
     max_projection_bytes: i64,
-) -> Option<Value> {
+) -> Result<Option<Value>, RouteStorageError> {
     let mut page_limit = initial_limit.clamp(1, 96);
     let mut expected_seq = 0_u64;
     let mut stale_retries = 0_u8;
@@ -61,7 +61,7 @@ async fn build_bounded_page_sync_fallback(
             );
         }
         match routes.query("turn.sync.page", payload).await {
-            Ok(Value::Null) => return Some(Value::Null),
+            Ok(Value::Null) => return Ok(Some(Value::Null)),
             Ok(Value::Object(obj)) => {
                 if obj.get("stale").and_then(Value::as_bool) == Some(true) {
                     if let Some(head) = obj.get("syncSequence").and_then(Value::as_u64) {
@@ -71,7 +71,7 @@ async fn build_bounded_page_sync_fallback(
                             continue;
                         }
                     }
-                    return None;
+                    return Ok(None);
                 }
                 break obj;
             }
@@ -79,15 +79,12 @@ async fn build_bounded_page_sync_fallback(
                 page_limit = (page_limit / 2).max(1);
                 continue;
             }
-            _ => return None,
+            _ => return Ok(None),
         }
     };
 
     let mut conv_payload = Map::new();
-    conv_payload.insert(
-        "conversation_id".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
+    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
     conv_payload.insert("user_id".to_owned(), Value::from(user_id));
     conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
 
@@ -102,15 +99,22 @@ async fn build_bounded_page_sync_fallback(
         routes.query("conversation.get", conv_payload),
         routes.query("queue.list", queue_payload),
     );
-    let settings = conv_res
-        .ok()
-        .and_then(|doc| {
-            doc.get("metadata")
-                .and_then(|m| m.get("settings"))
-                .or_else(|| doc.get("settings"))
-                .cloned()
-        })
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let settings = match conv_res {
+        Ok(Value::Null) => return Ok(Some(Value::Null)),
+        Ok(doc) => doc
+            .get("metadata")
+            .and_then(|m| m.get("settings"))
+            .or_else(|| doc.get("settings"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+        Err(conv_err) => {
+            eprintln!(
+                "[sync_projection] conversation.get failed in bounded fallback user_id={user_id} conv_id={conv_id} code={} retryable={} detail={}",
+                conv_err.code, conv_err.retryable, conv_err.message
+            );
+            return Err(conv_err);
+        }
+    };
     let queue_items = queue_res
         .ok()
         .map(|raw| match raw {
@@ -178,7 +182,7 @@ async fn build_bounded_page_sync_fallback(
             "totalTurns": total_turns,
         }),
     );
-    Some(Value::Object(synthesized))
+    Ok(Some(Value::Object(synthesized)))
 }
 
 pub(super) async fn handle_sync_snapshot(
@@ -376,7 +380,7 @@ pub(super) async fn handle_sync_snapshot(
                 // `turn.sync.snapshot` fell back to a full-history scan). Fall
                 // back to bounded `turn.sync.page` on `"main"` lane + O(1)
                 // `conversation.get(derive_messages: false)` + `queue.list`.
-                if let Some(synthesized) = build_bounded_page_sync_fallback(
+                match build_bounded_page_sync_fallback(
                     routes,
                     user_id,
                     conv_id,
@@ -385,14 +389,24 @@ pub(super) async fn handle_sync_snapshot(
                 )
                 .await
                 {
-                    break synthesized;
+                    Ok(Some(synthesized)) => break synthesized,
+                    Ok(None) => {
+                        return Some(native_storage_error_response(
+                            method,
+                            &err,
+                            "conversation.sync.snapshot",
+                            request_id,
+                        ));
+                    }
+                    Err(fallback_err) => {
+                        return Some(native_storage_error_response(
+                            method,
+                            &fallback_err,
+                            "conversation.get",
+                            request_id,
+                        ));
+                    }
                 }
-                return Some(native_storage_error_response(
-                    method,
-                    &err,
-                    "conversation.sync.snapshot",
-                    request_id,
-                ));
             }
             Err(err) => {
                 return Some(native_storage_error_response(
@@ -618,4 +632,211 @@ pub(super) async fn handle_sync_snapshot(
         None,
         &extra,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use http_body_util::BodyExt;
+    use std::sync::{Arc, Mutex};
+
+    enum ConvGetBehavior {
+        RequireConvId(Value),
+        Null,
+        Error(RouteStorageError),
+    }
+
+    struct FallbackMockStore {
+        conv_get: ConvGetBehavior,
+        conv_get_payloads: Mutex<Vec<Map<String, Value>>>,
+    }
+
+    impl ApiStoragePort for FallbackMockStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "turn.sync.snapshot" => Err(RouteStorageError::new(
+                    "database_resource_exhausted",
+                    "snapshot frame exceeded cap",
+                    false,
+                    None,
+                    Some("turn.sync.snapshot".to_owned()),
+                )),
+                "turn.sync.page" => Ok(json!({
+                    "conversationRevision": 3,
+                    "syncSequence": 7,
+                    "authorityEpoch": "0123456789abcdef",
+                    "headDigest": Value::Null,
+                    "turns": [],
+                    "attempts": [],
+                    "hasMore": false,
+                    "totalTurns": 10,
+                    "laneId": "main",
+                })),
+                "conversation.get" => {
+                    self.conv_get_payloads.lock().unwrap().push(payload.clone());
+                    match &self.conv_get {
+                        ConvGetBehavior::RequireConvId(doc) => {
+                            if payload.get("conv_id").and_then(Value::as_str).is_some()
+                                && !payload.contains_key("include_messages")
+                            {
+                                Ok(doc.clone())
+                            } else {
+                                Err(RouteStorageError::new(
+                                    "database_invalid_payload",
+                                    "conversation.get: missing conv_id",
+                                    false,
+                                    None,
+                                    Some("conversation.get".to_owned()),
+                                ))
+                            }
+                        }
+                        ConvGetBehavior::Null => Ok(Value::Null),
+                        ConvGetBehavior::Error(err) => Err(err.clone()),
+                    }
+                }
+                "queue.list" => Ok(Value::Array(Vec::new())),
+                other => Err(RouteStorageError::new(
+                    "database_unsupported",
+                    format!("unexpected op: {other}"),
+                    false,
+                    None,
+                    Some(other.to_owned()),
+                )),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Err(RouteStorageError::new(
+                "database_unsupported",
+                format!("unexpected command: {operation}"),
+                false,
+                None,
+                Some(operation.to_owned()),
+            ))
+        }
+    }
+
+    fn owner_principal(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: "k-sync".to_owned(),
+            name: "sync-user".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    async fn read_json(resp: Response<BoxBody>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn bounded_page_fallback_uses_conv_id_without_include_messages_and_keeps_settings() {
+        let store = Arc::new(FallbackMockStore {
+            conv_get: ConvGetBehavior::RequireConvId(json!({
+                "metadata": {
+                    "settings": {
+                        "model": "test-model"
+                    }
+                }
+            })),
+            conv_get_payloads: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = owner_principal(7);
+
+        let resp = handle_sync_snapshot(
+            &routes,
+            "conv-42",
+            &Method::GET,
+            Some("turnWindow=tail-96&windowLimit=1"),
+            Some(&principal),
+            "req-sync-ok",
+        )
+        .await
+        .expect("sync response");
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["settings"]["model"], json!("test-model"));
+
+        let payloads = store.conv_get_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let sent = &payloads[0];
+        assert_eq!(sent.get("conv_id"), Some(&json!("conv-42")));
+        assert!(!sent.contains_key("conversation_id"));
+        assert_eq!(sent.get("user_id"), Some(&json!(7)));
+        assert_eq!(sent.get("derive_messages"), Some(&json!(false)));
+        assert!(!sent.contains_key("include_messages"));
+    }
+
+    #[tokio::test]
+    async fn bounded_page_fallback_surfaces_unexpected_conversation_get_error() {
+        let store = Arc::new(FallbackMockStore {
+            conv_get: ConvGetBehavior::Error(RouteStorageError::new(
+                "database_unavailable",
+                "storage backend temporarily offline",
+                true,
+                Some(250),
+                Some("conversation.get".to_owned()),
+            )),
+            conv_get_payloads: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let principal = owner_principal(7);
+
+        let resp = handle_sync_snapshot(
+            &routes,
+            "conv-42",
+            &Method::GET,
+            Some("turnWindow=tail-96&windowLimit=1"),
+            Some(&principal),
+            "req-sync-err",
+        )
+        .await
+        .expect("sync response");
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={body}");
+        assert_eq!(body["ok"], json!(false));
+        assert_eq!(body["storageCode"], json!("database_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn bounded_page_fallback_preserves_null_conversation_as_not_found() {
+        let store = Arc::new(FallbackMockStore {
+            conv_get: ConvGetBehavior::Null,
+            conv_get_payloads: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let principal = owner_principal(7);
+
+        let resp = handle_sync_snapshot(
+            &routes,
+            "conv-42",
+            &Method::GET,
+            Some("turnWindow=tail-96&windowLimit=1"),
+            Some(&principal),
+            "req-sync-null",
+        )
+        .await
+        .expect("sync response");
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "body={body}");
+    }
 }

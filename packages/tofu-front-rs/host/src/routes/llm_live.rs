@@ -2204,7 +2204,9 @@ async fn handle_chat_stream_direct(
         max_tokens = Some(output);
         match direct_chat_billing::prepare(
             routes, ctx, owner_id, &tenant, &target, offer, output, headers, request_id,
-        ) {
+        )
+        .await
+        {
             Ok(prepared) => Some(prepared),
             Err(failure) => {
                 return super::v4_problem(
@@ -2665,7 +2667,7 @@ async fn handle_agent_run(
         && obj.get("async").is_none_or(Value::is_boolean);
     let wallet_enabled = (client_tools.is_some() || async_text)
         && direct_chat_billing::has_wallet(ctx)
-        && super::billing::billing_enabled(&routes.data_dir());
+        && super::billing::billing_enabled_async(routes.data_dir()).await;
     let bound_sqlite = store.bound_sqlite_owner().is_some();
     let wallet_tenant = wallet_enabled
         .then(|| store.bound_tofudb_tenant())
@@ -2785,7 +2787,9 @@ async fn handle_agent_run(
                     offer,
                     output,
                     tofudb_tenant,
-                ) else {
+                )
+                .await
+                else {
                     return v4_service_unavailable(
                         method,
                         "The native wallet owner cannot admit this request.",

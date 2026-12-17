@@ -1,9 +1,12 @@
+use crate::bounded_exec;
 use crate::http_client::{self, percent_encode};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
@@ -233,11 +236,21 @@ pub(super) fn inspect_sqlite(
     if let Some(user_id) = options.user_id {
         command.arg("--user-id").arg(user_id.to_string());
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("could not run {}: {error}", resolved.path.display()))?;
+    let output = bounded_exec::run_command_output(
+        command,
+        Duration::from_secs_f64(DEFAULT_STATUS_TIMEOUT_SECS),
+        None,
+        MAX_FRAME_BODY_BYTES,
+        bounded_exec::OUTPUT_LIMIT,
+    )
+    .map_err(|error| format!("could not run {}: {error}", resolved.path.display()))?;
+    if output.timed_out {
+        return Err(format!(
+            "SQLite authority inspection timed out after {DEFAULT_STATUS_TIMEOUT_SECS}s"
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
+    if !output.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = if stdout.trim().is_empty() {
             stderr
@@ -247,6 +260,11 @@ pub(super) fn inspect_sqlite(
         return Err(format!(
             "SQLite authority inspection failed: {}",
             detail.trim()
+        ));
+    }
+    if output.stdout_truncated {
+        return Err(format!(
+            "SQLite authority inspection output exceeded {MAX_FRAME_BODY_BYTES} bytes"
         ));
     }
     let report: Value = serde_json::from_str(stdout.trim())

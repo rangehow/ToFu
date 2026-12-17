@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::licensing::crypto::normalize_tenant;
 use crate::licensing::model::{AccessDecision, CommercialFeature, CommercialTier, LicenseStatus};
-use crate::licensing::store::{validate_owner_id, FileStamp, LicenseStore, StoreError};
+use crate::licensing::store::{
+    map_bounded_read_error, validate_owner_id, FileStamp, LicenseStore, StoreError,
+};
+use crate::routes::database_panel::{open_regular_nofollow, BoundedReadError};
 
 pub const STUDIO_CERTIFICATE_SCHEMA: &str = "tofu.studio-certificate/v1";
 const RECENT_RECEIPT_LIMIT: usize = 12;
@@ -205,37 +208,75 @@ impl LicenseStore {
             cache_hit: false,
         };
 
-        if stamp.exists {
-            let file = fs::File::open(&path)?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let Ok(text) = line else { continue };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
+        let mut cacheable = true;
+        match open_regular_nofollow(&path) {
+            Ok(file) => {
+                if !stamp.is_regular() {
+                    cacheable = false;
                 }
-                let Ok(receipt) = serde_json::from_str::<DeliverableReceipt>(trimmed) else {
-                    continue;
-                };
-                summary.total_exports += 1;
-                match receipt.mode {
-                    ExportMode::CleanExport => summary.clean_exports += 1,
-                    ExportMode::PreviewOnly => summary.preview_exports += 1,
-                    ExportMode::RequiresUpgrade => summary.upgrade_prompts += 1,
+                let max_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES;
+                let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+                let meta = file.metadata()?;
+                if meta.len() > max_u64 {
+                    return Err(map_bounded_read_error(
+                        BoundedReadError::TooLarge { limit: max_bytes },
+                        "deliverable ledger",
+                    ));
                 }
-                *summary
-                    .by_kind
-                    .entry(receipt.kind.as_str().to_owned())
-                    .or_insert(0) += 1;
-                summary.recent.push(receipt);
-                if summary.recent.len() > RECENT_RECEIPT_LIMIT {
-                    summary.recent.remove(0);
+                let mut reader = BufReader::new(file.take(max_u64.saturating_add(1)));
+                let mut line_buf = Vec::new();
+                let mut total_bytes: usize = 0;
+                loop {
+                    line_buf.clear();
+                    let remaining = max_bytes.saturating_sub(total_bytes).saturating_add(1);
+                    let read = reader
+                        .by_ref()
+                        .take(u64::try_from(remaining).unwrap_or(u64::MAX))
+                        .read_until(b'\n', &mut line_buf)?;
+                    if read == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(read);
+                    if total_bytes > max_bytes {
+                        return Err(map_bounded_read_error(
+                            BoundedReadError::TooLarge { limit: max_bytes },
+                            "deliverable ledger",
+                        ));
+                    }
+                    let Ok(text) = std::str::from_utf8(&line_buf) else {
+                        continue;
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(receipt) = serde_json::from_str::<DeliverableReceipt>(trimmed) else {
+                        continue;
+                    };
+                    summary.total_exports += 1;
+                    match receipt.mode {
+                        ExportMode::CleanExport => summary.clean_exports += 1,
+                        ExportMode::PreviewOnly => summary.preview_exports += 1,
+                        ExportMode::RequiresUpgrade => summary.upgrade_prompts += 1,
+                    }
+                    *summary
+                        .by_kind
+                        .entry(receipt.kind.as_str().to_owned())
+                        .or_insert(0) += 1;
+                    summary.recent.push(receipt);
+                    if summary.recent.len() > RECENT_RECEIPT_LIMIT {
+                        summary.recent.remove(0);
+                    }
                 }
+                summary.recent.reverse();
             }
-            summary.recent.reverse();
+            Err(BoundedReadError::NotFound) if stamp.is_missing() => {}
+            Err(err) => return Err(map_bounded_read_error(err, "deliverable ledger")),
         }
 
-        self.write_cached_ledger(owner, normalized_tenant, stamp, summary.clone());
+        if cacheable {
+            self.write_cached_ledger(owner, normalized_tenant, stamp, summary.clone());
+        }
         Ok(summary)
     }
 
@@ -693,5 +734,96 @@ mod tests {
         assert!(!same_b.cache_hit);
         assert_eq!(same_a.recent[0].title, "Personal Paper");
         assert_eq!(same_b.recent[0].title, "Tenant X Paper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_summary_rejects_symlinks_even_after_missing_cache() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside.jsonl");
+        fs::write(&outside, "").expect("write outside");
+
+        let store = LicenseStore::new(dir.path(), vec![]);
+        // Populate missing-file cache first to prove Missing -> Symlink cannot hit cache.
+        let empty = store.ledger_summary("1", None).expect("initial empty");
+        assert_eq!(empty.total_exports, 0);
+
+        let path = store.ledger_file("1", None).expect("ledger path");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        symlink(&outside, &path).expect("symlink ledger");
+        let err = store
+            .ledger_summary("1", None)
+            .expect_err("symlinked ledger must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error, got {err:?}"
+        );
+
+        // Cold store with dangling symlink must also reject (not return empty).
+        fs::remove_file(&path).expect("rm");
+        symlink(dir.path().join("missing.jsonl"), &path).expect("dangling symlink");
+        let cold = LicenseStore::new(dir.path(), vec![]);
+        let err = cold
+            .ledger_summary("1", None)
+            .expect_err("dangling symlinked ledger must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error for dangling link, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn ledger_summary_rejects_oversized_sparse_file_and_giant_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let path = store.ledger_file("1", None).expect("ledger path");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+
+        // 1. Oversized sparse file
+        let f = fs::File::create(&path).expect("create sparse");
+        f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .expect("set_len");
+        let err = store
+            .ledger_summary("1", None)
+            .expect_err("oversized sparse ledger must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("exceeds maximum size")
+            ),
+            "expected TooLarge error for sparse file, got {err:?}"
+        );
+
+        // 2. Single giant line without newline exceeding limit
+        let path2 = store.ledger_file("2", None).expect("ledger path 2");
+        let giant = vec![b'x'; crate::MAX_NATIVE_JSON_BODY_BYTES + 1];
+        fs::write(&path2, giant).expect("write giant line");
+        let err = store
+            .ledger_summary("2", None)
+            .expect_err("giant line ledger must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("exceeds maximum size")
+            ),
+            "expected TooLarge error for giant line, got {err:?}"
+        );
+
+        // 3. Exact limit boundary with non-matching whitespace/padding still succeeds
+        let path3 = store.ledger_file("3", None).expect("ledger path 3");
+        let exact = vec![b' '; crate::MAX_NATIVE_JSON_BODY_BYTES];
+        fs::write(&path3, exact).expect("write exact");
+        let ok = store
+            .ledger_summary("3", None)
+            .expect("exact-limit ledger succeeds");
+        assert_eq!(ok.total_exports, 0);
     }
 }

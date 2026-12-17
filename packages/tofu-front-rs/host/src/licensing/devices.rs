@@ -13,14 +13,16 @@
 //! heartbeat (updating `label`, `platform`, and `last_seen_at`) without
 //! consuming an additional seat.
 
-use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::licensing::model::CommercialTier;
-use crate::licensing::store::{validate_owner_id, write_json_atomic, LicenseStore, StoreError};
+use crate::licensing::store::{
+    map_bounded_read_error, validate_owner_id, write_json_atomic, LicenseStore, StoreError,
+};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 
 const DEVICE_REGISTRY_SCHEMA: &str = "tofu.license-devices/v1";
 
@@ -96,10 +98,13 @@ impl LicenseStore {
         tenant_id: Option<&str>,
     ) -> Result<Vec<DeviceSeat>, StoreError> {
         let path = self.devices_file(owner_user_id, tenant_id)?;
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path)?;
+        let raw =
+            match read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            {
+                Ok(raw) => raw,
+                Err(BoundedReadError::NotFound) => return Ok(Vec::new()),
+                Err(err) => return Err(map_bounded_read_error(err, "device seat registry")),
+            };
         let parsed: StoredDeviceRegistry = match serde_json::from_str(&raw) {
             Ok(reg) => reg,
             Err(_) => return Ok(Vec::new()),
@@ -514,5 +519,85 @@ mod tests {
             .join("devices")
             .join("1.json")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devices_read_rejects_live_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside-devices.json");
+        fs::write(
+            &outside,
+            serde_json::to_vec(&StoredDeviceRegistry {
+                schema: DEVICE_REGISTRY_SCHEMA.to_owned(),
+                owner_user_id: "1".to_owned(),
+                devices: vec![DeviceSeat {
+                    device_id: "ext-1".to_owned(),
+                    label: "Ext".to_owned(),
+                    platform: "Linux".to_owned(),
+                    first_seen_at: 1,
+                    last_seen_at: 1,
+                }],
+            })
+            .expect("json"),
+        )
+        .expect("write outside");
+
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let devices_path = store.devices_file("1", None).expect("devices path");
+        fs::create_dir_all(devices_path.parent().expect("parent")).expect("mkdir");
+        symlink(&outside, &devices_path).expect("symlink devices");
+
+        let err = store
+            .list_devices("1", None, 100)
+            .expect_err("symlinked devices file must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error, got {err:?}"
+        );
+        assert!(matches!(
+            store.register_device("1", None, "dev-2", "New", "Linux", 101),
+            Err(DeviceError::Store(StoreError::Io(_)))
+        ));
+
+        fs::remove_file(&devices_path).expect("rm");
+        symlink(dir.path().join("missing.json"), &devices_path).expect("dangling symlink");
+        let err = store
+            .list_devices("1", None, 102)
+            .expect_err("dangling symlinked devices file must not be treated as empty");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error for dangling link, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn devices_read_rejects_oversized_sparse_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let devices_path = store.devices_file("1", None).expect("devices path");
+        fs::create_dir_all(devices_path.parent().expect("parent")).expect("mkdir");
+        let f = fs::File::create(&devices_path).expect("create");
+        f.set_len((crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64)
+            .expect("set_len");
+
+        let err = store
+            .list_devices("1", None, 100)
+            .expect_err("oversized devices file must be rejected");
+        assert!(
+            matches!(
+                err,
+                StoreError::Io(ref io) if io.to_string().contains("exceeds maximum size")
+            ),
+            "expected TooLarge error, got {err:?}"
+        );
     }
 }

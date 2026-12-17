@@ -8,6 +8,7 @@
 //! snapshots, SQLite backup freshness, cron recovery state, and the compiled Rust
 //! binary inventory.
 
+use crate::bounded_exec;
 use crate::dispatch;
 use crate::http_client::{self, percent_encode};
 use crate::login_url::parse_env_boolean;
@@ -16,15 +17,16 @@ use std::collections::{BTreeSet, HashSet};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::fingerprint;
@@ -471,10 +473,18 @@ pub fn classify_recovery_cron(text: &str) -> (Vec<String>, Vec<String>) {
 }
 
 pub fn read_recovery_cron() -> (Vec<String>, Vec<String>) {
-    let Ok(output) = Command::new("crontab").arg("-l").output() else {
+    let mut cmd = Command::new("crontab");
+    cmd.arg("-l");
+    let Ok(output) = bounded_exec::run_command_output(
+        cmd,
+        Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
+        None,
+        bounded_exec::STREAM_LIMIT,
+        bounded_exec::OUTPUT_LIMIT,
+    ) else {
         return (Vec::new(), Vec::new());
     };
-    if !output.status.success() {
+    if !output.success() || output.stdout_truncated {
         return (Vec::new(), Vec::new());
     }
     let text = String::from_utf8_lossy(&output.stdout);
@@ -963,15 +973,31 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
     let mut sql_authority_status: Option<Value> = None;
     let mut sql_authority_error: Option<String> = None;
     if let Some(resolved) = &sql_auth_bin {
-        match Command::new(&resolved.path)
-            .args(["status", "--root", &project.to_string_lossy(), "--json"])
-            .output()
-        {
+        let mut cmd = Command::new(&resolved.path);
+        cmd.args(["status", "--root"]).arg(project).arg("--json");
+        match bounded_exec::run_command_output(
+            cmd,
+            Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
+            None,
+            bounded_exec::STREAM_LIMIT,
+            bounded_exec::OUTPUT_LIMIT,
+        ) {
+            Ok(out) if out.timed_out => {
+                sql_authority_error = Some(format!(
+                    "sql-authority status timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"
+                ));
+            }
+            Ok(out) if out.stdout_truncated => {
+                sql_authority_error = Some(format!(
+                    "sql-authority status output exceeded {} bytes",
+                    bounded_exec::STREAM_LIMIT
+                ));
+            }
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
                     sql_authority_status = Some(parsed);
-                } else if !out.status.success() {
+                } else if !out.success() {
                     sql_authority_error = Some(
                         String::from_utf8_lossy(&out.stderr)
                             .trim()
@@ -1469,7 +1495,9 @@ pub fn frontend_assets_hygiene_snapshot(project: &Path) -> Value {
 /// Fast read-only Git worktree hygiene snapshot (single `git worktree list` +
 /// single `git rev-list --stdin --not HEAD` ancestry batch).
 pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
-    let wt_out = match Command::new("git")
+    let probe_timeout = Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS);
+    let mut wt_cmd = Command::new("git");
+    wt_cmd
         .arg("-C")
         .arg(project)
         .args([
@@ -1480,16 +1508,33 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
             "--porcelain",
             "-z",
         ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-    {
-        Ok(out) if out.status.success() => out,
-        Ok(out) => {
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let wt_out = match bounded_exec::run_command_output(
+        wt_cmd,
+        probe_timeout,
+        None,
+        MAX_FRAME_BODY_BYTES,
+        bounded_exec::OUTPUT_LIMIT,
+    ) {
+        Ok(out) if out.timed_out => {
+            return json!({
+                "available": false,
+                "error": format!("git worktree list timed out after {DEFAULT_PROBE_TIMEOUT_SECS}s"),
+            });
+        }
+        Ok(out) if !out.success() => {
             return json!({
                 "available": false,
                 "error": String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect::<String>(),
             });
         }
+        Ok(out) if out.stdout_truncated => {
+            return json!({
+                "available": false,
+                "error": format!("git worktree list output exceeded {MAX_FRAME_BODY_BYTES} bytes"),
+            });
+        }
+        Ok(out) => out,
         Err(err) => {
             return json!({
                 "available": false,
@@ -1595,7 +1640,8 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
     let merged_linked: u64 = if candidate_heads.is_empty() {
         0
     } else {
-        let head_ok = Command::new("git")
+        let mut head_cmd = Command::new("git");
+        head_cmd
             .arg("-C")
             .arg(&main_root)
             .args([
@@ -1606,14 +1652,29 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
                 "--quiet",
                 "HEAD",
             ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        let head_ok = bounded_exec::run_command_output(
+            head_cmd,
+            probe_timeout,
+            None,
+            bounded_exec::OUTPUT_LIMIT,
+            bounded_exec::OUTPUT_LIMIT,
+        )
+        .ok()
+        .is_some_and(|out| out.success());
         if !head_ok {
             0
         } else {
-            let unmerged_set: Option<HashSet<String>> = Command::new("git")
+            let mut stdin_buf = Vec::new();
+            let mut uniq = HashSet::new();
+            for head in &candidate_heads {
+                if uniq.insert(*head) {
+                    stdin_buf.extend_from_slice(head.as_bytes());
+                    stdin_buf.push(b'\n');
+                }
+            }
+            let mut rev_cmd = Command::new("git");
+            rev_cmd
                 .arg("-C")
                 .arg(&main_root)
                 .args([
@@ -1624,34 +1685,24 @@ pub fn git_worktree_hygiene_snapshot(project: &Path) -> Value {
                     "--not",
                     "HEAD",
                 ])
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .ok()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let mut uniq = HashSet::new();
-                        for head in &candidate_heads {
-                            if uniq.insert(*head) && writeln!(stdin, "{head}").is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    let out = child.wait_with_output().ok()?;
-                    if !out.status.success() {
-                        return None;
-                    }
-                    Some(
-                        String::from_utf8_lossy(&out.stdout)
-                            .lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    )
-                });
+                .env("GIT_OPTIONAL_LOCKS", "0");
+            let unmerged_set: Option<HashSet<String>> = bounded_exec::run_command_output(
+                rev_cmd,
+                probe_timeout,
+                Some(&stdin_buf),
+                MAX_FRAME_BODY_BYTES,
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .ok()
+            .filter(|out| out.success() && !out.stdout_truncated)
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            });
             match unmerged_set {
                 Some(unmerged) => candidate_heads
                     .iter()

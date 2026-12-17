@@ -12,13 +12,14 @@
 //!    ToFu server API (`/api/v4/conversations` & `/intervene`) with clean
 //!    headless fallback.
 
-use crate::{dispatch, login_url, update};
+use crate::{bounded_exec, dispatch, login_url, update};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy;
 use tofu_manager::json::python_pretty;
@@ -354,12 +355,20 @@ impl WindowsRegistryStore for OsWindowsRegistryStore {
     fn get_value(&self, key: &str, name: &str) -> Result<Option<String>, String> {
         #[cfg(windows)]
         {
-            let output = Command::new("reg")
-                .args(["query", key, "/v", name])
-                .output()
-                .map_err(|e| format!("reg query failed: {e}"))?;
-            if !output.status.success() {
+            let output = run_bounded_tool(
+                "reg",
+                &["query", key, "/v", name],
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .map_err(|e| format!("reg query failed: {e}"))?;
+            if !output.success() {
                 return Ok(None);
+            }
+            if output.stdout_truncated {
+                return Err(format!(
+                    "reg query output exceeded {} bytes",
+                    bounded_exec::OUTPUT_LIMIT
+                ));
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
             for line in stdout.lines() {
@@ -381,11 +390,13 @@ impl WindowsRegistryStore for OsWindowsRegistryStore {
     fn set_value(&self, key: &str, name: &str, data: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let output = Command::new("reg")
-                .args(["add", key, "/v", name, "/t", "REG_SZ", "/d", data, "/f"])
-                .output()
-                .map_err(|e| format!("reg add failed: {e}"))?;
-            if !output.status.success() {
+            let output = run_bounded_tool(
+                "reg",
+                &["add", key, "/v", name, "/t", "REG_SZ", "/d", data, "/f"],
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .map_err(|e| format!("reg add failed: {e}"))?;
+            if !output.success() {
                 return Err(format!(
                     "reg add failed: {}",
                     String::from_utf8_lossy(&output.stderr).trim()
@@ -403,11 +414,13 @@ impl WindowsRegistryStore for OsWindowsRegistryStore {
     fn delete_value(&self, key: &str, name: &str) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let output = Command::new("reg")
-                .args(["delete", key, "/v", name, "/f"])
-                .output()
-                .map_err(|e| format!("reg delete failed: {e}"))?;
-            if !output.status.success() {
+            let output = run_bounded_tool(
+                "reg",
+                &["delete", key, "/v", name, "/f"],
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .map_err(|e| format!("reg delete failed: {e}"))?;
+            if !output.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if stderr.to_ascii_lowercase().contains("unable to find") {
                     return Ok(());
@@ -1092,17 +1105,92 @@ pub trait CaptureProvider: Send + Sync {
 #[derive(Default, Clone)]
 pub struct SystemCaptureProvider;
 
-fn run_capture_stdout(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if !out.status.success() {
+fn run_bounded_tool(
+    program: &str,
+    args: &[&str],
+    stdout_limit: usize,
+) -> Result<bounded_exec::RawCommandOutput, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let out = bounded_exec::run_command_output(
+        cmd,
+        DEFAULT_HTTP_TIMEOUT,
+        None,
+        stdout_limit,
+        bounded_exec::OUTPUT_LIMIT,
+    )
+    .map_err(|e| format!("{program}: {e}"))?;
+    if out.timed_out {
         return Err(format!(
-            "{program} exited {}: {}",
-            out.status,
+            "{program} timed out after {}s",
+            DEFAULT_HTTP_TIMEOUT.as_secs()
+        ));
+    }
+    Ok(out)
+}
+
+fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| format!("inspect {}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to follow symlink {}", path.display()));
+        }
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            return format!("refusing to follow symlink {}", path.display());
+        }
+        format!("open {}: {e}", path.display())
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular file {}",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!("file exceeds {max_bytes} bytes"));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!("file exceeds {max_bytes} bytes"));
+    }
+    Ok(buf)
+}
+
+fn run_capture_stdout(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = run_bounded_tool(program, args, bounded_exec::STREAM_LIMIT)?;
+    if !out.success() {
+        let status = out
+            .status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "unknown status".to_owned());
+        return Err(format!(
+            "{program} exited {status}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if out.stdout_truncated {
+        return Err(format!(
+            "{program} stdout exceeded {} bytes",
+            bounded_exec::STREAM_LIMIT
         ));
     }
     Ok(out.stdout)
@@ -1193,7 +1281,7 @@ impl CaptureProvider for SystemCaptureProvider {
         for (prog, args) in attempts {
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_capture_stdout(prog, &arg_refs) {
-                Ok(_) => match fs::read(tmp.path()) {
+                Ok(_) => match read_bounded_file_nofollow(tmp.path(), MAX_FRAME_BODY_BYTES) {
                     Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
                     Ok(_) => errors.push(format!("{prog} produced an empty PNG")),
                     Err(e) => errors.push(format!("read screenshot from {prog}: {e}")),
@@ -2354,5 +2442,32 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"tofu"), "dG9mdQ==");
+    }
+
+    #[test]
+    fn read_bounded_file_nofollow_rejects_symlink_and_oversize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("shot.png");
+        fs::write(&file_path, b"abcdef").expect("write");
+
+        let exact = read_bounded_file_nofollow(&file_path, 6).expect("exact limit reads");
+        assert_eq!(exact, b"abcdef");
+
+        let over = read_bounded_file_nofollow(&file_path, 5).unwrap_err();
+        assert!(over.contains("exceeds"), "{over}");
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.png");
+            std::os::unix::fs::symlink(&file_path, &link_path).expect("symlink");
+            let sym_err = read_bounded_file_nofollow(&link_path, 64).unwrap_err();
+            assert!(sym_err.contains("symlink"), "{sym_err}");
+
+            let dir_err = read_bounded_file_nofollow(dir.path(), 64).unwrap_err();
+            assert!(
+                dir_err.contains("non-regular") || dir_err.contains("open"),
+                "{dir_err}"
+            );
+        }
     }
 }

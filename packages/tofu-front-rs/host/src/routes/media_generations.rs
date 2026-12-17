@@ -2626,8 +2626,18 @@ pub(crate) async fn handle(
             let aid = asset_id.clone();
             let opened =
                 crate::spawn_blocking(move || -> std::io::Result<Option<(_, std::fs::File)>> {
-                    let Some((asset, blob_path)) = store_clone.read_asset(owner_id, &aid)? else {
-                        return Ok(None);
+                    let (asset, blob_path) = match store_clone.read_asset(owner_id, &aid) {
+                        Ok(Some(found)) => found,
+                        Ok(None) => return Ok(None),
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+                            ) =>
+                        {
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(err),
                     };
                     let file = match open_regular_nofollow(&blob_path) {
                         Ok(file) => file,
@@ -6276,5 +6286,25 @@ mod tests {
             read_persisted_asset_bytes(&store, 1, &saved.asset_id).unwrap(),
             png
         );
+
+        // 5. Tampered traversal filename (InvalidData) returns NOT_FOUND on AssetGet.
+        let meta_path = blob_path.with_file_name(format!("{}.meta.json", saved.asset_id));
+        let mut tampered = saved.clone();
+        tampered.filename = "../secret.png".to_owned();
+        std::fs::write(&meta_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let principal = crate::auth::local_admin_context();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            &format!("/api/v4/media/assets/{}", saved.asset_id),
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&principal),
+            "mg-asset-traversal",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

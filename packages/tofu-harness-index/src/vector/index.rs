@@ -568,7 +568,7 @@ impl VectorIndex {
 
         let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
         let ef = effective_ef_search(meta.count, limit);
-        let mut distances = QueryDistances::new(qv, meta.metric, ef);
+        let mut distances = QueryDistances::new(qv, meta.metric);
         let curr_ep = self.greedy_descend_zerocopy(
             kv,
             &mut scratch,
@@ -665,7 +665,7 @@ impl VectorIndex {
 
         let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
         let ef = effective_ef_search(meta.count, limit);
-        let mut distances = QueryDistances::new(qv, meta.metric, ef);
+        let mut distances = QueryDistances::new(qv, meta.metric);
         let curr_ep = self.greedy_descend_zerocopy(
             kv,
             &mut scratch,

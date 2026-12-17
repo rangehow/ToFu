@@ -24,6 +24,13 @@ keeps just the computed distances and missing IDs. Layer zero consumes each
 distance on its first visit, so nodes seen above remain eligible for traversal
 and filtering. The same table tracks visits and is dropped after the search.
 
+HNSW keeps the full search beam even when the requested limit exceeds the
+graph size. Cached queries reserve at most one slot per loaded node in each
+heap. Uncached queries start with buffers sized for the minimum search beam
+and grow as they visit nodes. This avoids capacity overflow for large limits.
+The cached BM25 table rejects counts beyond its 32-bit document indices
+and grows from actual rows, so corrupt counts cannot size its allocation.
+
 Uncached filtered exact search scores vectors during the scan and reads
 document IDs and metadata after the visitor releases its transaction.
 This costs distance arithmetic for rejected vectors, but keeps vector bytes

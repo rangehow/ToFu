@@ -14,9 +14,8 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 
 pub const POLICY_ENV: &str = "TOFU_HOPE_QUEUE_POLICY";
 pub const POLICY_FILENAME: &str = "HOPE_QUEUE_POLICY.json";
@@ -267,10 +266,7 @@ pub fn validated(document: &Value) -> Result<Vec<Map<String, Value>>, String> {
 
 fn read(path: &str) -> Result<Vec<Map<String, Value>>, String> {
     #[cfg(unix)]
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path);
+    let file = crate::relay::open_nofollow_read(std::path::Path::new(path));
     #[cfg(not(unix))]
     let file = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -295,12 +291,14 @@ fn read(path: &str) -> Result<Vec<Map<String, Value>>, String> {
             ))
         }
     };
-    let is_file = file
-        .metadata()
-        .map(|meta| meta.file_type().is_file())
-        .unwrap_or(false);
-    if !is_file {
+    let Ok(meta) = file.metadata() else {
         return Err("is not a regular file".into());
+    };
+    if !meta.file_type().is_file() {
+        return Err("is not a regular file".into());
+    }
+    if meta.len() > BYTE_LIMIT as u64 {
+        return Err(format!("is larger than {BYTE_LIMIT} bytes"));
     }
     let mut raw = Vec::new();
     let read = file.take(BYTE_LIMIT as u64 + 1).read_to_end(&mut raw);
@@ -503,10 +501,11 @@ fn positional(args: &[String]) -> Vec<String> {
 }
 
 fn read_text(path: &str) -> String {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_default()
+    crate::relay::read_regular_nofollow_to_string_bounded(
+        std::path::Path::new(path),
+        MAX_FRAME_BODY_BYTES,
+    )
+    .unwrap_or_default()
 }
 
 /// `_xml_queues`: `<property><name>queue</name><value>…</value></property>` of a Hadoop XML file.
@@ -865,5 +864,27 @@ mod tests {
         std::fs::write(&path, r#"{"version":1,"off_limits":[]}"#).unwrap();
         let open = load_policy(path.to_str().unwrap());
         assert!(open.default_reason.is_empty() && open.entries.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_text_rejects_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.hope");
+        std::fs::write(&target, "queue = forbidden\n").unwrap();
+        assert_eq!(read_text(target.to_str().unwrap()), "queue = forbidden\n");
+
+        let link = dir.path().join("link.hope");
+        symlink(&target, &link).unwrap();
+        assert_eq!(read_text(link.to_str().unwrap()), "");
+        assert_eq!(xml_queues(link.to_str().unwrap()), Vec::<String>::new());
+
+        let big = dir.path().join("big.hope");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(read_text(big.to_str().unwrap()), "");
     }
 }

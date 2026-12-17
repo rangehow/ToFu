@@ -178,6 +178,18 @@ fn runtime_config_fingerprint(config: &RuntimeConfig) -> String {
     )
 }
 
+async fn read_server_config(config_dir: &std::path::Path) -> std::io::Result<String> {
+    let config_path = config_dir.join("server_config.json");
+    tokio::task::spawn_blocking(move || {
+        crate::relay::read_regular_nofollow_to_string_bounded(
+            &config_path,
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES,
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 impl ManagedSearch {
     pub(crate) fn new(config_dir: PathBuf, network: NetworkClient) -> Self {
         Self {
@@ -218,7 +230,7 @@ impl ManagedSearch {
             return Err(CallError::Invalid("Web search requires a query".into()));
         }
         let policy_error = || CallError::Error("Web search settings cannot be verified".into());
-        let settings = tokio::fs::read_to_string(self.config_dir.join("server_config.json"))
+        let settings = read_server_config(&self.config_dir)
             .await
             .map_err(|_| policy_error())?;
         let settings = json_lite::parse(&settings).map_err(|_| policy_error())?;
@@ -495,5 +507,54 @@ mod tests {
         assert_eq!(results[1].url, "https://other.example/page");
         assert_eq!(results[1].relevance, "lexical_match");
         assert!(!results.iter().any(|c| c.url.contains("blocked.example")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_server_config_rejects_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("server_config.json");
+        std::fs::write(&target, "{}").unwrap();
+        assert_eq!(read_server_config(outside.path()).await.unwrap(), "{}");
+
+        symlink(&target, dir.path().join("server_config.json")).unwrap();
+        assert!(
+            read_server_config(dir.path()).await.is_err(),
+            "symlinked server_config.json must be rejected"
+        );
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let big = std::fs::File::create(big_dir.path().join("server_config.json")).unwrap();
+        big.set_len(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        let err = read_server_config(big_dir.path())
+            .await
+            .expect_err("oversized server_config.json must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        let err = read_server_config(missing_dir.path())
+            .await
+            .expect_err("missing server_config.json must return NotFound");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let binding = crate::network::native::NativeNetworkBinding::for_process(
+            7,
+            outside.path().to_path_buf(),
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .unwrap();
+        let search = ManagedSearch::new(dir.path().to_path_buf(), binding.exact_client(None));
+        let err = search
+            .run(&json!({"query": "test"}))
+            .await
+            .expect_err("ManagedSearch::run must fail closed on symlinked server_config.json");
+        assert_eq!(err.kind(), "error");
+        assert_eq!(err.message(), "Web search settings cannot be verified");
+        binding.close();
     }
 }

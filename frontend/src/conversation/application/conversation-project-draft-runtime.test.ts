@@ -288,7 +288,9 @@ describe('composer delivery into a live reply', () => {
     await vi.waitFor(() => {
       expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="coordinator-project"]')).not.toBeNull();
       // Both passive reads landed: these header controls exist only for an available binding.
-      expect(document.querySelector('.global-router-header .router-worker-model')).not.toBeNull();
+      // Worker model loads lazily once the router conversation is opened.
+      expect(document.querySelector('.global-router-header .router-instructions')).not.toBeNull();
+      expect(document.querySelector('.global-router-header .router-worker-model')).toBeNull();
       expect(document.querySelector<HTMLElement>('.global-router-header .router-watchdog summary')?.dataset.i18n)
         .toBe('routerWatchdog.summaryFaultsOnly');
       // The owner removed the "Act for me" entry entirely (decision 2026-11-26).
@@ -319,6 +321,9 @@ describe('composer delivery into a live reply', () => {
       const shown = bindings[folders.find(item => item.id === folder)!.projectPaths[0]];
       await vi.waitFor(() => {
         visible(marker);
+        if (id === router.conversationId) {
+          expect(document.querySelector('.global-router-header .router-worker-model')).not.toBeNull();
+        }
         visible(`#projectCoordinatorEntry [data-coordinator-id="${shown}"]`);
       });
       expect(await chats.send()).toBe(true);

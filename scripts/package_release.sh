@@ -98,15 +98,13 @@ const path = require("node:path");
 
 const [stage, version, platform, exeSuffix, frontendSha] = process.argv.slice(2);
 const binaries = {};
-for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp", "tofu-node"]) {
+for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp", "tofu-node", "tofu-fabric"]) {
   const full = path.join(stage, "bin", name + exeSuffix);
-  if (fs.existsSync(full)) {
-    const data = fs.readFileSync(full);
-    binaries[name] = {
-      sha256: crypto.createHash("sha256").update(data).digest("hex"),
-      size: data.length,
-    };
-  }
+  const data = fs.readFileSync(full);
+  binaries[name] = {
+    sha256: crypto.createHash("sha256").update(data).digest("hex"),
+    size: data.length,
+  };
 }
 const slotMeta = {
   schema: "tofu.release-slot/v1",
@@ -175,19 +173,18 @@ NODE
 
   # Emit platform and frontend JSON metadata fragments for manifest assembly.
   node - "$stage" "$out/platform-${platform}.json" "$out/component-frontend.json" \
-    "$platform" "$exe_suffix" \
+    "$platform" \
     "$primary_file" "$primary_sha" "$primary_size" "$primary_comp" \
     "$fallback_file" "$fallback_sha" "$fallback_size" "$fallback_comp" \
     "$min_glibc" \
     "$fe_primary" "$fe_primary_sha" "$fe_primary_size" "$fe_primary_comp" \
     "$fe_fb" "$fe_fb_sha" "$fe_fb_size" "$fe_fb_comp" <<'NODE'
-const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
 const [
   stage, platformOut, feOut,
-  platform, exeSuffix,
+  platform,
   pFile, pSha, pSize, pComp,
   fFile, fSha, fSize, fComp,
   minGlibc,
@@ -195,18 +192,7 @@ const [
   feFbFile, feFbSha, feFbSize, feFbComp,
 ] = process.argv.slice(2);
 
-const binaries = {};
-for (const name of ["tofu", "tofu-server", "tofu-db", "tofu-sql-authority", "tofu-overleaf-mcp", "tofu-node"]) {
-  const full = path.join(stage, "bin", name + exeSuffix);
-  if (fs.existsSync(full)) {
-    const data = fs.readFileSync(full);
-    binaries[name] = {
-      sha256: crypto.createHash("sha256").update(data).digest("hex"),
-      size: data.length,
-    };
-  }
-}
-
+const { binaries } = JSON.parse(fs.readFileSync(path.join(stage, "release-slot.json"), "utf8"));
 const platObj = {
   file: pFile,
   sha256: pSha,

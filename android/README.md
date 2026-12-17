@@ -298,8 +298,9 @@ compatibility permits a forged update to read saved secrets.
 install. Debug verification needs no private release credentials.
 
 The workflow also supports manual runs. It verifies the APK signature, debug
-package identity and debuggable flag, then uploads `app-debug.apk` and its
-SHA-256 checksum as the `tofu-debug-apk` Actions artifact. It has read-only
+package identity, version, build number and debuggable flag, then uploads
+`app-debug.apk`, its SHA-256 checksum and the verification JSON as the
+`tofu-debug-apk` Actions artifact. It has read-only
 repository permissions. The server never picks up that artifact as a release.
 Private signing, release verification and publication remain separate operations.
 
@@ -323,6 +324,21 @@ Release APK validation requires real `apksigner verify --print-certs` and
 `aapt dump badging`: exactly one pinned non-debug signer, the production package,
 expected version/build and a non-debuggable manifest are required. R8 and
 resource shrinking remain enabled.
+
+Run the read-only verifier from the repository root with Android SDK Build
+Tools (`apksigner` and `aapt`) on `PATH`. Supply the trusted public certificate
+fingerprint from an independent source. The verifier needs no private key.
+
+```sh
+node scripts/verify_android_apk.mjs debug android/app/build/outputs/apk/debug/app-debug.apk
+node scripts/verify_android_apk.mjs release android/app/build/outputs/apk/release/app-release.apk "$TOFU_ANDROID_SIGNER_SHA256"
+```
+
+It checks the Gradle version, rejects a changed APK during verification and
+prints a JSON record only on success. It never promotes a file to the
+download directory. Run it before configuring a local APK for distribution.
+`node --test tests/android_apk_verification.test.cjs` exercises parser and
+rejection cases with simulated SDK output.
 
 **Legacy migration is deliberate.** Android normally refuses an in-place update
 from the public debug certificate to a private certificate. Record server

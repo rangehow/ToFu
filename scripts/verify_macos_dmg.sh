@@ -58,14 +58,17 @@ if [[ ! -d "$app" || -L "$app" || "$(readlink "$mount/Applications")" != '/Appli
   echo 'Unexpected Tofu disk image layout, app identity or version.' >&2
   exit 1
 fi
-for executable in "$app/Contents/MacOS/Tofu" "$app/Contents/Frameworks/tofu-db"; do
-  if [[ ! -x "$executable" || "$(lipo -archs "$executable")" != "$arch" ]]; then
+resources="$app/Contents/Resources"
+for executable in "$app/Contents/MacOS/Tofu" "$app/Contents/Frameworks/tofu-db" \
+    "$resources/bin/"{tofu,tofu-server,tofu-manager,tofu-engine,tofu-project-cli,tofu-mcp-host,tofu-overleaf-mcp,tofu-db,tofu-sql-authority,tofu-node,tofu-fabric}; do
+  if [[ ! -f "$executable" || -L "$executable" || ! -x "$executable" || "$(lipo -archs "$executable")" != "$arch" ]]; then
     echo "Missing executable or wrong architecture (expected $arch): $executable" >&2
     exit 1
   fi
 done
+node "$(dirname "$0")/frontend_bundle_digest.mjs" --project "$resources" --quiet
 if $unsigned; then
-  # PyInstaller ad-hoc signs arm64 bundles; verify integrity without claiming trust.
+  # Check the ad-hoc signature for integrity without claiming Developer ID trust.
   codesign --verify --deep --strict --all-architectures --verbose=2 "$app"
 else
   codesign --verify --deep --strict --all-architectures --verbose=2 -R "$requirement" "$app"

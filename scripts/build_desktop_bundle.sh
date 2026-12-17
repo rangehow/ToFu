@@ -53,8 +53,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 fi
 
 STAGE="$OUT/desktop/Tofu"
-STAGE_ARGS=()
-[[ -n "$PROFILE" ]] && STAGE_ARGS+=(--profile "$PROFILE")
+STAGE_ARGS=(--profile "${PROFILE:-release}")
 [[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
 scripts/stage_native_bundle.sh "${STAGE_ARGS[@]}" "$STAGE" "$VERSION"
 
@@ -143,7 +142,7 @@ case "$(uname -s)" in
     TARBALL="$OUT/Tofu-${VERSION}-linux-${ARCH}.tar.gz"
     tar -C "$STAGE" -czf "$TARBALL" .
     TAR_ENTRIES="$(tar -tzf "$TARBALL")"
-    for req in ./Tofu ./VERSION ./.tofu-prebuilt ./index.html ./bin/tofu-server ./static/vite/manifest.json ./static/icons/tofu.ico; do
+    for req in ./Tofu ./VERSION ./.tofu-prebuilt ./index.html ./bin/tofu-server ./bin/tofu-fabric ./static/vite/manifest.json ./static/icons/tofu.ico; do
       grep -Fxq "$req" <<< "$TAR_ENTRIES" || {
         echo "tarball missing required entry: $req" >&2
         exit 1
@@ -171,10 +170,11 @@ case "$(uname -s)" in
     fi
     ;;
   Darwin)
-    case "$(uname -m)" in
-      arm64) ARCH=arm64 ;;
-      x86_64) ARCH=x86_64 ;;
-      *) echo "unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+    # Cross-builds on Apple Silicon must use the payload's architecture.
+    ARCH="$(lipo -archs "$STAGE/Tofu")"
+    case "$ARCH" in
+      arm64|x86_64) ;;
+      *) echo "unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
     esac
     APP="$OUT/desktop/Tofu.app"
     rm -rf "$APP"
@@ -218,7 +218,7 @@ PLIST
       cp -a "$APP" "$DMG_ROOT/"
       ln -s /Applications "$DMG_ROOT/Applications"
       DMG="$OUT/Tofu-${VERSION}-macos-${ARCH}.dmg"
-      rm -f "$DMG"
+      rm -f "$DMG" "$DMG.sha256" "$DMG.attestation.json"
       hdiutil create -volname Tofu -srcfolder "$DMG_ROOT" -ov -format UDZO "$DMG" >/dev/null
       if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]] && command -v codesign >/dev/null 2>&1; then
         codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
@@ -231,6 +231,11 @@ PLIST
           --wait
         xcrun stapler staple "$DMG"
       fi
+      trust=unsigned
+      if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+        trust="${APPLE_NOTARY_TEAM_ID:?signed DMG verification requires a team ID}"
+      fi
+      bash "$ROOT/scripts/verify_macos_dmg.sh" "$DMG" "$ARCH" "$VERSION" "$trust"
       (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
       write_attestation "$DMG" "macos" "$ARCH" "dmg" "macOS (${ARCH}) DMG"
       echo "built: $DMG"
@@ -263,6 +268,7 @@ PLIST
       bin/tofu-sql-authority.exe \
       bin/tofu-server.exe \
       bin/tofu-overleaf-mcp.exe \
+      bin/tofu-fabric.exe \
       bin/tofu-node.exe; do
       [[ -e "$STAGE/$required" ]] || { echo "incomplete staged payload: $required" >&2; exit 1; }
       if [[ "$required" != ".tofu-prebuilt" ]]; then
@@ -274,11 +280,12 @@ PLIST
       exit 1
     fi
     if command -v node >/dev/null 2>&1; then
-      node - "$STAGE" <<'NODE'
+      node - "$STAGE" "$ARCH" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const root = process.argv[2];
+const machine = { x86_64: 0x8664, aarch64: 0xaa64 }[process.argv[3]];
 
 function isSafeRel(rel) {
   if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes(":")) return false;
@@ -323,6 +330,7 @@ const logicalBins = [
   "bin/tofu-project-cli.exe",
   "bin/tofu-overleaf-mcp.exe",
   "bin/tofu-node.exe",
+  "bin/tofu-fabric.exe",
 ];
 for (const rel of logicalBins) {
   const hasFile = fs.existsSync(path.join(root, rel));
@@ -342,7 +350,16 @@ function walk(dir) {
     }
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".exe")) continue;
     const rel = path.relative(root, full).split(path.sep).join("/");
-    const digest = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+    const bytes = fs.readFileSync(full);
+    // DOS e_lfanew points to the PE signature, COFF header and PE32+ optional header.
+    const pe = bytes.length >= 0x40 ? bytes.readUInt32LE(0x3c) : 0;
+    if (bytes.toString("latin1", 0, 2) !== "MZ" || pe < 0x40 || pe + 26 > bytes.length ||
+        bytes.readUInt32LE(pe) !== 0x4550 || bytes.readUInt16LE(pe + 4) !== machine ||
+        bytes.readUInt16LE(pe + 20) < 2 || pe + 24 + bytes.readUInt16LE(pe + 20) > bytes.length ||
+        (bytes.readUInt16LE(pe + 22) & 0x2002) !== 0x0002 || bytes.readUInt16LE(pe + 24) !== 0x20b) {
+      throw new Error(`invalid PE executable for ${process.argv[3]}: ${rel}`);
+    }
+    const digest = crypto.createHash("sha256").update(bytes).digest("hex");
     const prev = digests.get(digest);
     if (prev) {
       throw new Error(`duplicate .exe payload in Windows stage: ${prev} and ${rel} (${digest})`);
@@ -380,7 +397,7 @@ NODE
     }
 
     ZIP="$OUT/Tofu-${VERSION}-windows-${ARCH}.zip"
-    rm -f "$ZIP" "$ZIP.sha256"
+    rm -f "$ZIP" "$ZIP.sha256" "$ZIP.attestation.json"
     # Compress-Archive and Get-FileHash only accept native Windows paths.
     STAGE_WIN="$(cygpath -w "$STAGE")"
     ZIP_WIN="$(cygpath -w "$ZIP")"
@@ -431,6 +448,7 @@ try {
     'bin/tofu-sql-authority.exe',
     'bin/tofu-overleaf-mcp.exe',
     'bin/tofu-node.exe',
+    'bin/tofu-fabric.exe',
     'bin/hardlinks.tsv',
     'static/vite/manifest.json',
     'static/icons/tofu.ico',

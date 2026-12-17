@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::inspect::{
-    build_frontend_bundle, git_head, hash_files_dedup, measure_frontend_bundle, sha256_bytes,
-    short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
+    build_frontend_bundle, git_head, hash_files_dedup, measure_frontend_bundle, project_status,
+    running_storage_sha, sha256_bytes, short_hash, target_dir, LIVE_DIGEST_TIMEOUT,
 };
 use super::planner::ShipPlan;
 use super::probe::{http_get_json, http_request, tail_lines};
@@ -849,11 +849,9 @@ pub(super) fn build_and_activate_release(
         ("engine", &engine_bin),
         ("sql-authority", &sql_bin),
     ];
-    let tofu_db_idx = tofu_db_bin.as_deref().map(|p| {
-        let idx = role_paths.len();
+    if let Some(p) = tofu_db_bin.as_deref() {
         role_paths.push(("tofu-db", p));
-        idx
-    });
+    }
     if let Some(p) = manager_bin.as_deref() {
         role_paths.push(("manager", p));
     }
@@ -861,9 +859,6 @@ pub(super) fn build_and_activate_release(
     let digests = hash_files_dedup(&hash_paths)?;
     let expected_server_sha = digests[0].0.clone();
     let engine_sha = digests[1].0.clone();
-    let tofu_db_sha = tofu_db_idx
-        .map(|idx| digests[idx].0.clone())
-        .unwrap_or_default();
     let verify_script = root.join("scripts/release_build_verify.cjs");
     let verify_plan = build_verify_plan_json(
         &server_bin,
@@ -1114,6 +1109,9 @@ pub(super) fn build_and_activate_release(
     }
     let _ = run_script_checked(root, receipt_script, &restarted_args, &[], scratch);
 
+    let tofu_db_sha = project_status(root, supervisor_url)
+        .and_then(|status| running_storage_sha(&status, live_pid, &expected_server_sha))
+        .unwrap_or_default();
     Ok(ActivatedRelease {
         release_dir,
         release_dir_s,

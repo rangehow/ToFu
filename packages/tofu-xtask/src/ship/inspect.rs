@@ -297,11 +297,54 @@ pub(super) fn run_smoke_gate(
     }
 }
 
+pub(super) fn project_status(root: &Path, supervisor_url: &str) -> Option<Value> {
+    let encoded_root: String = root
+        .to_string_lossy()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    match http_get_json(
+        supervisor_url,
+        &format!("/status?projectPath={encoded_root}"),
+    ) {
+        Ok((200, status)) => Some(status),
+        _ => None,
+    }
+}
+
+/// The manager may prepare a different storage binary during restart.
+/// Only the generation matching the observed server can attest its selection.
+pub(super) fn running_storage_sha(status: &Value, pid: u32, server_sha: &str) -> Option<String> {
+    let restart = status.get("lastRestart")?;
+    if pid == 0
+        || server_sha.is_empty()
+        || status.get("pid")?.as_u64()? != u64::from(pid)
+        || restart.get("workerPid")?.as_u64()? != u64::from(pid)
+        || restart.get("outcome")?.as_str()? != "spawned"
+        || restart.get("serverBinarySha256")?.as_str()? != server_sha
+        || status.pointer("/nativeStorageService/state")?.as_str()? != "ready"
+    {
+        return None;
+    }
+    let sha = restart.get("storageBinarySha256")?.as_str()?;
+    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| sha.to_owned())
+}
+
 pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) -> LiveSnapshot {
     let mut snap = LiveSnapshot::default();
+    let mut server_pid = None;
 
     if let Ok((200, health)) = http_get_json(server_url, "/api/health") {
         snap.server_up = health.get("ok").and_then(Value::as_bool) == Some(true);
+        server_pid = health
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|pid| u32::try_from(pid).ok());
         snap.running_binary_sha = health
             .pointer("/codeFingerprint/digest")
             .and_then(Value::as_str)
@@ -326,20 +369,14 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
             .map(str::to_owned);
     }
 
-    let encoded_root: String = root
-        .to_string_lossy()
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect();
-    if let Ok((200, sup_status)) = http_get_json(
-        supervisor_url,
-        &format!("/status?projectPath={encoded_root}"),
-    ) {
+    if let Some(sup_status) = project_status(root, supervisor_url) {
+        if let (true, Some(pid), Some(sha)) = (
+            snap.server_up,
+            server_pid,
+            snap.running_binary_sha.as_deref(),
+        ) {
+            snap.running_tofu_db_sha = running_storage_sha(&sup_status, pid, sha);
+        }
         snap.running_revision = sup_status
             .pointer("/workerRuntime/sourceRevision")
             .or_else(|| sup_status.pointer("/lastRestart/serverSourceRevision"))

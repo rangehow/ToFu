@@ -119,7 +119,16 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
         ),
         (
             "200 OK",
-            json!({"workerRuntime": {"sourceRevision": rev}}).to_string(),
+            json!({
+                "workerRuntime": {"sourceRevision": rev},
+                "pid": 4242,
+                "nativeStorageService": {"state": "ready"},
+                "lastRestart": {
+                    "outcome": "spawned", "workerPid": 4242,
+                    "serverBinarySha256": expected_bin_sha, "storageBinarySha256": "9".repeat(64)
+                }
+            })
+            .to_string(),
         ),
     ]);
 
@@ -175,7 +184,39 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
         Some(sha256_bytes(b"mgr-bytes").as_str())
     );
     assert!(snap.tofu_db_sha.is_some());
+    assert_eq!(snap.running_tofu_db_sha, Some("9".repeat(64)));
+    assert_ne!(snap.tofu_db_sha, snap.running_tofu_db_sha);
     assert!(snap.frontend_bundle_present && snap.live_frontend_ok && !snap.live_frontend_degraded);
+}
+
+#[test]
+fn storage_attestation_belongs_to_the_active_worker_and_ready_native_service() {
+    let server = "a".repeat(64);
+    let storage = "b".repeat(64);
+    let status = json!({
+        "pid": 21,
+        "nativeStorageService": {"state": "ready"},
+        "lastRestart": {
+            "outcome": "spawned", "workerPid": 21, "serverBinarySha256": server,
+            "storageBinarySha256": storage
+        }
+    });
+    assert_eq!(running_storage_sha(&status, 21, &server), Some(storage));
+    assert_eq!(running_storage_sha(&status, 22, &server), None);
+    assert_eq!(running_storage_sha(&status, 21, &"c".repeat(64)), None);
+    for (pointer, invalid) in [
+        ("/pid", json!(20)),
+        ("/lastRestart/workerPid", json!(20)),
+        ("/lastRestart/outcome", json!("failed")),
+        ("/lastRestart/storageBinarySha256", json!("unknown")),
+        ("/lastRestart/storageBinarySha256", json!("z".repeat(64))),
+        ("/nativeStorageService/state", json!("stopped")),
+        ("/nativeStorageService", json!(null)),
+    ] {
+        let mut other = status.clone();
+        *other.pointer_mut(pointer).unwrap() = invalid;
+        assert_eq!(running_storage_sha(&other, 21, &server), None, "{pointer}");
+    }
 }
 
 #[test]

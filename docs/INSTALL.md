@@ -130,6 +130,12 @@ data directory before preparation and passes the same absolute path to the
 managed processes. An explicit `TOFU_DATA_DIR` or `TOFU_DATA_LAYOUT` takes
 precedence over automatic selection.
 
+Foreground `tofu bootstrap`, its recovery page, and the bootstrap provider
+commands use the same data layout. They load the selected project's `.env`
+and honor shell overrides. The launcher passes the resolved absolute data
+directory to the server so provider templates and staged model configuration
+are available when it starts.
+
 `--prebuilt-only` fails instead of building when no bundle exists for this
 platform; `--source-only` skips the download. Without `--version`, the latest
 published release is used; a pin selects that tag.

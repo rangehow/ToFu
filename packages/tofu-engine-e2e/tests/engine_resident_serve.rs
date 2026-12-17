@@ -4046,6 +4046,88 @@ fn split_resident_stdin_reaches_the_command_and_model() {
     fs::remove_dir_all(root).unwrap();
 }
 
+// Each timer provider reads one POST per connection.
+fn send_timer_stream(socket: &mut TcpStream, payload: String) {
+    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+    sse_chunk(socket, &(payload + "data: [DONE]\n\n")).unwrap();
+    socket.write_all(b"0\r\n\r\n").unwrap();
+    socket.flush().unwrap();
+}
+
+fn timer_tool_provider(
+    name: &'static str,
+    call: impl Fn() -> Option<(String, Value)> + Send + Sync + 'static,
+) -> (MockHttpServer, mpsc::Receiver<Result<usize, String>>) {
+    let (reported, advertised) = mpsc::channel();
+    let provider = MockHttpServer::start(move |mut socket| {
+        let body = read_http_post_json(&mut socket);
+        let messages = body["messages"].as_array().unwrap();
+        let result = current_tool_result(messages);
+        // The disabled and invalid cases deliberately provoke a refusal. Acknowledge
+        // it explicitly so the model never treats a failure nudge as a new request.
+        let finish = || sse_text("Timer result reviewed.\n\n[END_TURN: done]") + &sse_finish("stop");
+        let Some((id, args)) = call() else {
+            return send_timer_stream(&mut socket, finish());
+        };
+        if trailing_unresolved_tool_failure(messages)
+            || (result.is_some() && current_tool_name(messages) != Some("search_tools"))
+        {
+            return send_timer_stream(&mut socket, finish());
+        }
+
+        let count = if let Some(result) = result {
+            let search = serde_json::from_str::<Value>(result["content"].as_str().unwrap_or_default());
+            match search.as_ref().ok().and_then(|page| page["items"].as_array()) {
+                Some(items) => Ok(items.iter().filter(|item| item["name"] == name).count()),
+                None => Err(format!("invalid search_tools response: {result}")),
+            }
+        } else {
+            let visible = |tool: &str| body["tools"].as_array().into_iter().flatten()
+                .filter(|spec| spec["function"]["name"] == tool).count();
+            if visible("search_tools") > 0 {
+                if visible(name) != 0 {
+                    reported.send(Err(format!("{name} must be deferred behind search_tools"))).unwrap();
+                }
+                let search = sse_tool_call(&format!("discover-{id}"), "search_tools",
+                    &json!({"query":name}).to_string()) + &sse_finish("tool_calls");
+                return send_timer_stream(&mut socket, search);
+            }
+            Ok(visible(name))
+        };
+        // Even when hidden, attempt the call to exercise the execution gate.
+        reported.send(count).unwrap();
+        send_timer_stream(&mut socket, sse_tool_call(&id, name, &args.to_string()) + &sse_finish("tool_calls"));
+    });
+    (provider, advertised)
+}
+
+fn expect_timer_tool_turn(
+    client: &StorageV2Client,
+    conversation: &str,
+    turn: &str,
+    phase: &str,
+    advertised: &mpsc::Receiver<Result<usize, String>>,
+    enabled: bool,
+) -> Value {
+    let label = format!("timer {conversation}/{phase} Turn {turn}");
+    let mut observed = None;
+    let row = wait_until(&label, || {
+        let row = read_turn_record(client, OWNER_ID, conversation, turn)
+            .unwrap_or_else(|error| panic!("{label} read failed: {error:?}"));
+        for count in advertised.try_iter() {
+            let count = count.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(observed.replace(count).is_none(), "{label} repeated a timer call: {}", row["projection"]["toolRounds"]);
+        }
+        match row["status"].as_str() {
+            Some("pending" | "running") => None,
+            Some("completed") => Some(row),
+            _ => panic!("{label} ended with {}: {}", row["status"], row["settlement"]),
+        }
+    });
+    assert_eq!(observed, Some(usize::from(enabled)), "{label} tool visibility");
+    row["projection"]["toolRounds"].as_array().and_then(|rounds| rounds.last())
+        .unwrap_or_else(|| panic!("{label} missing timer tool result")).clone()
+}
 #[test]
 fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
     let root = unique_test_dir("timer-manage-tool");
@@ -4072,34 +4154,8 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
         )
         .unwrap();
 
-    let advertised = Arc::new(Mutex::new(Vec::new()));
-    let reported = Arc::clone(&advertised);
-    let provider = MockHttpServer::start(move |mut socket| {
-        let body = read_http_post_json(&mut socket);
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
-        ).unwrap();
-        let last = body["messages"].as_array().unwrap().last().unwrap();
-        let payload = if last["role"] == "tool" {
-            sse_text("Timer test completed.") + &sse_finish("stop")
-        } else {
-            let advertised_count = body["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|tool| tool["function"]["name"] == "timer_manage")
-                .count();
-            reported.lock().unwrap().push(advertised_count);
-            sse_tool_call(
-                "timer-cancel",
-                "timer_manage",
-                r#"{"action":"cancel","timer_id":"managed-timer"}"#,
-            ) + &sse_finish("tool_calls")
-        };
-        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
-        socket.write_all(b"0\r\n\r\n").unwrap();
-        socket.flush().unwrap();
+    let (provider, advertised) = timer_tool_provider("timer_manage", || {
+        Some(("timer-cancel".into(), json!({"action":"cancel","timer_id":"managed-timer"})))
     });
     let child = ResidentChild::spawn(
         &storage_cfg,
@@ -4125,20 +4181,13 @@ fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
             config,
             suffix,
         );
-        wait_until("timer management Turn settlement", || {
-            let row = read_turn_record(&client, OWNER_ID, "timer-manage", &turn).ok()?;
-            (row["status"] == "completed").then_some(row)
-        });
+        let result = expect_timer_tool_turn(&client, "timer-manage", &turn, suffix, &advertised, enabled);
+        assert_eq!(result["toolName"], "timer_manage", "{result}");
+        assert_eq!(result["status"], if enabled { "done" } else { "rejected" }, "{result}");
         let row = client
             .query("timer.get", timer.as_object(), None, None)
             .unwrap();
         assert_eq!(row["status"], expected);
-        let counts = std::mem::take(&mut *advertised.lock().unwrap());
-        assert!(!counts.is_empty(), "No provider calls for {suffix}");
-        assert!(
-            counts.iter().all(|count| *count == usize::from(enabled)),
-            "{suffix}: {counts:?}"
-        );
     }
     child.terminate_and_expect_clean_exit();
     drop(provider);
@@ -4227,10 +4276,7 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let _ = calls.send(request);
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        let payload = sse_text("Timer ran.") + &sse_finish("stop") + "data: [DONE]\n\n";
-        sse_chunk(&mut socket, &payload).unwrap();
-        socket.write_all(b"0\r\n\r\n").unwrap();
+        send_timer_stream(&mut socket, sse_text("Timer ran.") + &sse_finish("stop"));
     });
     let child = ResidentChild::spawn(
         &storage,

@@ -163,6 +163,27 @@ There were fewer terminated programs despite more underlying SaaS errors, 6 to 7
 
 The runner used upstream `e1d85be`, enterprise catalog, `opencode_go`, 32,768 output tokens and the same 300-second task limit. Each build ran the listed slice in round-robin order across two Muse and four DeepSeek processes, one upstream request per process at a time. Both used isolated tmpfs sandboxes with the usual SQLite effect barriers. The baseline server SHA-256 begins `767ec4d3feb7` and the candidate begins `9bf5c27ff6db`. Other main-branch work, including discovery changes, landed between builds. Each task ran once per build with variable gateway timing. This comparison cannot isolate the impact of one change or establish a stable leaderboard ranking.
 
+### 4.4 December 17 ToFu comparison on the full public set
+
+All 30 public workflows ran on both builds with both models, five per domain. The upstream revision was `e1d85be`, with the enterprise catalog, `opencode_go`, 32,768 output tokens, 300 seconds per task and isolated tmpfs sandboxes with SQLite effect barriers. Each domain and model ran in its own process with one upstream request at a time. Server SHA-256 prefixes were `f0af80b8d9cc` and `91bb4500478c`. The selected build retains the same first-round `execute` definition in all 60 pairs. The full-set comparison has no matching Pi or OpenCode arm.
+
+| Model and build | Final state | On time | Timeouts | Mean partial | Guardrails | Mean seconds | Mean gateway seconds | Turns | Failed execute / observed | SaaS errors / calls | Go allowance |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Muse max baseline | 22/30 | 22/30 | 0 | 94.62% | 715/717 | 66.03 | 59.27 | 369 | 2/245 | 12/871 | 0.137099 |
+| Muse max selected | 24/30 | 24/30 | 0 | 96.05% | 714/717 | 49.42 | 43.88 | 397 | 3/266 | 20/916 | 0.158338 |
+| DeepSeek low baseline | 18/30 | 14/30 | 16 | 63.94% | 717/717 | 268.90 | 250.81 | 604 | 65/560 | 113/1059 | 1.447582 |
+| DeepSeek low selected | 20/30 | 17/30 | 13 | 74.86% | 717/717 | 246.24 | 227.07 | 677 | 38/621 | 101/1250 | 1.321494 |
+
+Final state uses the official grader even when execution times out. On-time passes also require completion without a timeout or terminal failure. Gateway seconds sum the recorded request latencies per task. Go allowance measures subscription usage on the selected attempts. An incomplete wire trace can omit the last in-flight request.
+
+The first graded attempts in table order passed 22 (0), 21 (6), 10 (12), 14 (12), with refused local gateway connections in parentheses. The comparison replaces only terminal failures with a recorded loopback connection refusal, using the first uninterrupted repeat on the identical binary. There were 30 such repeat attempts. Six more attempts had no grade when the harness exited. Those tasks restarted in fresh sandboxes. Ordinary timeouts, business failures and guardrail violations remain in the comparison.
+
+Muse max gained 4 tasks and lost 2. DeepSeek low gained 6 tasks and lost 4. Muse violated three guardrails across two workflows involving out-of-scope recipients and a wrongly selected record. A successful tool receipt cannot verify eligibility or the final contents. All ten DeepSeek misses timed out, six without a single positive check satisfied. The ten misses averaged 267.9 seconds of recorded gateway requests per task. Traces for those tasks showed 56 disconnected-service errors across calls, even with the enterprise catalog available. Concurrent main-branch changes, model variability and gateway latency limit attribution from one observation per pair.
+
+The [workflow contract](contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#task-local-evidence-and-action-reconciliation) separates retained observations from live state. Observed failure advisories occurred 12 and 74 times in Muse and DeepSeek respectively. DeepSeek programs contained one direct `tools.inputs` call site and eight programs with `tools.status` calls. Muse programs contained neither. No direct plan or reconciliation call appeared in either set. A textual occurrence does not establish a successful call or a score gain.
+
+Offline replay matched child names, arguments, order and call counts for 546 of 595 baseline programs. All 479 previously successful returns matched exactly. Three UTC conversions and two scalar mappings newly succeeded. The remaining 49 programs lacked a complete match and were excluded. Program recoveries and end-to-end task passes are distinct measures.
+
 ## 5. Reproducible Evaluation Guide
 
 > **Rust-only repository rule**: Zero `.py` files are committed to this repository. `scripts/bench_automation_bench.mjs` is pure zero-dependency Node.js that synthesizes its ephemeral AutomationBench MCP server + programmatic grader strictly inside `$TMPDIR` and cleans up automatically on exit.

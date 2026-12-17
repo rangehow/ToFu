@@ -1250,9 +1250,91 @@ pub fn validate_checkpoint_view(
         turn_projection,
         expectations,
         false,
+        None,
     )
 }
 
+fn resolve_inherited_tool_rounds(
+    lineage: &AcceptedRecoveryLineage,
+    tool_round_count: usize,
+    post_pairs: &[(String, String, String)],
+    settled_tools: &[SettledToolEvidence],
+    expected_inherited_tool_rounds: Option<usize>,
+) -> Result<usize, RecoveryError> {
+    if !lineage.source_inherits_working_view {
+        return Ok(tool_round_count.saturating_sub(settled_tools.len()));
+    }
+    if let Some(expected) = expected_inherited_tool_rounds {
+        if tool_round_count
+            .checked_sub(expected)
+            .is_none_or(|own| own > settled_tools.len())
+        {
+            return Err(RecoveryError::new(
+                RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                format!(
+                    "checkpoint claims {tool_round_count} settled tool rounds with {expected} inherited rounds, incompatible with {} source settlements",
+                    settled_tools.len()
+                ),
+            ));
+        }
+        return Ok(expected);
+    }
+    let Some(first_own) = settled_tools.first() else {
+        return Ok(tool_round_count);
+    };
+    let mut matches = post_pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (call_id, _, _))| (call_id == &first_own.call_id).then_some(idx));
+    match (matches.next(), matches.next()) {
+        (Some(_), Some(_)) => Err(RecoveryError::new(
+            RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+            format!(
+                "checkpoint has multiple matches for first settled source tool call {}",
+                first_own.call_id
+            ),
+        )),
+        (Some(idx), None)
+            if tool_round_count
+                .checked_sub(idx)
+                .is_some_and(|own| own <= settled_tools.len()) =>
+        {
+            Ok(idx)
+        }
+        _ => Ok(tool_round_count.saturating_sub(settled_tools.len())),
+    }
+}
+
+fn rolled_back_thinking_only<'a>(
+    projection: &'a Map<String, Value>,
+    source_attempt_id: &str,
+) -> Option<&'a str> {
+    let entry = projection
+        .get("rolledBack")
+        .and_then(Value::as_array)
+        .and_then(|entries| entries.last())
+        .and_then(Value::as_object)?;
+    if str_field(entry, "attemptId") != Some(source_attempt_id) {
+        return None;
+    }
+    let block_id_ok = entry.get("blockId").is_none_or(|value| {
+        value
+            .as_str()
+            .and_then(|id| id.strip_prefix("rolled-back:"))
+            == Some(source_attempt_id)
+    });
+    let content_empty = match entry.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(_) => false,
+    };
+    if !block_id_ok || !content_empty {
+        return None;
+    }
+    str_field(entry, "thinking").filter(|thinking| !thinking.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_checkpoint_view_for_recovery(
     lineage: &AcceptedRecoveryLineage,
     archive_id: &str,
@@ -1261,6 +1343,7 @@ fn validate_checkpoint_view_for_recovery(
     turn_projection: Option<&Map<String, Value>>,
     expectations: &CheckpointPolicyExpectations,
     rewound: bool,
+    expected_inherited_tool_rounds: Option<usize>,
 ) -> Result<ValidatedCheckpointView, RecoveryError> {
     if archive_id.is_empty() {
         return Err(RecoveryError::new(
@@ -1400,13 +1483,20 @@ fn validate_checkpoint_view_for_recovery(
         ));
     }
     // `toolRoundCount` counts every tool round in the whole working view, while
-    // the source log settles only the rounds this Attempt itself ran. A source
-    // that resumed from a checkpoint therefore witnesses rounds it inherited and
-    // never settled, so the view's rounds beyond the committed settlements can
-    // only be its predecessor's prefix — and only when the source actually
-    // inherited a view. Both domains then meet again at `inherited_tool_rounds`:
-    // the view's rounds from there on are exactly the source's own settlements.
-    let inherited_tool_rounds = tool_round_count.saturating_sub(source_summary.settled_tools.len());
+    // the source log settles only the rounds this Attempt itself ran. Because
+    // checkpoint saves are best-effort, a source that resumed from a checkpoint
+    // may have settled more own tools than its latest checkpoint captured, so
+    // subtracting `settled_tools.len()` can shift left into the predecessor's
+    // prefix. Anchor the boundary using the grandparent checkpoint's exact
+    // inherited count when available, or a unique match on the first settled
+    // own tool call otherwise (failing closed on ambiguity or mismatch).
+    let inherited_tool_rounds = resolve_inherited_tool_rounds(
+        lineage,
+        tool_round_count,
+        &post_pairs,
+        &source_summary.settled_tools,
+        expected_inherited_tool_rounds,
+    )?;
     if inherited_tool_rounds > 0 && !lineage.source_inherits_working_view {
         return Err(RecoveryError::new(
             RecoveryRefusalCode::CheckpointToolPrefixMismatch,
@@ -1490,17 +1580,42 @@ fn validate_checkpoint_view_for_recovery(
     // its predecessor's committed prose, so the deltas it acknowledged are that
     // projection's tail and the inherited prose is the prefix in front of them.
     let (mut inherited_content, mut inherited_thinking) = ("", "");
-    let (committed_content, committed_thinking) = if let Some(proj) = turn_projection {
+    let (committed_content, committed_thinking, verified_thinking) = if let Some(proj) =
+        turn_projection
+    {
         let proj_content = str_field(proj, "content").unwrap_or("");
         let proj_thinking = str_field(proj, "thinking").unwrap_or("");
+        // Both storage authorities move thinking-only projections into
+        // `projection.rolledBack` and clear `projection.thinking` when
+        // admitting `continue` or `answer_guidance` with empty `content`.
+        // Validate against that moved thinking, but return `proj_thinking`
+        // (`""`) so callers never resurrect rolled-back text.
+        let verified_thinking = if !rewound
+            && matches!(
+                lineage.successor_operation.as_str(),
+                "continue" | "answer_guidance"
+            )
+            && proj_content.is_empty()
+            && proj_thinking.is_empty()
+            && proj
+                .get("content")
+                .is_none_or(|value| value.is_null() || value.is_string())
+            && proj
+                .get("thinking")
+                .is_none_or(|value| value.is_null() || value.is_string())
+        {
+            rolled_back_thinking_only(proj, &lineage.source_attempt_id).unwrap_or(proj_thinking)
+        } else {
+            proj_thinking
+        };
         if source_summary.saw_deltas {
             let inherited = if lineage.source_inherits_working_view {
                 proj_content
                     .strip_suffix(source_summary.committed_content.as_str())
-                    .zip(proj_thinking.strip_suffix(source_summary.committed_thinking.as_str()))
+                    .zip(verified_thinking.strip_suffix(source_summary.committed_thinking.as_str()))
             } else {
                 (proj_content == source_summary.committed_content
-                    && proj_thinking == source_summary.committed_thinking)
+                    && verified_thinking == source_summary.committed_thinking)
                     .then_some(("", ""))
             };
             let Some((content_prefix, thinking_prefix)) = inherited else {
@@ -1512,15 +1627,20 @@ fn validate_checkpoint_view_for_recovery(
             inherited_content = content_prefix;
             inherited_thinking = thinking_prefix;
         }
-        (proj_content.to_owned(), proj_thinking.to_owned())
+        (
+            proj_content.to_owned(),
+            proj_thinking.to_owned(),
+            verified_thinking,
+        )
     } else {
         (
             source_summary.committed_content.clone(),
             source_summary.committed_thinking.clone(),
+            source_summary.committed_thinking.as_str(),
         )
     };
 
-    let frontier_digest = resume_execution_digest(&committed_content, &committed_thinking);
+    let frontier_digest = resume_execution_digest(&committed_content, verified_thinking);
     // A checkpoint saved at a settled tool-round boundary claims the presentation
     // of that boundary, which for a resumed source sits behind the inherited
     // prefix exactly as the inherited rounds do.
@@ -1971,6 +2091,90 @@ pub struct AdoptRecoveryRequest {
     pub now_ms: u64,
 }
 
+/// Read `ckpt-{grandparent_id}` for an inheriting source Attempt to recover the
+/// exact number of inherited tool rounds in its starting working view.
+///
+/// Missing (`database_not_found` or `null`) or non-completed/unmatched archives
+/// yield `Ok(None)` so pure validation falls back to unique first-call alignment;
+/// all other storage errors (including transient faults) are propagated.
+fn read_expected_inherited_tool_rounds(
+    client: &StorageV2Client,
+    lineage: &AcceptedRecoveryLineage,
+    source_attempt: &Value,
+) -> Result<Option<usize>, RecoveryError> {
+    if !lineage.source_inherits_working_view {
+        return Ok(None);
+    }
+    let Some(grandparent_id) = source_attempt
+        .get("config")
+        .and_then(|config| config.get("_resumeSource"))
+        .and_then(|source| source.get("attemptId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && *id != lineage.source_attempt_id)
+    else {
+        return Ok(None);
+    };
+    let archive_id = format!("ckpt-{grandparent_id}");
+    let response = match read_checkpoint_archive(
+        client,
+        lineage.owner_user_id,
+        &lineage.conversation_id,
+        &archive_id,
+    ) {
+        Ok(Value::Null) => return Ok(None),
+        Ok(value) => value,
+        Err(err) if err.code == "database_not_found" => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(archive) = response.get("archive").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(receipt) = archive.get("receipt").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if str_field(archive, "convId") != Some(lineage.conversation_id.as_str())
+        || str_field(archive, "resultStatus") != Some("completed")
+        || str_field(receipt, "status") != Some("completed")
+        || str_field(receipt, "implementation") != Some(CHECKPOINT_IMPLEMENTATION)
+        || str_field(receipt, "trigger") != Some("checkpoint")
+        || str_field(receipt, "turnId") != Some(lineage.turn_id.as_str())
+        || str_field(receipt, "attemptId") != Some(grandparent_id)
+    {
+        return Ok(None);
+    }
+    let Some(witness) = receipt.get("resumeWitness").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if witness.get("version").and_then(Value::as_u64) != Some(1)
+        || str_field(witness, "turnId") != Some(lineage.turn_id.as_str())
+    {
+        return Ok(None);
+    }
+    let Some(base_rounds) = witness
+        .get("toolRoundCount")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+    else {
+        return Ok(None);
+    };
+    // `answer_guidance` adoption appends the single `[ask_human, answer]` pair
+    // directly to `messages` without writing a source task-log event;
+    // `settle_interrupted_effects` writes a matching `tool_effect(unknown)` row
+    // per appended pair, so its net offset is 0.
+    let expected =
+        if source_attempt.get("operation").and_then(Value::as_str) == Some("answer_guidance") {
+            base_rounds.checked_add(1).ok_or_else(|| {
+                RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointToolPrefixMismatch,
+                    format!("grandparent checkpoint {archive_id} toolRoundCount overflow"),
+                )
+            })?
+        } else {
+            base_rounds
+        };
+    Ok(Some(expected))
+}
+
 /// Verify accepted successor lineage, live worker publication fence, source
 /// task log prefixes, and checkpoint archive through the storage.v2 authority,
 /// failing closed on any tamper, mismatch, or stale fence.
@@ -2179,6 +2383,8 @@ pub fn verify_and_adopt_checkpoint(
             paid_usage: paid,
         });
     }
+    let expected_inherited_tool_rounds =
+        read_expected_inherited_tool_rounds(client, &lineage, &source_attempt)?;
     let mut validated = validate_checkpoint_view_for_recovery(
         &lineage,
         &req.archive_id,
@@ -2187,6 +2393,7 @@ pub fn verify_and_adopt_checkpoint(
         if rewound { None } else { turn_projection },
         &req.expectations,
         rewound,
+        expected_inherited_tool_rounds,
     )?;
 
     if let Some(messages) = pending_messages {
@@ -2442,7 +2649,8 @@ mod tests {
                 &summary,
                 None,
                 &expectations,
-                true
+                true,
+                None,
             )
             .unwrap()
             .tool_round_count,
@@ -2456,7 +2664,8 @@ mod tests {
                 &summary,
                 None,
                 &expectations,
-                true
+                true,
+                None,
             )
             .unwrap_err()
             .code,
@@ -3225,5 +3434,811 @@ mod tests {
         )
         .expect("earlier clean boundary checkpoint at toolRoundCount=1 must still validate");
         assert_eq!(validated.tool_round_count, 1);
+    }
+
+    fn checkpoint_archive_with_pairs(
+        archive_id: &str,
+        attempt_id: &str,
+        content: &str,
+        thinking: &str,
+        pairs: &[(&str, &str, &str)],
+    ) -> Value {
+        let mut post_messages = vec![message_json(&Message::text(Role::User, "work"))];
+        for (call_id, tool_name, result) in pairs {
+            let mut assistant = Message::text(Role::Assistant, "");
+            assistant.tool_calls.push(ToolCall {
+                id: (*call_id).into(),
+                name: (*tool_name).into(),
+                arguments: "{}".into(),
+            });
+            post_messages.push(message_json(&assistant));
+            post_messages.push(message_json(&Message::tool_result(
+                call_id,
+                (*result).to_owned(),
+            )));
+        }
+        json!({
+            "archive": {
+                "id": archive_id,
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": attempt_id,
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": pairs.len(),
+                        "executionDigest": resume_execution_digest(content, thinking),
+                    }
+                }
+            },
+            "postMessages": post_messages,
+        })
+    }
+
+    #[test]
+    fn continue_accepts_source_thinking_moved_to_rolled_back_and_returns_empty_thinking() {
+        let expectations = CheckpointPolicyExpectations::default();
+
+        // Fresh source: round 1 settles `c1` with empty lanes, round 2 streams only thinking.
+        let fresh_events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c1", "toolName": "read_file", "toolContent": "OK", "isError": false}}),
+            json!({"sequence": 3, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+            json!({"sequence": 4, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 5, "event": {"type": "delta", "thinking": "deep plan"}}),
+        ];
+        let fresh_summary = summarize_source_task_log(&fresh_events).unwrap();
+        let fresh_proj = json!({
+            "content": "",
+            "thinking": "",
+            "rolledBack": [{
+                "blockId": "rolled-back:att-1",
+                "at": 1_700_000_000_000u64,
+                "attemptId": "att-1",
+                "thinking": "deep plan",
+            }]
+        });
+        for thinking_digest_input in ["", "deep plan"] {
+            let archive = checkpoint_archive_with_pairs(
+                "ckpt-att-1",
+                "att-1",
+                "",
+                thinking_digest_input,
+                &[("c1", "read_file", "OK")],
+            );
+            let validated = validate_checkpoint_view(
+                &sample_lineage(),
+                "ckpt-att-1",
+                &archive,
+                &fresh_summary,
+                fresh_proj.as_object(),
+                &expectations,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "fresh continue with digest thinking={thinking_digest_input:?} failed: {err}"
+                )
+            });
+            assert_eq!(validated.committed_content, "");
+            assert_eq!(validated.committed_thinking, "");
+        }
+
+        // `answer_guidance` also rolls back thinking-only projections on admission.
+        let mut guidance_lineage = sample_lineage();
+        guidance_lineage.successor_operation = "answer_guidance".into();
+        let guidance_events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "thinking": "deep plan"}}),
+        ];
+        let guidance_summary = summarize_source_task_log(&guidance_events).unwrap();
+        let guidance_archive =
+            checkpoint_archive_with_pairs("ckpt-att-1", "att-1", "", "deep plan", &[]);
+        let validated = validate_checkpoint_view(
+            &guidance_lineage,
+            "ckpt-att-1",
+            &guidance_archive,
+            &guidance_summary,
+            fresh_proj.as_object(),
+            &expectations,
+        )
+        .expect("answer_guidance must accept thinking-only rollback");
+        assert_eq!(validated.committed_thinking, "");
+
+        // Inheriting source: supports both empty inherited thinking and non-empty inherited thinking.
+        let resumed_events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c21", "toolName": "read_file", "toolContent": "OWN", "isError": false}}),
+            json!({"sequence": 3, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+            json!({"sequence": 4, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 5, "event": {"type": "delta", "thinking": "own plan"}}),
+        ];
+        let resumed_summary = summarize_source_task_log(&resumed_events).unwrap();
+        for (inherited_thinking, rolled_thinking) in
+            [("", "own plan"), ("prior plan\n", "prior plan\nown plan")]
+        {
+            let proj = json!({
+                "content": "",
+                "thinking": "",
+                "rolledBack": [{
+                    "blockId": "rolled-back:att-1",
+                    "at": 1_700_000_000_000u64,
+                    "attemptId": "att-1",
+                    "thinking": rolled_thinking,
+                }]
+            });
+            for digest_thinking in [inherited_thinking, rolled_thinking] {
+                let archive = checkpoint_archive_with_pairs(
+                    "ckpt-att-1",
+                    "att-1",
+                    "",
+                    digest_thinking,
+                    &[("c11", "read_file", "INH"), ("c21", "read_file", "OWN")],
+                );
+                let validated = validate_checkpoint_view(
+                    &resumed_lineage(),
+                    "ckpt-att-1",
+                    &archive,
+                    &resumed_summary,
+                    proj.as_object(),
+                    &expectations,
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "resumed continue (inherited={inherited_thinking:?}, digest={digest_thinking:?}) failed: {err}"
+                    )
+                });
+                assert_eq!(validated.committed_content, "");
+                assert_eq!(validated.committed_thinking, "");
+            }
+        }
+    }
+
+    #[test]
+    fn continue_rejects_mismatched_or_wrong_attempt_rolled_back_thinking() {
+        let expectations = CheckpointPolicyExpectations::default();
+        let events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "thinking": "deep plan"}}),
+        ];
+        let summary = summarize_source_task_log(&events).unwrap();
+        let archive = checkpoint_archive_with_pairs("ckpt-att-1", "att-1", "", "", &[]);
+
+        let bad_projections = [
+            // Tampered thinking
+            json!({"content": "", "thinking": "", "rolledBack": [{"blockId": "rolled-back:att-1", "attemptId": "att-1", "thinking": "forged"}]}),
+            // Wrong attemptId
+            json!({"content": "", "thinking": "", "rolledBack": [{"blockId": "rolled-back:att-0", "attemptId": "att-0", "thinking": "deep plan"}]}),
+            // Wrong blockId
+            json!({"content": "", "thinking": "", "rolledBack": [{"blockId": "rolled-back:att-other", "attemptId": "att-1", "thinking": "deep plan"}]}),
+            // Non-empty rolledBack.content
+            json!({"content": "", "thinking": "", "rolledBack": [{"blockId": "rolled-back:att-1", "attemptId": "att-1", "content": "prose", "thinking": "deep plan"}]}),
+            // Non-empty proj_content with empty proj_thinking
+            json!({"content": "visible", "thinking": "", "rolledBack": [{"blockId": "rolled-back:att-1", "attemptId": "att-1", "thinking": "deep plan"}]}),
+        ];
+        for proj in bad_projections {
+            let err = validate_checkpoint_view(
+                &sample_lineage(),
+                "ckpt-att-1",
+                &archive,
+                &summary,
+                proj.as_object(),
+                &expectations,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                RecoveryRefusalCode::CheckpointPresentationMismatch,
+                "{proj}"
+            );
+            assert!(
+                err.detail.starts_with(
+                    "durable turn projection content disagrees with acknowledged delta log"
+                ),
+                "{}",
+                err.detail
+            );
+        }
+
+        // Non-empty proj_content matching source content still rejects rolledBack thinking lookup.
+        let content_events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "content": "visible", "thinking": "deep plan"}}),
+        ];
+        let content_summary = summarize_source_task_log(&content_events).unwrap();
+        let proj_with_content = json!({
+            "content": "visible",
+            "thinking": "",
+            "rolledBack": [{"blockId": "rolled-back:att-1", "attemptId": "att-1", "thinking": "deep plan"}],
+        });
+        let err = validate_checkpoint_view(
+            &sample_lineage(),
+            "ckpt-att-1",
+            &checkpoint_archive_with_pairs("ckpt-att-1", "att-1", "visible", "deep plan", &[]),
+            &content_summary,
+            proj_with_content.as_object(),
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+
+        // Non-rewound `checkpoint_resume` does not reconstruct thinking-only rollback.
+        let mut rewind_lineage = sample_lineage();
+        rewind_lineage.successor_operation = "checkpoint_resume".into();
+        let valid_proj = json!({
+            "content": "",
+            "thinking": "",
+            "rolledBack": [{"blockId": "rolled-back:att-1", "attemptId": "att-1", "thinking": "deep plan"}],
+        });
+        let err = validate_checkpoint_view(
+            &rewind_lineage,
+            "ckpt-att-1",
+            &archive,
+            &summary,
+            valid_proj.as_object(),
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+    }
+
+    #[test]
+    fn continue_with_no_deltas_accepts_inherited_thinking_rolled_back() {
+        let expectations = CheckpointPolicyExpectations::default();
+        let summary = summarize_source_task_log(&[]).unwrap();
+        assert!(!summary.saw_deltas);
+        let proj = json!({
+            "content": "",
+            "thinking": "",
+            "rolledBack": [{
+                "blockId": "rolled-back:att-1",
+                "at": 1_700_000_000_000u64,
+                "attemptId": "att-1",
+                "thinking": "T0",
+            }],
+        });
+        let matching_archive = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "",
+            "T0",
+            &[("c11", "read_file", "INH")],
+        );
+        let validated = validate_checkpoint_view(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &matching_archive,
+            &summary,
+            proj.as_object(),
+            &expectations,
+        )
+        .expect("no-delta continue must hash rolledBack thinking into frontier_digest");
+        assert_eq!(validated.committed_content, "");
+        assert_eq!(validated.committed_thinking, "");
+
+        let empty_digest_archive = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "",
+            "",
+            &[("c11", "read_file", "INH")],
+        );
+        let err = validate_checkpoint_view(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &empty_digest_archive,
+            &summary,
+            proj.as_object(),
+            &expectations,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+    }
+
+    #[test]
+    fn resumed_source_with_lagging_checkpoint_aligns_at_inherited_boundary() {
+        let events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "delta", "content": "One. "}}),
+            json!({"sequence": 3, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c21", "toolName": "read_file", "toolContent": "OWN-21", "isError": false}}),
+            json!({"sequence": 4, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+            json!({"sequence": 5, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 6, "event": {"type": "delta", "content": "Two. "}}),
+            json!({"sequence": 7, "event": {"type": "tool_complete", "roundNum": 2, "toolCallId": "c22", "toolName": "read_file", "toolContent": "OWN-22", "isError": false}}),
+            json!({"sequence": 8, "event": {"type": "round_end", "roundNum": 2, "reason": "tool_calls"}}),
+            json!({"sequence": 9, "event": {"type": "round_start", "roundNum": 3}}),
+            json!({"sequence": 10, "event": {"type": "delta", "content": "Three. "}}),
+            json!({"sequence": 11, "event": {"type": "tool_complete", "roundNum": 3, "toolCallId": "c23", "toolName": "read_file", "toolContent": "OWN-23", "isError": false}}),
+            json!({"sequence": 12, "event": {"type": "round_end", "roundNum": 3, "reason": "tool_calls"}}),
+        ];
+        let summary = summarize_source_task_log(&events).unwrap();
+        assert_eq!(summary.settled_tools.len(), 3);
+        let proj = json!({"content": "Inherited. One. Two. Three. ", "thinking": ""});
+
+        // 2 inherited + 1 checkpointed own tool + 2 lagging settled tools in log.
+        let archive_m1 = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited. One. ",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+                ("c21", "read_file", "OWN-21"),
+            ],
+        );
+        for expected in [Some(2), None] {
+            let validated = validate_checkpoint_view_for_recovery(
+                &resumed_lineage(),
+                "ckpt-att-1",
+                &archive_m1,
+                &summary,
+                proj.as_object(),
+                &strict_expectations(),
+                false,
+                expected,
+            )
+            .unwrap_or_else(|err| panic!("expected={expected:?} should align at 2: {err}"));
+            assert_eq!(validated.tool_round_count, 3);
+            assert_eq!(validated.settled_tools.len(), 3);
+            assert_eq!(validated.committed_content, "Inherited. One. Two. Three. ");
+        }
+
+        // Wrong round-boundary presentation (round 2 instead of round 1) is rejected.
+        let wrong_boundary = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited. One. Two. ",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+                ("c21", "read_file", "OWN-21"),
+            ],
+        );
+        let err = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &wrong_boundary,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            Some(2),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            RecoveryRefusalCode::CheckpointPresentationMismatch
+        );
+
+        // `m == 0` checkpoint saved before source's first own tool call: passes with `Some(2)`,
+        // fails closed with `None`.
+        let archive_m0 = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited. ",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+            ],
+        );
+        let validated = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &archive_m0,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            Some(2),
+        )
+        .expect("m == 0 checkpoint must align when expected_inherited_tool_rounds is known");
+        assert_eq!(validated.tool_round_count, 2);
+        assert_eq!(validated.settled_tools.len(), 3);
+
+        let err = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &archive_m0,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+    }
+
+    #[test]
+    fn resumed_source_with_known_inherited_count_rejects_extra_or_truncated_own_rounds() {
+        let summary = summarize_source_task_log(&resumed_source_events(false)).unwrap();
+        let proj = json!({"content": "Inherited prose. Own prose. ", "thinking": ""});
+
+        // `Some(2)` with `toolRoundCount = 1` (truncated below inherited boundary).
+        let truncated = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited prose. ",
+            "",
+            &[("c11", "write_file", "INH-11")],
+        );
+        let err = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &truncated,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            Some(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // `Some(2)` with 3 own rounds when log settled 2.
+        let extra = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited prose. Own prose. ",
+            "",
+            &[
+                ("c11", "write_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+                ("c21", "write_file", "OWN-21"),
+                ("c22", "read_file", "OWN-22"),
+                ("c23", "read_file", "FORGED"),
+            ],
+        );
+        for expected in [Some(2), None] {
+            let err = validate_checkpoint_view_for_recovery(
+                &resumed_lineage(),
+                "ckpt-att-1",
+                &extra,
+                &summary,
+                proj.as_object(),
+                &strict_expectations(),
+                false,
+                expected,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+        }
+
+        // `Some(2)` replacing `own_0`.
+        let replaced = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited prose. Own prose. ",
+            "",
+            &[
+                ("c11", "write_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+                ("c99", "write_file", "FORGED"),
+                ("c22", "read_file", "OWN-22"),
+            ],
+        );
+        let err = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &replaced,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            Some(2),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // `None` with duplicate `first_own.call_id` (ambiguous alignment).
+        let duplicate = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "Inherited prose. Own prose. ",
+            "",
+            &[
+                ("c21", "write_file", "OWN-21"),
+                ("c12", "read_file", "INH-12"),
+                ("c21", "write_file", "OWN-21"),
+                ("c22", "read_file", "OWN-22"),
+            ],
+        );
+        let err = validate_checkpoint_view_for_recovery(
+            &resumed_lineage(),
+            "ckpt-att-1",
+            &duplicate,
+            &summary,
+            proj.as_object(),
+            &strict_expectations(),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+    }
+
+    #[test]
+    fn verify_and_adopt_checkpoint_reads_grandparent_count_and_propagates_errors() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::Duration;
+        use tofu_contracts::storage_protocol::{
+            read_frame, write_frame, Message as WireMessage, Response,
+        };
+        use tofu_storage_client::ClientConfig;
+
+        fn run_case(
+            source_op: &str,
+            source_archive: Value,
+            grandparent_reply: Result<Value, (&'static str, &'static str, bool)>,
+            source_events: Vec<Value>,
+        ) -> Result<AdoptedRecoveryView, RecoveryError> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let source_op = source_op.to_owned();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                loop {
+                    let Ok(frame) = read_frame(&mut stream) else {
+                        break;
+                    };
+                    match frame {
+                        WireMessage::Hello(hello) => {
+                            let ack = WireMessage::Response(Response {
+                                correlation_id: hello.correlation_id,
+                                schema_id: *hello.schema_ids.last().unwrap(),
+                                payload: Vec::new(),
+                                status: 0,
+                                error_code: None,
+                                error_message: None,
+                                retryable: false,
+                            });
+                            write_frame(&mut stream, &ack).unwrap();
+                            stream.flush().unwrap();
+                        }
+                        WireMessage::Request(req) => {
+                            let payload: Value = serde_json::from_slice(&req.payload).unwrap();
+                            let reply: Result<Value, (&str, &str, bool)> = match req
+                                .operation
+                                .as_str()
+                            {
+                                "worker_job.claim_state" => Ok(json!({"ok": true})),
+                                "turn.attempt.get" => match payload["attempt_id"].as_str() {
+                                    Some("att-2") => Ok(json!({
+                                        "attemptId": "att-2",
+                                        "taskId": "conversation-attempt:att-2",
+                                        "turnId": "turn-1",
+                                        "conversationId": "conv-1",
+                                        "operation": "continue",
+                                        "status": "running",
+                                        "config": {
+                                            "_resumeSource": {
+                                                "attemptId": "att-1",
+                                                "taskId": "conversation-attempt:att-1",
+                                                "status": "interrupted",
+                                                "cause": "server_restart",
+                                            }
+                                        }
+                                    })),
+                                    Some("att-1") => Ok(json!({
+                                        "attemptId": "att-1",
+                                        "taskId": "conversation-attempt:att-1",
+                                        "turnId": "turn-1",
+                                        "conversationId": "conv-1",
+                                        "operation": source_op,
+                                        "status": "interrupted",
+                                        "config": {
+                                            "_resumeSource": {
+                                                "attemptId": "att-0",
+                                                "taskId": "conversation-attempt:att-0",
+                                                "status": "interrupted",
+                                                "cause": "server_restart",
+                                            }
+                                        }
+                                    })),
+                                    other => {
+                                        Err(("database_not_found", other.unwrap_or(""), false))
+                                    }
+                                },
+                                "turn.get" => Ok(json!({
+                                    "turnId": "turn-1",
+                                    "conversationId": "conv-1",
+                                    "currentAttemptId": "att-2",
+                                    "status": "running",
+                                    "projectionRevision": 4,
+                                    "projection": {"content": "", "thinking": ""},
+                                })),
+                                "event.list" => Ok(Value::Array(source_events.clone())),
+                                "compaction_archive.get" => match payload["archive_id"].as_str() {
+                                    Some("ckpt-att-1") => Ok(source_archive.clone()),
+                                    Some("ckpt-att-0") => grandparent_reply.clone(),
+                                    _ => Err(("database_not_found", "missing archive", false)),
+                                },
+                                _ => Err(("database_protocol_error", "unexpected op", false)),
+                            };
+                            let wire = match reply {
+                                Ok(body) => Response {
+                                    correlation_id: req.correlation_id,
+                                    schema_id: req.schema_id,
+                                    payload: serde_json::to_vec(&body).unwrap(),
+                                    status: 0,
+                                    error_code: None,
+                                    error_message: None,
+                                    retryable: false,
+                                },
+                                Err((code, msg, retryable)) => Response {
+                                    correlation_id: req.correlation_id,
+                                    schema_id: req.schema_id,
+                                    payload: Vec::new(),
+                                    status: 1,
+                                    error_code: Some(code.to_owned()),
+                                    error_message: Some(msg.to_owned()),
+                                    retryable,
+                                },
+                            };
+                            write_frame(&mut stream, &WireMessage::Response(wire)).unwrap();
+                            stream.flush().unwrap();
+                        }
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+            });
+            let mut cfg = ClientConfig::new(
+                "127.0.0.1",
+                port,
+                b"0123456789abcdef0123456789abcdef",
+                7,
+                Some(1),
+            );
+            cfg.read_attempts = 1;
+            cfg.session_pool_size = Some(1);
+            cfg.timeout = Duration::from_secs(2);
+            let client = StorageV2Client::new(cfg).unwrap();
+            let result = verify_and_adopt_checkpoint(
+                &client,
+                &AdoptRecoveryRequest {
+                    owner_user_id: 7,
+                    conversation_id: "conv-1".into(),
+                    turn_id: "turn-1".into(),
+                    successor_attempt_id: "att-2".into(),
+                    successor_task_id: "conversation-attempt:att-2".into(),
+                    claim: WorkerClaim {
+                        worker_id: "worker-1".into(),
+                        fencing_token: 3,
+                    },
+                    archive_id: "ckpt-att-1".into(),
+                    expectations: strict_expectations(),
+                    now_ms: 1_700_000_000_000,
+                },
+            );
+            drop(client);
+            let _ = server.join();
+            result
+        }
+
+        let one_own_event = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c21", "toolName": "read_file", "toolContent": "OWN-21", "isError": false}}),
+            json!({"sequence": 3, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+        ];
+
+        // 1. `continue` source with `m == 0` lagging checkpoint aligns using `ckpt-att-0` count=2.
+        let src_m0 = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+            ],
+        );
+        let gp_2 = checkpoint_archive_with_pairs(
+            "ckpt-att-0",
+            "att-0",
+            "",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c12", "read_file", "INH-12"),
+            ],
+        );
+        let adopted = run_case("continue", src_m0.clone(), Ok(gp_2), one_own_event.clone())
+            .expect("grandparent checkpoint count=2 must align m==0 checkpoint");
+        assert_eq!(adopted.settled_tools.len(), 1);
+        assert_eq!(adopted.messages.len(), 5);
+
+        // 2. `answer_guidance` source adds +1 for its appended `[ask_human, answer]` pair.
+        let src_guidance = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "",
+            "",
+            &[("ask-1", "ask_human", "{\"response\":\"yes\"}")],
+        );
+        let gp_0 = checkpoint_archive_with_pairs("ckpt-att-0", "att-0", "", "", &[]);
+        let adopted = run_case(
+            "answer_guidance",
+            src_guidance.clone(),
+            Ok(gp_0.clone()),
+            one_own_event.clone(),
+        )
+        .expect("answer_guidance grandparent count 0 + 1 must align m==0 checkpoint");
+        assert_eq!(adopted.settled_tools.len(), 1);
+        // Without `answer_guidance`, the same `gp_0` count=0 does not add +1 and fails closed.
+        let err = run_case(
+            "continue",
+            src_guidance,
+            Ok(gp_0.clone()),
+            one_own_event.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // Pending grandparent archive is ignored (`None`), so `m == 0` fails closed.
+        let mut gp_pending = gp_0;
+        gp_pending["archive"]["resultStatus"] = json!("pending");
+        let err = run_case("continue", src_m0, Ok(gp_pending), one_own_event.clone()).unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::CheckpointToolPrefixMismatch);
+
+        // 3. Missing grandparent archive (`database_not_found` or `null`) falls back cleanly to `None`.
+        let src_m1 = checkpoint_archive_with_pairs(
+            "ckpt-att-1",
+            "att-1",
+            "",
+            "",
+            &[
+                ("c11", "read_file", "INH-11"),
+                ("c21", "read_file", "OWN-21"),
+            ],
+        );
+        let two_own_events = vec![
+            json!({"sequence": 1, "event": {"type": "round_start", "roundNum": 1}}),
+            json!({"sequence": 2, "event": {"type": "tool_complete", "roundNum": 1, "toolCallId": "c21", "toolName": "read_file", "toolContent": "OWN-21", "isError": false}}),
+            json!({"sequence": 3, "event": {"type": "round_end", "roundNum": 1, "reason": "tool_calls"}}),
+            json!({"sequence": 4, "event": {"type": "round_start", "roundNum": 2}}),
+            json!({"sequence": 5, "event": {"type": "tool_complete", "roundNum": 2, "toolCallId": "c22", "toolName": "read_file", "toolContent": "OWN-22", "isError": false}}),
+            json!({"sequence": 6, "event": {"type": "round_end", "roundNum": 2, "reason": "tool_calls"}}),
+        ];
+        assert!(run_case(
+            "continue",
+            src_m1.clone(),
+            Err(("database_not_found", "not found", false)),
+            two_own_events.clone(),
+        )
+        .is_ok());
+        assert!(run_case("continue", src_m1.clone(), Ok(Value::Null), two_own_events).is_ok());
+
+        // 4. Transient storage failure reading `ckpt-att-0` propagates as `StorageFailure`.
+        let err = run_case(
+            "continue",
+            src_m1,
+            Err(("database_unavailable", "busy", true)),
+            one_own_event,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RecoveryRefusalCode::StorageFailure);
+        assert!(
+            err.detail.contains("database_unavailable"),
+            "{}",
+            err.detail
+        );
     }
 }

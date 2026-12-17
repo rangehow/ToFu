@@ -106,6 +106,6 @@ pub fn expected_environment_refusal(status: u16, path: &str) -> bool {
                 | "/api/v4/trading/sim/session/<session_id>"
                 | "/api/v4/trading/sim/sessions"
                 | "/api/v4/trading/sim/strategies"
-        )
+        ) | (501, "/api/v4/desktop/build")
     )
 }

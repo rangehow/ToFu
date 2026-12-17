@@ -641,14 +641,16 @@ pub(crate) fn encode_v4_envelope_and_utf8_sha256(
 /// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
 /// `PATCH`/`DELETE` and `201 Created`) matching `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
-/// without setting `ETag` or `Cache-Control`.
+/// without setting `ETag`, and defaults `Cache-Control` to `no-store` (matching
+/// `raw_json_response` and `v4_problem`). Callers needing a different header
+/// call `v4_json_response_with_headers` or `v4_conditional_read_response`.
 pub(crate) fn v4_json_response(
     method: &Method,
     status: StatusCode,
     data: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
-    v4_json_response_with_headers(method, status, data, request_id, None, &[])
+    v4_json_response_with_headers(method, status, data, request_id, Some("no-store"), &[])
 }
 
 pub(crate) fn v4_json_response_with_headers(
@@ -1767,5 +1769,47 @@ mod tests {
         gz_headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
         let not_mod = v4_conditional_read_response(&Method::GET, &gz_headers, &large, "req-304");
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn v4_json_response_defaults_to_no_store_while_conditional_read_keeps_private_no_cache() {
+        let mut_resp = v4_json_response(
+            &Method::POST,
+            StatusCode::CREATED,
+            &serde_json::json!({ "token": "secret" }),
+            "req-cc",
+        );
+        assert_eq!(
+            mut_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(mut_resp.headers().get(ETAG).is_none());
+
+        let cond_resp = v4_conditional_read_response(
+            &Method::GET,
+            &HeaderMap::new(),
+            &serde_json::json!({ "ok": 1 }),
+            "req-cond",
+        );
+        assert_eq!(
+            cond_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+
+        let explicit_none = v4_json_response_with_headers(
+            &Method::GET,
+            StatusCode::OK,
+            &serde_json::json!({ "ok": 1 }),
+            "req-exp",
+            None,
+            &[],
+        );
+        assert!(explicit_none.headers().get(CACHE_CONTROL).is_none());
     }
 }

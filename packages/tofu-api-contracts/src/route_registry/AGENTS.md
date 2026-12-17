@@ -43,8 +43,9 @@ registration, auth visibility (`public`), required OAuth/API scopes
 
 ## Core data flow
 
-1. Use `route` or `v4` in the owning domain. Always pass `Public`,
-   `Authenticated` or `Require(&[...])` and finish with `.handler(...)`.
+1. Use `route` or `v4` in the owning domain. Always pass `Public` or a
+   non-empty `Require(&[...])` (`Access::Authenticated` is retired; `concat_domain_routes`
+   enforces this at compile time) and finish with `.handler(...)`.
    Set `.bridge()` or `.websocket()` explicitly where needed. For published
    operations use `.operation(...)`, overriding `.openapi_path(...)` for
    captures. Edit `contracts/api_v1.paths.yaml` and `../openapi_components.rs`

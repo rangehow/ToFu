@@ -1566,9 +1566,14 @@ async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
         "tofu_live_sw2".to_owned(),
         auth_ctx(2, "", &["chat", "tasks"]),
     );
+    tokens.insert(
+        "tofu_live_sw2_scoped".to_owned(),
+        auth_ctx(2, "", &["chat", "tasks", "agents:swarm"]),
+    );
     let host = spawn_host(Arc::clone(&store), AuthMode::Private, tokens, None, None).await;
     let h1 = [("Authorization", "Bearer tofu_live_sw1")];
     let h2 = [("Authorization", "Bearer tofu_live_sw2")];
+    let h2_scoped = [("Authorization", "Bearer tofu_live_sw2_scoped")];
 
     // 1. config
     let cfg = send_http(host.addr, "GET", "/api/v4/swarm/config", &h1, &[]).await;
@@ -1602,8 +1607,17 @@ async fn swarm_routes_cover_config_status_agents_alias_and_owned_recovery() {
         "No swarm record for this task"
     );
 
-    // Owner 2 cannot see owner 1's swarm session
-    let st_o2 = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-1", &h2, &[]).await;
+    // Owner 2 without `agents:swarm` gets 403; with `agents:swarm` cannot see owner 1's session
+    let st_o2_403 = send_http(host.addr, "GET", "/api/v4/swarm/status/sw-1", &h2, &[]).await;
+    assert_eq!(st_o2_403.status, 403);
+    let st_o2 = send_http(
+        host.addr,
+        "GET",
+        "/api/v4/swarm/status/sw-1",
+        &h2_scoped,
+        &[],
+    )
+    .await;
     assert_eq!(st_o2.status, 200);
     assert_eq!(st_o2.json()["data"]["known"], false);
 
@@ -1726,8 +1740,14 @@ async fn knowledge_routes_cover_catalog_activity_content_and_native_previews() {
     );
 
     let mut tokens = HashMap::new();
-    tokens.insert("tofu_live_k1".to_owned(), auth_ctx(1, "", &["chat"]));
-    tokens.insert("tofu_live_k2".to_owned(), auth_ctx(2, "", &["chat"]));
+    tokens.insert(
+        "tofu_live_k1".to_owned(),
+        auth_ctx(1, "", &["chat", "conversations"]),
+    );
+    tokens.insert(
+        "tofu_live_k2".to_owned(),
+        auth_ctx(2, "", &["chat", "conversations"]),
+    );
     let host = spawn_host(
         Arc::clone(&store),
         AuthMode::Private,
@@ -1903,7 +1923,7 @@ async fn billing_routes_cover_wallet_ledger_redeem_codes_payments_and_ascii_etag
     tokens.insert("tofu_admin_root".to_owned(), auth_ctx(1, "", &["admin"]));
     tokens.insert(
         "tofu_live_alice".to_owned(),
-        auth_ctx(2, "usr_alice", &["chat"]),
+        auth_ctx(2, "usr_alice", &["chat", "conversations"]),
     );
     let host = spawn_host(Arc::clone(&store), AuthMode::Private, tokens, None, None).await;
     let h_admin = [("Authorization", "Bearer tofu_admin_root")];
@@ -2129,11 +2149,11 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     tokens.insert("tofu_admin_o1".to_owned(), auth_ctx(1, "", &["admin"]));
     tokens.insert(
         "tofu_live_o1".to_owned(),
-        auth_ctx(1, "", &["chat", "conversations"]),
+        auth_ctx(1, "", &["chat", "conversations", "capabilities"]),
     );
     tokens.insert(
         "tofu_live_o2".to_owned(),
-        auth_ctx(2, "", &["chat", "conversations"]),
+        auth_ctx(2, "", &["chat", "conversations", "capabilities"]),
     );
     tokens.insert("tofu_live_chatonly".to_owned(), auth_ctx(1, "", &["chat"]));
     tokens.insert(
@@ -2164,8 +2184,14 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     .await;
     assert_eq!(r_waits_403.status, 403);
 
-    // 1. defaults
-    let r_def = send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[]).await;
+    // 1. defaults (admin-only)
+    assert_eq!(
+        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[])
+            .await
+            .status,
+        403
+    );
+    let r_def = send_http(host.addr, "GET", "/api/v4/devices/defaults", &h_admin, &[]).await;
     assert_eq!(r_def.status, 200);
     assert_eq!(r_def.json()["data"]["defaults"]["computer"], "node-1");
 
@@ -2220,8 +2246,14 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     .await;
     assert_eq!(r_waits_dup.status, 400);
 
-    // 4. nodes
-    let r_nodes = send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h1, &[]).await;
+    // 4. nodes (admin-only)
+    assert_eq!(
+        send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h1, &[])
+            .await
+            .status,
+        403
+    );
+    let r_nodes = send_http(host.addr, "GET", "/api/v4/desktop/nodes", &h_admin, &[]).await;
     assert_eq!(r_nodes.status, 200);
     assert_eq!(r_nodes.json()["data"]["nodes"][0]["node_id"], "node-1");
 
@@ -2294,12 +2326,12 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     let poll = send_http(host.addr, "POST", "/api/desktop/poll", &h_bridge, b"{}").await;
     assert_eq!(poll.status, 200);
     assert!(poll.json().get("proxied").is_none());
-    for live_ep in [
-        "/api/v4/devices/permissions",
-        "/api/v4/desktop/nodes",
-        "/api/v4/desktop/devices",
+    for (live_ep, hdrs) in [
+        ("/api/v4/devices/permissions", &h1[..]),
+        ("/api/v4/desktop/nodes", &h_admin[..]),
+        ("/api/v4/desktop/devices", &h1[..]),
     ] {
-        let r = send_http(host.addr, "GET", live_ep, &h1, &[]).await;
+        let r = send_http(host.addr, "GET", live_ep, hdrs, &[]).await;
         assert_eq!(r.status, 200);
         assert!(
             r.json().get("proxied").is_none(),
@@ -2308,7 +2340,7 @@ async fn devices_routes_cover_all_six_endpoints_validation_isolation_and_live_po
     }
     // /devices/defaults, /desktop/device-waits, and /desktop/client-diag STILL serve natively!
     assert_eq!(
-        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h1, &[])
+        send_http(host.addr, "GET", "/api/v4/devices/defaults", &h_admin, &[])
             .await
             .json()["data"]["defaults"]["computer"],
         "node-1"

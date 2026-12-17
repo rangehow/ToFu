@@ -389,6 +389,9 @@ async fn handle_reveal_vault_credential(
     if is_managed_vault_name(&normalized) {
         return v4_not_found(method, "Unknown credential", path, request_id);
     }
+    // TODO(enterprise): `routes.config_dir()` addresses a single host-wide vault;
+    // key reads by `(tenant_id, owner_user_id)` and a swappable secret store when
+    // enabling multi-tenant isolation.
     let config_dir = routes.config_dir();
     match vault_get_entry_async(config_dir, normalized.clone()).await {
         Ok(Some(value)) => v4_json_response(
@@ -1107,5 +1110,55 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reveal_vault_credential_sets_cache_control_no_store() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        assert!(vault_set_entry_async(
+            routes.config_dir(),
+            "demo_secret".to_owned(),
+            "top-secret-value".to_owned(),
+            None,
+        )
+        .await
+        .is_ok());
+        let admin = crate::auth::local_admin_context();
+        let resp = handle_reveal_vault_credential(
+            &routes,
+            &Method::POST,
+            "/api/v4/credentials/demo_secret/reveal",
+            "demo_secret",
+            Some(&admin),
+            "req-reveal",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 }

@@ -15,6 +15,7 @@ const SELECT: &str = "/api/v4/paper/documents/select";
 const PROJECT: &str = "91b2d3207f1f24d2bd0af343";
 const ALTERNATE_PROJECT: &str = "ca9fe44d27ac9a9d8bc3a06a";
 const BEARER: &str = "tofu_live_paper_cached_overleaf_fixture";
+const ADMIN_BEARER: &str = "tofu_admin_paper_cached_overleaf_fixture";
 const FOREIGN_TENANT_BEARER: &str = "tofu_live_paper_cached_overleaf_wrong_tenant";
 
 #[test]
@@ -93,16 +94,35 @@ fn verify(sqlite: bool) {
                 .unwrap()
         }
     };
-    for (key, token, tenant) in [
-        ("paper-overleaf", BEARER, if sqlite { "" } else { "1" }),
-        ("paper-overleaf-foreign", FOREIGN_TENANT_BEARER, "2"),
+    for (key, prefix, token, tenant, scopes) in [
+        (
+            "paper-overleaf",
+            "tofu_live_",
+            BEARER,
+            if sqlite { "" } else { "1" },
+            json!(["tasks", "usage"]),
+        ),
+        (
+            "paper-overleaf-admin",
+            "tofu_admin_",
+            ADMIN_BEARER,
+            if sqlite { "" } else { "1" },
+            json!(["admin"]),
+        ),
+        (
+            "paper-overleaf-foreign",
+            "tofu_live_",
+            FOREIGN_TENANT_BEARER,
+            "2",
+            json!(["tasks", "usage"]),
+        ),
     ] {
         seed(
             "credential.create",
             json!({
                 "credential_id":key,"owner_user_id":1,"name":key,"tenant_id":tenant,
-                "prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest(token)),
-                "scopes":["tasks","usage"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+                "prefix":prefix,"secret_hash":format!("{:x}", Sha256::digest(token)),
+                "scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
             }),
             key,
         );
@@ -254,7 +274,26 @@ fn verify(sqlite: bool) {
     let cold = discover("overleaf-current");
     assert!(cold["selected"].is_null(), "{cold}");
     assert!(!wire.exists(), "a read must not start MCP");
-    post("/api/v4/mcp/connect", json!({"server":"paper"}));
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/mcp/connect",
+            Some(BEARER),
+            &json!({"server":"paper"}).to_string(),
+        ),
+        403,
+    );
+    json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/mcp/connect",
+            Some(ADMIN_BEARER),
+            &json!({"server":"paper"}).to_string(),
+        ),
+        200,
+    );
     let cached_wire = std::fs::read(&wire).unwrap();
     let result = discover("overleaf-current");
     assert_eq!(result["selected"], selected, "{result}");

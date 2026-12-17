@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_model_routing::subscriptions::{
-    classify_provider, is_local_cli_provider, known_plan_subscription_ids, ProviderRole,
+    classify_provider, known_plan_subscription_ids, ProviderRole,
 };
 use tofu_resource_fabric::colab::{
     Authorization as ColabAuth, AUTHORIZATION_NAMESPACE as COLAB_NS,
@@ -27,9 +27,10 @@ use tofu_resource_fabric::gdrive::{
 };
 use tofu_resource_fabric::hub::{CustomResourceRecord, HUB_ITEMS_NAMESPACE};
 use tofu_resource_fabric::supply::{
-    build_waterfall, is_local_hosted_provider, is_zero_cost_offering, plan_supply, ResourceCharter,
-    ResourceOpportunity, SupplyFailureClass, SupplyHealthLedger, SupplyTier, SupplyUnit, WorkClass,
-    CHARTER_NAMESPACE, FREE_TIER_PROVIDER_IDS, SUPPLY_HEALTH_NAMESPACE,
+    build_waterfall_with_credentials, plan_supply_with_credentials,
+    project_routing_provider_supply, ResourceCharter, ResourceOpportunity, RoutingProviderKind,
+    SupplyFailureClass, SupplyHealthLedger, SupplyTier, SupplyUnit, WorkClass, CHARTER_NAMESPACE,
+    FREE_TIER_PROVIDER_IDS, SUPPLY_HEALTH_NAMESPACE,
 };
 use tofu_storage_client::StorageV2Client;
 
@@ -352,24 +353,30 @@ pub fn select_healthy_opencode_models(
 
 /// Collect normalized intelligence supply units across OpenCode free CLI,
 /// Antigravity CLI, OAuth subscriptions, companion API credits, zero-cost API
-/// offerings, local-hosted models, and paid BYO providers.
-pub fn collect_owner_supply_units(
-    client: &StorageV2Client,
-    data_root: Option<&Path>,
-    owner_user_id: u64,
-) -> Vec<SupplyUnit> {
-    collect_owner_supply_units_with_authority(client, data_root, owner_user_id, None)
-}
-
-/// Same as [`collect_owner_supply_units`], reusing a Turn's preloaded
-/// `model_routing.get` authority snapshot when available to avoid a duplicate
-/// storage roundtrip.
+/// offerings, local-hosted models, and paid BYO providers, reusing a Turn's
+/// preloaded `model_routing.get` authority snapshot when available to avoid a
+/// duplicate storage roundtrip.
 pub fn collect_owner_supply_units_with_authority(
     client: &StorageV2Client,
     data_root: Option<&Path>,
     owner_user_id: u64,
     preloaded_authority: Option<&Value>,
 ) -> Vec<SupplyUnit> {
+    collect_owner_supply_and_credentials_with_authority(
+        client,
+        data_root,
+        owner_user_id,
+        preloaded_authority,
+    )
+    .0
+}
+
+fn collect_owner_supply_and_credentials_with_authority(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    owner_user_id: u64,
+    preloaded_authority: Option<&Value>,
+) -> (Vec<SupplyUnit>, BTreeMap<String, Vec<String>>) {
     let mut units = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
@@ -414,215 +421,78 @@ pub fn collect_owner_supply_units_with_authority(
             fetched_authority.as_ref()
         }
     };
+    let mut known_credentials: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(authority) = authority_opt {
-        let doc = authority.get("document").unwrap_or(authority);
         let plan_ids = known_plan_subscription_ids();
-
-        // Index canonical `tofu.model-routing/v2` `provider_access_id -> provider_id`
-        // (skipping explicitly disabled accesses) and fall back to legacy `provider_id`
-        // only when `provider_access_id` is absent.
-        let mut access_to_provider: BTreeMap<&str, &str> = BTreeMap::new();
-        if let Some(accesses) = doc.get("provider_accesses").and_then(Value::as_array) {
-            for access in accesses {
-                if access.get("enabled").and_then(Value::as_bool) == Some(false) {
-                    continue;
-                }
-                if let (Some(aid), Some(pid)) = (
-                    access
-                        .get("provider_access_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
-                    access
-                        .get("provider_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    access_to_provider.insert(aid, pid);
-                }
-            }
-        }
-        fn resolve_provider_id<'a>(
-            access_to_provider: &BTreeMap<&'a str, &'a str>,
-            row: &'a Value,
-        ) -> Option<&'a str> {
-            if let Some(access_id) = row
-                .get("provider_access_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return access_to_provider.get(access_id).copied();
-            }
-            row.get("provider_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        }
-
-        let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(conns) = doc.get("connections").and_then(Value::as_array) {
-            for conn in conns {
-                if conn.get("enabled").and_then(Value::as_bool) == Some(false) {
-                    continue;
-                }
-                if let (Some(pid), Some(url)) = (
-                    resolve_provider_id(&access_to_provider, conn),
-                    conn.get("base_url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    provider_urls
-                        .entry(pid.to_owned())
-                        .or_insert_with(|| url.to_owned());
-                }
-            }
-        }
-
-        // Count offerings & zero-cost offerings per provider
-        let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
-            for off in offerings {
-                if off.get("enabled").and_then(Value::as_bool) == Some(false)
-                    || off.get("stale").and_then(Value::as_bool) == Some(true)
-                {
-                    continue;
-                }
-                let Some(pid) = resolve_provider_id(&access_to_provider, off) else {
-                    continue;
-                };
-                let mid = off
-                    .get("model")
-                    .and_then(|m| m.get("model_id").and_then(Value::as_str))
-                    .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
-                    .map(str::trim)
-                    .unwrap_or_default();
-                if mid.is_empty() {
-                    continue;
-                }
-                let inp = off
-                    .get("pricing")
-                    .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
-                let out = off
-                    .get("pricing")
-                    .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
-                if is_zero_cost_offering(pid, mid, inp, out) {
-                    free_offerings_by_provider
-                        .entry(pid.to_owned())
-                        .or_default()
-                        .push(mid.to_owned());
-                }
-            }
-        }
-
-        // Providers array or map
-        let mut provider_rows: Vec<(String, String, bool, Option<String>)> = Vec::new();
-        if let Some(arr) = doc.get("providers").and_then(Value::as_array) {
-            for row in arr {
-                let Some(pid) = row.get("provider_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let label = row
-                    .get("name")
-                    .or_else(|| row.get("display_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(pid);
-                let url = provider_urls.get(pid).cloned().or_else(|| {
-                    row.get("base_url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-                provider_rows.push((pid.to_owned(), label.to_owned(), enabled, url));
-            }
-        } else if let Some(map) = doc.get("providers").and_then(Value::as_object) {
-            for (pid, row) in map {
-                let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let label = row
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(pid.as_str());
-                let url = provider_urls.get(pid).cloned().or_else(|| {
-                    row.get("base_url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-                provider_rows.push((pid.clone(), label.to_owned(), enabled, url));
-            }
-        }
-
-        for (pid, label, enabled, url) in provider_rows {
-            if !enabled {
-                continue;
-            }
-            let pid_lower = pid.to_ascii_lowercase();
-            let local_cli = is_local_cli_provider(&pid_lower);
-            let (role, linked_sub) = if local_cli {
-                classify_provider(&pid_lower, &plan_ids)
-            } else {
-                classify_provider(&pid, &plan_ids)
+        let projected = project_routing_provider_supply(authority, |pid_lower| {
+            let (role, linked_sub) = classify_provider(pid_lower, &plan_ids);
+            let kind = match role {
+                ProviderRole::SubscriptionPrimary => RoutingProviderKind::SubscriptionPrimary,
+                ProviderRole::SubscriptionApiCredit => RoutingProviderKind::SubscriptionApiCredit,
+                ProviderRole::Standalone => RoutingProviderKind::Standalone,
             };
-            let local = !local_cli && is_local_hosted_provider(&pid, url.as_deref());
-            let runtime = if local_cli {
-                "local_cli"
-            } else {
-                "tofu_native"
-            };
-            let tier = if local {
+            (kind, linked_sub)
+        });
+        for provider in projected {
+            let pid = provider.provider_id;
+            if !provider.credential_health_keys.is_empty() {
+                known_credentials.insert(pid.clone(), provider.credential_health_keys);
+            }
+            let tier = if provider.is_local_hosted {
                 SupplyTier::LocalHosted
             } else {
-                match role {
-                    ProviderRole::SubscriptionPrimary => SupplyTier::Subscription,
-                    ProviderRole::SubscriptionApiCredit => SupplyTier::CompanionCredit,
-                    ProviderRole::Standalone => SupplyTier::PaidByo,
+                match provider.kind {
+                    RoutingProviderKind::SubscriptionPrimary => SupplyTier::Subscription,
+                    RoutingProviderKind::SubscriptionApiCredit => SupplyTier::CompanionCredit,
+                    RoutingProviderKind::Standalone => SupplyTier::PaidByo,
                 }
             };
             let sid = format!("provider:{pid}");
             if seen_ids.insert(sid.clone()) {
                 units.push(SupplyUnit {
                     id: sid,
-                    label: label.clone(),
-                    provider: label.clone(),
+                    label: provider.label.clone(),
+                    provider: provider.label.clone(),
                     tier,
-                    runtime: Some(runtime.into()),
+                    runtime: Some(provider.runtime.into()),
                     model_id: None,
-                    family: linked_sub.or_else(|| Some(pid.clone())),
-                    local_only: local,
+                    family: provider.linked_subscription.or_else(|| Some(pid.clone())),
+                    local_only: provider.is_local_hosted,
                     enabled: true,
                     resets_at_ms: None,
                     expires_at_ms: None,
                     used_percent: None,
-                    unit_cost_usd_per_mtok: if local { Some(0.0) } else { None },
+                    unit_cost_usd_per_mtok: if provider.is_local_hosted {
+                        Some(0.0)
+                    } else {
+                        None
+                    },
                 });
             }
-            if let Some(free_models) = free_offerings_by_provider.get(&pid) {
-                for mid in free_models {
-                    let fsid = format!("free_api:{pid}:{mid}");
-                    if seen_ids.insert(fsid.clone()) {
-                        units.push(SupplyUnit {
-                            id: fsid,
-                            label: format!("{label} (Free) · {mid}"),
-                            provider: label.clone(),
-                            tier: SupplyTier::Free,
-                            runtime: Some(runtime.into()),
-                            model_id: Some(mid.clone()),
-                            family: Some(pid.clone()),
-                            local_only: false,
-                            enabled: true,
-                            resets_at_ms: None,
-                            expires_at_ms: None,
-                            used_percent: None,
-                            unit_cost_usd_per_mtok: Some(0.0),
-                        });
-                    }
+            for mid in provider.free_models {
+                let fsid = format!("free_api:{pid}:{mid}");
+                if seen_ids.insert(fsid.clone()) {
+                    units.push(SupplyUnit {
+                        id: fsid,
+                        label: format!("{} (Free) · {mid}", provider.label),
+                        provider: provider.label.clone(),
+                        tier: SupplyTier::Free,
+                        runtime: Some(provider.runtime.into()),
+                        model_id: Some(mid),
+                        family: Some(pid.clone()),
+                        local_only: false,
+                        enabled: true,
+                        resets_at_ms: None,
+                        expires_at_ms: None,
+                        used_percent: None,
+                        unit_cost_usd_per_mtok: Some(0.0),
+                    });
                 }
             }
         }
     }
 
-    units
+    (units, known_credentials)
 }
 
 pub fn execute(
@@ -646,8 +516,14 @@ pub fn execute(
 
     let charter = load_effective_charter(ctx.client, ctx.owner_user_id, project_path, now_ms);
     let ledger = load_supply_health(ctx.client, ctx.owner_user_id);
-    let supply_units = collect_owner_supply_units(ctx.client, data_root, ctx.owner_user_id);
-    let waterfall = build_waterfall(&supply_units, &ledger, now_ms);
+    let (supply_units, known_credentials) = collect_owner_supply_and_credentials_with_authority(
+        ctx.client,
+        data_root,
+        ctx.owner_user_id,
+        None,
+    );
+    let waterfall =
+        build_waterfall_with_credentials(&supply_units, &ledger, Some(&known_credentials), now_ms);
     let active_incidents = ledger.active_incidents(now_ms);
 
     let prefix = format!("{}:", ctx.owner_user_id);
@@ -778,7 +654,15 @@ pub fn execute(
             "auto_failover_policy": "Free pool rotates through healthy candidates; if all free candidates fail or are cooled, delegated workers automatically fall back to owner subscription -> companion API credit -> BYO native route without dropping worktree state.",
         });
         if let Some(wc) = requested_class {
-            let plan = plan_supply(&supply_units, wc, charter.strategy, None, &ledger, now_ms);
+            let plan = plan_supply_with_credentials(
+                &supply_units,
+                wc,
+                charter.strategy,
+                None,
+                &ledger,
+                Some(&known_credentials),
+                now_ms,
+            );
             supply_obj["recommended_plan"] = serde_json::to_value(plan).unwrap_or(Value::Null);
         }
         out.insert("intelligence_supply".into(), supply_obj);

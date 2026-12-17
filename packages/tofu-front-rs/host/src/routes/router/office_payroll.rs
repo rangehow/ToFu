@@ -27,7 +27,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tofu_oauth::account_usage::MAX_CONVERSATIONS;
 
@@ -210,14 +210,7 @@ pub(in crate::routes) fn day_projection_key(owner_id: i64, date_str: &str) -> St
     format!("{owner_id}:{date_str}")
 }
 
-/// Fetch one persisted daily projection record and its storage version (`0` if absent).
-/// Returns `None` only when storage itself returned an error so callers can
-/// degrade gracefully without attempting blind writes.
-pub(in crate::routes) async fn load_persisted_day_projection(
-    routes: &NativeRoutes,
-    owner_id: i64,
-    date_str: &str,
-) -> Option<(i64, Option<PersistedDayProjection>)> {
+fn build_day_projection_get_payload(owner_id: i64, date_str: &str) -> Map<String, Value> {
     let key = day_projection_key(owner_id, date_str);
     let mut payload = Map::new();
     payload.insert(
@@ -226,7 +219,13 @@ pub(in crate::routes) async fn load_persisted_day_projection(
     );
     payload.insert("key".to_owned(), Value::String(key));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("record.get", payload).await {
+    payload
+}
+
+fn parse_persisted_day_projection_response(
+    raw: Result<Value, RouteStorageError>,
+) -> Option<(i64, Option<PersistedDayProjection>)> {
+    match raw {
         Ok(Value::Null) => Some((0, None)),
         Ok(Value::Object(row)) => {
             let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
@@ -238,6 +237,29 @@ pub(in crate::routes) async fn load_persisted_day_projection(
         Ok(_) => Some((0, None)),
         Err(_) => None,
     }
+}
+
+/// Fetch one persisted daily projection record and its storage version (`0` if absent).
+/// Returns `None` only when storage itself returned an error so callers can
+/// degrade gracefully without attempting blind writes.
+pub(in crate::routes) async fn load_persisted_day_projection(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+) -> Option<(i64, Option<PersistedDayProjection>)> {
+    let payload = build_day_projection_get_payload(owner_id, date_str);
+    parse_persisted_day_projection_response(routes.query("record.get", payload).await)
+}
+
+async fn load_persisted_day_projection_via_store(
+    store: &Arc<dyn crate::routes::ApiStoragePort>,
+    owner_id: i64,
+    date_str: &str,
+) -> Option<(i64, Option<PersistedDayProjection>)> {
+    let payload = build_day_projection_get_payload(owner_id, date_str);
+    parse_persisted_day_projection_response(
+        crate::routes::storage_port::port_query_async(store, "record.get", payload).await,
+    )
 }
 
 /// Load all persisted daily projections for `(owner_id, year, month)` in one
@@ -366,12 +388,28 @@ pub(in crate::routes) async fn save_persisted_day_projection(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PersistOutcome {
+    Saved(i64),
+    Conflict,
+    SkippedOrFailed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PersistSyncUpdate {
+    version: i64,
+    saved: bool,
+}
+
 async fn save_persisted_day_projection_via_store(
     store: &Arc<dyn crate::routes::ApiStoragePort>,
     doc: &PersistedDayProjection,
     expected_version: i64,
-) -> Option<i64> {
-    let (put_payload, cmd_id) = prepare_persisted_projection_put(doc, expected_version)?;
+) -> PersistOutcome {
+    let Some((put_payload, cmd_id)) = prepare_persisted_projection_put(doc, expected_version)
+    else {
+        return PersistOutcome::SkippedOrFailed;
+    };
     match crate::routes::storage_port::port_command_async(
         store,
         "record.put",
@@ -380,12 +418,83 @@ async fn save_persisted_day_projection_via_store(
     )
     .await
     {
-        Ok(stored) => stored
-            .get("version")
-            .and_then(Value::as_i64)
-            .or(Some(expected_version + 1)),
-        Err(_) => None,
+        Ok(stored) => PersistOutcome::Saved(
+            stored
+                .get("version")
+                .and_then(Value::as_i64)
+                .unwrap_or(expected_version + 1),
+        ),
+        Err(err) if err.code == "database_conflict" => PersistOutcome::Conflict,
+        Err(_) => PersistOutcome::SkippedOrFailed,
     }
+}
+
+fn merge_persisted_entries(
+    local: &mut BTreeMap<String, PersistedConvEntry>,
+    remote: BTreeMap<String, PersistedConvEntry>,
+    pruned_ids: &HashSet<String>,
+) {
+    for (conv_id, remote_entry) in remote {
+        match local.get_mut(&conv_id) {
+            Some(local_entry) => {
+                if (remote_entry.r, remote_entry.u) > (local_entry.r, local_entry.u) {
+                    *local_entry = remote_entry;
+                }
+            }
+            None if !pruned_ids.contains(&conv_id) => {
+                local.insert(conv_id, remote_entry);
+            }
+            None => {}
+        }
+    }
+}
+
+async fn persist_day_projection_via_store(
+    store: &Arc<dyn crate::routes::ApiStoragePort>,
+    mut doc: PersistedDayProjection,
+    mut expected_ver: i64,
+    pruned_ids: &HashSet<String>,
+) -> Option<PersistSyncUpdate> {
+    let max_retries = crate::project_dispatch_service::MAX_HEAD_CAS_RETRIES;
+    let mut latest_observed_version: Option<i64> = None;
+    for attempt in 0..=max_retries {
+        match save_persisted_day_projection_via_store(store, &doc, expected_ver).await {
+            PersistOutcome::Saved(new_ver) => {
+                return Some(PersistSyncUpdate {
+                    version: new_ver,
+                    saved: true,
+                });
+            }
+            PersistOutcome::SkippedOrFailed => break,
+            PersistOutcome::Conflict => {
+                let Some((remote_ver, remote_doc)) =
+                    load_persisted_day_projection_via_store(store, doc.owner_id, &doc.date).await
+                else {
+                    break;
+                };
+                latest_observed_version = Some(remote_ver);
+                if let Some(remote) = remote_doc {
+                    if remote.matches_scope(
+                        doc.owner_id,
+                        &doc.date,
+                        doc.day_start_ms,
+                        doc.day_end_ms,
+                        &doc.pricing_hash,
+                    ) {
+                        merge_persisted_entries(&mut doc.entries, remote.entries, pruned_ids);
+                    }
+                }
+                if remote_ver == expected_ver || attempt == max_retries {
+                    break;
+                }
+                expected_ver = remote_ver;
+            }
+        }
+    }
+    latest_observed_version.map(|version| PersistSyncUpdate {
+        version,
+        saved: false,
+    })
 }
 
 #[derive(Default)]
@@ -810,9 +919,9 @@ fn compile_turns_day_cost(
     conv_fallback_model: &str,
     pricing_data: &Map<String, Value>,
     usd_to_cny: f64,
+    plan_ids: &BTreeSet<String>,
 ) -> ConvDayTotals {
     let mut totals = ConvDayTotals::default();
-    let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
     for turn in turns {
         let Some(turn_obj) = turn.as_object() else {
             continue;
@@ -833,7 +942,7 @@ fn compile_turns_day_cost(
                 );
                 let provider =
                     non_empty_str(round_obj, &["providerId", "provider_id"]).or(turn_provider);
-                let is_sub = is_subscription_billing_round(round_obj, provider, &plan_ids);
+                let is_sub = is_subscription_billing_round(round_obj, provider, plan_ids);
                 let priced = round_obj
                     .get("usage")
                     .and_then(Value::as_object)
@@ -864,7 +973,7 @@ fn compile_turns_day_cost(
                 .and_then(Value::as_object)
                 .filter(|u| !u.is_empty())
             {
-                let is_sub = is_subscription_billing_round(turn_obj, turn_provider, &plan_ids);
+                let is_sub = is_subscription_billing_round(turn_obj, turn_provider, plan_ids);
                 if let Some(cost) =
                     pricing::compute_cost_struct(usage, turn_model, turn_provider, pricing_data)
                 {
@@ -1331,13 +1440,20 @@ async fn read_office_payroll(
         misses.push((attr, stamp, fallback_model, req));
     }
 
-    let before_prune = date_cache.entries.len();
-    date_cache.entries.retain(|id, _| live_ids.contains(id));
-    let any_pruned = date_cache.entries.len() != before_prune;
-    let any_miss = !misses.is_empty();
+    let mut pruned_ids = HashSet::new();
+    date_cache.entries.retain(|id, _| {
+        if live_ids.contains(id) {
+            true
+        } else {
+            pruned_ids.insert(id.clone());
+            false
+        }
+    });
+    let any_pruned = !pruned_ids.is_empty();
 
     let mut partial = false;
     if !misses.is_empty() {
+        let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
         let chunk_results =
             futures_util::future::join_all(misses.chunks(TURN_USAGE_BATCH_SIZE).map(|chunk| {
                 let payloads: Vec<Map<String, Value>> =
@@ -1362,8 +1478,13 @@ async fn read_office_payroll(
                             .and_then(Value::as_array)
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
-                        let totals =
-                            compile_turns_day_cost(turns, conv_model, &pricing_data, usd_to_cny);
+                        let totals = compile_turns_day_cost(
+                            turns,
+                            conv_model,
+                            &pricing_data,
+                            usd_to_cny,
+                            &plan_ids,
+                        );
                         if let Some(stamp) = stamp {
                             date_cache
                                 .entries
@@ -1400,54 +1521,66 @@ async fn read_office_payroll(
     // Build exact-invalidation daily projection snapshot and flush asynchronously
     // off the GET read path after releasing the per-owner mutex so WAL sync never
     // stalls the HTTP response.
-    let persist_job = if !partial
-        && (any_miss || any_entry_changed || any_pruned || !date_cache.had_persisted_record)
-    {
-        date_cache.persisted_version.map(|expected_ver| {
-            let entries: BTreeMap<String, PersistedConvEntry> = date_cache
-                .entries
-                .iter()
-                .map(|(cid, (stamp, totals))| {
-                    let t = (!totals.is_empty()).then(|| totals.clone());
-                    (
-                        cid.clone(),
-                        PersistedConvEntry {
-                            r: stamp.rev,
-                            u: stamp.updated_at,
-                            t,
-                        },
-                    )
-                })
-                .collect();
-            let doc = PersistedDayProjection {
-                v: PROJECTION_SCHEMA_VERSION,
-                owner_id,
-                date: date_str.to_owned(),
-                day_start_ms,
-                day_end_ms,
-                pricing_hash,
-                entries,
-            };
-            (doc, expected_ver)
-        })
-    } else {
-        None
-    };
+    let persist_job =
+        if !partial && (any_entry_changed || any_pruned || !date_cache.had_persisted_record) {
+            date_cache.persisted_version.map(|expected_ver| {
+                let entries: BTreeMap<String, PersistedConvEntry> = date_cache
+                    .entries
+                    .iter()
+                    .map(|(cid, (stamp, totals))| {
+                        let t = (!totals.is_empty()).then(|| totals.clone());
+                        (
+                            cid.clone(),
+                            PersistedConvEntry {
+                                r: stamp.rev,
+                                u: stamp.updated_at,
+                                t,
+                            },
+                        )
+                    })
+                    .collect();
+                let doc = PersistedDayProjection {
+                    v: PROJECTION_SCHEMA_VERSION,
+                    owner_id,
+                    date: date_str.to_owned(),
+                    day_start_ms,
+                    day_end_ms,
+                    pricing_hash,
+                    entries,
+                };
+                (doc, expected_ver, pruned_ids)
+            })
+        } else {
+            None
+        };
 
     drop(cache);
 
-    if let Some((doc, expected_ver)) = persist_job {
+    if let Some((doc, expected_ver, pruned_ids)) = persist_job {
         let store = routes.store_arc();
         let gate_bg = Arc::clone(&gate);
         let date_owned = doc.date.clone();
+        let scope_pricing_hash = doc.pricing_hash.clone();
+        let scope_day_start_ms = doc.day_start_ms;
+        let scope_day_end_ms = doc.day_end_ms;
         let handle = crate::spawn_task(async move {
-            if let Some(new_ver) =
-                save_persisted_day_projection_via_store(&store, &doc, expected_ver).await
+            if let Some(update) =
+                persist_day_projection_via_store(&store, doc, expected_ver, &pruned_ids).await
             {
                 let mut state = gate_bg.lock().await;
                 if let Some(day_state) = state.by_date.get_mut(&date_owned) {
-                    day_state.persisted_version = Some(new_ver);
-                    day_state.had_persisted_record = true;
+                    let same_scope = day_state.pricing_hash == scope_pricing_hash
+                        && day_state.day_start_ms == scope_day_start_ms
+                        && day_state.day_end_ms == scope_day_end_ms;
+                    if day_state
+                        .persisted_version
+                        .is_none_or(|cur| update.version >= cur)
+                    {
+                        day_state.persisted_version = Some(update.version);
+                        if same_scope {
+                            day_state.had_persisted_record = update.saved;
+                        }
+                    }
                 }
             }
         });
@@ -1741,7 +1874,8 @@ mod tests {
                 }
             }),
         ];
-        let totals = compile_turns_day_cost(&turns, "", &pricing, 7.0);
+        let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        let totals = compile_turns_day_cost(&turns, "", &pricing, 7.0, &plan_ids);
         assert_eq!(totals.turns, 2);
         assert_eq!(totals.api_rounds, 3);
         assert_eq!(totals.input_tokens, 1_003_000);
@@ -1767,7 +1901,8 @@ mod tests {
                 "cacheReadTokens": 0
             }
         })];
-        let totals = compile_turns_day_cost(&turns, "deepseek-v3.2", &pricing, 7.0);
+        let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        let totals = compile_turns_day_cost(&turns, "deepseek-v3.2", &pricing, 7.0, &plan_ids);
         assert_eq!(totals.turns, 1);
         assert_eq!(totals.api_rounds, 1);
         assert_eq!(totals.input_tokens, 1_000_000);
@@ -2176,7 +2311,8 @@ mod tests {
                 }
             ]
         })];
-        let totals = compile_turns_day_cost(&turns, "", &pricing_data, 7.25);
+        let plan_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        let totals = compile_turns_day_cost(&turns, "", &pricing_data, 7.25, &plan_ids);
         assert_eq!(totals.api_rounds, 2);
         assert_eq!(totals.subscription_rounds, 1);
         assert_eq!(totals.api_cash_rounds, 1);
@@ -2186,6 +2322,292 @@ mod tests {
             ((totals.subscription_cost_cny + totals.api_cash_cost_cny) - totals.cost_cny).abs()
                 < 1e-6,
             "subscription + cash must sum exactly to total equivalent cost"
+        );
+    }
+
+    #[tokio::test]
+    async fn office_payroll_recovers_from_cas_conflict_and_skips_stampless_only_write() {
+        use crate::routes::ApiStoragePort;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ConflictPayrollStore {
+            records: Mutex<HashMap<(String, String), (i64, Value)>>,
+            convs: Mutex<Vec<Value>>,
+            put_calls: AtomicUsize,
+            pricing_data: Map<String, Value>,
+        }
+
+        impl ApiStoragePort for ConflictPayrollStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "record.get" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        let guard = self.records.lock().unwrap();
+                        if let Some((ver, val)) = guard.get(&(ns.to_owned(), key.to_owned())) {
+                            Ok(json!({ "key": key, "version": ver, "value": val }))
+                        } else {
+                            Ok(Value::Null)
+                        }
+                    }
+                    "record.list" => Ok(Value::Array(Vec::new())),
+                    "conversation.list" => {
+                        Ok(json!({ "items": self.convs.lock().unwrap().clone() }))
+                    }
+                    "conversation.turn_usage" => {
+                        let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                        let tokens = match cid {
+                            "conv-a" => 1_000,
+                            "conv-b" => 2_000,
+                            _ => 500,
+                        };
+                        Ok(json!({
+                            "turns": [{
+                                "model": "claude-sonnet-4-5",
+                                "usage": { "input_tokens": tokens, "output_tokens": 100 }
+                            }]
+                        }))
+                    }
+                    "config.get" | "pricing.get" => Ok(Value::Object(self.pricing_data.clone())),
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.put" {
+                    self.put_calls.fetch_add(1, Ordering::SeqCst);
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let mut guard = self.records.lock().unwrap();
+                    let cur = guard
+                        .get(&(ns.clone(), key.clone()))
+                        .map(|(v, _)| *v)
+                        .unwrap_or(0);
+                    if expected != cur {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version conflict",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    guard.insert((ns, key), (next, val));
+                    return Ok(json!({ "version": next }));
+                }
+                Ok(Value::Null)
+            }
+        }
+
+        let owner = 901;
+        let date_str = "2026-12-13";
+        let day_start_ms = local_midnight_ms(2026, 12, 13);
+        let day_end_ms = local_midnight_ms(2026, 12, 14);
+        let rec_key = (
+            PAYROLL_DAY_PROJECTION_NAMESPACE.to_owned(),
+            day_projection_key(owner, date_str),
+        );
+        let store = Arc::new(ConflictPayrollStore {
+            records: Mutex::new(HashMap::new()),
+            convs: Mutex::new(vec![
+                json!({"id": "conv-a", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+                json!({"id": "conv-b", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+            ]),
+            put_calls: AtomicUsize::new(0),
+            pricing_data: default_pricing(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+
+        // 1. Initial cold read persists version 1.
+        read_office_payroll(&routes, owner, 2026, 12, 13, date_str, date_str)
+            .await
+            .unwrap();
+        routes.flush_office_payroll_persistence().await;
+        let (v1, v1_val) = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&rec_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(v1, 1);
+        let v1_doc: PersistedDayProjection = serde_json::from_value(v1_val).unwrap();
+        let pricing_hash = v1_doc.pricing_hash.clone();
+
+        // 2. Simulate concurrent writer advancing storage to version 2 with matching schema,
+        //    newer `conv-a` `(5, 500)`, older `conv-b` `(1, 100)`, and extra `conv-remote` `(3, 300)`.
+        let mut remote_entries = BTreeMap::new();
+        remote_entries.insert(
+            "conv-a".to_owned(),
+            PersistedConvEntry {
+                r: 5,
+                u: day_start_ms + 500,
+                t: Some(ConvDayTotals {
+                    input_tokens: 9_999,
+                    turns: 1,
+                    api_rounds: 1,
+                    ..ConvDayTotals::default()
+                }),
+            },
+        );
+        remote_entries.insert(
+            "conv-b".to_owned(),
+            PersistedConvEntry {
+                r: 1,
+                u: day_start_ms + 100,
+                t: Some(ConvDayTotals::default()),
+            },
+        );
+        remote_entries.insert(
+            "conv-remote".to_owned(),
+            PersistedConvEntry {
+                r: 3,
+                u: day_start_ms + 300,
+                t: Some(ConvDayTotals {
+                    input_tokens: 7_777,
+                    turns: 1,
+                    api_rounds: 1,
+                    ..ConvDayTotals::default()
+                }),
+            },
+        );
+        let remote_doc = PersistedDayProjection {
+            v: PROJECTION_SCHEMA_VERSION,
+            owner_id: owner,
+            date: date_str.to_owned(),
+            day_start_ms,
+            day_end_ms,
+            pricing_hash: pricing_hash.clone(),
+            entries: remote_entries,
+        };
+        store.records.lock().unwrap().insert(
+            rec_key.clone(),
+            (2, serde_json::to_value(&remote_doc).unwrap()),
+        );
+
+        // Local reader sees `conv-b` bump to `(4, 400)` while `conv-a` is still `(1, 100)`.
+        *store.convs.lock().unwrap() = vec![
+            json!({"id": "conv-a", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+            json!({"id": "conv-b", "rev": 4, "updated_at": day_start_ms + 400, "msg_count": 4}),
+        ];
+        read_office_payroll(&routes, owner, 2026, 12, 13, date_str, date_str)
+            .await
+            .unwrap();
+        routes.flush_office_payroll_persistence().await;
+
+        let (v3, v3_val) = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&rec_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            v3, 3,
+            "CAS conflict must reload, merge, and advance to version 3"
+        );
+        let v3_doc: PersistedDayProjection = serde_json::from_value(v3_val).unwrap();
+        assert_eq!(v3_doc.entries["conv-a"].r, 5);
+        assert_eq!(v3_doc.entries["conv-b"].r, 4);
+        assert_eq!(v3_doc.entries["conv-remote"].r, 3);
+
+        // 3. Subsequent change succeeds on version 4 without a stale-version conflict.
+        let puts_before_v4 = store.put_calls.load(Ordering::SeqCst);
+        *store.convs.lock().unwrap() = vec![
+            json!({"id": "conv-a", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+            json!({"id": "conv-b", "rev": 6, "updated_at": day_start_ms + 600, "msg_count": 5}),
+        ];
+        read_office_payroll(&routes, owner, 2026, 12, 13, date_str, date_str)
+            .await
+            .unwrap();
+        routes.flush_office_payroll_persistence().await;
+        assert_eq!(store.records.lock().unwrap().get(&rec_key).unwrap().0, 4);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), puts_before_v4 + 1);
+
+        // 4. Conflict against mismatched legacy schema (`v: 1`) advances version without merging it.
+        let mut legacy_entries = BTreeMap::new();
+        legacy_entries.insert(
+            "conv-legacy".to_owned(),
+            PersistedConvEntry {
+                r: 99,
+                u: day_start_ms + 999,
+                t: None,
+            },
+        );
+        let legacy_doc = PersistedDayProjection {
+            v: 1,
+            owner_id: owner,
+            date: date_str.to_owned(),
+            day_start_ms,
+            day_end_ms,
+            pricing_hash,
+            entries: legacy_entries,
+        };
+        store.records.lock().unwrap().insert(
+            rec_key.clone(),
+            (5, serde_json::to_value(&legacy_doc).unwrap()),
+        );
+        *store.convs.lock().unwrap() = vec![
+            json!({"id": "conv-a", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+            json!({"id": "conv-b", "rev": 7, "updated_at": day_start_ms + 700, "msg_count": 6}),
+        ];
+        read_office_payroll(&routes, owner, 2026, 12, 13, date_str, date_str)
+            .await
+            .unwrap();
+        routes.flush_office_payroll_persistence().await;
+        let (v6, v6_val) = store
+            .records
+            .lock()
+            .unwrap()
+            .get(&rec_key)
+            .cloned()
+            .unwrap();
+        assert_eq!(v6, 6);
+        let v6_doc: PersistedDayProjection = serde_json::from_value(v6_val).unwrap();
+        assert!(!v6_doc.entries.contains_key("conv-legacy"));
+        assert_eq!(v6_doc.entries["conv-b"].r, 7);
+
+        // 5. Stampless-only miss must NOT trigger a redundant `record.put`.
+        let puts_before_stampless = store.put_calls.load(Ordering::SeqCst);
+        *store.convs.lock().unwrap() = vec![
+            json!({"id": "conv-a", "rev": 1, "updated_at": day_start_ms + 100, "msg_count": 2}),
+            json!({"id": "conv-b", "rev": 7, "updated_at": day_start_ms + 700, "msg_count": 6}),
+            json!({"id": "conv-stampless", "msg_count": 2}),
+        ];
+        read_office_payroll(&routes, owner, 2026, 12, 13, date_str, date_str)
+            .await
+            .unwrap();
+        routes.flush_office_payroll_persistence().await;
+        assert_eq!(
+            store.put_calls.load(Ordering::SeqCst),
+            puts_before_stampless,
+            "stampless miss writes nothing to cache and must not trigger record.put"
         );
     }
 }

@@ -124,9 +124,11 @@ selection before starting or accepting an existing worker. Configure the
 selected authority in the project's `.env` when the installer and supervisor
 run in different environments. A positive `tofu ctl start --wait`
 waits for application readiness and for the same worker to report storage
-ready. A timed-out JSON reply carries `ok: false`, the application readiness,
-and the last reported storage state and error. During offline storage
-maintenance, `--no-wait` returns success once the manager queues the start.
+ready. The wait starts after the manager accepts the launch and includes the
+time spent querying manager status. A timed-out JSON reply carries `ok: false`,
+the application readiness, and the last reported storage state and error.
+During offline storage maintenance, `--no-wait` returns success once the
+manager queues the start.
 `--wait` keeps polling across maintenance and exits unsuccessfully if its
 wait expires while the start is queued. Its JSON reply reports
 `waitingForMaintenance: true` and the held lease in that case. The manager

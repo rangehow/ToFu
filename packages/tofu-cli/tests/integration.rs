@@ -1734,6 +1734,59 @@ fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
 }
 
 #[test]
+fn ctl_start_wait_rejects_readiness_after_its_deadline() {
+    let project = TempDir::new("start-wait-deadline");
+    init_fake_project(project.path());
+
+    for slow_first_response in [true, false] {
+        let polls = Arc::new(AtomicU64::new(0));
+        let server = MockHttpServer::start({
+            let polls = Arc::clone(&polls);
+            move |req| match (req.method.as_str(), req.path.as_str()) {
+                ("POST", "/start") => (200, json!({"ok": true, "observed": "starting"})),
+                ("GET", "/status") => {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    if slow_first_response {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let ready = slow_first_response || n > 0;
+                    (
+                        200,
+                        json!({
+                            "ok": true, "observed": "running", "running": true,
+                            "liveness": true, "ready": true, "storageReady": ready,
+                            "storageError": if ready { "" } else { "authority is still starting" }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        });
+        let result = Command::new(tofu_bin())
+            .args(["ctl", "start", "--wait", "0.2", "--json", "--project"])
+            .arg(project.path())
+            .args([
+                "--supervisor-host",
+                "127.0.0.1",
+                "--supervisor-port",
+                &server.port.to_string(),
+            ])
+            .output()
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.code(), Some(1), "{payload}");
+        assert_eq!(payload["ok"], false);
+        if slow_first_response {
+            assert_eq!(payload["observed"], "starting");
+        } else {
+            assert_eq!(payload["storageReady"], false);
+            assert_eq!(payload["storageError"], "authority is still starting");
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
 fn help_and_human_output_and_invalid_cli_arguments() {
     let help = Command::new(tofu_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());

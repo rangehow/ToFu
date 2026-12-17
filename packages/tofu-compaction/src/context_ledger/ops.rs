@@ -1438,92 +1438,57 @@ fn is_stopword(term: &str) -> bool {
     )
 }
 
-fn push_term(output: &mut Vec<String>, seen: &mut BTreeSet<String>, term: String, limit: usize) {
-    if output.len() >= limit {
-        return;
-    }
-    let term = term.to_lowercase();
-    if term.len() >= 2
-        && term.len() <= MAX_TERM_BYTES
-        && !is_stopword(&term)
-        && seen.insert(term.clone())
-    {
-        output.push(term);
-    }
+fn distinct_terms<'a>(terms: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
+    let mut seen = BTreeSet::new();
+    terms.map(str::to_lowercase).filter(move |term| {
+        (2..=MAX_TERM_BYTES).contains(&term.len())
+            && !is_stopword(term)
+            && seen.insert(term.clone())
+    })
+}
+
+fn non_ascii_bigrams(text: &str) -> impl Iterator<Item = &str> {
+    let mut previous = None;
+    text.char_indices().filter_map(move |(index, ch)| {
+        if ch.is_ascii() || !ch.is_alphanumeric() {
+            previous = None;
+            return None;
+        }
+        previous
+            .replace(index)
+            .map(|start| &text[start..index + ch.len_utf8()])
+    })
+}
+
+// Each field is separated by a space in the indexed text. Split fields
+// independently so neither identifiers nor bigrams can straddle a boundary.
+fn tokenize_parts<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    let mut bigrams = distinct_terms(
+        parts
+            .clone()
+            .filter(|text| !text.is_ascii())
+            .flat_map(non_ascii_bigrams),
+    );
+    let identifiers = distinct_terms(
+        parts
+            .flat_map(|text| text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+            .filter(|run| (3..=MAX_TERM_BYTES).contains(&run.len())),
+    );
+
+    // Reserve the CJK share first. ASCII can use any unfilled slots, then
+    // additional bigrams can fill the remaining budget. Both scans are lazy.
+    let half = MAX_TERMS_PER_TEXT / 2;
+    let mut terms: Vec<_> = bigrams.by_ref().take(half).collect();
+    terms.extend(identifiers.take(half + half.saturating_sub(terms.len())));
+    terms.extend(bigrams.take(MAX_TERMS_PER_TEXT - terms.len()));
+    terms.sort_unstable();
+    terms.dedup();
+    terms
 }
 
 #[doc(hidden)]
 pub fn tokenize(text: &str) -> Vec<String> {
-    let mut ascii_terms = Vec::new();
-    let mut ascii_seen = BTreeSet::new();
-    let mut run = String::new();
-    for character in text.chars() {
-        if character.is_ascii_alphanumeric() || character == '_' {
-            run.push(character);
-        } else if !run.is_empty() {
-            if run.chars().count() >= 3 {
-                push_term(
-                    &mut ascii_terms,
-                    &mut ascii_seen,
-                    run.clone(),
-                    MAX_TERMS_PER_TEXT,
-                );
-            }
-            run.clear();
-        }
-    }
-    if run.chars().count() >= 3 {
-        push_term(&mut ascii_terms, &mut ascii_seen, run, MAX_TERMS_PER_TEXT);
-    }
-    // CJK text has no spaces: extract non-ASCII character bigrams in a
-    // dedicated bucket so long ASCII identifiers never starve CJK terms.
-    let mut cjk_terms = Vec::new();
-    let mut cjk_seen = BTreeSet::new();
-    let mut wide = String::new();
-    for character in text.chars() {
-        if character.is_ascii() || !character.is_alphanumeric() {
-            if wide.chars().count() >= 2 {
-                let chars: Vec<char> = wide.chars().collect();
-                for window in chars.windows(2) {
-                    push_term(
-                        &mut cjk_terms,
-                        &mut cjk_seen,
-                        window.iter().collect(),
-                        MAX_TERMS_PER_TEXT,
-                    );
-                }
-            }
-            wide.clear();
-        } else {
-            wide.push(character);
-        }
-    }
-    if wide.chars().count() >= 2 {
-        let chars: Vec<char> = wide.chars().collect();
-        for window in chars.windows(2) {
-            push_term(
-                &mut cjk_terms,
-                &mut cjk_seen,
-                window.iter().collect(),
-                MAX_TERMS_PER_TEXT,
-            );
-        }
-    }
-    let half = MAX_TERMS_PER_TEXT / 2;
-    let ascii_take = ascii_terms
-        .len()
-        .min(half + half.saturating_sub(cjk_terms.len()));
-    let cjk_take = cjk_terms
-        .len()
-        .min(MAX_TERMS_PER_TEXT.saturating_sub(ascii_take));
-    let mut combined = BTreeSet::new();
-    for term in ascii_terms.into_iter().take(ascii_take) {
-        combined.insert(term);
-    }
-    for term in cjk_terms.into_iter().take(cjk_take) {
-        combined.insert(term);
-    }
-    combined.into_iter().collect()
+    tokenize_parts(std::iter::once(text))
 }
 
 #[doc(hidden)]
@@ -1540,14 +1505,12 @@ fn index_span_terms(
     owner: &LedgerOwner,
     span: &SpanRecord,
 ) -> io::Result<()> {
-    let mut text = span.content_text.clone();
-    for call in &span.tool_calls {
-        text.push(' ');
-        text.push_str(&call.name);
-        text.push(' ');
-        text.push_str(&call.arguments_l1_json);
-    }
-    for term in tokenize(&text) {
+    let parts = std::iter::once(span.content_text.as_str()).chain(
+        span.tool_calls
+            .iter()
+            .flat_map(|call| [call.name.as_str(), call.arguments_l1_json.as_str()]),
+    );
+    for term in tokenize_parts(parts) {
         let logical = format!(
             "{}{:016x}",
             term_prefix(&owner.conversation_id, owner.frame_id, &term)?,
@@ -3370,6 +3333,47 @@ fn next_child_frame(store: &mut impl LedgerStore, conversation_id: &str) -> io::
 mod tests {
     use super::*;
     use crate::context_ledger::MemoryLedgerStore;
+
+    #[test]
+    fn term_index_stops_reading_fields_when_both_buckets_are_full() {
+        let identifiers = (0..MAX_TERMS_PER_TEXT)
+            .map(|i| format!("symbol_{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fields = [identifiers.as_str(), "甲乙丙丁戊己庚辛壬癸子丑寅"];
+        let expected = tokenize(&fields.join(" "));
+        assert_eq!(expected.len(), MAX_TERMS_PER_TEXT);
+        assert_eq!(
+            expected.iter().filter(|term| term.is_ascii()).count(),
+            MAX_TERMS_PER_TEXT / 2
+        );
+        assert!(expected.contains(&"丑寅".to_owned()));
+        let parts = fields.into_iter().chain(std::iter::once_with(|| {
+            panic!("later tool arguments cannot affect the term index")
+        }));
+        assert_eq!(tokenize_parts(parts), expected);
+    }
+
+    #[test]
+    fn term_index_keeps_field_boundaries_and_reuses_spare_slots() {
+        let fields = ["ABC", "def the 甲乙", "丙丁 已经 abc"];
+        assert_eq!(
+            tokenize_parts(fields.into_iter()),
+            ["abc", "def", "丙丁", "甲乙"]
+        );
+
+        let longest = "a".repeat(MAX_TERM_BYTES);
+        let oversized = "b".repeat(MAX_TERM_BYTES + 1);
+        let fields = [
+            longest.as_str(),
+            oversized.as_str(),
+            "甲乙丙丁戊己庚辛壬癸子丑寅卯",
+        ];
+        let terms = tokenize_parts(fields.into_iter());
+        assert!(terms.contains(&longest));
+        assert!(!terms.contains(&oversized));
+        assert!(terms.contains(&"寅卯".to_owned()));
+    }
 
     /// Counting wrapper around `MemoryLedgerStore` storing raw JSON bytes
     /// natively so `scan_doc_bytes_range` and `read_doc_bytes` never construct

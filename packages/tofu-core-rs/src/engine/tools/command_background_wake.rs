@@ -19,6 +19,7 @@ const COMPLETION_ATTEMPT_FIELDS: &[&str] = &[
     "excludeLast",
     "resumePrefill",
     "contentPrefix",
+    "planMode",
 ];
 
 fn canonical_path_rewrite(value: &Value, mappings: &[(String, String)]) -> Value {
@@ -164,6 +165,42 @@ fn command_id(owner: u64, conversation: &str, selected: &BTreeSet<String>) -> St
     format!("{COMMAND_PREFIX}{id}")
 }
 
+fn wake_create_pair_payload(
+    owner: u64,
+    conversation: &str,
+    id: &str,
+    now: u64,
+    config: Map<String, Value>,
+) -> Value {
+    json!({
+        "user_id": owner,
+        "conversation_id": conversation,
+        "command_id": id,
+        "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        "dispatch_worker": true,
+        "require_lane_idle": true,
+        "reject_if_human_queued": true,
+        "lane_id": "main",
+        "kind": "reply",
+        "input_actor": "virtual_user",
+        "output_actor": "assistant",
+        "now": now,
+        "input_projection": {
+            "content": BATCH_PROMPT,
+            "timestamp": now,
+            "_initiator": "proactive",
+            "_proactive": true,
+            "_isVirtualUser": true,
+            "origin": {
+                "blockId": "origin",
+                "initiator": "proactive",
+            },
+        },
+        "conversation_defaults": {"allowCreate": false},
+        "config": config,
+    })
+}
+
 /// The authority owns the idle lane, queued human intent, command replay and
 /// worker publication checks in the same transaction.
 pub(super) fn admit(
@@ -210,16 +247,7 @@ pub(super) fn admit(
         .filter_map(|row| row["timestamp"].as_u64())
         .max()
         .unwrap_or(1);
-    let payload = json!({
-        "user_id":storage.owner_id(),"conversation_id":conversation,"command_id":id,
-        "dispatch_mode":tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,"dispatch_worker":true,
-        "require_lane_idle":true,"reject_if_human_queued":true,"lane_id":"main",
-        "kind":"reply","input_actor":"human","output_actor":"assistant","now":now,
-        "input_projection":{"content":BATCH_PROMPT,"timestamp":now,
-            "_initiator":"proactive","_proactive":true},
-        "conversation_defaults":{"allowCreate":false},
-        "config":config,
-    });
+    let payload = wake_create_pair_payload(storage.owner_id(), conversation, &id, now, config);
     match storage.command("turn.create_pair", payload.as_object(), Some(&id), None) {
         Ok(value) => {
             Ok(value["aborted"] == true || value["attempt"]["attemptId"].as_str().is_some())
@@ -281,4 +309,283 @@ pub(in crate::engine) fn add_receipt_messages(
         messages.push(Message::text(Role::User, text));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tofu_contracts::turn_steer::{VALID_ORIGIN_FIELDS, VALID_ORIGIN_INITIATORS};
+
+    #[test]
+    fn wake_payload_uses_virtual_user_canonical_origin_and_strips_plan_mode() {
+        let source_config = json!({
+            "model": "mock-model",
+            "planMode": true,
+            "assistantMsgId": "old-msg",
+            "_conversationExecutionIdentity": {"version": 1, "attended": true},
+            "_coordinatorReportScope": {"owner": 7},
+            "projectPath": "/tmp/ws",
+        });
+        let mut config = completion_config(&source_config, "_projectDispatchAdmission");
+        let selected = BTreeSet::from(["background:cmd-1".to_owned()]);
+        let id = command_id(7, "conv-wake", &selected);
+        config.insert(RECEIPT_IDS.into(), json!(selected));
+
+        let payload = wake_create_pair_payload(7, "conv-wake", &id, 1_700_000_000_500, config);
+        assert_eq!(payload["input_actor"], "virtual_user");
+        assert_eq!(payload["dispatch_mode"], "conversation_executor");
+        assert_eq!(payload["dispatch_worker"], true);
+        assert!(payload.get("dispatch_principal").is_none());
+        assert!(payload.get("queue_binding").is_none());
+        assert!(payload["config"].get("planMode").is_none());
+        assert!(payload["config"].get("assistantMsgId").is_none());
+        assert!(payload["config"]
+            .get("_conversationExecutionIdentity")
+            .is_none());
+        assert!(payload["config"].get("_coordinatorReportScope").is_none());
+        assert_eq!(payload["input_projection"]["_isVirtualUser"], true);
+        assert_eq!(payload["input_projection"]["_proactive"], true);
+        assert_eq!(payload["input_projection"]["_initiator"], "proactive");
+        let origin = payload["input_projection"]["origin"]
+            .as_object()
+            .expect("origin object");
+        assert_eq!(
+            origin,
+            json!({"blockId": "origin", "initiator": "proactive"})
+                .as_object()
+                .unwrap()
+        );
+        assert!(origin
+            .keys()
+            .all(|key| VALID_ORIGIN_FIELDS.contains(&key.as_str())));
+        assert!(VALID_ORIGIN_INITIATORS.contains(&origin["initiator"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn admit_is_accepted_by_tofudb_with_virtual_user_origin_and_no_plan_mode() {
+        use crate::engine::storage_v2::{
+            claim_next_worker_job, retire_attempt_interrupted, start_attempt, StorageIdentity,
+            WorkerClaim,
+        };
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let secret = b"cmd-bg-wake-unit-test-secret-0123456789";
+        let owner = 11u64;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let root = std::env::temp_dir().join(format!(
+            "tofu-cmd-bg-wake-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let db_dir = root.join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        drop(Engine::initialize(&db_dir).unwrap());
+        let daemon_cfg = DaemonConfig::new(&db_dir, owner, Some(1), &mut secret.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(daemon_cfg, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let port = serde_json::from_str::<Value>(&line).unwrap()["port"]
+            .as_u64()
+            .unwrap() as u16;
+        let client =
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, secret, owner, Some(1)))
+                .unwrap();
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let conv_id = "conv-wake-e2e";
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": owner,
+                    "title": "Wake test",
+                    "created_at": now_ms,
+                    "settings": {"model": "mock-model"},
+                })
+                .as_object(),
+                Some("create-conv-wake"),
+                None,
+            )
+            .unwrap();
+        let initial = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conv_id,
+                    "user_id": owner,
+                    "command_id": "seed-turn-1",
+                    "input_actor": "human",
+                    "dispatch_worker": true,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "input_projection": {"content": "Start build", "timestamp": now_ms},
+                    "config": {
+                        "model": "mock-model",
+                        "planMode": true,
+                        "_conversationExecutionIdentity": {
+                            "version": 1,
+                            "attended": true,
+                            "principal": {
+                                "kind": "user",
+                                "subject_id": "user:11",
+                                "owner_user_id": owner,
+                                "tenant_id": null,
+                                "scopes": [],
+                            },
+                        },
+                    },
+                })
+                .as_object(),
+                Some("seed-turn-1"),
+                None,
+            )
+            .unwrap();
+        let source_attempt_id = initial["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let source_turn_id = initial["turn"]["turnId"].as_str().unwrap().to_owned();
+        let source_task_id = initial["attempt"]["taskId"].as_str().unwrap().to_owned();
+        let worker_id = "wake-test-worker";
+        let job = claim_next_worker_job(
+            &client,
+            worker_id,
+            &[tofu_contracts::conversation_dispatch::CONVERSATION_JOB_KIND],
+            now_ms.saturating_add(5_000),
+            60_000,
+            "claim-seed-turn-1",
+        )
+        .unwrap();
+        let claim = WorkerClaim::from_job_document(&job, worker_id).unwrap();
+        let started = start_attempt(
+            &client,
+            owner,
+            &source_attempt_id,
+            &source_task_id,
+            &claim,
+            None,
+            "start-seed-turn-1",
+        )
+        .unwrap();
+        let base_revision = started["turn"]["projectionRevision"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                crate::engine::storage_v2::read_turn_record(
+                    &client,
+                    owner,
+                    conv_id,
+                    &source_turn_id,
+                )
+                .unwrap()["projectionRevision"]
+                    .as_u64()
+                    .unwrap_or(0)
+            });
+        let mut projection = Map::new();
+        projection.insert("content".into(), json!("Started in background"));
+        let retired = retire_attempt_interrupted(
+            &client,
+            &StorageIdentity {
+                owner_user_id: owner,
+                conversation_id: conv_id.to_owned(),
+                task_id: source_task_id,
+                turn_id: source_turn_id,
+                attempt_id: source_attempt_id.clone(),
+            },
+            base_revision,
+            projection,
+            1,
+            "server_restart",
+            now_ms.saturating_add(6_000),
+            Some(&claim),
+            "retire-seed-turn-1",
+        )
+        .unwrap();
+        assert_eq!(retired["applied"], true, "{retired}");
+        client
+            .command(
+                "queue.enqueue",
+                json!({
+                    "user_id": owner,
+                    "conv_id": conv_id,
+                    "queue_id": "background:job-42",
+                    "kind": "background_receipt",
+                    "priority": 80,
+                    "created_at_ms": now_ms.saturating_add(7_000),
+                    "config": {},
+                    "message": {
+                        "text": "exit_code=0\nok",
+                        "_backgroundCommand": "job-42",
+                        "timestamp": now_ms.saturating_add(7_000),
+                    },
+                })
+                .as_object(),
+                Some("background:job-42"),
+                None,
+            )
+            .unwrap();
+
+        let launches = BTreeMap::from([("background:job-42".to_owned(), source_attempt_id)]);
+        assert!(admit(&client, conv_id, &launches).unwrap());
+
+        let turns = client
+            .query(
+                "turn.list",
+                json!({
+                    "user_id": owner,
+                    "conversation_id": conv_id,
+                    "lane_id": "main",
+                    "include_projection": true,
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let rows = turns["turns"]
+            .as_array()
+            .or_else(|| turns.as_array())
+            .expect("turn list");
+        let wake_input = rows
+            .iter()
+            .find(|t| t["projection"]["content"] == BATCH_PROMPT)
+            .expect("wake input turn");
+        assert_eq!(wake_input["actor"], "virtual_user");
+        assert_eq!(
+            wake_input["projection"]["origin"],
+            json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(wake_input["projection"]["_isVirtualUser"], true);
+
+        let wake_output = rows
+            .iter()
+            .find(|t| t["parentTurnId"] == wake_input["turnId"])
+            .expect("wake output turn");
+        let wake_attempt = read_attempt(
+            &client,
+            owner,
+            wake_output["currentAttemptId"].as_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(wake_attempt["config"].get("planMode").is_none());
+        assert!(wake_attempt["config"]
+            .get("_conversationExecutionIdentity")
+            .is_none());
+
+        drop(lease);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

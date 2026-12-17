@@ -1002,10 +1002,69 @@ fn ledger_io_err(context: &str, err: std::io::Error) -> StoreError {
     }
 }
 
+const SAME_COMMAND_OUTPUT: &str = "[run_command returned the same output as the previous call.]";
+
+/// Retain only the ids and existing result fingerprints of successful repeats
+/// across warm turns. The original messages remain authoritative.
+#[derive(Default)]
+struct RepeatedCommands {
+    pairs: HashMap<String, (String, [u8; 32])>,
+}
+
+impl RepeatedCommands {
+    fn project(&self, messages: &mut [Arc<Message>]) {
+        if self.pairs.is_empty() {
+            return;
+        }
+        // Reused provider ids cannot prove which result was successful.
+        let mut ids = HashSet::new();
+        if messages
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .any(|id| !ids.insert(id))
+        {
+            return;
+        }
+        // Inspect adjacent single-call rounds in reverse so a run of three
+        // compares original text. A sweep may have removed or shortened either
+        // result, even when both call IDs survive.
+        for i in (3..messages.len()).rev() {
+            let second = &messages[i];
+            let Some(id) = second.tool_call_id.as_deref() else {
+                continue;
+            };
+            let Some((prior, digest)) = self.pairs.get(id) else {
+                continue;
+            };
+            let (a, first, b) = (&messages[i - 3], &messages[i - 2], &messages[i - 1]);
+            let ([left], [right]) = (a.tool_calls.as_slice(), b.tool_calls.as_slice()) else {
+                continue;
+            };
+            if a.role != Role::Assistant
+                || b.role != Role::Assistant
+                || first.role != Role::Tool
+                || second.role != Role::Tool
+                || left.name != "run_command"
+                || right.name != left.name
+                || left.arguments != right.arguments
+                || left.id != *prior
+                || first.tool_call_id.as_ref() != Some(prior)
+                || right.id != id
+                || first.content != second.content
+                || <[u8; 32]>::from(Sha256::digest(&second.content)) != *digest
+            {
+                continue;
+            }
+            Arc::make_mut(&mut messages[i]).content = SAME_COMMAND_OUTPUT.to_owned();
+        }
+    }
+}
+
 struct InMemoryLedgerState {
     store: MemoryLedgerStore,
     config: LedgerStorageConfig,
     seen_groups: HashMap<String, LedgerTickets>,
+    commands: RepeatedCommands,
 }
 
 /// Lightweight pure-Rust in-memory [`ContextLedgerPort`] reusing the single
@@ -1033,6 +1092,7 @@ impl InMemoryContextLedgerPort {
                 store: MemoryLedgerStore::new("standalone"),
                 config,
                 seen_groups: HashMap::new(),
+                commands: RepeatedCommands::default(),
             }),
             compaction_generation: AtomicU64::new(0),
             sealed_episodes: AtomicU64::new(0),
@@ -1082,6 +1142,7 @@ impl InMemoryContextLedgerPort {
             frame.owner_user_id, frame.conversation_id, frame.frame_id
         );
         guard.seen_groups.retain(|k, _| !k.starts_with(&prefix));
+        guard.commands = RepeatedCommands::default();
         self.sealed_episodes.store(0, Ordering::Release);
         self.sealed_eras.store(0, Ordering::Release);
         self.compaction_generation.fetch_add(1, Ordering::AcqRel);
@@ -1520,6 +1581,7 @@ impl CompactionWorkerPort for InMemoryContextLedgerPort {
 /// [`InMemoryContextLedgerPort`] while every workspace tool delegates verbatim
 /// to [`ProductionToolPort`].
 struct StandaloneLedgerToolPort {
+    minimal: bool,
     inner: ProductionToolPort,
     ledger: Arc<InMemoryContextLedgerPort>,
     frame: LedgerFrame,
@@ -1746,6 +1808,33 @@ impl ToolPort for StandaloneLedgerToolPort {
 
     fn committed_result(&self, event: &Value, sequence: Option<u64>, cancel: &CancelToken) {
         self.inner.committed_result(event, sequence, cancel)
+    }
+
+    fn note_repeated_result(&self, prior: &str, call: &ToolCall, text: &str, digest: [u8; 32]) {
+        if self.minimal
+            && call.name == "run_command"
+            && text.len() > SAME_COMMAND_OUTPUT.len()
+            && estimate_text_tokens(text) > estimate_text_tokens(SAME_COMMAND_OUTPUT)
+        {
+            self.ledger
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commands
+                .pairs
+                .insert(call.id.clone(), (prior.to_owned(), digest));
+        }
+    }
+
+    fn project_tool_results(&self, messages: &mut [Arc<Message>]) {
+        if self.minimal {
+            self.ledger
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commands
+                .project(messages);
+        }
     }
 
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun {
@@ -3101,6 +3190,7 @@ impl AgentRunner {
         let ledger_frame = self.ledger_frame();
         let initial_compaction_gen = self.ledger.compaction_generation();
         let tools = StandaloneLedgerToolPort {
+            minimal,
             inner: inner_tools,
             ledger: Arc::clone(&self.ledger),
             frame: ledger_frame.clone(),
@@ -3353,6 +3443,49 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn repeated_command_requires_both_original_results_in_the_same_view() {
+        let text = "complete check output\n".repeat(8);
+        let mut repeats = RepeatedCommands::default();
+        repeats
+            .pairs
+            .insert("b".into(), ("a".into(), Sha256::digest(&text).into()));
+        let mut original = Vec::new();
+        for id in ["a", "b"] {
+            let mut request = Message::text(Role::Assistant, "");
+            request.tool_calls.push(ToolCall {
+                id: id.into(),
+                name: "run_command".into(),
+                arguments: r#"{"command":"check"}"#.into(),
+            });
+            original.push(Arc::new(request));
+            original.push(Arc::new(Message::tool_result(id, &text)));
+        }
+        let unchanged = |mut messages: Vec<Arc<Message>>| {
+            let saved = messages.clone();
+            repeats.project(&mut messages);
+            assert_eq!(messages, saved);
+        };
+        unchanged(original[2..].to_vec());
+        let mut swept = original.clone();
+        for index in [1, 3] {
+            Arc::make_mut(&mut swept[index]).content = "same skeleton".into();
+        }
+        unchanged(swept);
+        let mut steered = original.clone();
+        steered.insert(2, Arc::new(Message::text(Role::User, "Check again")));
+        unchanged(steered);
+        let mut reused = original.clone();
+        reused.extend(original[2..].iter().cloned());
+        unchanged(reused);
+        let mut wire = original.clone();
+        Arc::make_mut(&mut wire[3]).cache_breakpoint = true;
+        repeats.project(&mut wire);
+        assert_eq!(wire[3].content, SAME_COMMAND_OUTPUT);
+        assert!(wire[3].cache_breakpoint);
+        assert_eq!(original[3].content, text);
+    }
 
     fn temp_workspace(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

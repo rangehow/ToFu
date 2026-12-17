@@ -15,6 +15,7 @@ import { featureRegistry } from '../../feature-registry';
 import { ensureI18nDomains, t } from '../../i18n';
 import zhCore from '../../i18n/generated/zh.generated.core.json';
 import zhPaper from '../../i18n/generated/zh.generated.paper.json';
+import * as overviewClient from './project-overview-client';
 import {
   clearPaperProjectOverviewCaches,
   fetchPaperProjectsList,
@@ -54,13 +55,6 @@ import {
   syncPageNavUI,
   syncZoomUI,
 } from './pdf-viewer';
-
-// The fixture serves JSON, not PDF bytes. Keep thumbnail requests local so
-// teardown never races a real PDF.js worker fetching the placeholder URL.
-vi.mock('./pdf-loader', () => ({
-  loadedPdfJs: () => undefined,
-  ensurePdfJs: async () => ({ getDocument: () => ({ promise: Promise.resolve(null), destroy: async () => {} }) }),
-}));
 
 const registry = featureRegistry as unknown as Record<string, unknown>;
 
@@ -302,9 +296,23 @@ function makePaperOverview(manuscripts: PaperManuscriptOverview[] = [makeManuscr
   };
 }
 
-function mockFetchJson(handler: (url: string) => { status?: number; body: unknown; contentType?: string }) {
-  const spy = vi.fn(async (input: RequestInfo | URL) => {
+function mockProjectFetch(handler: (url: string, init?: RequestInit) => Promise<Response>) {
+  const spy = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // These fixtures have PDF metadata but no binary assets. Never feed PDF.js
+    // overview JSON or leave its request in a deferred overview queue.
+    const asset = new URL(url, document.baseURI);
+    if (asset.pathname === '/api/v4/paper/project-asset' && asset.searchParams.get('file')?.endsWith('.pdf')) {
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
+    return handler(url, init);
+  });
+  vi.stubGlobal('fetch', spy);
+  return spy;
+}
+
+function mockFetchJson(handler: (url: string) => { status?: number; body: unknown; contentType?: string }) {
+  return mockProjectFetch(async url => {
     const res = handler(url);
     const status = res.status ?? 200;
     const contentType = res.contentType ?? 'application/json';
@@ -314,8 +322,6 @@ function mockFetchJson(handler: (url: string) => { status?: number; body: unknow
       headers: { 'Content-Type': contentType },
     });
   });
-  vi.stubGlobal('fetch', spy);
-  return spy;
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -408,7 +414,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     vi.unstubAllGlobals();
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Use PDF.js's Node worker in jsdom through the existing reader service.
+    registry.pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
     document.body.replaceChildren();
     clearPaperProjectOverviewCaches();
     resetProjectPaperBridgeMemory();
@@ -417,6 +425,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
   });
 
   afterEach(() => {
+    delete registry.pdfjsLib;
     vi.unstubAllGlobals();
     clearPaperProjectOverviewCaches();
     resetProjectPaperBridgeMemory();
@@ -859,19 +868,25 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(sorted.map(i => i.code)).toEqual(['E1', 'W1', 'I1']);
   });
 
-  it('prevents stale slow fetch from overwriting a cached project switch in showcase', async () => {
+  it('prevents stale slow fetch from overwriting a cached project switch in showcase', async ({ onTestFinished }) => {
+    const cover = vi.spyOn(overviewClient, 'renderPdfCoverThumbnail');
+    onTestFinished(() => cover.mockRestore());
     const resolvers = new Map<string, (res: Response) => void>();
     const abortedSignals: string[] = [];
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const requests = mockProjectFetch((url, init) => {
       init?.signal?.addEventListener('abort', () => abortedSignals.push(url));
       return new Promise<Response>(resolve => {
         resolvers.set(url, resolve);
       });
-    }));
+    });
 
     const ovA = { ...makePaperOverview([makeManuscript({ id: 'a', title: 'Paper A' })]), project_id: 'aaaa000000000001', project_path: '/proj/a' };
-    const ovB = { ...makePaperOverview([makeManuscript({ id: 'b', title: 'Paper B' })]), project_id: 'bbbb000000000002', project_path: '/proj/b' };
+    const pdfB = '/api/v4/paper/project-asset?project=bbbb000000000002&file=paper%2Fmain.pdf';
+    const ovB = {
+      ...makePaperOverview([makeManuscript({ id: 'b', title: 'Paper B', pdf_url: pdfB })]),
+      project_id: 'bbbb000000000002',
+      project_path: '/proj/b',
+    };
 
     // Warm cache for B
     const warmB = fetchProjectPaperOverview('/proj/b');
@@ -881,6 +896,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Start slow fetch for A, then immediately switch to cached B
     const showcase = createProjectPaperShowcase({ projectPath: '/proj/a', variant: 'world' });
+    onTestFinished(() => showcase.destroy());
     const keyA = [...resolvers.keys()].find(k => k !== keyB)!;
     showcase.setProjectPath('/proj/b');
     expect(abortedSignals).toContain(keyA);
@@ -888,9 +904,12 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Late resolution of A must NOT overwrite B
     resolvers.get(keyA)!(new Response(JSON.stringify(ovA), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    await flushMicrotasks();
+    expect(cover).toHaveBeenCalledTimes(1);
+    await expect(cover.mock.results[0].value).resolves.toBeNull();
+    expect(requests).toHaveBeenCalledWith(expect.stringContaining(pdfB), expect.anything());
+    expect([...resolvers.keys()]).toEqual([keyB, keyA]);
     expect(showcase.el.querySelector('.pps-title')?.textContent).toBe('Paper B');
-    showcase.destroy();
+    expect(showcase.el.querySelector('.pps-cover-sheet-title')?.textContent).toBe('Paper B');
   });
 
   it('isolates shared in-flight abort signals and avoids caching empty list on failure', async () => {
@@ -939,10 +958,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Refresh for ov1 aborted/ignored after switching to ov2
     const pending: Array<{ url: string; resolve: (r: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    mockProjectFetch(url => {
       return new Promise<Response>(resolve => pending.push({ url, resolve }));
-    }));
+    });
 
     const refreshP = refreshActiveProjectPaper();
     setActiveProjectPaper(ov2, { manuscriptId: 'm9' });

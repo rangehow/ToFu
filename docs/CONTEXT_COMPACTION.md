@@ -288,11 +288,17 @@ while clipping plain results before comparison can hide conflicting outcomes.
 
 Both the emergency seal and a failed asynchronous summary use
 [the same synthesizer](../packages/tofu-compaction/src/context_ledger/fallback_seal.rs).
-The L1 writer keeps failed logs' terminal
-line suffixes within the existing per-line and per-window byte limits. When
-the two line windows overlap, it divides the lines between them. The reader
-also accepts earlier receipts without a tail. It uses only stored L1 evidence,
-so the seal never expands an omitted range from the raw log.
+The [L1 writer](../packages/tofu-compaction/src/context_ledger/l1_skeleton.rs)
+reads the head and tail from opposite ends of the log. It divides overlapping
+windows for failed tools and keeps terminal line suffixes within the existing
+byte limits. A single forward pass merges diagnostic windows in source order.
+Tracebacks that share a frame share its conclusion, avoiding a suffix scan per
+header. The pass stops when a diagnostic line is clipped or exactly fills
+the byte budget, including its newline. The tail remains independent.
+Gap markers count toward the same byte budget and are omitted when no part
+of the next numbered line fits.
+The reader also accepts earlier receipts without a tail. It uses only stored
+L1 evidence, so the seal never expands an omitted range from the raw log.
 
 The first matching diagnostic and the conclusion share the existing 220-byte
 UTF-8 excerpt. Each of the eight available open threads keeps the first

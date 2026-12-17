@@ -320,7 +320,7 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     }
     let live = inspect_live(root, &server_url, &supervisor_url);
     let graph = load_workspace_graph(root)?;
-    let changed_files = git_changed_files_since(root, live.running_revision.as_deref());
+    let changed_files = git_changed_files_since(root, live.running_revision.as_deref())?;
     let plan = compute_ship_plan(
         &graph,
         &changed_files,

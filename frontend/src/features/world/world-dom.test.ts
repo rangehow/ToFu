@@ -13,6 +13,8 @@ const lazyState = vi.hoisted(() => ({
   showcaseCreates: [] as Array<{ projectPath: string; variant: string; destroyed: boolean }>,
   drawerModuleLoads: 0,
   drawerCreates: 0,
+  drawerReady: null as (() => void) | null,
+  showcaseReady: null as (() => void) | null,
 }));
 
 vi.mock('./office', () => ({
@@ -31,6 +33,7 @@ vi.mock('../paper/project-paper-showcase', () => {
     createProjectPaperShowcase: (opts: { projectPath: string; variant: string }) => {
       const record = { projectPath: opts.projectPath, variant: opts.variant, destroyed: false };
       lazyState.showcaseCreates.push(record);
+      lazyState.showcaseReady?.();
       const el = document.createElement('section');
       el.className = 'paper-project-showcase';
       el.dataset.projectPath = opts.projectPath;
@@ -52,7 +55,9 @@ vi.mock('./drawers', async importOriginal => {
     ...actual,
     createOfficeDrawer: (...args: Parameters<typeof actual.createOfficeDrawer>) => {
       lazyState.drawerCreates += 1;
-      return actual.createOfficeDrawer(...args);
+      const instance = actual.createOfficeDrawer(...args);
+      lazyState.drawerReady?.();
+      return instance;
     },
   };
 });
@@ -97,6 +102,8 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
   });
 
   afterEach(() => {
+    lazyState.drawerReady = null;
+    lazyState.showcaseReady = null;
     vi.unstubAllGlobals();
     document.body.replaceChildren();
   });
@@ -129,17 +136,21 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
       expect(placeholder.childElementCount).toBe(0);
 
       // Opening payroll loads and instantiates the drawer on demand without loading the paper showcase.
+      const drawerReady = new Promise<void>(resolve => { lazyState.drawerReady = resolve; });
       lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
       paint();
-      await vi.waitFor(() => expect(lazyState.drawerCreates).toBe(1));
+      await drawerReady;
+      expect(lazyState.drawerCreates).toBe(1);
       expect(lazyState.drawerModuleLoads).toBe(1);
       expect(root.querySelector<HTMLElement>('.w-drawer')!.hidden).toBe(false);
       expect(lazyState.showcaseModuleLoads).toBe(0);
 
       // Opening a project person's brief loads and mounts the paper showcase lazily.
+      const showcaseReady = new Promise<void>(resolve => { lazyState.showcaseReady = resolve; });
       lazyState.openTarget!({ kind: 'person', id: LEAD });
       paint();
-      await vi.waitFor(() => expect(lazyState.showcaseCreates).toHaveLength(1));
+      await showcaseReady;
+      expect(lazyState.showcaseCreates).toHaveLength(1);
       expect(lazyState.showcaseModuleLoads).toBe(1);
       const mounted = root.querySelector<HTMLElement>('.w-brief .paper-project-showcase');
       expect(mounted).not.toBeNull();
@@ -185,7 +196,7 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
       }, { team: '', color: '#58b7a8', state: 'idle', tone: 'idle', isProject: true }, 0);
       panel.hide();
       releaseImport();
-      await new Promise(resolve => setTimeout(resolve, 0));
+      await vi.dynamicImportSettled();
       expect(loads).toBe(1);
       expect(created).toHaveLength(0);
     } finally {
@@ -199,10 +210,13 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
     let gateActive = false;
     let releaseDrawer!: () => void;
     const drawerGate = new Promise<void>(resolve => { releaseDrawer = resolve; });
+    let signalDrawerLoad!: () => void;
+    const drawerRequested = new Promise<void>(resolve => { signalDrawerLoad = resolve; });
     let loads = 0;
     let created = 0;
     vi.doMock('./drawers', async () => {
       loads += 1;
+      signalDrawerLoad();
       if (gateActive) await drawerGate;
       return {
         createOfficeDrawer: () => {
@@ -244,12 +258,13 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
       paint();
       expect(loads).toBe(0);
       lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
-      await vi.waitFor(() => expect(loads).toBe(1));
+      await drawerRequested;
+      expect(loads).toBe(1);
       // Close via Escape while loading: placeholder hides and resolving import must not mount.
       document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       expect(root.querySelector<HTMLElement>('.w-drawer')!.hidden).toBe(true);
       releaseDrawer();
-      await new Promise(resolve => setTimeout(resolve, 0));
+      await vi.dynamicImportSettled();
       expect(created).toBe(0);
       world.dispose();
 
@@ -290,11 +305,9 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
         paint();
         expect(retryLoads).toBe(0);
         lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
-        const retryBtn = await vi.waitFor(() => {
-          const btn = retryRoot.querySelector<HTMLButtonElement>('.w-drawer button');
-          expect(btn).not.toBeNull();
-          return btn!;
-        });
+        await vi.dynamicImportSettled();
+        const retryBtn = retryRoot.querySelector<HTMLButtonElement>('.w-drawer button');
+        expect(retryBtn).not.toBeNull();
         expect(retryRoot.querySelector('.w-drawer [role="status"]')).not.toBeNull();
         expect(warn).toHaveBeenCalledWith('[World] office drawer unavailable', expect.any(Error));
         expect(retryLoads).toBe(1);
@@ -303,13 +316,14 @@ describe('mountWorld lazy panel showcase and drawer loading', () => {
         // Live repaint while errored must not spin-retry.
         retryWorld.route('/world');
         paint();
-        await new Promise(resolve => setTimeout(resolve, 0));
+        await vi.dynamicImportSettled();
         expect(retryLoads).toBe(1);
 
         // Explicit retry loads and mounts the drawer.
         shouldFail = false;
-        retryBtn.click();
-        await vi.waitFor(() => expect(retryCreated).toBe(1));
+        retryBtn!.click();
+        await vi.dynamicImportSettled();
+        expect(retryCreated).toBe(1);
         expect(retryRoot.querySelector<HTMLElement>('.w-drawer[data-mounted="true"]')?.hidden).toBe(false);
       } finally {
         retryWorld.dispose();

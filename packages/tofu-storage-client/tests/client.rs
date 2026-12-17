@@ -251,6 +251,19 @@ fn large_requests_upload_in_chunks_and_large_responses_reassemble() {
     assert_eq!(seen[0].payload["user_id"], 7);
 }
 
+#[test]
+fn sync_preserves_bad_stream_terminator_as_a_terminal_protocol_error() {
+    let daemon = FakeDaemon::start(|_, _| Action::Unfinished);
+    let err = client(&daemon)
+        .query("conversation.get", None, None, None)
+        .unwrap_err();
+    assert_eq!(err.code, "database_protocol_error");
+    assert!(err
+        .message
+        .contains("invalid storage.v2 streamed response terminator"));
+    assert_eq!(daemon.seen().len(), 1);
+}
+
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn mux_preserves_bad_stream_terminator_as_a_terminal_protocol_error() {

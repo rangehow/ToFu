@@ -359,8 +359,16 @@ fn stft_magnitudes(mono: &[f32], n_fft: usize, hop: usize) -> Vec<Vec<f32>> {
     frames
 }
 
+#[cfg(test)]
+thread_local! {
+    static ONSET_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Detect spectral-flux onsets in seconds using adaptive median thresholding.
 pub fn detect_onsets_s(mono: &[f32], sample_rate: u32) -> Vec<f64> {
+    #[cfg(test)]
+    ONSET_PASSES.set(ONSET_PASSES.get() + 1);
+
     let n_fft = 1024usize;
     let hop = 256usize;
     let specs = stft_magnitudes(mono, n_fft, hop);
@@ -651,10 +659,10 @@ pub fn analyze_audio_buffer(
     let mono = buf.to_mono();
     let sr = buf.sample_rate;
     let dur_s = buf.duration_s();
-    let onsets = detect_onsets_s(&mono, sr);
 
     match mode {
         AudioAnalyzeMode::Pick => {
+            let onsets = detect_onsets_s(&mono, sr);
             let n_secs = (dur_s.ceil() as usize).max(1);
             let mut per_sec = Vec::with_capacity(n_secs);
             let mut chroma = [0.0f64; 12];
@@ -717,6 +725,7 @@ pub fn analyze_audio_buffer(
         }
 
         AudioAnalyzeMode::Strokes => {
+            let onsets = detect_onsets_s(&mono, sr);
             let mut strokes = Vec::with_capacity(onsets.len());
             for (idx, &t0) in onsets.iter().enumerate() {
                 let t1 = onsets.get(idx + 1).copied().unwrap_or(dur_s).min(t0 + 2.5);
@@ -882,6 +891,7 @@ pub fn analyze_audio_buffer(
         }
 
         AudioAnalyzeMode::Cuts => {
+            let onsets = detect_onsets_s(&mono, sr);
             let cuts = cut_timestamps_s.unwrap_or(&[]);
             let one_frame_ms = 1000.0 / fps.max(1.0);
             let mut per_cut = Vec::with_capacity(cuts.len());
@@ -2583,6 +2593,19 @@ fn resolve_path(base_dir: &Path, raw: &str) -> std::path::PathBuf {
         p.to_path_buf()
     } else {
         base_dir.join(p)
+    }
+}
+
+#[test]
+fn only_reports_that_use_onsets_scan_the_track_for_them() {
+    use AudioAnalyzeMode::*;
+
+    let mut audio = AudioBuffer::new(8000, 1, 4096);
+    audio.samples[2048] = 1.0;
+    for (mode, passes) in [(Arc, 0), (Notes, 0), (Pick, 1), (Strokes, 1), (Cuts, 1)] {
+        ONSET_PASSES.set(0);
+        let report = analyze_audio_buffer(&audio, mode, Some(&[0.25]), 24.0, Some(0.25));
+        assert_eq!(ONSET_PASSES.get(), passes, "{}", report["mode"]);
     }
 }
 

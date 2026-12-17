@@ -552,7 +552,9 @@ exec -a "$0" /bin/bash -c '
 
         let fx = ScratchManager::new("preflight-drift");
         let runtime = dummy_runtime(&fx.dir);
-        fs::create_dir_all(fx.dir.join("data/tofudb-authority")).unwrap();
+        let authority = fx.dir.join("data/tofudb-authority");
+        fs::create_dir_all(&authority).unwrap();
+        fs::write(authority.join("CONTROL"), "fixture control").unwrap();
         fs::create_dir_all(fx.dir.join("contracts")).unwrap();
         fs::write(
             fx.dir.join("contracts/native_storage_connection_v2.json"),

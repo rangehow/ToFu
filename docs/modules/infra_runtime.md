@@ -81,6 +81,12 @@ same checked command reaches the worker spawn. Recovery and prepared
 replacements validate stored options before preparing artifacts or resident
 services.
 
+For a managed local TofuDB launch, cold startup checks that the selected
+authority directory contains a nonempty regular `CONTROL` file before runtime
+or artifact preparation. The resident plan checks the same directory again
+when it prepares the launch. TofuDB verifies the control contents and
+performs recovery when it opens the authority.
+
 `tofu ctl start -- --listen IP:PORT` forwards the native listener to the
 manager. CLI preflight uses the manager's command validation and the same
 port precedence when reporting a listener change requested on an already

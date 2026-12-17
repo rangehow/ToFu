@@ -216,6 +216,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
             Value::String(conversation_id.to_owned()),
         );
         get.insert("user_id".to_owned(), Value::from(owner_user_id));
+        get.insert("derive_messages".to_owned(), Value::Bool(false));
         let existing = storage
             .query("conversation.get", Some(&get), None, None)
             .map_err(|error| format!("read worker conversation: {}", error.message))?;
@@ -396,7 +397,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .client
             .query(
                 "conversation.get",
-                json!({"user_id": owner, "conv_id": conversation, "include_messages": false})
+                json!({"user_id": owner, "conv_id": conversation, "derive_messages": false})
                     .as_object(),
                 None,
                 None,
@@ -424,7 +425,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .client
             .query(
                 "conversation.get",
-                json!({"user_id": owner, "conv_id": conversation, "include_messages": false})
+                json!({"user_id": owner, "conv_id": conversation, "derive_messages": false})
                     .as_object(),
                 None,
                 None,
@@ -798,7 +799,7 @@ impl WorkerConversationPort for StorageWorkerConversations {
             .client
             .query(
                 "conversation.get",
-                json!({"user_id": owner, "conv_id": conversation, "include_messages": false})
+                json!({"user_id": owner, "conv_id": conversation, "derive_messages": false})
                     .as_object(),
                 None,
                 None,
@@ -2329,5 +2330,74 @@ mod tests {
         assert_eq!(steers[0].1, "Check DAG");
 
         server.close();
+    }
+
+    #[test]
+    fn storage_worker_conversation_reads_use_derive_messages_false() {
+        let auth = crate::test_support::TestAuthority::start(7);
+        auth.set_fault(|op, payload| {
+            if op == "conversation.get"
+                && (payload.get("include_messages").is_some()
+                    || payload.get("derive_messages") != Some(&json!(false)))
+            {
+                return Some("database_protocol_error");
+            }
+            None
+        });
+        let client = auth.client();
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": "coord-1",
+                    "user_id": 7,
+                    "title": "Coordinator",
+                    "settings": {
+                        "model": "gpt-5.4",
+                        "fallbackModel": "gpt-5.4-mini",
+                        "dagLaneBranch": "lane/feature-x"
+                    }
+                })
+                .as_object(),
+                Some("create-coord-1"),
+                None,
+            )
+            .unwrap();
+
+        let convs = StorageWorkerConversations::new(client);
+        let cmd = command("aabbccddeeff00112233445566778899", Some("gpt-5.4"));
+        // Worker existence check on both missing (create) and existing paths.
+        convs
+            .ensure_worker_conversation(7, "/workspace/p1", "worker-1", &cmd)
+            .unwrap();
+        convs
+            .ensure_worker_conversation(7, "/workspace/p1", "worker-1", &cmd)
+            .unwrap();
+        assert_eq!(
+            convs.coordinator_models(7, "coord-1").unwrap(),
+            ("gpt-5.4".to_owned(), Some("gpt-5.4-mini".to_owned()))
+        );
+        assert_eq!(
+            convs.fallback_model(7, "coord-1"),
+            Some("gpt-5.4-mini".to_owned())
+        );
+        assert_eq!(
+            convs.worker_lane_branch(7, "coord-1"),
+            Some("lane/feature-x".to_owned())
+        );
+
+        let gets: Vec<Value> = auth
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(op, _)| op == "conversation.get")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(gets.len(), 5, "expected 5 conversation.get calls: {gets:?}");
+        for payload in gets {
+            assert!(payload.get("include_messages").is_none(), "{payload}");
+            assert_eq!(payload["derive_messages"], false, "{payload}");
+        }
     }
 }

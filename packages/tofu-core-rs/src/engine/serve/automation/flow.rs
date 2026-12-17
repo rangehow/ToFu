@@ -44,7 +44,7 @@ fn read_result(controller: &Run<'_>, bound: &Identity) -> Result<Option<Value>, 
         "conversation.get",
         json!({
             "user_id":controller.ctx.owner_user_id,"conv_id":bound.conversation_id,
-            "include_messages":false,"derive_messages":false,
+            "derive_messages":false,
         }),
     )?;
     if conversation["metadata"]["id"] != bound.conversation_id {

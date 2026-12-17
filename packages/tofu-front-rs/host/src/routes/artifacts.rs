@@ -1834,15 +1834,12 @@ async fn handle_scan(
         ));
     }
 
-    let mut conv_payload = Map::new();
-    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("derive_messages".to_owned(), Value::Bool(true));
-    let conv_row = match routes.query("conversation.get", conv_payload).await {
-        Ok(Value::Object(obj)) => obj,
-        Ok(_) => return Some(v4_not_found(method, "conv_not_found", path, request_id)),
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
+    let conv_row =
+        match super::conversations::get_document(routes, conv_id, owner_id, 0, None).await {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return Some(v4_not_found(method, "conv_not_found", path, request_id)),
+            Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+        };
     let messages = conv_row
         .get("messages")
         .and_then(Value::as_array)

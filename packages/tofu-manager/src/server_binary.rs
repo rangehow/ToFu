@@ -341,10 +341,15 @@ pub(crate) fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<S
     let argv = serve_argv(&address, args)?;
     // tofu-server's parse_cli parses the final --listen value as a SocketAddr.
     // Check after the native override, without resolving or binding a listener.
-    argv[2]
+    let listener = argv[2]
         .trim()
         .parse::<SocketAddr>()
         .map_err(|_| "--listen requires a socket address".to_owned())?;
+    // The manager probes a fixed port and cannot discover an ephemeral
+    // port from the worker's argv after the OS assigns it.
+    if listener.port() == 0 {
+        return Err("managed workers require a fixed port from 1 to 65535".into());
+    }
     Ok(argv)
 }
 
@@ -559,6 +564,28 @@ chmod 700 "$2/release/tofu-sql-authority"
             listen(None, 15000, &["--port=17000".into()]),
             "0.0.0.0:17000"
         );
+    }
+
+    #[test]
+    fn worker_argv_requires_a_fixed_port_on_the_final_listener() {
+        let env = Env::from([("PORT".into(), "18765".into())]);
+        for args in [
+            vec!["--port=0".into()],
+            vec!["--port=18765".into(), "--port".into(), "0".into()],
+            vec!["--port=18765".into(), "--listen".into(), "[::1]:0".into()],
+        ] {
+            let port = envpolicy::server_port(&args, &env);
+            assert_eq!(port, 18765);
+            let error = worker_argv(&env, port, &args).unwrap_err();
+            assert!(error.contains("fixed port"), "{error}");
+        }
+
+        let args = [
+            "--port=0".into(),
+            "--listen".into(),
+            "127.0.0.1:18765".into(),
+        ];
+        assert_eq!(worker_argv(&env, 18765, &args).unwrap()[2], args[2]);
     }
 
     #[test]

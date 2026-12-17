@@ -1208,7 +1208,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::create_dir_all(sql_bin.parent().unwrap()).unwrap();
     write_executable_fixture(
         &sql_bin,
-        "#!/bin/sh\nprintf 'started' > \"$3/data/sql-authority-status-started\"\n",
+        "#!/bin/sh\nprintf 'started' > \"${0%/*}/../../data/sql-authority-status-started\"\n",
         0o700,
     );
     let managed_data_for_status = managed_data.clone();

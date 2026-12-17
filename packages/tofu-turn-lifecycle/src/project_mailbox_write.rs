@@ -51,16 +51,26 @@ pub fn append<M: MailboxStore>(
     let key = format!("{mailbox}:message:{id}");
     let void = json!({"void":true});
     let mut past_void = 0;
-    let attempts = limit("casAttempts");
-    for attempt in 1..=attempts {
-        // A claimed ticket can still be empty after a transient write failure.
-        // Recheck the locator on the next attempt in case the reader voided it
-        // or already moved the original into a segment.
-        let try_fill_claim = |ticket| match fill(store, mailbox, ticket, &prepared["message"]) {
-            Err(error) if attempt < attempts && M::retryable(&error) => Ok(None),
+    // Retry the read in place, including after a lost CAS race where we still
+    // need the winning locator to decide whether to void our ticket.
+    let read_locator = |remaining: &mut usize| loop {
+        match store.get(namespace, &key) {
+            Err(error) if *remaining > 0 && M::retryable(&error) => *remaining -= 1,
+            result => return result,
+        }
+    };
+    // A claimed ticket can still be empty after a transient write failure.
+    // Recheck the locator on the next attempt in case the reader voided it
+    // or already moved the original into a segment.
+    let try_fill_claim =
+        |ticket, remaining: usize| match fill(store, mailbox, ticket, &prepared["message"]) {
+            Err(error) if remaining > 0 && M::retryable(&error) => Ok(None),
             result => result.map(Some),
         };
-        let locator = store.get(namespace, &key)?;
+    let mut remaining = limit("casAttempts");
+    while remaining > 0 {
+        remaining -= 1;
+        let locator = read_locator(&mut remaining)?;
         let version = locator["version"].as_u64().unwrap_or_default();
         if !locator.is_null() {
             let (kind, number) = claim_locator(&locator["value"]).map_err(|_| {
@@ -73,7 +83,7 @@ pub fn append<M: MailboxStore>(
                 return observed_in_segment(store, mailbox, binding, ticket, id, prepared);
             }
             if ticket != past_void {
-                let Some(value) = try_fill_claim(ticket)? else {
+                let Some(value) = try_fill_claim(ticket, remaining)? else {
                     continue;
                 };
                 if value != void {
@@ -94,7 +104,7 @@ pub fn append<M: MailboxStore>(
             None,
             Some(&format!("project-message-ticket:{digest:x}")),
         ) {
-            Err(error) if attempt < attempts && M::retryable(&error) => continue,
+            Err(error) if remaining > 0 && M::retryable(&error) => continue,
             result => result?,
         };
         let ticket = receipt
@@ -108,14 +118,14 @@ pub fn append<M: MailboxStore>(
         // An uncertain CAS may have committed. Re-read the locator before
         // deciding which ticket to fill, and only void a confirmed conflict.
         let claimed = match store.put(namespace, &key, &claim, Some(version), None) {
-            Err(error) if attempt < attempts && M::retryable(&error) => continue,
+            Err(error) if remaining > 0 && M::retryable(&error) => continue,
             result => result?,
         };
-        if claimed.is_none() && store.get(namespace, &key)?["value"] != claim {
+        if claimed.is_none() && read_locator(&mut remaining)?["value"] != claim {
             fill(store, mailbox, ticket, &void)?;
             continue;
         }
-        let Some(value) = try_fill_claim(ticket)? else {
+        let Some(value) = try_fill_claim(ticket, remaining)? else {
             continue;
         };
         if value != void {

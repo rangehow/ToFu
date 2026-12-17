@@ -947,11 +947,19 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert!(record["originalContent"].is_null(), "{record}");
         assert_eq!(file["action"], "created", "{block}");
         assert_eq!(block["undoAvailable"], true, "{block}");
+        assert_eq!(
+            public_file_changes(&server, token, conversation, turn_id)["undoAvailable"],
+            true
+        );
         let request = json!({
             "commandId":"undo-synthetic-file-creation", "expectedProjectionRevision":turn["projectionRevision"],
         });
         let undone = json_response(&post(server.address, &undo_endpoint(), &request), 200);
         assert_eq!(undone["effect"]["undone"], 1, "{undone}");
+        assert_eq!(
+            undone["turn"]["projection"]["fileChanges"]["state"],
+            "undone"
+        );
         assert_eq!(
             public_file_changes(&server, token, conversation, turn_id)["state"],
             "undone"
@@ -961,6 +969,22 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::NotFound,
+        );
+        let endpoint =
+            format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
+        let request = json!({
+            "commandId":"redo-synthetic-file-creation",
+            "expectedProjectionRevision":undone["turn"]["projectionRevision"],
+        });
+        let redone = json_response(&post(server.address, &endpoint, &request), 200);
+        assert_eq!(redone["effect"]["redone"], 1, "{redone}");
+        assert_eq!(
+            redone["turn"]["projection"]["fileChanges"]["state"],
+            "applied"
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("synthetic-notes.txt")).unwrap(),
+            b"updated fixture line\n"
         );
     }
     if matches!(

@@ -146,6 +146,11 @@ An expanded task keeps its reports visible when a deliverables read fails.
 Retry repeats that task's failed request. A refresh starts at the newest
 page and preserves older reports. Loading more resumes at the failed cursor.
 
+Linking an older report preserves its date and can leave the first page
+unchanged. Each task compares its own first-page reads for a higher count
+or a first delivery, which can replace a completion note. If either occurs
+and items are missing, **Load older** resumes just after the first page.
+
 A report can gain files or a translation under the same ID. Each task
 rebuilds changed rows and their actions from the refreshed items. Keyboard
 focus follows the same report and attachment within that task, even when
@@ -260,8 +265,10 @@ arrivals. Within the [mailbox contract](../contracts/project_messages_v1.json)
 CAS budget, a retryable ticket or locator write error sends the writer back
 to the message locator. It follows a committed claim or replays the same
 ticket command. If a retryable arrival write leaves the claimed slot empty,
-the writer rechecks the locator within that same budget. A later sender may
-already have advanced the counter. Only the validated original message
+the writer rechecks the locator. A transient locator read failure consumes
+the same budget. The writer retries the read before filling or voiding a
+ticket and returns the storage error if the budget runs out. A later sender
+may already have advanced the counter. Only the validated original message
 confirms the append.
 
 ## Deliverables indexing and coordination route resilience (2026-12-08)

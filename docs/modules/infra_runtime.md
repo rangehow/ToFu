@@ -135,9 +135,11 @@ through `TOFU_TLS`, `TLS_CERTFILE` or `TLS_KEYFILE` trigger a validation
 refusal. The current launch options and failure budget stay intact
 because retrying the same invalid command cannot restore service.
 
-For managed workers, a fixed port in the final `--listen` address takes
-precedence over legacy `--port` and `PORT`. With repeated legacy ports,
-the last valid fixed port wins. The manager reads the port from
+For managed workers, the final `--listen` address takes precedence over
+legacy `--port` and `PORT`. With repeated legacy ports, the last valid port
+wins. If the resulting listener requests port zero, the manager refuses
+the restart before drain because readiness probes cannot discover the
+OS-assigned port. The manager reads the port from
 the verified worker's command line so readiness and conflict checks follow the
 actual listener. When adopting a changed port, it updates the saved listener
 for the next restart while preserving the configured bind address.

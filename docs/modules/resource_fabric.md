@@ -1535,6 +1535,10 @@ The SQL Sidecar permits only an exact owner-key read or versioned write of
 the Colab authorization record. Disconnect clears both slots under the same
 revision check. Inventory reads allocation records under the owner's prefix.
 
+Colab problem responses preserve the domain code, detail and recovery fields.
+If the internal error lacks a string code or detail, the route returns a
+generic HTTP 500 problem without copying the malformed payload.
+
 Only BYO with a project ID adds `auth/service.management` to consent.
 On a Colab-specific disabled-service signal the interactive inventory route
 makes one [enable request](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/enable)

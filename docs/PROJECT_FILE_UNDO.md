@@ -20,6 +20,11 @@ tool effect. The route rechecks the journal and current file on each new undo.
 Turns projected before creation undo was available can use the task-scoped
 Project command with the same journal proof.
 
+The SQLite and TofuDB `managed_create_requires_ack_before_publication`
+tests follow the same creation through the private write acknowledgment,
+public Turn sync, authenticated Undo and Redo. They check that the name is
+absent after Undo and that Redo restores the exact published bytes.
+
 A managed local conversation records a successful `write_file` replacement
 within the existing project history byte limit. The same writer records an
 `edit_file` call with one exact text edit of an existing managed regular file

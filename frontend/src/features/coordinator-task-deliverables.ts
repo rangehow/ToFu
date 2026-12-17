@@ -55,7 +55,7 @@ export interface TaskDeliverables {
 interface TaskList {
   items: LeadDeliverable[];
   cursor: string | null;
-  firstCursor: string | null | undefined;
+  firstPage?: { cursor: string | null; count: number; hasDeliveryReport?: boolean };
   cursorEnd: string | null;
   // Visible items survive both a failed refresh (null cursor) and a failed older page.
   state: 'idle' | 'loading' | 'ok' | { retryCursor: string | null; message: string };
@@ -125,8 +125,10 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       region.className = 'coordinator-task-deliverables';
       region.dataset.task = key;
       region.setAttribute('role', 'region');
-      entry = { items: [], cursor: null, firstCursor: undefined, cursorEnd: null,
-        state: 'idle', flight: null, again: false, region };
+      entry = {
+        items: [], cursor: null, cursorEnd: null,
+        state: 'idle', flight: null, again: false, region,
+      };
       lists.set(key, entry);
     }
     return entry;
@@ -156,13 +158,8 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
         if (next && next !== item && JSON.stringify(item) !== JSON.stringify(next)) changedItems.add(item.id);
       }
       if (cursor === null) {
-        // A re-read first page keeps the older pages already shown.
-        if (entry.firstCursor === undefined || entry.firstCursor !== page.nextCursor) {
-          entry.cursor = page.nextCursor;
-          entry.cursorEnd = page.items.at(-1)?.id ?? null;
-        }
-        entry.firstCursor = page.nextCursor;
         const summary = page.tasks.find(task => task.key === key);
+        const count = key === OTHER_TASKS ? page.otherCount : summary?.count ?? 0;
         const pageTail = page.nextCursor ? page.items.at(-1)?.createdAt : undefined;
         // A synthetic note can disappear on reopen or be replaced by a linked delivery.
         // Retain one outside the refreshed interval only if the summary doesn't supersede it.
@@ -174,11 +171,21 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
             && pageTail !== undefined && item.createdAt <= pageTail);
         });
         const retainedIds = new Set([...page.items, ...older].map(item => item.id));
-        if (entry.cursorEnd && !retainedIds.has(entry.cursorEnd)) {
+        // Linking an old report preserves its date. A first delivery can even replace
+        // a completion note without raising the count. Compare this list's own reads,
+        // since the board summary may already be newer.
+        const previous = entry.firstPage;
+        const addedReports = previous && (count > previous.count
+          || (summary?.hasDeliveryReport && !previous.hasDeliveryReport));
+        if (previous?.cursor !== page.nextCursor || (addedReports && count > retainedIds.size)) {
+          entry.cursor = page.nextCursor;
+          entry.cursorEnd = page.items.at(-1)?.id ?? null;
+        } else if (entry.cursorEnd && !retainedIds.has(entry.cursorEnd)) {
           // Removing a completion anchor must not move its continuation beyond retained older rows.
           const end = entry.items.findIndex(item => item.id === entry.cursorEnd);
           entry.cursorEnd = entry.items.slice(0, end).reverse().find(item => retainedIds.has(item.id))?.id ?? null;
         }
+        entry.firstPage = { cursor: page.nextCursor, count, hasDeliveryReport: summary?.hasDeliveryReport };
         entry.items = appendDeliverables(page.items, older);
       } else {
         // A refreshed head can leave retained older rows beyond this continuation's interval.

@@ -22,9 +22,9 @@ resolved against public scholarly indexes — the manubot model:
    negotiation for DataCite DOIs such as arXiv), synthesizes a minimal entry
    from the OpenAlex record when no BibTeX source answers, appends the entry
    to the project .bib (deduplicated by key AND DOI), and inserts `\cite{key}`
-   at a unique text anchor. Both mutations go through
-   `packages/tofu-project/`, so they are journaled and undoable like
-   every other agent edit.
+   at a unique text anchor. The engine validates both edits before writing
+   either file. It writes the bibliography first so a failed bibliography
+   write cannot leave a new citation without its definition.
 3. `paper_citation_audit` pages through parsed .bib entries against OpenAlex (DOI
    preferred, else title search with a 0.85 similarity floor), comparing title
    similarity, year (±1) and first-author surname, and flags
@@ -81,9 +81,10 @@ For title-only audits the tool passes the OpenAlex search response intact
 to the selector. Skipped entries keep their citation key. Local source
 checks report `local_audit_only` separately from a failed lookup.
 
-Source checks, frozen builds and paged audits share the LaTeX key scanner in
-`packages/tofu-paper/src/bib_citations.rs`. It reads comma-separated keys
-from starred and capitalized natbib commands such as `\citep*` and `\Citet*`,
+Source checks, frozen builds, paged audits and citation insertion share the
+LaTeX key scanner in `packages/tofu-paper/src/bib_citations.rs`.
+It reads comma-separated keys from natbib commands such as
+`\citenum`, `\citep*` and `\Citet*`,
 including optional notes split across lines. It checks literal citations
 inside those notes independently and reports each command's opening line.
 The scanner skips escaped commands, comments and standalone macro parameters
@@ -104,10 +105,11 @@ insert-path integrity guarantee.
   `BuildError('citation_backend')`.
 - `paper_cite_insert {doi|openalex_id|arxiv, key?, cite_file?, tex_file?,
   anchor?, anchor_position?, path?}` — WRITE tool (approval-gated in the
-  registry). Keys must match `^[A-Za-z0-9:_./-]{1,64}$`; anchors are 4–300
-  chars and must occur exactly once; an existing `\cite{key}` at the anchor
-  makes the call an idempotent no-op. Comma-separated keys match in full,
-  so a citation of `smith:2024` does not suppress `smith`. The verdict reports whether any
+  registry). Keys must match `^[A-Za-z0-9:_./-]{1,64}$`. Anchors are 4–300
+  chars and must occur exactly once. A nearby citation such as
+  `\parencite{key}` prevents a duplicate TeX edit. Commented commands and
+  `\nocite` do not count. Comma-separated keys match in full, so a citation
+  of `smith:2024` does not suppress `smith`. The verdict reports whether any
   `\bibliography`/`\addbibresource` wires the target .bib into the TeX.
 - `paper_citation_audit {path?, cursor?}` — read-only; verifies ≤8 entries per
   call within a 25s network budget. Follow `next_cursor` with the same `path`
@@ -189,9 +191,13 @@ deadlines use a call-local ContextVar that is restored on every exit.
   paging suites alongside the citation stack tests.
 - Crossref 404 → doi.org negotiation → OpenAlex synthesis; if the PID is
   unknown everywhere, `citation_not_found` (handler steers back to search).
-- Ambiguous/missing anchor, invalid key, non-.bib/.tex targets, path
-  traversal, and .bib caps are typed `BuildError`s before any file I/O, so a
-  refused call never mutates the project.
+- Invalid keys, unsafe paths, unsupported TeX targets and bibliography
+  limits produce typed errors. The TeX planner refuses missing or
+  ambiguous anchors and returns
+  `anchor_not_found` if the insertion point falls inside a comment.
+  The two paths must be distinct. A refused plan leaves both files
+  unchanged. The writes are separate, so a TeX I/O failure can still
+  leave an appended entry. A retry deduplicates the definition.
 
 ## Enterprise seam
 

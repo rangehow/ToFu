@@ -105,6 +105,10 @@ struct Faults {
     lost_ack_permille: u64,
     /// Reject the first arrival writes before they commit.
     busy_arrival_writes: usize,
+    /// Fail reads of a committed message locator during recovery.
+    busy_locator_reads: usize,
+    /// A reader indexes the original in segment zero before our claim CAS.
+    segment_wins_claim: bool,
     /// Drop the response to every committed write, including tickets and locators.
     lose_all_commit_acks: bool,
     /// Every compare-and-set loses: the retry budget must run out cleanly.
@@ -164,13 +168,20 @@ impl MailboxStore for ChaosStore {
     type Error = StoreError;
 
     fn get(&self, namespace: &str, key: &str) -> Result<Value, StoreError> {
-        let ledger = self.ledger();
-        Ok(
-            match ledger.rows.get(&(namespace.to_owned(), key.to_owned())) {
-                Some((version, value)) => json!({"version": version, "value": value}),
-                None => Value::Null,
-            },
-        )
+        let mut ledger = self.ledger();
+        let row = (namespace.to_owned(), key.to_owned());
+        if ledger.faults.busy_locator_reads > 0
+            && key.contains(":message:")
+            && ledger.rows.contains_key(&row)
+        {
+            ledger.faults.busy_locator_reads -= 1;
+            ledger.notes.push(format!("busy:{key}"));
+            return Err(StoreError::new("database_busy", "locator read unavailable"));
+        }
+        Ok(match ledger.rows.get(&row) {
+            Some((version, value)) => json!({"version": version, "value": value}),
+            None => Value::Null,
+        })
     }
 
     fn put(
@@ -194,6 +205,9 @@ impl MailboxStore for ChaosStore {
         if inject_conflict {
             self.note(format!("cas_conflict:{key}"));
             return Ok(None);
+        }
+        if key.contains(":message:") && self.ledger().faults.segment_wins_claim {
+            self.write(namespace, key, &json!({"segment": 0}), Some(0), None)?;
         }
         // Decide arrival faults before writing so each seed is reproducible.
         let lose_ack = key.contains(":arrival:") && {
@@ -637,6 +651,86 @@ fn seeded_replay_chaos_lands_every_message_exactly_once() {
         aggregate,
         "the mailbox soak is not deterministic across two runs of the same seeds"
     );
+}
+
+#[test]
+fn transient_locator_read_after_lost_claim_ack_recovers_the_original_ticket() {
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            lose_all_commit_acks: true,
+            busy_locator_reads: 1,
+            ..Faults::default()
+        },
+    );
+    let message = prepared("worker result", "result-key");
+    let receipt = project_mailbox_write::append(&store, "mbx", &binding(), &message)
+        .expect("a busy locator read must not strand the claimed ticket");
+    assert_eq!(receipt, message["message"]);
+    let ns = project_mailbox_write::mailbox_namespace();
+    let key = format!("mbx:message:{}", message_id(&message));
+    assert!(store.ledger().notes.contains(&format!("busy:{key}")));
+    assert_eq!(store.get(ns, &key).unwrap()["value"], json!({"ticket": 1}));
+    assert_eq!(store.get(ns, "mbx:tickets").unwrap()["version"], 1);
+    assert_eq!(store.get(ns, "mbx:arrival:1").unwrap()["value"], receipt);
+}
+
+#[test]
+fn busy_locator_read_after_claim_conflict_still_voids_the_losing_ticket() {
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            segment_wins_claim: true,
+            busy_locator_reads: 1,
+            ..Faults::default()
+        },
+    );
+    let ns = project_mailbox_write::mailbox_namespace();
+    let message = prepared("worker result", "result-key");
+    let mut original = message["message"].clone();
+    original["senderTaskId"] = json!("original-task");
+    let head = json!({"binding": binding(), "sealed": 0, "messages": [original]});
+    store.write(ns, "mbx", &head, Some(0), None).unwrap();
+
+    let receipt = project_mailbox_write::append(&store, "mbx", &binding(), &message).unwrap();
+    assert_eq!(receipt, original);
+    assert_eq!(store.ledger().faults.busy_locator_reads, 0);
+    assert_eq!(store.get(ns, "mbx:tickets").unwrap()["version"], 1);
+    assert_eq!(
+        store.get(ns, "mbx:arrival:1").unwrap()["value"],
+        json!({"void": true})
+    );
+}
+
+#[test]
+fn locator_read_exhaustion_preserves_the_claim_and_last_error() {
+    let attempts = project_mailbox_write::limit("casAttempts");
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            busy_arrival_writes: 1,
+            busy_locator_reads: attempts,
+            ..Faults::default()
+        },
+    );
+    let message = prepared("worker result", "result-key");
+    let error = project_mailbox_write::append(&store, "mbx", &binding(), &message).unwrap_err();
+    assert_eq!(
+        error,
+        StoreError::new("database_busy", "locator read unavailable")
+    );
+    // The failed arrival write spent the first attempt.
+    assert_eq!(store.ledger().faults.busy_locator_reads, 1);
+    store.ledger().faults = Faults::default();
+    let ns = project_mailbox_write::mailbox_namespace();
+    let key = format!("mbx:message:{}", message_id(&message));
+    let claim = store.get(ns, &key).unwrap();
+    assert_eq!(claim["value"], json!({"ticket": 1}));
+    assert!(store.get(ns, "mbx:arrival:1").unwrap().is_null());
+    let receipt = project_mailbox_write::append(&store, "mbx", &binding(), &message).unwrap();
+    assert_eq!(receipt, message["message"]);
+    assert_eq!(store.get(ns, &key).unwrap(), claim);
+    assert_eq!(store.get(ns, "mbx:tickets").unwrap()["version"], 1);
 }
 
 #[test]

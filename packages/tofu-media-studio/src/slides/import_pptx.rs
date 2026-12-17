@@ -337,6 +337,78 @@ fn read_xfrm_bounds(xfrm: &XmlNode) -> [f64; 4] {
     [emu_to_pt(x), emu_to_pt(y), emu_to_pt(cx), emu_to_pt(cy)]
 }
 
+// Keep the mapping to slide EMUs until the leaf. Child coordinates can be
+// much smaller than one point, and nested groups can scale each axis differently.
+#[derive(Clone, Copy)]
+struct GroupTransform {
+    x: f64,
+    y: f64,
+    sx: f64,
+    sy: f64,
+}
+
+impl GroupTransform {
+    const SLIDE: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        sx: 1.0,
+        sy: 1.0,
+    };
+
+    fn axis_aligned(xfrm: &XmlNode) -> bool {
+        matches!(xfrm.get_attr("rot"), None | Some("0"))
+            && ["flipH", "flipV"]
+                .iter()
+                .all(|attr| matches!(xfrm.get_attr(attr), None | Some("0" | "false")))
+    }
+
+    fn rect(xfrm: &XmlNode, off: &str, ext: &str) -> Option<[f64; 4]> {
+        let origin = xfrm.find_direct(&clark(NS_A, off))?;
+        let size = xfrm.find_direct(&clark(NS_A, ext))?;
+        Some([
+            origin.get_attr("x")?.parse::<i64>().ok()? as f64,
+            origin.get_attr("y")?.parse::<i64>().ok()? as f64,
+            size.get_attr("cx")?.parse::<u64>().ok()? as f64,
+            size.get_attr("cy")?.parse::<u64>().ok()? as f64,
+        ])
+    }
+
+    fn project(self, xfrm: &XmlNode) -> Option<[f64; 4]> {
+        let [x, y, w, h] = Self::rect(xfrm, "off", "ext")?;
+        let bounds = [
+            self.x + x * self.sx,
+            self.y + y * self.sy,
+            w * self.sx,
+            h * self.sy,
+        ];
+        bounds.iter().all(|v| v.is_finite()).then_some(bounds)
+    }
+
+    fn nested(self, group: &XmlNode) -> Option<Self> {
+        let xfrm = group.find_path(&[&clark(NS_P, "grpSpPr"), &clark(NS_A, "xfrm")])?;
+        if !Self::axis_aligned(xfrm) {
+            return None;
+        }
+        let [x, y, w, h] = self.project(xfrm)?;
+        let [cx, cy, cw, ch] = Self::rect(xfrm, "chOff", "chExt")?;
+        if w == 0.0 || h == 0.0 || cw == 0.0 || ch == 0.0 {
+            return None;
+        }
+        // Map chOff to off and chOff + chExt to off + ext.
+        let (sx, sy) = (w / cw, h / ch);
+        let (x, y) = (x - cx * sx, y - cy * sy);
+        (x.is_finite() && y.is_finite() && sx > 0.0 && sy > 0.0).then_some(Self { x, y, sx, sy })
+    }
+
+    fn member_bounds(self, xfrm: &XmlNode) -> Option<[f64; 4]> {
+        if !Self::axis_aligned(xfrm) {
+            return None;
+        }
+        let bounds = self.project(xfrm)?.map(emu_to_pt);
+        (bounds[2] > 0.0 && bounds[3] > 0.0).then_some(bounds)
+    }
+}
+
 fn solid_srgb(parent: &XmlNode) -> Option<&XmlNode> {
     parent.find_path(&[&clark(NS_A, "solidFill"), &clark(NS_A, "srgbClr")])
 }
@@ -750,7 +822,7 @@ fn picture_element(
     picture
 }
 
-fn straight_connector(connector: &XmlNode, name: &str) -> Option<Value> {
+fn straight_connector(connector: &XmlNode, name: &str, transform: GroupTransform) -> Option<Value> {
     let props = connector.find_direct(&clark(NS_P, "spPr"))?;
     let geom = props.find_direct(&clark(NS_A, "prstGeom"))?;
     if !matches!(geom.get_attr("prst"), Some("line" | "straightConnector1")) {
@@ -784,13 +856,10 @@ fn straight_connector(connector: &XmlNode, name: &str) -> Option<Value> {
     if width == 0.0 || !matches!(xfrm.get_attr("rot"), None | Some("0")) {
         return None;
     }
-    let off = xfrm.find_direct(&clark(NS_A, "off"))?;
-    let ext = xfrm.find_direct(&clark(NS_A, "ext"))?;
+    let [x, y, w, h] = transform.project(xfrm)?.map(|v| v / EMU_PER_PT);
     // A horizontal or vertical connector has one zero extent. Give that axis
     // a stroke-wide viewport centered on the line so SVG and PPTD keep both endpoints.
-    let axis = |pos, size, flip| {
-        let origin = off.get_attr(pos)?.parse::<i64>().ok()? as f64 / EMU_PER_PT;
-        let span = ext.get_attr(size)?.parse::<u64>().ok()? as f64 / EMU_PER_PT;
+    let axis = |origin, span, flip| {
         let flipped = match xfrm.get_attr(flip) {
             None | Some("0" | "false") => false,
             Some("1" | "true") => true,
@@ -805,8 +874,8 @@ fn straight_connector(connector: &XmlNode, name: &str) -> Option<Value> {
             (origin, span, 0.0, span)
         })
     };
-    let (x, w, x1, x2) = axis("x", "cx", "flipH")?;
-    let (y, h, y1, y2) = axis("y", "cy", "flipV")?;
+    let (x, w, x1, x2) = axis(x, w, "flipH")?;
+    let (y, h, y1, y2) = axis(y, h, "flipV")?;
     if x1 == x2 && y1 == y2 {
         return None;
     }
@@ -1136,6 +1205,7 @@ fn import_pptx_into(
     let p_sp_pr = clark(NS_P, "spPr");
     let p_xfrm = clark(NS_P, "xfrm");
     let a_xfrm = clark(NS_A, "xfrm");
+    let cust_geom = clark(NS_A, "custGeom");
     let blip_fill = clark(NS_P, "blipFill");
     let a_blip = clark(NS_A, "blip");
     let r_embed = clark(NS_R, "embed");
@@ -1181,27 +1251,76 @@ fn import_pptx_into(
             .find_direct(&c_sld_tag)
             .and_then(|cs| cs.find_direct(&sp_tree_tag))
         {
-            for child in &sp_tree.children {
+            // Resume each parent's iterator after its group so the flat PPTD
+            // elements keep their paint order without recursing on input XML.
+            let mut stack = vec![(sp_tree.children.iter(), None::<GroupTransform>)];
+            while let Some((children, group)) = stack.last_mut() {
+                let Some(child) = children.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let (nv_tag, fallback) = if child.tag == pic_tag {
+                    (&nv_pic_pr, "image")
+                } else if child.tag == gf_tag {
+                    (&nv_gf_pr, "")
+                } else if child.tag == connector_tag {
+                    (&nv_connector_pr, "line")
+                } else if child.tag == grp_tag {
+                    (&nv_grp_pr, "group")
+                } else if child.tag == sp_tag {
+                    (&nv_sp_pr, "")
+                } else {
+                    continue;
+                };
+                let nv = child.find_direct(nv_tag);
+                let props = nv.and_then(|n| n.find_direct(&c_nv_pr));
+                if (group.is_some() || child.tag == grp_tag || child.tag == connector_tag)
+                    && matches!(props.and_then(|p| p.get_attr("hidden")), Some("1" | "true"))
+                {
+                    continue;
+                }
+                let name = props.and_then(|p| p.get_attr("name")).unwrap_or(fallback);
+                let transform = group.unwrap_or(GroupTransform::SLIDE);
+                if child.tag == grp_tag {
+                    if let Some(nested) = transform.nested(child) {
+                        stack.push((child.children.iter(), Some(nested)));
+                    } else {
+                        dropped.push(format!("{name}(GROUP)"));
+                    }
+                    continue;
+                }
+                if child.tag == connector_tag {
+                    let name = if name.is_empty() { "line" } else { name };
+                    if let Some(el) = straight_connector(child, name, transform) {
+                        elements.push(el);
+                    } else {
+                        dropped.push(format!("{name}(unsupported connector)"));
+                    }
+                    continue;
+                }
+                let xfrm = if child.tag == gf_tag {
+                    child.find_direct(&p_xfrm)
+                } else {
+                    child.find_path(&[&p_sp_pr, &a_xfrm])
+                };
+                let bounds = if let Some(group) = group {
+                    let Some(bounds) = xfrm.and_then(|t| group.member_bounds(t)) else {
+                        dropped.push(format!("{name}(unsupported group transform)"));
+                        continue;
+                    };
+                    Some(bounds)
+                } else {
+                    xfrm.map(read_xfrm_bounds)
+                };
                 if child.tag == pic_tag {
-                    let name = child
-                        .find_direct(&nv_pic_pr)
-                        .and_then(|nv| nv.find_direct(&c_nv_pr))
-                        .and_then(|c| c.get_attr("name"))
-                        .unwrap_or("image");
-                    let is_media = child
-                        .find_direct(&nv_pic_pr)
-                        .and_then(|nv| nv.find_direct(&nv_pr))
-                        .is_some_and(|n| {
-                            n.find_direct(&a_audio).is_some() || n.find_direct(&a_video).is_some()
-                        });
+                    let is_media = nv.and_then(|nv| nv.find_direct(&nv_pr)).is_some_and(|n| {
+                        n.find_direct(&a_audio).is_some() || n.find_direct(&a_video).is_some()
+                    });
                     if is_media {
                         dropped.push(format!("{name}(MEDIA)"));
                         continue;
                     }
-                    let bounds = child
-                        .find_path(&[&p_sp_pr, &a_xfrm])
-                        .map(read_xfrm_bounds)
-                        .unwrap_or_default();
+                    let bounds = bounds.unwrap_or_default();
                     let fill = child.find_direct(&blip_fill);
                     let embed_rid = fill
                         .and_then(|bf| bf.find_direct(&a_blip))
@@ -1249,15 +1368,7 @@ fn import_pptx_into(
                     }
                     dropped.push(name.to_string());
                 } else if child.tag == gf_tag {
-                    let name = child
-                        .find_direct(&nv_gf_pr)
-                        .and_then(|nv| nv.find_direct(&c_nv_pr))
-                        .and_then(|c| c.get_attr("name"))
-                        .unwrap_or("");
-                    let bounds = child
-                        .find_direct(&p_xfrm)
-                        .map(read_xfrm_bounds)
-                        .unwrap_or_default();
+                    let bounds = bounds.unwrap_or_default();
                     if let Some(tbl) = child.find_descendant(&a_tbl) {
                         elements.push(table_element_from_tbl(tbl, name, bounds, &slide_rels));
                     } else if let Some(ch_ref) = child.find_descendant(&c_chart) {
@@ -1273,33 +1384,7 @@ fn import_pptx_into(
                             dropped.push(format!("{name}(unsupported chart)"));
                         }
                     }
-                } else if child.tag == connector_tag {
-                    let nv = child.find_path(&[&nv_connector_pr, &c_nv_pr]);
-                    if matches!(nv.and_then(|n| n.get_attr("hidden")), Some("1" | "true")) {
-                        continue;
-                    }
-                    let name = nv
-                        .and_then(|n| n.get_attr("name"))
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or("line");
-                    if let Some(el) = straight_connector(child, name) {
-                        elements.push(el);
-                    } else {
-                        dropped.push(format!("{name}(unsupported connector)"));
-                    }
-                } else if child.tag == grp_tag {
-                    let name = child
-                        .find_direct(&nv_grp_pr)
-                        .and_then(|nv| nv.find_direct(&c_nv_pr))
-                        .and_then(|c| c.get_attr("name"))
-                        .unwrap_or("group");
-                    dropped.push(format!("{name}(GROUP)"));
                 } else if child.tag == sp_tag {
-                    let nv = child.find_direct(&nv_sp_pr);
-                    let name = nv
-                        .and_then(|n| n.find_direct(&c_nv_pr))
-                        .and_then(|c| c.get_attr("name"))
-                        .unwrap_or("");
                     let is_txbox = nv
                         .and_then(|n| n.find_direct(&c_nv_sp_pr))
                         .and_then(|c| c.get_attr("txBox"))
@@ -1307,9 +1392,7 @@ fn import_pptx_into(
                     let placeholder = nv
                         .and_then(|n| n.find_direct(&nv_pr))
                         .and_then(|n| n.find_direct(&clark(NS_P, "ph")));
-                    let bounds = child
-                        .find_path(&[&p_sp_pr, &a_xfrm])
-                        .map(read_xfrm_bounds)
+                    let bounds = bounds
                         .or_else(|| {
                             let idx = placeholder_index(placeholder?)?;
                             layout.as_ref()?.get(&idx).copied()
@@ -1319,7 +1402,12 @@ fn import_pptx_into(
                     if let Some(el) = text_element_from_sp(child, name, bounds, &slide_rels) {
                         elements.push(el);
                     } else if !is_txbox && placeholder.is_none() {
-                        elements.push(shape_element_from_sp(child, name, bounds));
+                        // A group of freeform paths must not become a pile of rectangles.
+                        if group.is_some() && child.find_path(&[&p_sp_pr, &cust_geom]).is_some() {
+                            dropped.push(format!("{name}(custom geometry)"));
+                        } else {
+                            elements.push(shape_element_from_sp(child, name, bounds));
+                        }
                     }
                 }
             }
@@ -1499,8 +1587,13 @@ mod tests {
             <a:ln><a:solidFill><a:srgbClr val="112233"><a:alpha val="50000"/></a:srgbClr></a:solidFill></a:ln>
             </p:spPr></p:cxnSp>"#
         );
-        let parse =
-            |raw: &str| straight_connector(&parse_xml_strict(raw.as_bytes()).unwrap(), "link");
+        let parse = |raw: &str| {
+            straight_connector(
+                &parse_xml_strict(raw.as_bytes()).unwrap(),
+                "link",
+                GroupTransform::SLIDE,
+            )
+        };
         let line = parse(&xml).unwrap();
         assert_eq!(line["points"], "0,1 2,0");
         assert_eq!(line["border"]["color"], "#11223380");

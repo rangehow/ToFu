@@ -1110,16 +1110,37 @@ pub(super) async fn hub_summary(
 mod tests {
     use super::*;
 
-    #[test]
-    fn malformed_oauth_problems_return_an_internal_error() {
+    #[tokio::test]
+    async fn malformed_oauth_problems_return_an_internal_error() {
+        use http_body_util::BodyExt;
         for issue in [
             Value::Null,
             json!({"code":"bad"}),
             json!({"code":1,"detail":"bad"}),
+            json!({"code":"broken","extra":"private"}),
+            json!({"code":"broken","detail":["private"]}),
         ] {
             let response = problem(&Method::GET, COLLECTION, "req", StatusCode::CONFLICT, issue);
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "internal_error");
+            assert_eq!(body["requestId"], "req");
+            assert!(!body.to_string().contains("private"));
         }
+        let issue = oauth_problem(OAuthFailure::Redirect, "loopback");
+        let response = problem(
+            &Method::GET,
+            COLLECTION,
+            "req",
+            StatusCode::BAD_REQUEST,
+            issue,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "REDIRECT_URI_MISMATCH");
+        assert_eq!(body["expected_redirect_uri"], "loopback");
     }
 
     #[cfg(unix)]

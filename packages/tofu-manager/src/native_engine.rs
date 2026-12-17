@@ -554,11 +554,24 @@ pub fn retention_refusal(root: &Path, plan: &Value) -> String {
             return format!("the storage contract of this source could not be read: {exc}");
         }
     };
+    storage_contract_refusal(
+        &root,
+        Path::new(deployment_binary(plan)),
+        binary_sha256,
+        &contract,
+    )
+}
+
+fn storage_contract_refusal(
+    project: &Path,
+    binary_path: &Path,
+    binary_sha256: &str,
+    contract: &str,
+) -> String {
     let mut bound: Option<String> = None;
-    let binary_path = Path::new(deployment_binary(plan));
     if binary_path.file_name().is_some() {
         let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(managed_engine_root(&root)) {
+        if resolved_binary.starts_with(managed_engine_root(project)) {
             let receipt = deployment_receipt(&resolved_binary);
             let receipt_contract = receipt.str_of("storage_contract_sha256");
             if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
@@ -567,9 +580,9 @@ pub fn retention_refusal(root: &Path, plan: &Value) -> String {
         }
     }
     if bound.is_none()
-        && certification::record_for_binary(&root, binary_sha256, &contract).is_some()
+        && certification::record_for_binary(project, binary_sha256, contract).is_some()
     {
-        bound = Some(contract.clone());
+        bound = Some(contract.to_owned());
     }
     let short_bin: String = binary_sha256.chars().take(12).collect();
     let short_contract: String = contract.chars().take(12).collect();
@@ -1603,8 +1616,7 @@ pub fn prepare_managed_engine(
 
     let compatible = match &installed {
         Ok((_, digest)) => {
-            let refusal =
-                retention_refusal(project, &json!({"binary": binary, "binarySha256": digest}));
+            let refusal = storage_contract_refusal(project, &binary, digest, &contract);
             if refusal.is_empty() {
                 store_features_require_readable(project, &binary, "restart preparation")?;
                 return Ok(json!({
@@ -1810,6 +1822,54 @@ esac
         .unwrap();
         assert_eq!(result["decision"], "refused");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preparation_checks_the_selected_snapshot_contract_for_an_installed_engine() {
+        let project = temp("installed-engine-contract");
+        let source_root = project.join("snapshot");
+        make_mini_project(&source_root);
+        let engine = project.join("target/release/tofu-db");
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{}\"}}'\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let environment = Env::from([("TOFUDB_ENGINE_CERTIFICATION".into(), "on".into())]);
+        let prepare = || {
+            prepare_managed_engine(&project, &source_root, &environment, None, || {
+                panic!("an unauthorized rebuild must not run");
+            })
+            .unwrap()
+        };
+        let missing = prepare();
+        assert_eq!(missing["decision"], "refused", "{missing}");
+
+        let contract = storage_contract_sha256(&source_root).unwrap();
+        fs::write(
+            engine.with_file_name("build.json"),
+            json!({
+                "binary_sha256": sha256_file(&engine).unwrap(),
+                "storage_contract_sha256": contract,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(prepare()["decision"], "kept");
+
+        fs::write(
+            source_root.join("contracts/tofudb_ir_v1.json"),
+            "{\"v\":2}\n",
+        )
+        .unwrap();
+        assert_eq!(prepare()["decision"], "refused");
+        let _ = fs::remove_dir_all(project);
     }
 
     #[test]

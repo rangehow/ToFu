@@ -115,6 +115,134 @@ fn search_tools_start_and_result_card_metadata() {
 }
 
 #[test]
+fn search_tools_parses_compact_ts_signatures_and_namespace_inventory() {
+    // 1. Default compact TS signature output (no `arguments_schema` / `summary`).
+    let compact_output = json!({
+        "status": "ok",
+        "detail_level": "compact",
+        "total": 2,
+        "next_cursor": null,
+        "fail_open": false,
+        "items": [
+            {
+                "name": "mcp__github__create_issue",
+                "namespace": "github",
+                "signature": "mcp__github__create_issue(owner: string, labels?: string[] = [\"bug, urgent\"], opts?: { a: number, b: \"x, y\", meta: Record<string, unknown> }, limit?: integer = 25) \u{2014} Create an issue (supports \"quoted, parens)\" cleanly)"
+            },
+            {
+                "name": "mcp__github__whoami",
+                "namespace": "github",
+                "signature": "mcp__github__whoami()"
+            }
+        ]
+    })
+    .to_string();
+    let res = format_tool_result("search_tools", &json!({}), &compact_output, false);
+    let rows = res.results.expect("compact search_tools results");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["type"], "tool_catalog_match");
+    assert_eq!(rows[0]["toolName"], "mcp__github__create_issue");
+    assert_eq!(rows[0]["namespace"], "github");
+    assert_eq!(
+        rows[0]["snippet"],
+        "Create an issue (supports \"quoted, parens)\" cleanly)"
+    );
+    let args = rows[0]["arguments"].as_array().expect("parsed arguments");
+    assert_eq!(
+        args.len(),
+        4,
+        "nesting/quote-aware splitter must preserve 4 args: {args:?}"
+    );
+    assert_eq!(
+        args[0],
+        json!({"name": "owner", "type": "string", "required": true})
+    );
+    assert_eq!(
+        args[1],
+        json!({"name": "labels", "type": "string[]", "required": false})
+    );
+    assert_eq!(
+        args[2],
+        json!({
+            "name": "opts",
+            "type": "{ a: number, b: \"x, y\", meta: Record<string, unknown> }",
+            "required": false
+        })
+    );
+    assert_eq!(
+        args[3],
+        json!({"name": "limit", "type": "integer", "required": false})
+    );
+    // Without `— brief`, snippet falls back to the full signature and empty `()` yields `[]`.
+    assert_eq!(rows[1]["arguments"], json!([]));
+    assert_eq!(rows[1]["snippet"], "mcp__github__whoami()");
+    assert_eq!(res.extra_fields["toolSearchTotal"], json!(2));
+
+    // 2. Signature whose default string contains `)` and `—` and escaped quotes must not break.
+    let tricky_output = json!({
+        "status": "ok",
+        "detail_level": "compact",
+        "total": 1,
+        "items": [{
+            "name": "fmt",
+            "namespace": "",
+            "signature": "fmt(sep?: string = \"a) \\\"b\\\" \u{2014} c\", pair: [string, number]) \u{2014} Format values"
+        }]
+    })
+    .to_string();
+    let tricky = format_tool_result("search_tools", &json!({}), &tricky_output, false);
+    let trows = tricky.results.expect("tricky results");
+    assert_eq!(trows[0]["namespace"], "general");
+    assert_eq!(trows[0]["snippet"], "Format values");
+    assert_eq!(
+        trows[0]["arguments"],
+        json!([
+            {"name": "sep", "type": "string", "required": false},
+            {"name": "pair", "type": "[string, number]", "required": true}
+        ])
+    );
+
+    // 3. Namespace inventory browse mode with MCP prefix (`items: []`, `tool_names: [...]`).
+    let inv_output = json!({
+        "status": "ok",
+        "namespace": "github",
+        "detail_level": "inventory",
+        "total": 3,
+        "items": [],
+        "prefix": "mcp__github__",
+        "tool_names": ["create_issue", "get_issue", "list_issues"],
+        "next_cursor": null
+    })
+    .to_string();
+    let inv = format_tool_result("search_tools", &json!({}), &inv_output, false);
+    let irows = inv.results.expect("inventory results");
+    assert_eq!(irows.len(), 3);
+    assert_eq!(irows[0]["type"], "tool_catalog_match");
+    assert_eq!(irows[0]["toolName"], "mcp__github__create_issue");
+    assert_eq!(irows[0]["title"], "mcp__github__create_issue");
+    assert_eq!(irows[0]["namespace"], "github");
+    assert_eq!(irows[0]["arguments"], json!([]));
+    assert_eq!(irows[2]["toolName"], "mcp__github__list_issues");
+    assert_eq!(inv.extra_fields["toolSearchTotal"], json!(3));
+
+    // 4. Namespace inventory browse mode without prefix.
+    let inv_plain = json!({
+        "status": "ok",
+        "detail_level": "inventory",
+        "total": 2,
+        "items": [],
+        "tool_names": ["browser_click", "browser_navigate"]
+    })
+    .to_string();
+    let inv_p = format_tool_result("search_tools", &json!({}), &inv_plain, false);
+    let prows = inv_p.results.expect("plain inventory results");
+    assert_eq!(prows.len(), 2);
+    assert_eq!(prows[0]["toolName"], "browser_click");
+    assert_eq!(prows[0]["namespace"], "general");
+    assert_eq!(inv_p.extra_fields["toolSearchTotal"], json!(2));
+}
+
+#[test]
 fn project_fs_and_git_tools_format_cleanly() {
     let rf = format_tool_start(
         "read_files",

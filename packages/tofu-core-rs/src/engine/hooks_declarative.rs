@@ -402,13 +402,43 @@ impl DeclarativeHookConfig {
         explicit_path: Option<&Path>,
         auto_discover: bool,
     ) -> Result<Self, String> {
+        Self::discover_scoped(workspace, explicit_path, auto_discover, auto_discover)
+    }
+
+    /// Discover declarative hooks with explicit control over repository
+    /// (`<workspace>/.tofu/hooks.json`) and process-global
+    /// (`$XDG_CONFIG_HOME/tofu/hooks.json`, `$HOME/.tofu/hooks.json`) sources.
+    ///
+    /// Resident server paths (`serve/execute_job.rs`, `execution_host/`) pass
+    /// `include_user_global = false` so tests and multi-tenant sessions never
+    /// inherit arbitrary hooks from the daemon OS user's `HOME` / `XDG_CONFIG_HOME`
+    /// (`TODO(enterprise)`: load per-owner user-global hooks from scoped storage
+    /// when multi-user mode is enabled).
+    pub fn discover_scoped(
+        workspace: &Path,
+        explicit_path: Option<&Path>,
+        include_workspace: bool,
+        include_user_global: bool,
+    ) -> Result<Self, String> {
         let mut merged = Self::default();
-        if auto_discover {
-            for candidate in default_auto_hook_paths(workspace) {
-                if candidate.is_file() {
-                    if let Ok(cfg) = Self::load_file(&candidate) {
-                        merged.extend(cfg);
-                    }
+        let mut candidates = Vec::new();
+        if include_user_global {
+            for candidate in user_global_hook_paths() {
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        if include_workspace {
+            let repo_hooks = workspace.join(".tofu").join("hooks.json");
+            if !candidates.contains(&repo_hooks) {
+                candidates.push(repo_hooks);
+            }
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                if let Ok(cfg) = Self::load_file(&candidate) {
+                    merged.extend(cfg);
                 }
             }
         }
@@ -420,7 +450,37 @@ impl DeclarativeHookConfig {
     }
 }
 
-fn default_auto_hook_paths(workspace: &Path) -> Vec<PathBuf> {
+/// Single-authority toggle matching [`super::agent_runner::StandaloneRunConfig::effective_auto_hooks`]:
+/// defaults to `true` except for hermetic `ToolProfile::MinimalCoding`, and respects explicit
+/// `enableAutoHooks` / `enable_auto_hooks` overrides.
+pub fn should_auto_discover_hooks(
+    config: &serde_json::Map<String, Value>,
+    profile: super::tools::surface::ToolProfile,
+) -> bool {
+    config
+        .get("enableAutoHooks")
+        .or_else(|| config.get("enable_auto_hooks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(profile != super::tools::surface::ToolProfile::MinimalCoding)
+}
+
+/// Discover and construct a workspace-scoped [`DeclarativeHookRunner`] for a
+/// resident server turn (zero overhead when absent or empty; ignores daemon
+/// process-global `HOME`/`XDG_CONFIG_HOME`).
+pub fn discover_turn_hooks(
+    workspace: &Path,
+    config: &serde_json::Map<String, Value>,
+    profile: super::tools::surface::ToolProfile,
+) -> Option<std::sync::Arc<DeclarativeHookRunner>> {
+    if !workspace.is_dir() || !should_auto_discover_hooks(config, profile) {
+        return None;
+    }
+    let cfg = DeclarativeHookConfig::discover_scoped(workspace, None, true, false).ok()?;
+    (!cfg.is_empty())
+        .then(|| std::sync::Arc::new(DeclarativeHookRunner::new(workspace.to_path_buf(), cfg)))
+}
+
+fn user_global_hook_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = xdg.trim();
@@ -436,10 +496,6 @@ fn default_auto_hook_paths(workspace: &Path) -> Vec<PathBuf> {
                 paths.push(candidate);
             }
         }
-    }
-    let repo_hooks = workspace.join(".tofu").join("hooks.json");
-    if !paths.contains(&repo_hooks) {
-        paths.push(repo_hooks);
     }
     paths
 }
@@ -1306,6 +1362,66 @@ mod tests {
             arguments: json!({"command": "cargo test --locked --offline"}).to_string(),
         };
         assert_eq!(runner.before_tool(1, &good), HookDecision::Continue);
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn discover_turn_hooks_is_workspace_scoped_and_honors_profile_and_toggle() {
+        use crate::engine::tools::surface::ToolProfile;
+        use serde_json::Map;
+
+        let ws = temp_workspace("turn-hooks-scope");
+        let empty = Map::new();
+        assert!(should_auto_discover_hooks(&empty, ToolProfile::Full));
+        assert!(should_auto_discover_hooks(
+            &empty,
+            ToolProfile::CodingWithSearch
+        ));
+        assert!(!should_auto_discover_hooks(
+            &empty,
+            ToolProfile::MinimalCoding
+        ));
+
+        let mut disabled_camel = Map::new();
+        disabled_camel.insert("enableAutoHooks".into(), json!(false));
+        assert!(!should_auto_discover_hooks(
+            &disabled_camel,
+            ToolProfile::Full
+        ));
+
+        let mut disabled_snake = Map::new();
+        disabled_snake.insert("enable_auto_hooks".into(), json!(false));
+        assert!(!should_auto_discover_hooks(
+            &disabled_snake,
+            ToolProfile::Full
+        ));
+
+        let mut enabled_explicit = Map::new();
+        enabled_explicit.insert("enableAutoHooks".into(), json!(true));
+        assert!(should_auto_discover_hooks(
+            &enabled_explicit,
+            ToolProfile::MinimalCoding
+        ));
+
+        // Absent `.tofu/hooks.json` -> None (never returns an empty runner or inherits HOME).
+        assert!(discover_turn_hooks(&ws, &empty, ToolProfile::Full).is_none());
+
+        std::fs::create_dir_all(ws.join(".tofu")).unwrap();
+        let hooks_path = ws.join(".tofu").join("hooks.json");
+        std::fs::write(
+            &hooks_path,
+            json!({"PreToolUse": [{"matcher": "write_file", "command": "exit 0"}]}).to_string(),
+        )
+        .unwrap();
+
+        let runner = discover_turn_hooks(&ws, &empty, ToolProfile::Full)
+            .expect("workspace hooks.json must be discovered in Full profile");
+        assert_eq!(runner.config().loaded_sources, vec![hooks_path.clone()]);
+        assert!(!runner.intercepts_readonly_speculation());
+        assert!(discover_turn_hooks(&ws, &empty, ToolProfile::MinimalCoding).is_none());
+        assert!(discover_turn_hooks(&ws, &disabled_camel, ToolProfile::Full).is_none());
+        assert!(discover_turn_hooks(&ws, &enabled_explicit, ToolProfile::MinimalCoding).is_some());
 
         let _ = std::fs::remove_dir_all(&ws);
     }

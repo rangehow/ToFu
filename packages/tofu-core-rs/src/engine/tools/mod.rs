@@ -563,6 +563,22 @@ impl ProductionToolPort {
         self
     }
 
+    /// Control whether `read_file` decodes and stages verified image bytes
+    /// (PNG/JPEG/WEBP/GIF) for multimodal vision injection. Call after
+    /// [`Self::with_shared_read_tracker`] when sharing a tracker.
+    pub fn with_read_vision_enabled(self, enabled: bool) -> Self {
+        let mut tracker = self
+            .read_files_seen
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        tracker.set_vision_enabled(enabled);
+        if !enabled {
+            tracker.clear_staged_images();
+        }
+        drop(tracker);
+        self
+    }
+
     /// Share a session-scoped [`pty_session::PtySessionManager`] across
     /// multiple turns (e.g. `tofu chat` REPL) so stateful interactive PTY
     /// shells and REPLs stay alive across turns and reap automatically when the
@@ -1627,11 +1643,30 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
-        let mut guard = self
-            .pending_tool_images
+        let mut images = {
+            let mut guard = self
+                .pending_tool_images
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut tracker = self
+            .read_files_seen
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        std::mem::take(&mut *guard)
+        images.extend(tracker.drain_staged_images());
+        images
+    }
+
+    fn discard_pending_tool_images(&self) {
+        self.pending_tool_images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
+        self.read_files_seen
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear_staged_images();
     }
 
     fn take_tool_evidence_delta(

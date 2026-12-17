@@ -75,6 +75,165 @@ fn schema_type_label(schema: &Value) -> String {
     "value".to_string()
 }
 
+#[derive(Default)]
+struct TsScanState {
+    paren: usize,
+    brace: usize,
+    bracket: usize,
+    angle: usize,
+    quote: Option<char>,
+    escaped: bool,
+    prev: Option<char>,
+}
+
+impl TsScanState {
+    fn is_top_level(&self) -> bool {
+        self.quote.is_none()
+            && self.paren == 0
+            && self.brace == 0
+            && self.bracket == 0
+            && self.angle == 0
+    }
+
+    fn step(&mut self, ch: char) {
+        if let Some(q) = self.quote {
+            if self.escaped {
+                self.escaped = false;
+            } else if ch == '\\' {
+                self.escaped = true;
+            } else if ch == q {
+                self.quote = None;
+            }
+            self.prev = Some(ch);
+            return;
+        }
+        match ch {
+            '"' | '\'' => self.quote = Some(ch),
+            '(' => self.paren += 1,
+            ')' => self.paren = self.paren.saturating_sub(1),
+            '{' => self.brace += 1,
+            '}' => self.brace = self.brace.saturating_sub(1),
+            '[' => self.bracket += 1,
+            ']' => self.bracket = self.bracket.saturating_sub(1),
+            '<' => self.angle += 1,
+            '>' if self.prev != Some('=') => self.angle = self.angle.saturating_sub(1),
+            _ => {}
+        }
+        self.prev = Some(ch);
+    }
+}
+
+fn find_matching_paren(sig: &str, open_idx: usize) -> Option<usize> {
+    let mut state = TsScanState {
+        paren: 1,
+        ..TsScanState::default()
+    };
+    let rest = sig.get(open_idx + 1..)?;
+    for (rel_idx, ch) in rest.char_indices() {
+        state.step(ch);
+        if state.quote.is_none() && state.paren == 0 {
+            return Some(open_idx + 1 + rel_idx);
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(params: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut state = TsScanState::default();
+    let mut start = 0usize;
+    for (idx, ch) in params.char_indices() {
+        if ch == ',' && state.is_top_level() {
+            let part = params[start..idx].trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = idx + ch.len_utf8();
+        }
+        state.step(ch);
+    }
+    let tail = params[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn find_top_level_colon(segment: &str) -> Option<usize> {
+    let mut state = TsScanState::default();
+    for (idx, ch) in segment.char_indices() {
+        if ch == ':' && state.is_top_level() {
+            return Some(idx);
+        }
+        state.step(ch);
+    }
+    None
+}
+
+fn strip_top_level_default(raw_type: &str) -> &str {
+    let mut state = TsScanState::default();
+    let mut iter = raw_type.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '=' && state.is_top_level() {
+            let prev_ok = !matches!(state.prev, Some('=' | '!' | '<' | '>'));
+            let next_ok = !matches!(iter.peek().map(|&(_, c)| c), Some('=' | '>'));
+            if prev_ok && next_ok {
+                return raw_type[..idx].trim();
+            }
+        }
+        state.step(ch);
+    }
+    raw_type.trim()
+}
+
+/// Parse a compact TypeScript tool signature emitted by `gateway_search`
+/// (`name(a: string, b?: number = 1, opts?: { x: number, y: "a, b" }) — brief`)
+/// into `(arguments, optional_brief)`.
+fn parse_compact_ts_signature(sig: &str) -> (Vec<Value>, Option<String>) {
+    let trimmed = sig.trim();
+    let Some(open_idx) = trimmed.find('(') else {
+        return (Vec::new(), None);
+    };
+    let Some(close_idx) = find_matching_paren(trimmed, open_idx) else {
+        return (Vec::new(), None);
+    };
+    let params_str = &trimmed[open_idx + 1..close_idx];
+    let mut arguments = Vec::new();
+    for segment in split_top_level_commas(params_str) {
+        let (raw_name, raw_type) = match find_top_level_colon(segment) {
+            Some(colon_idx) => (&segment[..colon_idx], &segment[colon_idx + 1..]),
+            None => (segment, ""),
+        };
+        let raw_name = raw_name.trim();
+        let (name_part, required) = match raw_name.strip_suffix('?') {
+            Some(stripped) => (stripped.trim(), false),
+            None => (raw_name, true),
+        };
+        let arg_name = name_part.trim_matches('"').trim();
+        if arg_name.is_empty() {
+            continue;
+        }
+        let type_str = strip_top_level_default(raw_type);
+        let type_label = if type_str.is_empty() {
+            "value"
+        } else {
+            type_str
+        };
+        arguments.push(json!({
+            "name": arg_name,
+            "type": type_label,
+            "required": required,
+        }));
+    }
+    let tail = trimmed[close_idx + 1..].trim();
+    let brief = tail
+        .strip_prefix('\u{2014}')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (arguments, brief)
+}
+
 fn format_search_tools_result(output: &str) -> ToolResultDisplay {
     let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
         return ToolResultDisplay {
@@ -111,6 +270,11 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
             if name.is_empty() {
                 continue;
             }
+            let signature = iobj
+                .get("signature")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let schema = iobj
                 .get("arguments_schema")
                 .or_else(|| iobj.get("parameters"))
@@ -124,6 +288,8 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
                 .map(|a| a.iter().map(value_to_py_str).collect())
                 .unwrap_or_default();
             let mut arguments: Vec<Value> = Vec::new();
+            let mut parsed_sig_brief: Option<String> = None;
+            let mut sig_parsed = false;
             if let Some(pmap) = props {
                 for (arg_name, arg_schema) in pmap {
                     arguments.push(json!({
@@ -131,6 +297,13 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
                         "type": schema_type_label(arg_schema),
                         "required": required.contains(arg_name),
                     }));
+                }
+            } else if schema.is_none() {
+                if let Some(sig) = signature {
+                    let (parsed_args, brief) = parse_compact_ts_signature(sig);
+                    arguments = parsed_args;
+                    parsed_sig_brief = brief;
+                    sig_parsed = true;
                 }
             }
             let ns = {
@@ -146,20 +319,25 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
                 }
             };
             let snippet = {
-                let s = iobj
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if s.is_empty() {
-                    iobj.get("description")
-                        .or_else(|| iobj.get("snippet"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string()
+                let explicit = ["summary", "description", "snippet"]
+                    .iter()
+                    .find_map(|key| {
+                        iobj.get(*key)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(text) = explicit {
+                    text.to_string()
+                } else if let Some(sig) = signature {
+                    let brief = if sig_parsed {
+                        parsed_sig_brief
+                    } else {
+                        parse_compact_ts_signature(sig).1
+                    };
+                    brief.unwrap_or_else(|| sig.to_string())
                 } else {
-                    s.to_string()
+                    String::new()
                 }
             };
             let mut row = json!({
@@ -170,10 +348,40 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
                 "snippet": snippet,
                 "arguments": arguments,
             });
+            if let Some(sig) = signature {
+                row["signature"] = Value::String(sig.to_string());
+            }
             if let Some(score) = iobj.get("score").filter(|v| !v.is_null()) {
                 row["score"] = score.clone();
             }
             rows.push(row);
+        }
+    }
+
+    let tool_names_arr = obj.get("tool_names").and_then(Value::as_array);
+    if items_arr.is_none_or(Vec::is_empty) {
+        if let Some(tool_names) = tool_names_arr.filter(|arr| !arr.is_empty()) {
+            let prefix = obj.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let ns = obj
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("general");
+            for entry in tool_names {
+                let Some(short) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let full_name = format!("{prefix}{short}");
+                rows.push(json!({
+                    "type": "tool_catalog_match",
+                    "toolName": full_name,
+                    "title": full_name,
+                    "namespace": ns,
+                    "snippet": "",
+                    "arguments": [],
+                }));
+            }
         }
     }
 
@@ -214,6 +422,7 @@ fn format_search_tools_result(output: &str) -> ToolResultDisplay {
     }
 
     let has_catalog_shape = items_arr.is_some()
+        || tool_names_arr.is_some()
         || avails_arr.is_some()
         || obj.contains_key("total")
         || obj.contains_key("next_cursor")

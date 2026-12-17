@@ -40,6 +40,8 @@ default scene now requires its named probes, and a mismatched scene or theme
 fails capture. The Memory and paper progress fixtures use an in-memory Vite
 build of the real dialog host, translations and tool card registry. Keeping a
 second HTML version of these components would let the fixtures drift again.
+The expanded paper card is centered in the conversation for capture. Hit
+testing at the quote and falsifier detects occlusion by the mobile composer.
 The search check measures the localized placeholder against the input's
 available text width. On mobile the toolbar gives search a separate row and
 lets tabs and footer controls wrap.

@@ -40,4 +40,8 @@ export async function mountPaperProgress(lang) {
   host.innerHTML = html;
   host.querySelector('summary')?.click();
   host.querySelector('.ptool-coord-more summary')?.click();
+  // Frame the expanded card inside the scrollable conversation. The fixed
+  // mobile composer can otherwise cover the last line of a longer locale.
+  await document.fonts.ready;
+  host.scrollIntoView({ block: 'center', behavior: 'instant' });
 }

@@ -1202,6 +1202,10 @@
       const ratio = contrastRatio(fg, bg);
       const bgLum = Number(relLum(bg).toFixed(3));
       const rect = el.getBoundingClientRect();
+      if (scene === 'paper-progress' && (name === 'paper-quote' || name === 'paper-falsifier')) {
+        const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        if (!el.contains(center)) warnings.push(`OCCLUDED: ${name}`);
+      }
       const entry = {
         name,
         selector: sel,

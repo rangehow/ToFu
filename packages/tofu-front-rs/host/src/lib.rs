@@ -1980,10 +1980,11 @@ mod tests {
             http::header::ORIGIN,
             HeaderValue::from_static("https://example.com"),
         );
-        let cors_match = cors::resolve_cors_match(policy.as_ref(), "/api/v4/test", &req_headers);
+        let cors_match = cors::resolve_cors_match(policy.as_ref(), "/api/push", &req_headers)
+            .expect("published WebSocket route matches the allowed origin");
         let mut upgrade = Response::new(full_body(Bytes::new()));
         *upgrade.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-        let upgraded = finalize_response(upgrade, None, cors_match.as_ref(), "req-101");
+        let upgraded = finalize_response(upgrade, None, Some(&cors_match), "req-101");
         assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
         assert!(upgraded.headers().is_empty());

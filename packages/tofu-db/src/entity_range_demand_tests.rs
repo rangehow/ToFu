@@ -397,6 +397,28 @@ fn streaming_prefix_preserves_binary_boundaries_order_and_early_exit() {
 }
 
 #[test]
+fn physical_range_validation_precedes_both_walks_even_without_a_root() {
+    let db = database();
+    let tree = db.cow_tree();
+    for (start, end, limit) in [(1, 1, 1), (2, 1, 1), (1, 2, 0)] {
+        let (start, end) = (key(start), key(end));
+        let mut dead = 0;
+        let forward = tree
+            .scan(None, start.encoded(), end.encoded(), limit, &mut dead)
+            .err()
+            .unwrap();
+        let reverse = tree
+            .scan_reverse(None, start.encoded(), end.encoded(), limit, &mut dead)
+            .err()
+            .unwrap();
+        assert_eq!(forward.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(reverse.kind(), forward.kind());
+        assert_eq!(reverse.to_string(), forward.to_string());
+        assert_eq!(dead, 0);
+    }
+}
+
+#[test]
 fn base_tombstones_do_not_end_a_mounted_scan_before_its_first_visible_row() {
     let db = database();
     let tree = db.cow_tree();

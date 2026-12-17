@@ -1101,31 +1101,39 @@ impl NativeDispatchEffects {
         self.branch_locks.lock_paths(&[key])
     }
 
-    fn cleanup_worktree_branch(&self, owner: u64, project: &str, branch: &str) {
-        let Some(worktree_root) = &self.worktree_root else {
+    fn cleanup_worktree_branch(
+        &self,
+        owner: u64,
+        project: &str,
+        branch: &str,
+        command: &VerifyNodeCommand,
+    ) {
+        let (Some(worktree_root), Some(checkpoint)) =
+            (&self.worktree_root, command.checkpoint_sha.as_deref())
+        else {
             return;
         };
-        let root = worktree_root.join(owner.to_string());
-        let Some(root_str) = root.to_str() else {
-            return;
-        };
-        let _branch_guard = self.lock_branch(project, branch);
-        let repo_lock = self.repo_lock(project);
-        let environment = HashMap::new();
-        let _ = tofu_project::git_lanes_engine::lanes_remove_with_admin_lock(
-            project,
-            branch,
-            root_str,
-            &[],
-            true,
-            &environment,
-            || repo_lock.lock().unwrap_or_else(|e| e.into_inner()),
+        let expected = tofu_project::write_lease_arbiter::dag_lane_branch(
+            command.dag_revision,
+            &command.node_id,
         );
-    }
-
-    fn cleanup_worktree(&self, owner: u64, project: &str, attempt: &str) {
-        let branch = format!("dag/{owner}/{attempt}");
-        self.cleanup_worktree_branch(owner, project, &branch);
+        let legacy = command
+            .worker_conv_id
+            .strip_prefix(&format!("dag-{owner}-"))
+            .is_some_and(|attempt| branch == format!("dag/{owner}/{attempt}"));
+        if branch != expected && !legacy {
+            return;
+        }
+        let _branch_guard = self.lock_branch(project, branch);
+        if let Err(error) = tofu_project::git_lanes_engine::reclaim_worker_lane(
+            std::path::Path::new(project),
+            &worktree_root.join(owner.to_string()),
+            branch,
+            tofu_project::git_lanes_engine::WorkerCleanup::VerifiedDag { checkpoint },
+        ) {
+            // Publication already succeeded. A retained checkout is recoverable.
+            eprintln!("DAG worker cleanup refused for {branch} ({error})");
+        }
     }
 
     pub fn with_worktree_root(mut self, root: PathBuf) -> Self {
@@ -1412,7 +1420,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                             ),
                         }));
                     };
-                    self.cleanup_worktree_branch(actor, project, &branch);
+                    self.cleanup_worktree_branch(actor, project, &branch, command);
                     Ok(Some(VerificationOutcome {
                         passed: true,
                         landed_sha: Some(landed_sha),
@@ -1427,7 +1435,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
                             .ok()
                             .filter(|sha| is_valid_git_sha(sha));
                         if let Some(head) = head {
-                            self.cleanup_worktree_branch(actor, project, &branch);
+                            self.cleanup_worktree_branch(actor, project, &branch, command);
                             return Ok(Some(VerificationOutcome {
                                 passed: true,
                                 landed_sha: Some(head),
@@ -1730,7 +1738,7 @@ impl DispatchEffectPort for NativeDispatchEffects {
     fn abort_worker(
         &self,
         owner_user_id: i64,
-        project_path: &str,
+        _project_path: &str,
         command: &AbortWorkerCommand,
     ) -> Result<(), String> {
         let owner = u64::try_from(owner_user_id)
@@ -1792,20 +1800,8 @@ impl DispatchEffectPort for NativeDispatchEffects {
                 );
             }
         }
-        // Clean up any isolated DAG worker worktree so aborted attempts do not
-        // leak worktrees/branches on disk.
-        let recorded_branch = self
-            .conversations
-            .as_ref()
-            .and_then(|c| c.worker_lane_branch(owner_user_id, &command.worker_conv_id));
-        if let Some(branch) = recorded_branch {
-            self.cleanup_worktree_branch(owner, project_path, &branch);
-        } else {
-            let prefix = format!("dag-{owner}-");
-            if let Some(attempt) = command.worker_conv_id.strip_prefix(&prefix) {
-                self.cleanup_worktree(owner, project_path, attempt);
-            }
-        }
+        // Cancellation can still be in flight in the resident engine. Only a
+        // verified terminal checkpoint grants automatic removal.
         aborted
     }
 
@@ -2011,9 +2007,14 @@ mod tests {
     #[derive(Default)]
     struct RecordingConversations {
         ensured: AtomicUsize,
+        branch: Option<String>,
     }
 
     impl WorkerConversationPort for RecordingConversations {
+        fn worker_lane_branch(&self, _: i64, _: &str) -> Option<String> {
+            self.branch.clone()
+        }
+
         fn ensure_worker_conversation(
             &self,
             _owner_user_id: i64,
@@ -2204,6 +2205,103 @@ mod tests {
             replay_head.unwrap(),
             tofu_project::git_lanes_engine::lanes_head_commit(repo.path()).unwrap()
         );
+    }
+
+    #[test]
+    fn verified_dag_cleanup_reclaims_only_the_clean_checkpoint() {
+        check_dag_cleanup(false);
+    }
+
+    #[test]
+    fn verified_dag_cleanup_retires_the_published_node_branch() {
+        check_dag_cleanup(true);
+    }
+
+    fn check_dag_cleanup(publish: bool) {
+        let repo = init_temp_git_repo("dag-settled-");
+        let worktrees = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(CountingBlockingLauncher {
+                launches: AtomicUsize::new(0),
+            }),
+            Arc::new(NullEventSink),
+        ));
+        let project = repo.path().to_str().unwrap();
+        let key = "abcde0123456789abcdef01234567890";
+        let mut cmd = command(key, Some("m"));
+        let branch = if publish {
+            tofu_project::write_lease_arbiter::dag_lane_branch(cmd.dag_revision, &cmd.node_id)
+        } else {
+            format!("dag/7/{key}")
+        };
+        let conversations = RecordingConversations {
+            branch: publish.then(|| branch.clone()),
+            ..Default::default()
+        };
+        let port = NativeDispatchEffects::new(host, Some(Arc::new(conversations)))
+            .with_worktree_root(worktrees.path().to_path_buf());
+        cmd.write_scopes = vec!["shared.txt".into()];
+        cmd.isolation = WriteIsolationMode::IsolatedTaskWorktree {
+            lane_branch: branch.clone(),
+        };
+        let (ws, _, head) = port.workspace_with_head(7, project, key, &cmd).unwrap();
+        let ws = PathBuf::from(ws);
+        let head = if publish {
+            std::fs::write(ws.join("shared.txt"), "published\n").unwrap();
+            Some(
+                tofu_project::git_lanes_engine::lanes_scoped_checkpoint(
+                    ws.to_str().unwrap(),
+                    head.as_deref().unwrap(),
+                    &["shared.txt"],
+                )
+                .unwrap(),
+            )
+        } else {
+            port.abort_worker(
+                7,
+                project,
+                &AbortWorkerCommand {
+                    node_id: cmd.node_id.clone(),
+                    worker_conv_id: format!("dag-7-{key}"),
+                    reason: "cancel requested".into(),
+                },
+            )
+            .unwrap();
+            assert!(ws.is_dir(), "abort alone cannot authorize removal");
+            head
+        };
+        let verify = || {
+            port.verify_node(
+                7,
+                project,
+                &VerifyNodeCommand {
+                    dag_revision: 7,
+                    node_id: cmd.node_id.clone(),
+                    worker_conv_id: format!("dag-7-{key}"),
+                    checkpoint_sha: head.clone(),
+                    write_scopes: cmd.write_scopes.clone(),
+                    acceptance_checks: vec![],
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        if !publish {
+            std::fs::write(ws.join("keep"), "untracked").unwrap();
+            let _ = verify();
+            assert_eq!(std::fs::read(ws.join("keep")).unwrap(), b"untracked");
+            std::fs::remove_file(ws.join("keep")).unwrap();
+        }
+        assert!(verify().passed);
+        if publish {
+            assert_eq!(
+                std::fs::read(repo.path().join("shared.txt")).unwrap(),
+                b"published\n"
+            );
+        }
+        assert!(!ws.exists(), "verified clean DAG checkout leaked");
+        assert!(!git_branch_exists(repo.path(), &branch));
+        assert!(verify().passed, "replay after cleanup must be idempotent");
     }
 
     #[test]

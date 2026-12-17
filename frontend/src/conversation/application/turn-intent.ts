@@ -14,6 +14,8 @@ import {
 } from '../../api/conversation-sync.generated';
 import { createTurnCommandId } from '../../core/turn-command';
 import { featureRegistry } from '../../feature-registry';
+import { t } from '../../i18n';
+import { iconHtml } from '../../icons';
 
 export type TurnIntentName =
   | 'browser.site_pack.capture'
@@ -211,6 +213,55 @@ export async function submitTurnIntent(
   return createTurn(targetConvId, requestPayload);
 }
 
+function intentIconName(intent: TurnIntentName): string {
+  if (intent.startsWith('browser.')) return 'globe';
+  if (intent === 'devices.colab.use') return 'zap';
+  if (intent === 'devices.gdrive.use') return 'folder';
+  if (intent.startsWith('devices.')) return 'monitor';
+  if (intent.startsWith('cinema.') || intent.startsWith('video.')) return 'film';
+  if (intent.startsWith('slides.')) return 'slides';
+  if (intent.startsWith('paper.')) return 'file';
+  return 'sparkles';
+}
+
+function splitIntentBadgeLabel(badgeLabel: string): { prefix: string; sep: string; value: string } | null {
+  const match = /^([^:：]{1,80})([:：]\s*)(.+)$/.exec(badgeLabel);
+  if (!match) return null;
+  const prefix = match[1]!.trim();
+  const value = match[3]!.trim();
+  if (!prefix || !value) return null;
+  return { prefix, sep: match[2]!, value };
+}
+
+function buildIntentTooltip(pending: PendingComposerIntent): string {
+  const rawDomains = pending.params?.domains;
+  if (Array.isArray(rawDomains)) {
+    const domains = rawDomains
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (domains.length > 0) {
+      return `${pending.badgeLabel} · ${domains.join(', ')}`;
+    }
+  }
+  return pending.badgeLabel;
+}
+
+function createIconSlot(doc: Document, className: string, name: string, size: number): HTMLSpanElement {
+  const slot = doc.createElement('span');
+  if (className) slot.className = className;
+  slot.setAttribute('aria-hidden', 'true');
+  slot.innerHTML = iconHtml(name, size, 'display:block;vertical-align:0');
+  return slot;
+}
+
+function resolveIntentChipAnchor(host: Element, input: HTMLElement | null): ChildNode | null {
+  const inputRow = input?.closest('.input-row');
+  if (inputRow && inputRow.parentElement === host) return inputRow;
+  if (input && input.parentElement === host) return input;
+  return host.firstChild;
+}
+
 function renderComposerIntentChip(doc: Document, pending: PendingComposerIntent | null): void {
   const existing = doc.getElementById('composerTurnIntentChip');
   if (!pending) {
@@ -220,26 +271,56 @@ function renderComposerIntentChip(doc: Document, pending: PendingComposerIntent 
   const input = doc.getElementById('userInput');
   const host = input?.closest('.input-box') || input?.parentElement;
   if (!host) return;
+  const anchor = resolveIntentChipAnchor(host, input);
   let chip = existing;
   if (!chip) {
     chip = doc.createElement('div');
     chip.id = 'composerTurnIntentChip';
     chip.className = 'composer-intent-chip';
     chip.setAttribute('role', 'status');
-    host.insertBefore(chip, host.firstChild);
+    host.insertBefore(chip, anchor);
+  } else if (chip.parentElement !== host) {
+    host.insertBefore(chip, anchor);
   }
   chip.dataset.turnIntent = pending.intent;
+  chip.title = buildIntentTooltip(pending);
   chip.replaceChildren();
+
+  const icon = createIconSlot(doc, 'composer-intent-chip__icon', intentIconName(pending.intent), 14);
   const label = doc.createElement('span');
   label.className = 'composer-intent-chip__label';
-  label.textContent = pending.badgeLabel;
+  const parts = splitIntentBadgeLabel(pending.badgeLabel);
+  if (parts) {
+    const prefix = doc.createElement('span');
+    prefix.className = 'composer-intent-chip__prefix';
+    prefix.textContent = parts.prefix;
+    const sep = doc.createElement('span');
+    sep.className = 'composer-intent-chip__sep';
+    sep.setAttribute('aria-hidden', 'true');
+    sep.textContent = parts.sep;
+    const value = doc.createElement('span');
+    value.className = 'composer-intent-chip__value';
+    value.textContent = parts.value;
+    label.append(prefix, sep, value);
+  } else {
+    const value = doc.createElement('span');
+    value.className = 'composer-intent-chip__value';
+    value.textContent = pending.badgeLabel;
+    label.append(value);
+  }
+
+  const translatedDismiss = t('common.remove');
+  const dismissLabel = translatedDismiss && translatedDismiss !== 'common.remove'
+    ? translatedDismiss
+    : 'Dismiss attached intent';
   const dismiss = doc.createElement('button');
   dismiss.type = 'button';
   dismiss.className = 'composer-intent-chip__dismiss';
-  dismiss.setAttribute('aria-label', 'Dismiss attached intent');
-  dismiss.textContent = '×';
+  dismiss.setAttribute('aria-label', dismissLabel);
+  dismiss.title = dismissLabel;
+  dismiss.append(createIconSlot(doc, '', 'x', 12));
   dismiss.addEventListener('click', () => clearPendingComposerIntent(doc));
-  chip.append(label, dismiss);
+  chip.append(icon, label, dismiss);
 }
 
 /**

@@ -10,7 +10,12 @@ type ChatAvailability = ReasoningControls['availability'];
 export type ServiceTier = ModelRoutingServiceTier;
 export type ChannelKind = 'api' | 'subscription' | 'local_cli';
 export type PickerGroupMode = 'by_creator' | 'by_provider';
-export type PickerQuickFilter = 'all' | 'direct' | 'free' | 'thinking';
+export type PickerQuickFilter = 'all' | 'direct' | 'free' | 'thinking' | 'vision';
+export interface PickerPricing {
+  readonly input: number;
+  readonly output: number;
+  readonly currency: 'USD' | 'CNY';
+}
 export interface DisabledProviderSummary {
   readonly provider_id: string;
   readonly provider_name: string;
@@ -40,6 +45,11 @@ export interface ProviderOption {
   channel_kind?: ChannelKind;
   is_local_cli?: boolean;
   wire_model_ids?: readonly string[];
+  context_window?: number;
+  max_output_tokens?: number;
+  pricing?: PickerPricing;
+  has_actual_pricing?: boolean;
+  reasoning_efforts?: readonly string[];
 }
 export interface PickerModel extends FoldableModelEntry {
   model_id: string; display_name?: string; creator_id?: string; creator_name?: string; provider_id?: string; provider_name?: string;
@@ -54,6 +64,8 @@ export interface PickerModel extends FoldableModelEntry {
   pinned_provider_id?: string;
   external_runtime?: ExternalRuntimeSelection;
   capabilities?: readonly string[]; thinking_default?: boolean; provider_options?: ProviderOption[];
+  context_window?: number; max_output_tokens?: number; pricing?: PickerPricing;
+  reasoning_efforts?: readonly string[];
   availability?: ChatAvailability;
 }
 export interface PickerSelection {

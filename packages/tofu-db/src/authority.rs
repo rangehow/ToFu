@@ -3725,15 +3725,17 @@ impl AuthorityDatabase {
         // stream/receipt/outbox records (kinds 2-4) — the failure shape behind
         // the 2026-09-19 differential conversation.delete protocol error.
         if let Some(overlay_record) = prepared_entity.overlay_record() {
+            // A foreground merge shares the delta's authority-state update.
+            // Every staged child must survive loss of unsynced loose pages.
             builder.add_record(
                 FamilyRecordKind::EntityOverlay,
                 overlay_record,
-                std::iter::empty(),
+                prepared_entity.block_ids().iter().copied(),
             )?;
         }
         builder.add_block_references(staged_blob_block_ids)?;
         if prepared_entity.root_record().is_none()
-            && prepared_entity.overlay_record().is_none()
+            && !prepared_entity.defers_to_overlay()
             && prepared_streams.is_empty()
         {
             return Err(invalid_input(

@@ -3620,6 +3620,13 @@
 
     #[test]
     fn full_overlay_drain_batches_without_inflating_foreground_slice() {
+        assert_full_drain_commits(32, 1);
+        // Even the values alone exceed the carried budget by one row.
+        let wide = crate::transaction::MAX_CARRIED_PAYLOAD_BYTES / EntityDatabase::MERGE_CHUNK_ENTRIES;
+        assert_full_drain_commits(wide, 2);
+    }
+
+    fn assert_full_drain_commits(value_bytes: usize, expected_commits: u64) {
         let vfs = Arc::new(DeterministicVfs::new(None));
         vfs.create_dir(std::path::Path::new("/data")).unwrap();
         vfs.sync_directory(std::path::Path::new("/")).unwrap();
@@ -3627,11 +3634,13 @@
             std::path::Path::new("/data"), vfs.clone()).unwrap();
         database.set_write_overlay_enabled(true);
         let count = EntityDatabase::MERGE_CHUNK_ENTRIES as u16 + 1;
-        let mut seed = database.begin(7, 11).unwrap();
-        for index in 0..count {
-            database.put(&mut seed, key(index), vec![index as u8; 32]).unwrap();
+        for start in (0..count).step_by(128) {
+            let mut seed = database.begin(7, 11).unwrap();
+            for index in start..(start + 128).min(count) {
+                database.put(&mut seed, key(index), vec![index as u8; value_bytes]).unwrap();
+            }
+            database.commit(seed).unwrap();
         }
-        database.commit(seed).unwrap();
         assert_eq!(database.overlay.read().unwrap().entries(), usize::from(count));
         // A slow foreground commit can legitimately reach one key per slice.
         // A synchronous full drain already owns the authority until empty;
@@ -3640,7 +3649,7 @@
         let before = database.writer_engine().unwrap().next_sequence().unwrap();
         database.merge_overlay_fully().unwrap();
         let commits = database.writer_engine().unwrap().next_sequence().unwrap() - before;
-        assert_eq!(commits, 2, "full drain must retain bounded bulk commits");
+        assert_eq!(commits, expected_commits, "full drain must respect the carried byte budget");
         assert_eq!(database.merge_chunk_entries_adaptive.load(std::sync::atomic::Ordering::Acquire), 1,
             "bulk throughput must not inflate the next foreground latency slice");
         assert_eq!(database.overlay.read().unwrap().entries(), 0);
@@ -3649,7 +3658,7 @@
         let reopened = EntityDatabase::open_with_vfs(std::path::Path::new("/data"), vfs).unwrap();
         let mut read = reopened.begin(7, 11).unwrap();
         for index in 0..count {
-            assert_eq!(reopened.get(&mut read, &key(index)).unwrap(), Some(vec![index as u8; 32]));
+            assert_eq!(reopened.get(&mut read, &key(index)).unwrap(), Some(vec![index as u8; value_bytes]));
         }
     }
 

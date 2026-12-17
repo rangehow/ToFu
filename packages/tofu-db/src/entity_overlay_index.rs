@@ -35,16 +35,15 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) const FIXED_BYTES: usize = std::mem::size_of::<Self>() + ARC_HEADER_BYTES;
+
     pub fn new(
         key: Vec<u8>,
         value: Option<Vec<u8>>,
         sequence: u64,
         resident: &Arc<AtomicUsize>,
     ) -> Arc<Self> {
-        let bytes = std::mem::size_of::<Self>()
-            + ARC_HEADER_BYTES
-            + key.capacity()
-            + value.as_ref().map_or(0, Vec::capacity);
+        let bytes = Self::FIXED_BYTES + key.capacity() + value.as_ref().map_or(0, Vec::capacity);
         resident.fetch_add(bytes, Relaxed);
         Arc::new(Self {
             key,

@@ -898,6 +898,66 @@ fn cmd_intervene(cfg: &ConvCliConfig, action: &str, args: &[String]) -> i32 {
     0
 }
 
+fn write_flushed_line(
+    out: &mut impl std::io::Write,
+    args: std::fmt::Arguments<'_>,
+) -> std::io::Result<()> {
+    out.write_fmt(args)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+fn write_watch_event(
+    out: &mut impl std::io::Write,
+    json_mode: bool,
+    ev: &str,
+    data: &str,
+) -> std::io::Result<()> {
+    if json_mode {
+        write_flushed_line(out, format_args!("{data}"))?;
+    } else if ev == "ready" {
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            write_flushed_line(
+                out,
+                format_args!(
+                    "[ready] watching conversations (total={}, sig={})",
+                    v["counts"]["total"].as_u64().unwrap_or(0),
+                    v["snapshot_sig"].as_str().unwrap_or("-"),
+                ),
+            )?;
+        }
+    } else if ev == "transition" {
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            let conv = &v["conversation"];
+            write_flushed_line(
+                out,
+                format_args!(
+                    "[{}] {} ({}) sig={}",
+                    v["event"].as_str().unwrap_or("transition"),
+                    conv["conv_id"].as_str().unwrap_or(""),
+                    conv["title"].as_str().unwrap_or(""),
+                    conv["state_sig"].as_str().unwrap_or(""),
+                ),
+            )?;
+            if let Some(qs) = conv["pending_questions"].as_array() {
+                for q in qs {
+                    write_flushed_line(
+                        out,
+                        format_args!(
+                            "    ? [{}] {}",
+                            q["guidance_id"].as_str().unwrap_or(""),
+                            q["question"].as_str().unwrap_or(""),
+                        ),
+                    )?;
+                }
+            }
+        } else {
+            write_flushed_line(out, format_args!("[{ev}] {data}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn cmd_watch(cfg: &ConvCliConfig, args: &[String]) -> i32 {
     let mut conv_ids: Option<String> = None;
     let mut events: Option<String> = None;
@@ -963,6 +1023,9 @@ fn cmd_watch(cfg: &ConvCliConfig, args: &[String]) -> i32 {
     }
 
     let json_mode = cfg.json;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut write_err: Option<std::io::Error> = None;
     if let Err(err) = http_client::stream_sse(
         &host,
         port,
@@ -970,38 +1033,11 @@ fn cmd_watch(cfg: &ConvCliConfig, args: &[String]) -> i32 {
         &headers,
         cfg.timeout_secs,
         |ev, data| {
-            if json_mode {
-                println!("{data}");
-            } else if ev == "ready" {
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    println!(
-                        "[ready] watching conversations (total={}, sig={})",
-                        v["counts"]["total"].as_u64().unwrap_or(0),
-                        v["snapshot_sig"].as_str().unwrap_or("-"),
-                    );
+            if let Err(err) = write_watch_event(&mut out, json_mode, ev, data) {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    write_err = Some(err);
                 }
-            } else if ev == "transition" {
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    let conv = &v["conversation"];
-                    println!(
-                        "[{}] {} ({}) sig={}",
-                        v["event"].as_str().unwrap_or("transition"),
-                        conv["conv_id"].as_str().unwrap_or(""),
-                        conv["title"].as_str().unwrap_or(""),
-                        conv["state_sig"].as_str().unwrap_or(""),
-                    );
-                    if let Some(qs) = conv["pending_questions"].as_array() {
-                        for q in qs {
-                            println!(
-                                "    ? [{}] {}",
-                                q["guidance_id"].as_str().unwrap_or(""),
-                                q["question"].as_str().unwrap_or(""),
-                            );
-                        }
-                    }
-                } else {
-                    println!("[{ev}] {data}");
-                }
+                return false;
             }
             !(once && ev == "transition")
         },
@@ -1009,5 +1045,89 @@ fn cmd_watch(cfg: &ConvCliConfig, args: &[String]) -> i32 {
         eprintln!("error: watch stream failed: {err}");
         return 1;
     }
+    if let Some(err) = write_err {
+        eprintln!("error: watch output failed: {err}");
+        return 1;
+    }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, BufWriter, Write};
+
+    #[derive(Debug, Default)]
+    struct FlushCountingWriter {
+        buf: Vec<u8>,
+        flushes: usize,
+        fail_kind: Option<io::ErrorKind>,
+    }
+
+    impl Write for FlushCountingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fail_kind {
+                return Err(io::Error::new(kind, "injected write error"));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if let Some(kind) = self.fail_kind {
+                return Err(io::Error::new(kind, "injected flush error"));
+            }
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_watch_event_flushes_immediately_through_buffered_writer() {
+        let mut buffered = BufWriter::new(FlushCountingWriter::default());
+
+        write_watch_event(
+            &mut buffered,
+            false,
+            "ready",
+            r#"{"counts":{"total":2},"snapshot_sig":"sig-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(buffered.get_ref().flushes, 1);
+        assert!(buffered.buffer().is_empty());
+
+        write_watch_event(
+            &mut buffered,
+            false,
+            "transition",
+            r#"{"event":"needs_input","conversation":{"conv_id":"c1","title":"Build","state_sig":"s2","pending_questions":[{"guidance_id":"g1","question":"Proceed?"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(buffered.get_ref().flushes, 3);
+        assert!(buffered.buffer().is_empty());
+
+        write_watch_event(&mut buffered, true, "ready", r#"{"ok":true}"#).unwrap();
+        assert_eq!(buffered.get_ref().flushes, 4);
+        assert!(buffered.buffer().is_empty());
+
+        let text = String::from_utf8(buffered.into_inner().unwrap().buf).unwrap();
+        let expected = concat!(
+            "[ready] watching conversations (total=2, sig=sig-1)\n",
+            "[needs_input] c1 (Build) sig=s2\n",
+            "    ? [g1] Proceed?\n",
+            "{\"ok\":true}\n",
+        );
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn write_watch_event_propagates_broken_pipe_without_panicking() {
+        let mut writer = FlushCountingWriter {
+            fail_kind: Some(io::ErrorKind::BrokenPipe),
+            ..Default::default()
+        };
+        let err = write_watch_event(&mut writer, true, "ready", r#"{"ok":true}"#)
+            .expect_err("broken pipe must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
 }

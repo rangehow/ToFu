@@ -40,6 +40,21 @@ struct VisionRoute {
     output: u64,
 }
 
+struct CancelDrainOnDrop {
+    cancel: CancelToken,
+    abort: tokio::task::AbortHandle,
+    disarmed: bool,
+}
+
+impl Drop for CancelDrainOnDrop {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.cancel.cancel("server shutdown");
+            self.abort.abort();
+        }
+    }
+}
+
 impl KnowledgeEnrichment {
     pub(crate) fn new(storage: Arc<StorageV2Client>, data_dir: PathBuf) -> Self {
         Self {
@@ -62,21 +77,33 @@ impl KnowledgeEnrichment {
                 let worker_cancel = cancel.clone();
                 let mut job =
                     tokio::task::spawn_blocking(move || work.drain(transport, &worker_cancel));
+                let mut cancel_guard = CancelDrainOnDrop {
+                    cancel: cancel.clone(),
+                    abort: job.abort_handle(),
+                    disarmed: false,
+                };
                 tokio::select! {
-                    result = &mut job => match result {
-                        Ok(Ok(retry)) => retry,
-                        Ok(Err(error)) => {
-                            logger.warn("server.knowledge_enrichment", &[("code", error.code)]);
-                            true
+                    result = &mut job => {
+                        cancel_guard.disarmed = true;
+                        match result {
+                            Ok(Ok(retry)) => retry,
+                            Ok(Err(error)) => {
+                                logger.warn("server.knowledge_enrichment", &[("code", error.code)]);
+                                true
+                            }
+                            Err(_) => {
+                                logger.warn("server.knowledge_enrichment", &[("code", "worker_unavailable".into())]);
+                                true
+                            }
                         }
-                        Err(_) => {
-                            logger.warn("server.knowledge_enrichment", &[("code", "worker_unavailable".into())]);
-                            true
-                        }
-                    },
+                    }
                     _ = stop.cancelled() => {
+                        // Relay `Stop::cancel`'s single-permit notification so
+                        // sibling multi-owner enrichment tasks also wake.
+                        stop.cancel();
                         cancel.cancel("server shutdown");
                         let _ = job.await;
+                        cancel_guard.disarmed = true;
                         return;
                     }
                 }
@@ -86,13 +113,19 @@ impl KnowledgeEnrichment {
 
             if retry_lease {
                 tokio::select! {
-                    _ = stop.cancelled() => return,
+                    _ = stop.cancelled() => {
+                        stop.cancel();
+                        return;
+                    }
                     _ = self.wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_secs(CLAIM_LEASE_SECONDS)) => {}
                 }
             } else {
                 tokio::select! {
-                    _ = stop.cancelled() => return,
+                    _ = stop.cancelled() => {
+                        stop.cancel();
+                        return;
+                    }
                     _ = self.wake.notified() => {}
                 }
             }
@@ -104,6 +137,9 @@ impl KnowledgeEnrichment {
         transport: Arc<dyn StreamingTransportPort>,
         cancel: &CancelToken,
     ) -> Result<bool, StorageError> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         let owner = self.storage.owner_id();
         let scope = json!({"user_id":owner});
         let activity = || {
@@ -120,7 +156,7 @@ impl KnowledgeEnrichment {
                     .as_u64()
                     .is_some_and(|count| count > 0)
         };
-        if !pending(&activity()?) {
+        if !pending(&activity()?) || cancel.is_cancelled() {
             return Ok(false);
         }
         let Some(route) = self.select_route() else {

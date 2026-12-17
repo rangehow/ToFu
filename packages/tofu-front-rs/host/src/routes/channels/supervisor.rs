@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Mutex, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use tofu_channels_router::channels::{model, outbox, platforms, registry, runtime};
 
@@ -53,6 +53,57 @@ pub struct SupervisorOverrides {
     pub protocol_handles: HashMap<(i64, String), protocol_bridge::ProtocolAdapterHandle>,
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StopSignal<'a> {
+    stopped: &'a AtomicBool,
+    notify: &'a Notify,
+}
+
+impl StopSignal<'_> {
+    fn is_stopped(self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    async fn wait(self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_stopped() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+async fn run_unless_stopped<T>(
+    stop: Option<StopSignal<'_>>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match stop {
+        Some(signal) => {
+            if signal.is_stopped() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = signal.wait() => None,
+                value = future => Some(value),
+            }
+        }
+        None => Some(future.await),
+    }
+}
+
 /// Handle to the running channel supervisor, supporting graceful shutdown.
 pub struct ChannelSupervisorHandle {
     stopped: Arc<AtomicBool>,
@@ -61,14 +112,21 @@ pub struct ChannelSupervisorHandle {
 }
 
 impl ChannelSupervisorHandle {
-    /// Request graceful stop of the supervisor and every hosted channel
-    /// session, then wait for all tasks to exit.
-    pub async fn stop(&self) {
+    /// Signal graceful stop without waiting for hosted channel tasks to exit.
+    pub fn begin_stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.stop_notify.notify_waiters();
+    }
+
+    /// Request graceful stop of the supervisor and every hosted channel
+    /// session, then wait for all tasks to exit. Aborts the supervisor task if
+    /// the caller cancels or times out this future.
+    pub async fn stop(&self) {
+        self.begin_stop();
         let handle = self.task.lock().await.take();
         if let Some(handle) = handle {
-            let _ = handle.await;
+            let mut guard = AbortOnDrop(handle);
+            let _ = (&mut guard.0).await;
         }
     }
 }
@@ -108,15 +166,33 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
-    async fn stop_and_join(mut self) {
+    fn signal_stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
-        let _ = tokio::time::timeout(Duration::from_secs(3), &mut self.task).await;
-        if !self.task.is_finished() {
-            self.task.abort();
-            let _ = self.task.await;
+    }
+
+    async fn stop_and_join(mut self) {
+        self.signal_stop();
+        let mut task = AbortOnDrop(self.task);
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut task.0).await;
+        if !task.0.is_finished() {
+            task.0.abort();
+            let _ = (&mut task.0).await;
+        }
+    }
+}
+
+/// Ensures every hosted session task is signaled and aborted if `run_supervisor`
+/// itself is cancelled past the outer server shutdown deadline.
+struct OwnedSessions(HashMap<(i64, String), ActiveSession>);
+
+impl Drop for OwnedSessions {
+    fn drop(&mut self) {
+        for session in self.0.values_mut() {
+            session.signal_stop();
+            session.task.abort();
         }
     }
 }
@@ -291,9 +367,13 @@ async fn run_supervisor(
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
 ) {
+    let stop = StopSignal {
+        stopped: &stopped,
+        notify: &stop_notify,
+    };
     let config_wake = routes.channel_supervisor_wake();
     let outbox_wake = routes.channel_outbox_wake();
-    let mut sessions: HashMap<(i64, String), ActiveSession> = HashMap::new();
+    let mut sessions = OwnedSessions(HashMap::new());
     let mut qq_token_caches: HashMap<i64, qq_bridge::QQTokenCache> = HashMap::new();
     let mut feishu_token_caches: HashMap<i64, feishu_bridge::FeishuTokenCache> = HashMap::new();
 
@@ -302,34 +382,46 @@ async fn run_supervisor(
     let mut outbox_interval = tokio::time::interval(OUTBOX_WATCH_TICK);
     outbox_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // Immediate startup pass.
+    // Immediate startup pass (cancel read-only discovery immediately on stop).
     let mut current_accounts = Vec::new();
-    if refresh_all_accounts(&routes, &mut current_accounts).await {
-        reconcile_sessions(
-            &routes,
-            &overrides,
-            &mut current_accounts,
-            &mut sessions,
-            &mut qq_token_caches,
-            &mut feishu_token_caches,
-        )
-        .await;
-    }
-    let mut next_retry_at_ms = drain_all_owners(
-        &routes,
-        &overrides,
-        &mut current_accounts,
-        &mut sessions,
-        &mut qq_token_caches,
-        &mut feishu_token_caches,
+    let mut next_retry_at_ms = None;
+    if let Some(refreshed) = run_unless_stopped(
+        Some(stop),
+        refresh_all_accounts(&routes, &mut current_accounts),
     )
-    .await;
+    .await
+    {
+        if refreshed && !stop.is_stopped() {
+            reconcile_sessions_with_stop(
+                &routes,
+                &overrides,
+                &mut current_accounts,
+                &mut sessions.0,
+                &mut qq_token_caches,
+                &mut feishu_token_caches,
+                Some(stop),
+            )
+            .await;
+        }
+        if !stop.is_stopped() {
+            next_retry_at_ms = drain_all_owners_with_stop(
+                &routes,
+                &overrides,
+                &mut current_accounts,
+                &mut sessions.0,
+                &mut qq_token_caches,
+                &mut feishu_token_caches,
+                Some(stop),
+            )
+            .await;
+        }
+    }
 
     loop {
-        if stopped.load(Ordering::Acquire) {
+        if stop.is_stopped() {
             break;
         }
-        let has_enabled = has_enabled_accounts(&sessions, &current_accounts);
+        let has_enabled = has_enabled_accounts(&sessions.0, &current_accounts);
 
         enum Trigger {
             Stop,
@@ -339,7 +431,7 @@ async fn run_supervisor(
 
         let trigger = tokio::select! {
             biased;
-            _ = stop_notify.notified() => Trigger::Stop,
+            _ = stop.wait() => Trigger::Stop,
             _ = config_wake.notified() => Trigger::Reconcile,
             _ = outbox_wake.notified() => Trigger::Outbox,
             _ = wait_until(next_retry_at_ms) => Trigger::Outbox,
@@ -347,31 +439,33 @@ async fn run_supervisor(
             _ = outbox_interval.tick(), if has_enabled => Trigger::Outbox,
         };
 
-        if stopped.load(Ordering::Acquire) || matches!(trigger, Trigger::Stop) {
+        if stop.is_stopped() || matches!(trigger, Trigger::Stop) {
             break;
         }
 
         match trigger {
             Trigger::Reconcile => {
-                next_retry_at_ms = run_reconcile_pass(
+                next_retry_at_ms = run_reconcile_pass_with_stop(
                     &routes,
                     &overrides,
                     &mut current_accounts,
-                    &mut sessions,
+                    &mut sessions.0,
                     &mut qq_token_caches,
                     &mut feishu_token_caches,
+                    Some(stop),
                 )
                 .await;
             }
             Trigger::Outbox => {
-                next_retry_at_ms = run_outbox_pass(
+                next_retry_at_ms = run_outbox_pass_with_stop(
                     &routes,
                     &overrides,
                     has_enabled,
                     &mut current_accounts,
-                    &mut sessions,
+                    &mut sessions.0,
                     &mut qq_token_caches,
                     &mut feishu_token_caches,
+                    Some(stop),
                 )
                 .await;
             }
@@ -379,12 +473,20 @@ async fn run_supervisor(
         }
     }
 
-    // Graceful shutdown: stop and join all active channel sessions cleanly.
-    for (_, session) in sessions.drain() {
-        session.stop_and_join().await;
-    }
+    // Graceful shutdown: stop and join all active channel sessions concurrently.
+    stop_sessions(sessions.0.drain().map(|(_, session)| session)).await;
 }
 
+async fn stop_sessions(sessions: impl IntoIterator<Item = ActiveSession>) {
+    let mut join_set = JoinSet::new();
+    for mut session in sessions {
+        session.signal_stop();
+        join_set.spawn(session.stop_and_join());
+    }
+    while join_set.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
 async fn run_reconcile_pass(
     routes: &Arc<NativeRoutes>,
     overrides: &SupervisorOverrides,
@@ -393,33 +495,65 @@ async fn run_reconcile_pass(
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> Option<i64> {
-    let reaped = reap_finished_sessions(sessions).await;
-    // Drop reaped accounts before discovery so a per-key read error on an
-    // exited session fails closed (no respawn from stale cache) while still-live
-    // sessions retain their last-known snapshot on transient read failures.
-    remove_accounts(current_accounts, &reaped);
-    if refresh_all_accounts(routes, current_accounts).await {
-        reconcile_sessions(
-            routes,
-            overrides,
-            current_accounts,
-            sessions,
-            qq_token_caches,
-            feishu_token_caches,
-        )
-        .await;
-    }
-    drain_all_owners(
+    run_reconcile_pass_with_stop(
         routes,
         overrides,
         current_accounts,
         sessions,
         qq_token_caches,
         feishu_token_caches,
+        None,
     )
     .await
 }
 
+async fn run_reconcile_pass_with_stop(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    current_accounts: &mut Vec<DiscoveredAccount>,
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+    stop: Option<StopSignal<'_>>,
+) -> Option<i64> {
+    let reaped = reap_finished_sessions(sessions).await;
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return None;
+    }
+    // Drop reaped accounts before discovery so a per-key read error on an
+    // exited session fails closed (no respawn from stale cache) while still-live
+    // sessions retain their last-known snapshot on transient read failures.
+    remove_accounts(current_accounts, &reaped);
+    let refreshed =
+        run_unless_stopped(stop, refresh_all_accounts(routes, current_accounts)).await?;
+    if refreshed && !stop.is_some_and(StopSignal::is_stopped) {
+        reconcile_sessions_with_stop(
+            routes,
+            overrides,
+            current_accounts,
+            sessions,
+            qq_token_caches,
+            feishu_token_caches,
+            stop,
+        )
+        .await;
+    }
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return None;
+    }
+    drain_all_owners_with_stop(
+        routes,
+        overrides,
+        current_accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+        stop,
+    )
+    .await
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_outbox_pass(
     routes: &Arc<NativeRoutes>,
@@ -430,6 +564,30 @@ async fn run_outbox_pass(
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> Option<i64> {
+    run_outbox_pass_with_stop(
+        routes,
+        overrides,
+        has_enabled,
+        current_accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_outbox_pass_with_stop(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    has_enabled: bool,
+    current_accounts: &mut Vec<DiscoveredAccount>,
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+    stop: Option<StopSignal<'_>>,
+) -> Option<i64> {
     // Reuse live `current_accounts` on periodic outbox ticks when an account is
     // already known to be enabled; if an outbox wake arrives while `has_enabled`
     // is still false (e.g., an account was enabled after startup and outbox woke
@@ -438,38 +596,53 @@ async fn run_outbox_pass(
     // the reaped accounts (failing closed on error) before reconciling so
     // `needs_login` / `kicked` / `logged_out` bridges are never respawned.
     let reaped = reap_finished_sessions(sessions).await;
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return None;
+    }
     if !has_enabled {
         remove_accounts(current_accounts, &reaped);
-        if refresh_all_accounts(routes, current_accounts).await {
-            reconcile_sessions(
+        let refreshed =
+            run_unless_stopped(stop, refresh_all_accounts(routes, current_accounts)).await?;
+        if refreshed && !stop.is_some_and(StopSignal::is_stopped) {
+            reconcile_sessions_with_stop(
                 routes,
                 overrides,
                 current_accounts,
                 sessions,
                 qq_token_caches,
                 feishu_token_caches,
+                stop,
             )
             .await;
         }
     } else if !reaped.is_empty() {
-        refresh_reaped_accounts(routes, &reaped, current_accounts).await;
-        reconcile_sessions(
+        run_unless_stopped(
+            stop,
+            refresh_reaped_accounts(routes, &reaped, current_accounts),
+        )
+        .await?;
+        reconcile_sessions_with_stop(
             routes,
             overrides,
             current_accounts,
             sessions,
             qq_token_caches,
             feishu_token_caches,
+            stop,
         )
         .await;
     }
-    drain_all_owners(
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return None;
+    }
+    drain_all_owners_with_stop(
         routes,
         overrides,
         current_accounts,
         sessions,
         qq_token_caches,
         feishu_token_caches,
+        stop,
     )
     .await
 }
@@ -502,6 +675,7 @@ async fn reap_finished_sessions(
     reaped
 }
 
+#[cfg(test)]
 async fn reconcile_sessions(
     routes: &Arc<NativeRoutes>,
     overrides: &SupervisorOverrides,
@@ -510,9 +684,37 @@ async fn reconcile_sessions(
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) {
+    reconcile_sessions_with_stop(
+        routes,
+        overrides,
+        accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+        None,
+    )
+    .await;
+}
+
+async fn reconcile_sessions_with_stop(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    accounts: &mut Vec<DiscoveredAccount>,
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+    stop: Option<StopSignal<'_>>,
+) {
     let reaped = reap_finished_sessions(sessions).await;
-    if !reaped.is_empty() {
-        refresh_reaped_accounts(routes, &reaped, accounts).await;
+    if !reaped.is_empty()
+        && run_unless_stopped(stop, refresh_reaped_accounts(routes, &reaped, accounts))
+            .await
+            .is_none()
+    {
+        return;
+    }
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return;
     }
 
     let mut desired: BTreeMap<(i64, String), &Map<String, Value>> = BTreeMap::new();
@@ -546,10 +748,10 @@ async fn reconcile_sessions(
             Some(_) => None,
         })
         .collect();
-    for key in to_stop {
-        if let Some(session) = sessions.remove(&key) {
-            session.stop_and_join().await;
-        }
+    stop_sessions(to_stop.into_iter().filter_map(|key| sessions.remove(&key))).await;
+
+    if stop.is_some_and(StopSignal::is_stopped) {
+        return;
     }
 
     // Start sessions for every desired (owner, channel) without a live task.
@@ -701,6 +903,7 @@ async fn reconcile_sessions(
     }
 }
 
+#[cfg(test)]
 async fn drain_all_owners(
     routes: &Arc<NativeRoutes>,
     overrides: &SupervisorOverrides,
@@ -709,10 +912,34 @@ async fn drain_all_owners(
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> Option<i64> {
+    drain_all_owners_with_stop(
+        routes,
+        overrides,
+        accounts,
+        sessions,
+        qq_token_caches,
+        feishu_token_caches,
+        None,
+    )
+    .await
+}
+
+async fn drain_all_owners_with_stop(
+    routes: &Arc<NativeRoutes>,
+    overrides: &SupervisorOverrides,
+    accounts: &mut [DiscoveredAccount],
+    sessions: &mut HashMap<(i64, String), ActiveSession>,
+    qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+    stop: Option<StopSignal<'_>>,
+) -> Option<i64> {
     let mut earliest_retry: Option<i64> = None;
     let mut github_owners = HashSet::new();
 
     for acc in accounts.iter_mut() {
+        if stop.is_some_and(StopSignal::is_stopped) {
+            break;
+        }
         let enabled = acc
             .record
             .get("enabled")
@@ -730,7 +957,7 @@ async fn drain_all_owners(
         if account_is_terminal_stopped(&acc.record) {
             continue;
         }
-        let retry = drain_outbox_for_channel(
+        let retry = drain_outbox_for_channel_with_stop(
             routes,
             overrides,
             acc.owner,
@@ -739,6 +966,7 @@ async fn drain_all_owners(
             sessions,
             qq_token_caches,
             feishu_token_caches,
+            stop,
         )
         .await;
         if let Some(at) = retry {
@@ -751,7 +979,7 @@ async fn drain_all_owners(
 /// Drain `u{owner}/outbox-active/{channel}:*` in per-thread `queueSeq` order
 /// for one `(owner, channel)`. Public within crate for direct behavioral tests.
 #[allow(clippy::too_many_arguments)]
-async fn drain_outbox_for_channel(
+async fn drain_outbox_for_channel_with_stop(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
     owner: i64,
@@ -760,9 +988,12 @@ async fn drain_outbox_for_channel(
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
     feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
+    stop: Option<StopSignal<'_>>,
 ) -> Option<i64> {
     let prefix = format!("u{owner}/outbox-active/{channel}:");
-    let Ok(index_rows) = store_scan_with(&routes.store, &prefix).await else {
+    let Some(Ok(index_rows)) =
+        run_unless_stopped(stop, store_scan_with(&routes.store, &prefix)).await
+    else {
         return None;
     };
     if index_rows.is_empty() {
@@ -771,6 +1002,9 @@ async fn drain_outbox_for_channel(
 
     let mut loaded: Vec<(String, Map<String, Value>, i64, String, i64)> = Vec::new();
     for idx_row in index_rows {
+        if stop.is_some_and(StopSignal::is_stopped) {
+            return None;
+        }
         let Some(index_key) = idx_row
             .get("key")
             .and_then(Value::as_str)
@@ -788,7 +1022,9 @@ async fn drain_outbox_for_channel(
             continue;
         };
         let outbox_key = format!("u{owner}/outbox/{item_id}");
-        let Ok((Some(item), item_ver)) = store_get_with(&routes.store, &outbox_key).await else {
+        let get_result =
+            run_unless_stopped(stop, store_get_with(&routes.store, &outbox_key)).await?;
+        let Ok((Some(item), item_ver)) = get_result else {
             continue;
         };
         let state = item.get("state").and_then(Value::as_str).unwrap_or("");
@@ -812,7 +1048,13 @@ async fn drain_outbox_for_channel(
     let mut earliest_retry: Option<i64> = None;
 
     for group in groups {
+        if stop.is_some_and(StopSignal::is_stopped) {
+            return earliest_retry;
+        }
         for pos in group {
+            if stop.is_some_and(StopSignal::is_stopped) {
+                return earliest_retry;
+            }
             let Some((outbox_key, mut item, mut item_ver, index_key, index_ver)) =
                 loaded.get(pos).cloned()
             else {
@@ -2218,5 +2460,108 @@ mod tests {
                 .is_some_and(|d| !d.is_empty()),
             "expected non-empty errorDetail on deferred outbox item, got {tg_item}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_stops_multiple_sessions_concurrently() {
+        let count = 4usize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(count));
+        let stopped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut sessions = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (stop_tx, stop_rx) = oneshot::channel();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::clone(&barrier);
+            let stopped_count = Arc::clone(&stopped_count);
+            let task = tokio::spawn(async move {
+                let _ = stop_rx.await;
+                // All 4 sessions must be signalled concurrently to pass this barrier
+                // without hitting the 3s per-session timeout.
+                barrier.wait().await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                stopped_count.fetch_add(1, Ordering::SeqCst);
+            });
+            sessions.push(ActiveSession {
+                binding: Value::Null,
+                stop_tx: Some(stop_tx),
+                stop_flag,
+                task,
+                wecom_handle: None,
+                qq_tokens: None,
+                feishu_tokens: None,
+            });
+        }
+
+        tokio::time::timeout(Duration::from_millis(400), stop_sessions(sessions))
+            .await
+            .expect("slow-stopping sessions did not stop concurrently");
+        assert_eq!(stopped_count.load(Ordering::SeqCst), count);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn begin_stop_interrupts_slow_read_only_discovery_pass() {
+        use std::sync::mpsc;
+
+        struct BlockingScanStore {
+            entered: Arc<std::sync::Barrier>,
+            release_rx: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl crate::routes::ApiStoragePort for BlockingScanStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.list" {
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        self.entered.wait();
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                Ok(Value::Array(Vec::new()))
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        let _release = Release(Some(tx));
+        let store = Arc::new(BlockingScanStore {
+            entered: Arc::clone(&entered),
+            release_rx: std::sync::Mutex::new(Some(rx)),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let handle = start(routes);
+
+        let entered_bg = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || {
+            entered_bg.wait();
+        })
+        .await
+        .unwrap();
+
+        handle.begin_stop();
+        tokio::time::timeout(Duration::from_millis(300), handle.stop())
+            .await
+            .expect("stop should interrupt read-only startup discovery promptly");
     }
 }

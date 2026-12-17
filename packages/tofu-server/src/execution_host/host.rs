@@ -9,8 +9,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use tofu_core_rs::engine::ports::EventSink;
@@ -26,7 +26,8 @@ use crate::execution_host::engine::{
 use crate::execution_host::error::{HostError, OWNER};
 use crate::execution_host::ops::{
     AbortReceipt, AbortRequest, BackgroundCommandRequest, EventRequest, ExecutionHostPort,
-    HostCapability, StartReceipt, StartRequest, SteerReceipt, SteerRequest, TaskSnapshot,
+    HostCapability, ShutdownSummary, StartReceipt, StartRequest, SteerReceipt, SteerRequest,
+    TaskSnapshot,
 };
 use crate::execution_host::storage_fence::StorageReadinessFence;
 use crate::execution_host::task::{SessionReport, TaskControl, TaskStatus};
@@ -45,6 +46,7 @@ struct ActiveTask {
     registered_at: SystemTime,
     control: Arc<TaskControl>,
     join: Option<std::thread::JoinHandle<()>>,
+    done: Arc<AtomicBool>,
 }
 
 /// Default `ResourceClass::Retention` TTL for in-memory settled task receipts
@@ -144,6 +146,10 @@ impl<T: OwnedConversationTask> TaskTable<T> {
 
     fn values_mut(&mut self) -> std::collections::hash_map::ValuesMut<'_, String, T> {
         self.by_id.values_mut()
+    }
+
+    fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, String, T> {
+        self.by_id.iter_mut()
     }
 
     fn insert(&mut self, task_id: String, entry: T) {
@@ -321,6 +327,73 @@ impl SettledTable {
     }
 }
 
+#[derive(Default)]
+struct ExitTrackerState {
+    deadline: Option<Instant>,
+    drained: bool,
+}
+
+/// Shared mutex/condvar completion signal so `shutdown_until` wakes as soon as
+/// any worker thread exits without busy-polling or arbitrary sleep intervals.
+#[derive(Default)]
+struct WorkerExitTracker {
+    state: Mutex<ExitTrackerState>,
+    changed: Condvar,
+}
+
+impl WorkerExitTracker {
+    fn record_deadline_if_unset(&self, deadline: Instant) -> Instant {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state.deadline.get_or_insert(deadline)
+    }
+
+    fn tighten_deadline(&self, deadline: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.deadline = Some(match state.deadline {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deadline
+    }
+
+    fn mark_drained(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.drained = true;
+    }
+
+    fn is_drained(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).drained
+    }
+}
+
+struct WorkerExitGuard {
+    done: Arc<AtomicBool>,
+    tracker: Arc<WorkerExitTracker>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        // Hold the tracker mutex while publishing `done = true` so a waiter
+        // checking `done` before `Condvar::wait_timeout` cannot miss the wakeup.
+        let _state = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.done.store(true, Ordering::Release);
+        self.tracker.changed.notify_all();
+    }
+}
+
+struct PendingWorker {
+    task_id: String,
+    attempt_id: String,
+    handle: std::thread::JoinHandle<()>,
+    done: Arc<AtomicBool>,
+}
+
 type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
 
 struct HostInner {
@@ -336,6 +409,7 @@ struct HostInner {
     shutting_down: AtomicBool,
     compact_settled_reports: AtomicBool,
     storage_fence: Arc<StorageReadinessFence>,
+    exit_tracker: Arc<WorkerExitTracker>,
 }
 
 impl HostInner {
@@ -436,6 +510,7 @@ impl NativeExecutionHost {
                 shutting_down: AtomicBool::new(false),
                 compact_settled_reports: AtomicBool::new(false),
                 storage_fence: StorageReadinessFence::shared(),
+                exit_tracker: Arc::new(WorkerExitTracker::default()),
             }),
         }
     }
@@ -515,6 +590,7 @@ impl NativeExecutionHost {
                     self.inner.compact_settled_reports.load(Ordering::Relaxed),
                 ),
                 storage_fence: fence,
+                exit_tracker: Arc::new(WorkerExitTracker::default()),
             }),
         }
     }
@@ -528,6 +604,10 @@ impl NativeExecutionHost {
     /// front without blocking on thread joins (safe on async executors).
     pub fn cancel_active(&self, reason: &str) -> usize {
         self.inner.storage_fence.begin_drain(reason);
+        let _ = self
+            .inner
+            .exit_tracker
+            .record_deadline_if_unset(Instant::now() + crate::server::shutdown_budget());
         let controls: Vec<Arc<TaskControl>> = {
             let _admission = self
                 .inner
@@ -548,6 +628,57 @@ impl NativeExecutionHost {
             }
         }
         cancelled
+    }
+
+    /// Return the recorded shutdown deadline (captured at the first
+    /// `cancel_active` / `shutdown_until`), or derive one from the existing
+    /// supervisor shutdown contract (`TOFU_SHUTDOWN_HARD_SECS` minus
+    /// `RUNTIME_SHUTDOWN_JOIN_SECONDS`).
+    pub fn shutdown_deadline(&self) -> Instant {
+        self.inner
+            .exit_tracker
+            .deadline()
+            .unwrap_or_else(|| Instant::now() + crate::server::shutdown_budget())
+    }
+
+    /// Cancel every active task with `reason` and wait on the shared exit
+    /// condvar until `deadline` for worker threads to finish, cleanly joining
+    /// cooperative workers and detaching any wedged worker still running at
+    /// `deadline`.
+    pub fn shutdown_until(&self, reason: &str, deadline: Instant) -> ShutdownSummary {
+        self.inner.storage_fence.begin_drain(reason);
+        self.inner.exit_tracker.tighten_deadline(deadline);
+        let mut pending = Vec::new();
+        let mut controls = Vec::new();
+        {
+            let _admission = self
+                .inner
+                .admission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner.shutting_down.store(true, Ordering::SeqCst);
+            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            for (task_id, entry) in active.iter_mut() {
+                controls.push(Arc::clone(&entry.control));
+                if let Some(handle) = entry.join.take() {
+                    pending.push(PendingWorker {
+                        task_id: task_id.clone(),
+                        attempt_id: entry.attempt_id.clone(),
+                        handle,
+                        done: Arc::clone(&entry.done),
+                    });
+                }
+            }
+        }
+        for control in &controls {
+            if !control.status().is_terminal() {
+                control.cancel(reason);
+            }
+        }
+        let summary =
+            join_worker_threads_for_shutdown(pending, &self.inner.exit_tracker, deadline, reason);
+        self.inner.exit_tracker.mark_drained();
+        summary
     }
 
     /// Wait for a task's terminal report using its `TaskControl` condition
@@ -927,6 +1058,11 @@ impl ExecutionHostPort for NativeExecutionHost {
         let task_kind = task_kind_from_context(&request.context);
         let meta_extra = task_meta_from_context(&request.context);
         let created_at_ms = now_unix_ms();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let exit_guard = WorkerExitGuard {
+            done: Arc::clone(&worker_done),
+            tracker: Arc::clone(&self.inner.exit_tracker),
+        };
         {
             let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             active.insert(
@@ -941,6 +1077,7 @@ impl ExecutionHostPort for NativeExecutionHost {
                     registered_at: SystemTime::now(),
                     control: Arc::clone(&control),
                     join: None,
+                    done: worker_done,
                 },
             );
         }
@@ -960,77 +1097,86 @@ impl ExecutionHostPort for NativeExecutionHost {
         let spawned = std::thread::Builder::new()
             .name(format!("tofu-exec-{}", short_name(&key)))
             .spawn(move || {
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    launcher.launch_prepared(
-                        &thread_request,
-                        prepared,
-                        Arc::clone(&thread_control),
-                        cancel,
-                        sink,
-                    )
-                }));
-                let report = match outcome {
-                    Ok(Ok(report)) => report,
-                    Ok(Err(error)) => failed_report(&thread_request, &error),
-                    Err(_) => failed_report_detail(
-                        &thread_request,
-                        "execution_thread_panicked",
-                        "the resident execution thread panicked",
-                    ),
-                };
-                thread_control.finish(report.clone());
-                if let Some(inner) = Weak::upgrade(&weak) {
-                    if let Some(observer) = inner.settlement.get() {
-                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                            observer(&thread_request, &report);
-                        })) {
-                            let detail = payload
-                                .downcast_ref::<&str>()
-                                .copied()
-                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                .unwrap_or("non-string panic payload");
-                            eprintln!(
-                                "[tofu-exec-host] settlement observer panicked for task {}: {}",
-                                thread_key, detail
-                            );
+                // Dropped last so `done` + condvar notification fires only after
+                // the launcher, settlement observer, active/settled tables, and
+                // every captured handle are released.
+                let _exit_guard = exit_guard;
+                {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        launcher.launch_prepared(
+                            &thread_request,
+                            prepared,
+                            Arc::clone(&thread_control),
+                            cancel,
+                            sink,
+                        )
+                    }));
+                    let report = match outcome {
+                        Ok(Ok(report)) => report,
+                        Ok(Err(error)) => failed_report(&thread_request, &error),
+                        Err(_) => failed_report_detail(
+                            &thread_request,
+                            "execution_thread_panicked",
+                            "the resident execution thread panicked",
+                        ),
+                    };
+                    thread_control.finish(report.clone());
+                    if let Some(inner) = Weak::upgrade(&weak) {
+                        if let Some(observer) = inner.settlement.get() {
+                            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                                observer(&thread_request, &report);
+                            })) {
+                                let detail = payload
+                                    .downcast_ref::<&str>()
+                                    .copied()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
+                                    .unwrap_or("non-string panic payload");
+                                eprintln!(
+                                    "[tofu-exec-host] settlement observer panicked for task {}: {}",
+                                    thread_key, detail
+                                );
+                            }
                         }
-                    }
-                    let status = report.status();
-                    let mut stored_report = report;
-                    if stored_report.terminal_committed
-                        && inner.compact_settled_reports.load(Ordering::Relaxed)
-                    {
-                        stored_report.content.clear();
-                        stored_report.content.shrink_to_fit();
-                        stored_report.tools.clear();
-                        stored_report.tools.shrink_to_fit();
-                    }
-                    let finished_at_ms = now_unix_ms();
-                    let mut settled = inner.settled.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
-                    if active
-                        .get(&thread_key)
-                        .is_some_and(|entry| entry.attempt_id == thread_attempt)
-                    {
-                        active.remove(&thread_key);
-                    }
-                    settled.insert(
-                        thread_key,
-                        SettledTask {
-                            owner_user_id: thread_owner,
-                            conversation_id: thread_conversation,
-                            attempt_id: thread_attempt,
-                            kind: thread_kind,
-                            meta_extra: thread_meta,
-                            created_at_ms: thread_created_at_ms,
+                        let status = report.status();
+                        let mut stored_report = report;
+                        if stored_report.terminal_committed
+                            && inner.compact_settled_reports.load(Ordering::Relaxed)
+                        {
+                            stored_report.content.clear();
+                            stored_report.content.shrink_to_fit();
+                            stored_report.tools.clear();
+                            stored_report.tools.shrink_to_fit();
+                        }
+                        let finished_at_ms = now_unix_ms();
+                        let mut settled = inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+                        if active
+                            .get(&thread_key)
+                            .is_some_and(|entry| entry.attempt_id == thread_attempt)
+                        {
+                            active.remove(&thread_key);
+                        }
+                        settled.insert(
+                            thread_key,
+                            SettledTask {
+                                owner_user_id: thread_owner,
+                                conversation_id: thread_conversation,
+                                attempt_id: thread_attempt,
+                                kind: thread_kind,
+                                meta_extra: thread_meta,
+                                created_at_ms: thread_created_at_ms,
+                                finished_at_ms,
+                                status,
+                                report: stored_report,
+                                last_activity_at_ms: thread_control.last_activity_at_ms(),
+                                retention_gen: 0,
+                            },
                             finished_at_ms,
-                            status,
-                            report: stored_report,
-                            last_activity_at_ms: thread_control.last_activity_at_ms(),
-                            retention_gen: 0,
-                        },
-                        finished_at_ms,
-                    );
+                        );
+                    }
+                    drop((launcher, thread_control, weak, thread_request));
                 }
             });
         match spawned {
@@ -1425,43 +1571,98 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn shutdown(&self, reason: &str) -> usize {
-        self.inner.storage_fence.begin_drain(reason);
-        let mut handles = Vec::new();
-        let mut controls = Vec::new();
+        let deadline = self.shutdown_deadline();
+        NativeExecutionHost::shutdown_until(self, reason, deadline).active
+    }
+
+    fn shutdown_until(&self, reason: &str, deadline: Instant) -> ShutdownSummary {
+        NativeExecutionHost::shutdown_until(self, reason, deadline)
+    }
+}
+
+/// Join worker threads during shutdown up to `deadline`, mirroring
+/// `tofu-core-rs::engine::serve::join_worker_threads_for_shutdown`. Any thread
+/// that finishes before `deadline` is cleanly joined; any wedged thread still
+/// running at `deadline` is detached with a diagnostic warning.
+fn join_worker_threads_for_shutdown(
+    mut pending: Vec<PendingWorker>,
+    tracker: &WorkerExitTracker,
+    deadline: Instant,
+    reason: &str,
+) -> ShutdownSummary {
+    let active = pending.len();
+    let mut joined = 0usize;
+    let reap_finished = |pending: &mut Vec<PendingWorker>, joined: &mut usize| {
+        let mut idx = 0;
+        while idx < pending.len() {
+            if pending[idx].done.load(Ordering::Acquire) || pending[idx].handle.is_finished() {
+                let worker = pending.swap_remove(idx);
+                let _ = worker.handle.join();
+                *joined += 1;
+            } else {
+                idx += 1;
+            }
+        }
+    };
+    while !pending.is_empty() {
+        reap_finished(&mut pending, &mut joined);
+        if pending.is_empty() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let state = tracker.state.lock().unwrap_or_else(|e| e.into_inner());
+        if pending
+            .iter()
+            .any(|worker| worker.done.load(Ordering::Acquire) || worker.handle.is_finished())
         {
-            let _admission = self
-                .inner
-                .admission
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            self.inner.shutting_down.store(true, Ordering::SeqCst);
-            let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
-            for entry in active.values_mut() {
-                controls.push(Arc::clone(&entry.control));
-                if let Some(handle) = entry.join.take() {
-                    handles.push(handle);
-                }
-            }
+            continue;
         }
-        for control in &controls {
-            if !control.status().is_terminal() {
-                control.cancel(reason);
-            }
-        }
-        let count = handles.len();
-        for handle in handles {
-            let _ = handle.join();
-        }
-        count
+        let _ = tracker
+            .changed
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    reap_finished(&mut pending, &mut joined);
+
+    let mut detached_threads = Vec::with_capacity(pending.len());
+    for worker in pending {
+        let thread = worker.handle.thread();
+        let thread_id = thread.id();
+        let thread_label = match thread.name() {
+            Some(name) if !name.is_empty() => format!("{name}({thread_id:?})"),
+            _ => format!("{thread_id:?}"),
+        };
+        eprintln!(
+            "[tofu-exec-host] detaching wedged worker thread past shutdown deadline \
+             task_id={} attempt_id={} thread_id={:?} thread={} reason={}",
+            worker.task_id, worker.attempt_id, thread_id, thread_label, reason
+        );
+        detached_threads.push(format!(
+            "task_id={} attempt_id={} thread={}",
+            worker.task_id, worker.attempt_id, thread_label
+        ));
+        drop(worker.handle);
+    }
+    ShutdownSummary {
+        active,
+        joined,
+        detached: detached_threads.len(),
+        detached_threads,
     }
 }
 
 impl Drop for NativeExecutionHost {
     fn drop(&mut self) {
         // Only the owner drops the inner host; a Weak-upgraded task thread
-        // never reaches this path.
-        if Arc::strong_count(&self.inner) == 1 {
-            let _ = self.shutdown("server_shutdown");
+        // never reaches this path. Skip if `shutdown_until` already drained so
+        // `Drop` never blocks twice on a detached worker.
+        if Arc::strong_count(&self.inner) == 1 && !self.inner.exit_tracker.is_drained() {
+            let deadline = self.shutdown_deadline();
+            let _ = NativeExecutionHost::shutdown_until(self, "server_shutdown", deadline);
         }
     }
 }
@@ -2212,5 +2413,165 @@ mod conversation_abort_tests {
             .expect("task-b settled");
         assert_eq!(rep_a.status(), TaskStatus::Aborted);
         assert_eq!(rep_b.status(), TaskStatus::Aborted);
+    }
+
+    #[test]
+    fn shutdown_until_detaches_wedged_worker_and_joins_cooperative_worker() {
+        use std::sync::{mpsc, Barrier};
+
+        struct MixedLauncher {
+            both_entered: Arc<Barrier>,
+            coop_exited: Arc<AtomicBool>,
+            wedged_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            wedged_exited: Arc<AtomicBool>,
+        }
+
+        impl SessionLauncher for MixedLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                if task.identity.task_id == "task-coop" {
+                    let (tx, rx) = mpsc::channel();
+                    let _guard = cancel.on_cancel(move || {
+                        let _ = tx.send(());
+                    });
+                    self.both_entered.wait();
+                    let _ = rx.recv();
+                    self.coop_exited.store(true, Ordering::SeqCst);
+                } else {
+                    let release_rx = self.wedged_release_rx.lock().unwrap().take().unwrap();
+                    self.both_entered.wait();
+                    // Deliberately ignore `cancel` until the test releases us.
+                    let _ = release_rx.recv();
+                    self.wedged_exited.store(true, Ordering::SeqCst);
+                }
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "aborted",
+                    terminal_committed: true,
+                    finish_reason: Some("aborted".to_owned()),
+                    content: String::new(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 0,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let both_entered = Arc::new(Barrier::new(3));
+        let coop_exited = Arc::new(AtomicBool::new(false));
+        let wedged_exited = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = mpsc::channel();
+        let _release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let host = Arc::new(NativeExecutionHost::with_event_sink(
+            Arc::new(MixedLauncher {
+                both_entered: Arc::clone(&both_entered),
+                coop_exited: Arc::clone(&coop_exited),
+                wedged_release_rx: Mutex::new(Some(release_rx)),
+                wedged_exited: Arc::clone(&wedged_exited),
+            }),
+            Arc::new(NullEventSink),
+        ));
+
+        let mut coop = request("conv-coop");
+        coop.identity.task_id = "task-coop".into();
+        let mut wedged = request("conv-wedged");
+        wedged.identity.task_id = "task-wedged".into();
+        wedged.identity.attempt_id = "attempt-wedged".into();
+        host.start(coop).expect("start coop");
+        host.start(wedged).expect("start wedged");
+        both_entered.wait();
+
+        let (done_tx, done_rx) = mpsc::channel::<ShutdownSummary>();
+        let shutdown_host = Arc::clone(&host);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(80);
+        let waiter = std::thread::spawn(move || {
+            let summary = shutdown_host.shutdown_until("test_shutdown", deadline);
+            let _ = done_tx.send(summary);
+        });
+
+        let summary = match done_rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(summary) => summary,
+            Err(_) => {
+                drop(_release_guard);
+                let _ = waiter.join();
+                panic!("shutdown_until hung past deadline with a wedged worker");
+            }
+        };
+        let elapsed = started.elapsed();
+        waiter.join().expect("shutdown caller exited");
+
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "shutdown_until took too long: {elapsed:?}"
+        );
+        assert!(
+            coop_exited.load(Ordering::SeqCst),
+            "cooperative worker must be joined before shutdown_until returns"
+        );
+        assert!(
+            !wedged_exited.load(Ordering::SeqCst),
+            "wedged worker must still be running when detached at deadline"
+        );
+        assert_eq!(summary.active, 2);
+        assert_eq!(summary.joined, 1);
+        assert_eq!(summary.detached, 1);
+        assert!(
+            summary
+                .detached_threads
+                .iter()
+                .any(|entry| entry.contains("task-wedged") && entry.contains("attempt-wedged")),
+            "detached thread detail missing identity: {:?}",
+            summary.detached_threads
+        );
+
+        // Dropping the host after `shutdown_until` must not block waiting on the detached worker.
+        let drop_started = Instant::now();
+        drop(host);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(200),
+            "Drop blocked after shutdown_until already drained"
+        );
+    }
+
+    #[test]
+    fn shutdown_until_returns_promptly_when_all_workers_cooperate() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let host = NativeExecutionHost::with_event_sink(
+            Arc::new(BlockingLauncher::with_barrier(Arc::clone(&entered))),
+            Arc::new(NullEventSink),
+        );
+        host.start(request("conv-fast-stop")).expect("start");
+        entered.wait();
+
+        let started = Instant::now();
+        let summary = host.shutdown_until("test_shutdown", started + Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cooperative shutdown waited unnecessarily: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(summary.active, 1);
+        assert_eq!(summary.joined, 1);
+        assert_eq!(summary.detached, 0);
+        assert!(summary.detached_threads.is_empty());
     }
 }

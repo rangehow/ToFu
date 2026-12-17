@@ -70,6 +70,7 @@ afterEach(() => {
   vi.doUnmock('./client-error');
   vi.doUnmock('./artifacts');
   vi.doUnmock('./motion');
+  vi.doUnmock('./conversations');
 });
 
 describe('createLazyAsyncDomain', () => {
@@ -190,6 +191,7 @@ describe('createLazyAsyncDomain', () => {
 describe('createEndpointRegistry lazy and eager domains', () => {
   const lazyKeys = [
     'tasks',
+    'conversations',
     'chat',
     'translate',
     'serverConfig',
@@ -307,7 +309,27 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     }).toEqual(preMotion);
   });
 
-  it('resolves, forwards arguments, and replaces registry slots for all 12 lazy domains', async () => {
+  it('serves conversations.exportMarkdownUrl synchronously without loading or prefixing and matches loaded output', async () => {
+    const { transport, requests } = createFakeTransport();
+    const api = createEndpointRegistry(transport, () => 'en');
+    const initialConversations = api.conversations;
+
+    const preUrl = api.conversations.exportMarkdownUrl('c/1?a=b');
+    expect(preUrl).toBe('/api/v4/conversations/c%2F1%3Fa%3Db/export?format=markdown');
+    expect(transport.resolvePath).not.toHaveBeenCalled();
+
+    await Promise.resolve();
+    expect(api.conversations).toBe(initialConversations);
+    expect(Object.keys(api.conversations)).toEqual([]);
+    expect(requests).toEqual([]);
+
+    await api.conversations.preview('c/1');
+    expect(api.conversations).not.toBe(initialConversations);
+    expect(Object.keys(api.conversations)).toContain('exportMarkdownUrl');
+    expect(api.conversations.exportMarkdownUrl('c/1?a=b')).toBe(preUrl);
+  });
+
+  it('resolves, forwards arguments, and replaces registry slots for all 13 lazy domains', async () => {
     const { transport, requests, setResponse } = createFakeTransport();
     const api = createEndpointRegistry(transport, () => 'en');
 
@@ -322,6 +344,22 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     expect(requests.at(-1)).toEqual({
       path: '/api/v4/tasks/task-9/abort',
       options: { method: 'POST', json: undefined, onError: 'null' },
+    });
+
+    const conversationsProxy = api.conversations;
+    setResponse({ id: 'conv/1', title: 'Hello' });
+    await expect(api.conversations.preview('conv/1')).resolves.toEqual({ id: 'conv/1', title: 'Hello' });
+    expect(api.conversations).not.toBe(conversationsProxy);
+    const conversationsLoaded = api.conversations;
+    await api.conversations.dismissPendingResume(['conv/1']);
+    expect(api.conversations).toBe(conversationsLoaded);
+    expect(requests.at(-2)).toEqual({
+      path: '/api/v4/conversations/conv%2F1/preview',
+      options: { method: 'GET', onError: 'null' },
+    });
+    expect(requests.at(-1)).toEqual({
+      path: '/api/v4/conversations/pending-resume/dismiss',
+      options: { method: 'POST', json: { conversationIds: ['conv/1'] }, onError: 'null' },
     });
 
     const chatProxy = api.chat;
@@ -449,12 +487,19 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     expect(api.health).not.toBe(initialHealth);
   });
 
-  it('defers importing client-error, artifacts, and motion and lets clientError.report rejections settle via .catch()', async () => {
+  it('defers importing conversations, client-error, artifacts, and motion and lets rejections retry cleanly', async () => {
     vi.resetModules();
+    let conversationsAttempts = 0;
     let clientErrorAttempts = 0;
     let artifactsLoads = 0;
     let motionLoads = 0;
+    const preview = vi.fn(async () => ({ id: 'c/1' }));
     const report = vi.fn(async () => null);
+    vi.doMock('./conversations', () => {
+      conversationsAttempts += 1;
+      if (conversationsAttempts === 1) throw new Error('offline conversations chunk');
+      return { createConversationsEndpoints: () => ({ preview }) };
+    });
     vi.doMock('./client-error', () => {
       clientErrorAttempts += 1;
       if (clientErrorAttempts === 1) throw new Error('offline client-error chunk');
@@ -473,7 +518,9 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     const { transport } = createFakeTransport();
     const api = freshCreateRegistry(transport, () => 'en');
     const initialClientError = api.clientError;
+    const initialConversations = api.conversations;
 
+    expect(api.conversations.exportMarkdownUrl('c/1')).toBe('/api/v4/conversations/c%2F1/export?format=markdown');
     api.artifacts.rawUrl('a/1');
     api.artifacts.viewUrl('a/1');
     api.artifacts.downloadUrl('a/1');
@@ -483,9 +530,21 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     api.motion.cinemaFileUrl('c/1', 'p');
     api.motion.cinemaSlidesPageHtmlUrl('c/1', 'p', 1, 2);
     await Promise.resolve();
+    expect(conversationsAttempts).toBe(0);
     expect(clientErrorAttempts).toBe(0);
     expect(artifactsLoads).toBe(0);
     expect(motionLoads).toBe(0);
+
+    const convFailure = await api.conversations.preview('c/1').then(
+      () => null,
+      (error: unknown) => error as { message?: string; cause?: { message?: string } },
+    );
+    expect(convFailure?.cause?.message ?? convFailure?.message).toContain('offline conversations chunk');
+    expect(api.conversations).toBe(initialConversations);
+    await expect(api.conversations.preview('c/1')).resolves.toEqual({ id: 'c/1' });
+    expect(conversationsAttempts).toBe(2);
+    expect(preview).toHaveBeenCalledWith('c/1');
+    expect(api.conversations).not.toBe(initialConversations);
 
     let caught: unknown = null;
     const settled = await Promise.resolve(api.clientError.report({ message: 'offline' })).catch((error: unknown) => {
@@ -511,7 +570,5 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     expect(Object.keys(api.users)).toContain('me');
     expect(Object.keys(api.folders)).toContain('list');
     expect(Object.keys(api.activity).length).toBeGreaterThan(0);
-    expect(Object.keys(api.conversations)).toContain('exportMarkdownUrl');
-    expect(typeof api.conversations.exportMarkdownUrl('c-1')).toBe('string');
   });
 });

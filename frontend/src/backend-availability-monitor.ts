@@ -10,7 +10,6 @@ import type {
   AvailabilityLogger,
   AvailabilitySchedule,
 } from './availability-monitor-ports';
-import { cleanupConnectivityHostIfEmpty, mountConnectivityBanner } from './connectivity-banner-host';
 
 export type BackendAvailabilityPhase = 'online' | 'suspect' | 'offline';
 
@@ -165,6 +164,28 @@ export function createBackendAvailabilityMonitor(
   };
   let cleanups: Array<() => void> = [];
   const phaseListeners = new Set<(phase: BackendAvailabilityPhase) => void>();
+  type ConnectivityBannerHost = typeof import('./connectivity-banner-host');
+  let bannerSeq = 0;
+  let bannerMountPending = false;
+  let connectivityHostModule: ConnectivityBannerHost | null = null;
+  let connectivityHostPromise: Promise<ConnectivityBannerHost> | null = null;
+
+  const loadConnectivityHost = (): Promise<ConnectivityBannerHost> => {
+    if (connectivityHostModule) return Promise.resolve(connectivityHostModule);
+    if (!connectivityHostPromise) {
+      connectivityHostPromise = import('./connectivity-banner-host').then(
+        (host) => {
+          connectivityHostModule = host;
+          return host;
+        },
+        (error: unknown) => {
+          connectivityHostPromise = null;
+          throw error;
+        },
+      );
+    }
+    return connectivityHostPromise;
+  };
 
   const setPhase = (next: BackendAvailabilityPhase): void => {
     if (state.phase === next) return;
@@ -231,8 +252,10 @@ export function createBackendAvailabilityMonitor(
   };
 
   const hideBanner = (): void => {
+    bannerSeq += 1;
+    bannerMountPending = false;
     state.banner?.remove();
-    cleanupConnectivityHostIfEmpty(browserDocument);
+    connectivityHostModule?.cleanupConnectivityHostIfEmpty(browserDocument);
     state.banner = null;
     state.elapsedElement = null;
   };
@@ -292,7 +315,7 @@ export function createBackendAvailabilityMonitor(
     : backendOfflineDescription()}`;
 
   const showBanner = (): void => {
-    if (state.banner?.isConnected) {
+    if (state.banner && (state.banner.isConnected || bannerMountPending)) {
       const title = state.banner.querySelector('strong');
       const description = state.banner.querySelector('.bom-desc');
       if (title) title.textContent = offlineTitle();
@@ -354,10 +377,32 @@ export function createBackendAvailabilityMonitor(
       ),
     );
     banner.append(icon, message, actions);
-    mountConnectivityBanner(browserDocument, banner);
+    const seq = ++bannerSeq;
     state.banner = banner;
     state.elapsedElement = elapsed;
     paintElapsed();
+    if (connectivityHostModule) {
+      bannerMountPending = false;
+      connectivityHostModule.mountConnectivityBanner(browserDocument, banner);
+      return;
+    }
+    bannerMountPending = true;
+    void loadConnectivityHost().then(
+      (host) => {
+        if (seq !== bannerSeq || state.banner !== banner) return;
+        bannerMountPending = false;
+        const existing = browserDocument.getElementById(OFFLINE_BANNER_ID);
+        if (existing && existing !== banner) existing.remove();
+        host.mountConnectivityBanner(browserDocument, banner);
+      },
+      (error: unknown) => {
+        if (seq !== bannerSeq || state.banner !== banner) return;
+        bannerMountPending = false;
+        state.banner = null;
+        state.elapsedElement = null;
+        ports.log.warn('[BackendAvailability] connectivity banner host load failed', error);
+      },
+    );
   };
 
   const prefixTitle = (): void => {

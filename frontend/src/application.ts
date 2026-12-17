@@ -14,7 +14,6 @@ import {
   type I18nDomain, type I18nKey, type UiLanguage,
 } from './i18n';
 import { createLanguageMirror } from './i18n/language-mirror';
-import { captureWebInstallPrompt, clearWebInstallPrompt } from './web-install';
 import type { createUsersEndpoints } from './api/endpoint-registry/users';
 import { installPageVisibilityAnimationGuard, setUiTranslator, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
@@ -26,7 +25,6 @@ import {
   observeAuthExpired,
   request,
 } from './api/transport';
-import { showAuthExpiredBanner } from './connectivity-banner-host';
 import { inspectSurfaceTree } from './surfaces/provenance';
 import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFromPath, workspacePath } from './application-shell/page-host';
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
@@ -900,17 +898,46 @@ export function startApplication(): Promise<void> {
   if (shouldPrewarmMarkdownForCurrentPath()) {
     void prewarmMarkdownVendors();
   }
-  window.addEventListener('beforeinstallprompt', captureWebInstallPrompt);
-  window.addEventListener('appinstalled', clearWebInstallPrompt);
+  let webInstallSeq = 0;
+  let webInstallModule: Promise<typeof import('./web-install')> | null = null;
+  const loadWebInstall = (): Promise<typeof import('./web-install')> => {
+    if (!webInstallModule) {
+      webInstallModule = import('./web-install').catch((error: unknown) => {
+        webInstallModule = null;
+        throw error;
+      });
+    }
+    return webInstallModule;
+  };
+  window.addEventListener('beforeinstallprompt', (event) => {
+    const seq = ++webInstallSeq;
+    void loadWebInstall().then(
+      (module) => { if (seq === webInstallSeq) module.captureWebInstallPrompt(event); },
+      (error: unknown) => { console.warn('[modules] web-install load failed', error); },
+    );
+  });
+  window.addEventListener('appinstalled', () => {
+    const seq = ++webInstallSeq;
+    void loadWebInstall().then(
+      (module) => { if (seq === webInstallSeq) module.clearWebInstallPrompt(); },
+      (error: unknown) => { console.warn('[modules] web-install load failed', error); },
+    );
+  });
   setRuntimeService('PageWakeCoordinator', getSharedPageWakeCoordinator());
   installPageVisibilityAnimationGuard(document);
   // Wire desktop browser session-expiry UX (outer gateway 401/403 + push 1008)
   // and read-only live surface provenance inspector for LLM/CDP debugging.
+  const displayAuthExpiredBanner = (reason: string): void => {
+    void import('./connectivity-banner-host').then(
+      (module) => { module.showAuthExpiredBanner({ reason }); },
+      (error: unknown) => { console.warn('[modules] connectivity banner host load failed', error); },
+    );
+  };
   observeAuthExpired(({ status }) => {
-    showAuthExpiredBanner({ reason: `http-${status}` });
+    displayAuthExpiredBanner(`http-${status}`);
   });
   window.addEventListener('tofu:push-policy-refused', () => {
-    showAuthExpiredBanner({ reason: 'push-1008' });
+    displayAuthExpiredBanner('push-1008');
   });
   const getDiagnosticsSnapshot = () => {
     const cs = getComputedStyle(document.documentElement);

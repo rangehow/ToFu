@@ -81,6 +81,10 @@ export function planModelPicker(
             channel_kind: opt.channel_kind,
             is_local_cli: Boolean(opt.is_local_cli),
             availability: opt.availability ?? model.availability,
+            context_window: opt.context_window ?? model.context_window,
+            max_output_tokens: opt.max_output_tokens ?? model.max_output_tokens,
+            pricing: opt.pricing ?? model.pricing,
+            reasoning_efforts: opt.reasoning_efforts ?? model.reasoning_efforts,
             wire_model_ids: wires.length ? wires : model.wire_model_ids,
           });
         }

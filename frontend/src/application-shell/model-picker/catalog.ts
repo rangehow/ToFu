@@ -1,7 +1,9 @@
 /** Owner-routing aggregate → model-first display rows. One capability union per model; pending offerings remain provider-scoped. */
 import type {
   ModelRoutingDocument,
+  ModelRoutingInferenceProfile,
   ModelRoutingOffering,
+  ModelRoutingPricing,
   ReasoningControls,
 } from '../../api/api-v1-model-routing.generated';
 import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
@@ -13,8 +15,27 @@ import type {
   DisabledProviderSummary,
   ExternalRuntimeCatalogEntry,
   PickerModel,
+  PickerPricing,
   ServiceTier,
 } from './types';
+
+function pickPositiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+}
+
+function pickPricing(raw?: ModelRoutingPricing | null): PickerPricing | undefined {
+  if (!raw || typeof raw.input !== 'number' || typeof raw.output !== 'number') return undefined;
+  if (!Number.isFinite(raw.input) || !Number.isFinite(raw.output)) return undefined;
+  if (raw.currency !== 'USD' && raw.currency !== 'CNY') return undefined;
+  return { input: raw.input, output: raw.output, currency: raw.currency };
+}
+
+function pickEfforts(profile?: ModelRoutingInferenceProfile | null): readonly string[] | undefined {
+  const list = profile?.reasoning?.supported_efforts;
+  if (!Array.isArray(list) || list.length === 0) return undefined;
+  const clean = list.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return clean.length > 0 ? clean : undefined;
+}
 
 const NON_CHAT_CAP_SET = new Set<string>(CHAT_EXCLUDED_CAPS_FALLBACK);
 
@@ -187,6 +208,11 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     const offeringProv = (offering as { metadata_provenance?: MetadataProvenance }).metadata_provenance;
     const upstreamDisplayName = (offering as { upstream_display_name?: string }).upstream_display_name;
     const offeringKind = offering.model_kind || model?.model_kind;
+    const offeringCtx = pickPositiveInt(offering.context_window) ?? pickPositiveInt(model?.context_window);
+    const offeringMaxOut = pickPositiveInt(offering.max_output_tokens) ?? pickPositiveInt(model?.max_output_tokens);
+    const actualPricing = pickPricing(offering.actual_pricing);
+    const modelPricing = pickPricing(model?.official_pricing) ?? pickPricing(model?.list_pricing);
+    const offeringEfforts = pickEfforts(offering.inference_profile) ?? pickEfforts(model?.inference_profile);
     if (!model) {
       const modelId = offering.pending_model_id || '';
       pending.push({ model_id: modelId, display_name: upstreamDisplayName || '', creator_id: '', creator_name: '',
@@ -199,6 +225,10 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
         service_tier: serviceTier,
         channel_kind: channelKind,
         wire_model_ids: wires,
+        context_window: offeringCtx,
+        max_output_tokens: offeringMaxOut,
+        pricing: actualPricing,
+        reasoning_efforts: offeringEfforts,
         free_tier: isFree,
         has_free_option: isFree,
         has_direct_option: !isLocalCli,
@@ -221,6 +251,10 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
           availability: availability.get(selectionKey(model.creator_id, model.model_id, '', '')),
           provider_options: [], brand: model.creator_id || '', routing_v2: true, pending_identity: false,
           unregistered, metadata_provenance: modelProv, model_kind: model.model_kind || offering.model_kind,
+          context_window: pickPositiveInt(model.context_window) ?? offeringCtx,
+          max_output_tokens: pickPositiveInt(model.max_output_tokens) ?? offeringMaxOut,
+          pricing: modelPricing ?? actualPricing,
+          reasoning_efforts: pickEfforts(model.inference_profile) ?? offeringEfforts,
           free_tier: false, has_free_option: false, has_direct_option: false, is_local_cli: false,
         },
       };
@@ -235,6 +269,11 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
       offering_id: offering.offering_id, brand,
       free_tier: isFree, service_tier: serviceTier, channel_kind: channelKind,
       is_local_cli: isLocalCli, wire_model_ids: wires,
+      context_window: offeringCtx,
+      max_output_tokens: offeringMaxOut,
+      pricing: actualPricing ?? modelPricing,
+      has_actual_pricing: Boolean(actualPricing),
+      reasoning_efforts: offeringEfforts,
       availability: availability.get(selectionKey(model.creator_id, model.model_id, provider.provider_id, '')),
     });
   }

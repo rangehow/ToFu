@@ -209,8 +209,13 @@ class ProviderModelPicker {
     const keys = new Set(available.map(modelKey));
     for (const key of session.checked) if (!keys.has(key)) session.checked.delete(key);
     const query = session.query.trim().toLowerCase();
-    const rows = available.filter(model => !query ||
-      [model.display_name, model.model_id, model.creator_id].join(' ').toLowerCase().includes(query));
+    const tokens = query ? query.split(/\s+/) : [];
+    const rows = available.filter(model => {
+      if (!tokens.length) return true;
+      const raw = [model.display_name, model.model_id, model.creator_id].filter(Boolean).join(' ').toLowerCase();
+      const haystack = `${raw} ${raw.replace(/[-_./:]+/g, ' ')}`;
+      return tokens.every(tok => haystack.includes(tok));
+    });
     rows.sort((left, right) => String(left.display_name || left.model_id).localeCompare(
       String(right.display_name || right.model_id), undefined, {numeric: true, sensitivity: 'base'}));
     this.ports.renderRows(view, rows.slice(0, 120), session.checked, available.length ? 'filtered' : 'exhausted');
@@ -306,19 +311,29 @@ class ProviderModelPicker {
         void this.submitCustom();
       }
     };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && this.view(session)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.retire(session);
+      }
+    };
+    const ownerDoc = view.root.ownerDocument;
     view.root.addEventListener('click', backdrop);
     view.customInput.addEventListener('input', edit);
     view.customInput.addEventListener('keydown', enter);
-    const Observer = view.root.ownerDocument.defaultView?.MutationObserver;
+    ownerDoc.addEventListener('keydown', escape, true);
+    const Observer = ownerDoc.defaultView?.MutationObserver;
     const observer = Observer ? new Observer(() => {
       if (!session.view?.root.isConnected) this.retire(session);
     }) : null;
-    observer?.observe(view.root.ownerDocument.body, {childList: true, subtree: true});
+    observer?.observe(ownerDoc.body, {childList: true, subtree: true});
     return () => {
       observer?.disconnect();
       view.root.removeEventListener('click', backdrop);
       view.customInput.removeEventListener('input', edit);
       view.customInput.removeEventListener('keydown', enter);
+      ownerDoc.removeEventListener('keydown', escape, true);
     };
   }
 }

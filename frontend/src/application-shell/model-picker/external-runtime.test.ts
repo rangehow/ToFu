@@ -447,6 +447,165 @@ describe('external runtime model picker projection', () => {
 
     expect(rowFor('custom/day0-bare').querySelector('.ps-dd-model-badge--unreg')?.textContent).toBe('Pending');
     expect(rowFor('custom/day0-bare').querySelector('.ps-dd-model-badge--upstream')).toBeNull();
+
+    // Normalized alias search finds GPT-6.3 Astra via compact/spaced forms.
+    picker.filter('gpt 6.3');
+    expect(rowFor('gpt-6.3-astra').style.display).toBe('');
+    expect(rowFor('nemotron-3.5-super-vl').style.display).toBe('none');
+    picker.filter('gpt63');
+    expect(rowFor('gpt-6.3-astra').style.display).toBe('');
+    picker.filter('');
+
+    // Empty filter state renders one-click reset button and restores rows.
+    const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement;
+    search.value = 'nonexistent-model-xyz';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    const emptyBanner = list.querySelector<HTMLElement>('.ps-dd-filter-empty')!;
+    expect(emptyBanner.style.display).toBe('');
+    emptyBanner.querySelector<HTMLButtonElement>('.ps-dd-filter-reset')!.click();
+    expect(search.value).toBe('');
+    expect(rowFor('gpt-6.3-astra').style.display).toBe('');
     picker.destroy();
+  });
+
+  it('skips non-interactive coordinator banner in keyboard navigation and syncs cleanup when external code strips .open', async () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false"></button>
+        <div id="presetDropdown">
+          <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+          <div id="presetDropdownList"></div>
+        </div>
+      </div>
+    `;
+    const list = document.getElementById('presetDropdownList')!;
+    const wrapper = document.getElementById('presetWrapper')!;
+    const trigger = document.getElementById('presetToggle')!;
+    const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement;
+    const models: PickerModel[] = [
+      ...projectExternalRuntimeCatalog([antigravityEntry]),
+      { model_id: 'native-chat', display_name: 'Native Chat', creator_id: 'openai', creator_name: 'OpenAI', routing_v2: true },
+    ];
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => ({ modelId: '', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set<string>(),
+      isChatModel: () => true,
+      groupKey: m => m.external_runtime?.subscription || m.creator_id || 'other',
+      groupLabel: (_k, m) => m.provider_name || m.creator_name || 'Models',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: () => 'openai',
+      icon: () => '',
+      text: k => k,
+      select: () => {},
+      openSettings: () => {},
+      isCoordinatorConversation: () => true,
+    });
+    picker.populate(models);
+    picker.toggle(new MouseEvent('click'));
+    expect(list.querySelector('.ps-dd-banner')).not.toBeNull();
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(list.querySelector('.preset-dropdown-item[data-value="native-chat"] .ps-dd-model-choice'));
+
+    // Simulate main.js `_applyModelUI` removing `.open` directly.
+    wrapper.classList.remove('open');
+    await Promise.resolve();
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    picker.destroy();
+  });
+
+  it('promotes a hover-opened provider menu to pinned on click and switches out of keyboard mode only after real pointer motion', () => {
+    document.body.innerHTML = `
+      <div id="presetWrapper">
+        <button id="presetToggle" aria-expanded="false"></button>
+        <div id="presetDropdown">
+          <div id="presetDropdownSearch"><input id="presetDropdownSearchInput" /></div>
+          <div id="presetDropdownList"></div>
+        </div>
+      </div>
+    `;
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query.includes('hover: hover'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+    const list = document.getElementById('presetDropdownList')!;
+    const dropdown = document.getElementById('presetDropdown')!;
+    const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement;
+    const model: PickerModel = {
+      model_id: 'hybrid-1',
+      display_name: 'Hybrid One',
+      creator_id: 'openai',
+      creator_name: 'OpenAI',
+      routing_v2: true,
+      provider_options: [
+        { provider_id: 'p1', provider_name: 'Provider One' },
+        { provider_id: 'p2', provider_name: 'Provider Two' },
+      ],
+    };
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => ({ modelId: '', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set<string>(),
+      isChatModel: () => true,
+      groupKey: () => 'openai',
+      groupLabel: () => 'OpenAI',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: () => 'openai',
+      icon: () => '',
+      text: k => k,
+      select: () => {},
+      openSettings: () => {},
+    });
+    try {
+      picker.populate([model]);
+      picker.toggle(new MouseEvent('click'));
+      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      expect(dropdown.classList.contains('is-keyboard-nav')).toBe(true);
+
+      // First pointermove establishes baseline; stationary repeat keeps keyboard mode.
+      const move = (x: number, y: number) => {
+        const ev = new Event('pointermove', { bubbles: true }) as PointerEvent;
+        Object.defineProperties(ev, { clientX: { value: x }, clientY: { value: y }, pointerType: { value: 'mouse' } });
+        dropdown.dispatchEvent(ev);
+      };
+      move(100, 100);
+      move(100, 101);
+      expect(dropdown.classList.contains('is-keyboard-nav')).toBe(true);
+      move(112, 100);
+      expect(dropdown.classList.contains('is-keyboard-nav')).toBe(false);
+
+      // Hover opens submenu without stealing focus; clicking the same chip promotes instead of closing.
+      const chip = list.querySelector<HTMLButtonElement>('button.ps-dd-provider-chip')!;
+      const enter = new Event('pointerenter') as PointerEvent;
+      Object.defineProperty(enter, 'pointerType', { value: 'mouse' });
+      chip.dispatchEvent(enter);
+      const menu = document.getElementById('psProviderMenu');
+      expect(menu).not.toBeNull();
+      expect(menu?.contains(document.activeElement)).toBe(false);
+
+      chip.click();
+      expect(document.getElementById('psProviderMenu')).toBe(menu);
+      expect(menu?.contains(document.activeElement)).toBe(true);
+
+      // Second click (now pinned) toggles closed.
+      chip.click();
+      expect(document.getElementById('psProviderMenu')).toBeNull();
+    } finally {
+      window.matchMedia = origMatchMedia;
+      picker.destroy();
+    }
   });
 });

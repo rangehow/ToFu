@@ -4,7 +4,7 @@ import type { ModelDisplayUnit } from '../../core/model-display-fold';
 import { FOLD_ARROW } from './glyphs';
 import { isCurrentModel, type ModelPickerPorts, type PickerModel } from './types';
 import type { ModelPickerFilter, SearchRow } from './filter';
-export function renderModelUnit(unit: ModelDisplayUnit<PickerModel>, section: string, root: HTMLElement, ports: ModelPickerPorts,
+export function renderModelUnit(unit: ModelDisplayUnit<PickerModel>, section: string, root: HTMLElement | DocumentFragment, ports: ModelPickerPorts,
   filter: ModelPickerFilter, row: (model: PickerModel, section: string, options?: { sub?: boolean; rawId?: boolean; extraSearch?: string }) => SearchRow): void {
   const face = unit.face, document = ports.document;
   const extraSearch = unit.members.map(model => [model.model_id, model.display_name || '', ports.shortName(model.model_id)]

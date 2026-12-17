@@ -549,26 +549,52 @@ fn kill_process_group_if_unix(child_id: u32) {
     let _ = child_id;
 }
 
+/// Short Git probes often finish within one polling interval. On Linux, wait
+/// for that specific child's exit without relying on pipe EOF or SIGCHLD
+/// handlers. Child remains the only owner that collects the exit status.
+fn wait_until_exit(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(target_os = "linux")]
+    let mut pidfd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(child),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &pidfd {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+            if let Ok(timeout) = Timespec::try_from(remaining) {
+                let mut fds = [PollFd::new(fd, PollFlags::IN)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_) if fds[0].revents().contains(PollFlags::IN) => continue,
+                    _ => {}
+                }
+            }
+            // Older kernels and restricted processes can lack pidfd or ppoll.
+            pidfd = None;
+            continue;
+        }
+        std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
+    }
+}
+
 fn terminate_and_reap(child: &mut Child, reap_grace: Duration, context: &str) {
     let pid = child.id();
     kill_process_group_if_unix(pid);
     let _ = child.kill();
-    let grace_deadline = Instant::now() + reap_grace;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => {
-                let remaining = grace_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    eprintln!(
-                        "tofu-paper {context}: child pid={pid} did not exit within {}ms after kill; leaving unreaped",
-                        reap_grace.as_millis()
-                    );
-                    return;
-                }
-                std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
-            }
-        }
+    if let Ok(None) = wait_until_exit(child, Instant::now() + reap_grace) {
+        eprintln!(
+            "tofu-paper {context}: child pid={pid} did not exit within {}ms after kill; leaving unreaped",
+            reap_grace.as_millis()
+        );
     }
 }
 
@@ -601,26 +627,17 @@ pub fn run_command_bounded_with_grace(
         .map(|pipe| PipeReaderTask::spawn(pipe, max_stream_bytes));
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    terminate_and_reap(&mut child, reap_grace, context);
-                    break Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("{context} timed out after {}ms", timeout.as_millis()),
-                    ));
-                }
-                std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
-            }
-            Err(err) => {
-                terminate_and_reap(&mut child, reap_grace, context);
-                break Err(err);
-            }
-        }
-    };
+    let status = wait_until_exit(&mut child, deadline).and_then(|status| {
+        status.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{context} timed out after {}ms", timeout.as_millis()),
+            )
+        })
+    });
+    if status.is_err() {
+        terminate_and_reap(&mut child, reap_grace, context);
+    }
 
     let drain_deadline = Instant::now() + reap_grace;
     match status {
@@ -795,6 +812,35 @@ mod tests {
         assert_eq!(bib_envs.get("openin_any"), Some(&Some("p".to_string())));
         assert_eq!(bib_envs.get("openout_any"), Some(&Some("p".to_string())));
         assert_eq!(bib_envs.get("shell_escape"), Some(&Some("f".to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_wait_reports_exit_status_and_leaves_timeout_recovery_to_owner() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 13"])
+            .spawn()
+            .unwrap();
+        let status = wait_until_exit(&mut child, Instant::now() + Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(13));
+
+        // Block on the parent's stdin pipe until the caller releases it.
+        let mut blocked = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(wait_until_exit(&mut blocked, Instant::now())
+            .unwrap()
+            .is_none());
+        drop(blocked.stdin.take());
+        assert!(
+            wait_until_exit(&mut blocked, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .success()
+        );
     }
 
     #[cfg(unix)]

@@ -511,24 +511,54 @@ pub fn prepare_subagent_workspace(
 }
 
 pub fn worktree_dirty_files(workspace: &Path) -> Vec<String> {
-    git_cmd_output(workspace, &["status", "--porcelain"])
-        .map(|out| {
-            out.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    try_worktree_dirty_files(workspace).unwrap_or_default()
+}
+
+fn try_worktree_dirty_files(workspace: &Path) -> Result<Vec<String>, String> {
+    git_cmd_output(workspace, &["status", "--porcelain"]).map(|out| {
+        out.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// Auto-checkpoint uncommitted changes inside a managed worktree into a clean
 /// Git commit so edits are never stranded outside `HEAD` when landing.
 pub fn auto_checkpoint_worktree(workspace: &Path, agent_id: &str) -> Result<bool, String> {
-    let dirty = worktree_dirty_files(workspace);
-    if dirty.is_empty() {
+    if try_worktree_dirty_files(workspace)?.is_empty() {
         return Ok(false);
     }
+    commit_worktree_changes(workspace, agent_id)
+}
+
+/// A clean porcelain-v2 response already contains HEAD. Once an add or commit
+/// has run, obtain fresh facts and keep the existing porcelain-v1 file format.
+pub(in crate::engine) fn settled_worktree_status(
+    workspace: &Path,
+    checkpoint_agent: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    if let Some(agent) = checkpoint_agent {
+        let status = git_cmd_output(
+            workspace,
+            &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"],
+        )?;
+        if status.lines().all(|line| line.starts_with("# ")) {
+            let oid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("# branch.oid "))
+                .filter(|oid| !oid.is_empty() && oid.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or_else(|| "Missing HEAD in Git worktree status".to_owned())?;
+            return Ok((oid.to_owned(), Vec::new()));
+        }
+        commit_worktree_changes(workspace, agent)?;
+    }
+    let head = git_cmd_output(workspace, &["rev-parse", "HEAD"])?;
+    Ok((head, try_worktree_dirty_files(workspace)?))
+}
+
+fn commit_worktree_changes(workspace: &Path, agent_id: &str) -> Result<bool, String> {
     git_cmd_output(workspace, &["add", "-A"])?;
     let staged = run_git_status_bounded(
         workspace,
@@ -538,6 +568,11 @@ pub fn auto_checkpoint_worktree(workspace: &Path, agent_id: &str) -> Result<bool
     .map_err(|e| format!("git diff --cached failed: {e}"))?;
     if staged.success() {
         return Ok(false);
+    }
+    if staged.code() != Some(1) {
+        return Err(format!(
+            "Could not check staged worktree changes ({staged})"
+        ));
     }
     let msg = format!("swarm({agent_id}): checkpoint");
     git_cmd_output(
@@ -585,7 +620,7 @@ pub fn land_subagent_branch(
         ));
     }
     if let Some(ws) = workspace.filter(|p| p.is_dir()) {
-        let dirty = worktree_dirty_files(ws);
+        let dirty = try_worktree_dirty_files(ws)?;
         if !dirty.is_empty() {
             return Err(format!(
                 "Refusing to land branch `{branch}` while worktree still has {} uncommitted file(s)",
@@ -1597,6 +1632,44 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_requires_a_successful_status_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        assert!(auto_checkpoint_worktree(&missing, "w").is_err());
+        assert!(settled_worktree_status(&missing, Some("w")).is_err());
+        let repo = tmp.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".git/index"), b"unreadable index").unwrap();
+        assert!(auto_checkpoint_worktree(&repo, "w").is_err());
+        assert!(settled_worktree_status(&repo, Some("w")).is_err());
+        assert!(settled_worktree_status(&repo, None).is_err());
+    }
+
+    #[test]
+    fn settled_worktree_uses_the_current_head_and_refreshes_after_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let base = git_cmd_output(repo, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            settled_worktree_status(repo, Some("w")).unwrap(),
+            (base.clone(), vec![])
+        );
+        std::fs::write(repo.join("extra.txt"), "wip").unwrap();
+        let (head, dirty) = settled_worktree_status(repo, None).unwrap();
+        assert_eq!(head, base);
+        assert_eq!(dirty, ["?? extra.txt"]);
+        let (tip, dirty) = settled_worktree_status(repo, Some("w")).unwrap();
+        assert_ne!(tip, base);
+        assert!(dirty.is_empty());
+        assert_eq!(tip, git_cmd_output(repo, &["rev-parse", "HEAD"]).unwrap());
+        assert_eq!(
+            settled_worktree_status(repo, Some("w")).unwrap(),
+            (tip, vec![])
+        );
+    }
+
+    #[test]
     fn swarm_cleanup_checks_identity_before_touching_any_path() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -1656,6 +1729,90 @@ mod tests {
                 delete
             );
         }
+    }
+
+    #[test]
+    #[ignore = "manual timing of isolated local Swarm work with a fixed in-process reply"]
+    fn bench_empty_worker() {
+        use std::time::Instant;
+        struct Reply;
+        impl ProviderPort for Reply {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                send: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                send(StreamItem::Text("ok".into()));
+                ProviderOutcome::Completed {
+                    text: "ok".into(),
+                    tool_calls: vec![],
+                    finish_reason: "stop".into(),
+                    usage: json!({"prompt_tokens": 1, "completion_tokens": 1}),
+                    reasoning_blocks: vec![],
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let agents = root.path().join("agents");
+        init_repo(&repo);
+        let redactor = ExactValueRedactor::new([]);
+        // Include one cold sample before the same worker count as bench_worker_cleanup.
+        for i in 0..=12 {
+            let key = format!("w{i}");
+            let start = Instant::now();
+            let prepared =
+                prepare_subagent_workspace(&repo, &agents, "run-777", &key, true, None).unwrap();
+            let ready = Instant::now();
+            let ws = &prepared.workspace;
+            let branch = prepared.branch.as_deref().unwrap();
+            let out = run_subagent(SubagentRunConfig {
+                provider: &Reply,
+                redactor: &redactor,
+                owner_user_id: 7,
+                conversation_id: "isolated-blank",
+                workspace: ws,
+                data_root: root.path(),
+                task_id: &key,
+                model: "fixture",
+                role: "coder",
+                objective: "Reply ok without writing any files",
+                writable: true,
+                use_tools: true,
+                verification_command: None,
+                extra_hooks: vec![],
+                storage_client: None,
+                registry: None,
+                child_frame_id: None,
+                cancel: &CancelToken::new(),
+                system_prompt_override: None,
+            });
+            assert_eq!(out.status, "completed", "{:?}", out.error_message);
+            assert_eq!(out.rounds_used, 1);
+            let _result = out.to_result_json("fixture");
+            let settled = Instant::now();
+            let (head, dirty) = settled_worktree_status(ws, Some(&key)).unwrap();
+            assert_eq!(Some(&head), prepared.base_commit.as_ref());
+            assert!(dirty.is_empty());
+            let checked = Instant::now();
+            assert!(
+                cleanup_subagent_worktree(&repo, &agents, branch, Some(ws), true, false).unwrap()
+            );
+            let end = Instant::now();
+            assert!(!ws.exists());
+            eprintln!(
+                "worker {i} prepare_us={} run_us={} checkpoint_us={} cleanup_us={} total_us={}",
+                (ready - start).as_micros(),
+                (settled - ready).as_micros(),
+                (checked - settled).as_micros(),
+                (end - checked).as_micros(),
+                (end - start).as_micros()
+            );
+        }
+        assert!(git_cmd_output(&repo, &["branch", "--list", "swarm/*"])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

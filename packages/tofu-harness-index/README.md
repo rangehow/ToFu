@@ -8,6 +8,11 @@ Pure-Rust, transactional, COW-KV-backed **Hybrid Search & Memory Index** combini
 - **Reciprocal Rank Fusion (RRF)** (`1 / (k + rank_bm25) + 1 / (k + rank_vec)`) with exact namespace & structured metadata filtering and optional half-life temporal recency boost
 - **Multilingual Unicode NFKC + CJK + Code-Aware Tokenizer** (`camelCase`, `PascalCase`, `ACRONYMWord`, `snake_case`, `kebab-case`, `dotted.names`, `scoped::paths`, exact symbol retention, and dictionary-free CJK unigrams + bigrams)
 
+During an uncached filtered hybrid query, vector search reuses BM25's accepted
+and rejected document IDs. It checks the same filter for any ID BM25 did not
+examine, including candidates beyond the text ranking limit. These decisions
+expire with the query.
+
 ## Why KV-Backed?
 
 Every index structure — BM25 postings, corpus stats, document metadata, and every HNSW vector and neighbor list — lives strictly inside ordered key-value pairs behind the minimal [`KvRead`] and [`KvWrite`] traits.

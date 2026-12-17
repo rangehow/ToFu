@@ -17,6 +17,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::capabilities::read_features_flags_async;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, query_param, require_owner_id,
     tenant_id_str, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
@@ -386,7 +387,9 @@ fn read_resumable_migration_job(data_dir: &Path) -> Option<Value> {
         "total": 0,
     });
     let progress_path = data_dir.join(MIGRATION_PROGRESS_NAME);
-    if let Ok(text) = std::fs::read_to_string(&progress_path) {
+    if let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&progress_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
             let index = map.get("index").and_then(Value::as_i64).unwrap_or(0).max(0);
             let domains = map
@@ -456,7 +459,9 @@ fn read_feishu_idle_state(config_dir: &Path) -> Option<Value> {
 
     // Check server_config.json for GUI-applied Feishu configuration.
     let sc_path = config_dir.join("server_config.json");
-    if let Ok(text) = std::fs::read_to_string(&sc_path) {
+    if let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&sc_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    {
         if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) {
             if let Some(feishu) = doc.get("feishu").and_then(Value::as_object) {
                 if let Some(v) = feishu.get("app_id") {
@@ -710,7 +715,10 @@ pub(crate) async fn handle(
         ConfigSurfaceRoute::PrivateHostsList => {
             let file_path = routes.config_dir().join("private_hosts.json");
             let hosts = crate::spawn_blocking(move || {
-                let text = match std::fs::read_to_string(&file_path) {
+                let text = match read_regular_nofollow_to_string_bounded(
+                    &file_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                ) {
                     Ok(t) => t,
                     Err(_) => return Vec::new(),
                 };
@@ -1210,10 +1218,13 @@ pub(crate) async fn handle(
                 });
                 filtered.truncate(50);
 
-                let legacy_last = std::fs::read_to_string(&state_path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .and_then(|v| v.get("last_restart_at").cloned());
+                let legacy_last = read_regular_nofollow_to_string_bounded(
+                    &state_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                )
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| v.get("last_restart_at").cloned());
                 let rem = cooldown_remaining_for(approval_last.as_ref(), now, cooldown_sec).max(
                     cooldown_remaining_for(legacy_last.as_ref(), now, cooldown_sec),
                 );
@@ -1627,5 +1638,319 @@ mod tests {
         assert!(!text.contains("Corrupt("), "leaked Debug Corrupt: {text}");
         assert!(!text.contains("os error"), "leaked os error: {text}");
         assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.prev {
+                std::env::set_var(self.key, prev);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    fn init_migration_markers(data_dir: &Path) {
+        std::fs::create_dir_all(data_dir.join(MIGRATION_SOURCE_COPY_DIR)).unwrap();
+        std::fs::create_dir_all(data_dir.join("tofudb-authority")).unwrap();
+        std::fs::write(data_dir.join(MIGRATION_CHECKPOINT_NAME), "{}").unwrap();
+        std::fs::write(
+            data_dir
+                .join(MIGRATION_SOURCE_COPY_DIR)
+                .join(MIGRATION_SOURCE_COPY_NAME),
+            "db",
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn unblock_fifo_reader(fifo: &Path) {
+        let _ = rustix::fs::open(
+            fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_sync_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_async_without_blocking<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    async fn get_json(data_dir: &Path, path: &str) -> Value {
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(data_dir);
+        let principal = crate::auth::local_admin_context();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            path,
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            Some(&principal),
+            "req-cs",
+        )
+        .await
+        .expect("matched route");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_config_surface_reads_reject_oversize_symlink_and_fifo() {
+        let _env = EnvVarGuard::set("TOFU_LIFECYCLE_RESTART_COOLDOWN", "600");
+        let tmp = tempfile::tempdir().unwrap();
+        let recent_ts = now_seconds();
+
+        // Missing files preserve defaults.
+        let empty_data = tmp.path().join("empty");
+        init_migration_markers(&empty_data);
+        let empty_job = read_resumable_migration_job(&empty_data).unwrap();
+        assert_eq!(empty_job["progress"]["domain"], json!(""));
+        assert_eq!(
+            read_feishu_idle_state(&empty_data.join("config")).unwrap()["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            get_json(&empty_data, "/api/v4/private-hosts").await["data"]["hosts"],
+            json!([])
+        );
+        assert_eq!(
+            get_json(&empty_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"],
+            json!(0)
+        );
+
+        // Normal regular files load cleanly.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        init_migration_markers(&ok_data);
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let prog_ok = ok_data.join(MIGRATION_PROGRESS_NAME);
+        let sc_ok = ok_cfg.join("server_config.json");
+        let hosts_ok = ok_cfg.join("private_hosts.json");
+        let state_ok = ok_data.join("lifecycle_state.json");
+        std::fs::write(&prog_ok, r#"{"domain":"conversations","rows":1,"total":2}"#).unwrap();
+        std::fs::write(
+            &sc_ok,
+            r#"{"feishu":{"app_id":"cli_12345","app_secret":"secret"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&hosts_ok, r#"{"hosts":[{"host":"host.example.local"}]}"#).unwrap();
+        std::fs::write(&state_ok, format!(r#"{{"last_restart_at":{recent_ts}}}"#)).unwrap();
+        assert_eq!(
+            read_resumable_migration_job(&ok_data).unwrap()["progress"]["domain"],
+            json!("conversations")
+        );
+        assert_eq!(
+            read_feishu_idle_state(&ok_cfg).unwrap()["enabled"],
+            json!(true)
+        );
+        assert_eq!(
+            get_json(&ok_data, "/api/v4/private-hosts").await["data"]["hosts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            get_json(&ok_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) files fall back to defaults.
+        let big_len = crate::MAX_NATIVE_JSON_BODY_BYTES + 1;
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        init_migration_markers(&big_data);
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        std::fs::write(
+            big_data.join(MIGRATION_PROGRESS_NAME),
+            padded_json(r#"{"domain":"conversations","pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("server_config.json"),
+            padded_json(
+                r#"{"feishu":{"app_id":"cli_12345","app_secret":"secret"},"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("private_hosts.json"),
+            padded_json(
+                r#"{"hosts":[{"host":"host.example.local"}],"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_data.join("lifecycle_state.json"),
+            padded_json(
+                &format!(r#"{{"last_restart_at":{recent_ts},"pad":""#),
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_resumable_migration_job(&big_data).unwrap()["progress"]["domain"],
+            json!("")
+        );
+        assert_eq!(
+            read_feishu_idle_state(&big_cfg).unwrap()["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            get_json(&big_data, "/api/v4/private-hosts").await["data"]["hosts"],
+            json!([])
+        );
+        assert_eq!(
+            get_json(&big_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                ["cooldownRemainingSec"],
+            json!(0)
+        );
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            init_migration_markers(&link_data);
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&prog_ok, link_data.join(MIGRATION_PROGRESS_NAME)).unwrap();
+            std::os::unix::fs::symlink(&sc_ok, link_cfg.join("server_config.json")).unwrap();
+            std::os::unix::fs::symlink(&hosts_ok, link_cfg.join("private_hosts.json")).unwrap();
+            std::os::unix::fs::symlink(&state_ok, link_data.join("lifecycle_state.json")).unwrap();
+            assert_eq!(
+                read_resumable_migration_job(&link_data).unwrap()["progress"]["domain"],
+                json!("")
+            );
+            assert_eq!(
+                read_feishu_idle_state(&link_cfg).unwrap()["enabled"],
+                json!(false)
+            );
+            assert_eq!(
+                get_json(&link_data, "/api/v4/private-hosts").await["data"]["hosts"],
+                json!([])
+            );
+            assert_eq!(
+                get_json(&link_data, "/api/v4/update/lifecycle-approvals").await["data"]
+                    ["cooldownRemainingSec"],
+                json!(0)
+            );
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            init_migration_markers(&fifo_data);
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let prog_fifo = fifo_data.join(MIGRATION_PROGRESS_NAME);
+            let sc_fifo = fifo_cfg.join("server_config.json");
+            let hosts_fifo = fifo_cfg.join("private_hosts.json");
+            let state_fifo = fifo_data.join("lifecycle_state.json");
+            make_fifo(&prog_fifo);
+            make_fifo(&sc_fifo);
+            make_fifo(&hosts_fifo);
+            make_fifo(&state_fifo);
+
+            let fifo_data_bg = fifo_data.clone();
+            assert_eq!(
+                run_sync_without_blocking(&prog_fifo, "read_resumable_migration_job", move || {
+                    read_resumable_migration_job(&fifo_data_bg).unwrap()
+                })["progress"]["domain"],
+                json!("")
+            );
+            let fifo_cfg_bg = fifo_cfg.clone();
+            assert_eq!(
+                run_sync_without_blocking(&sc_fifo, "read_feishu_idle_state", move || {
+                    read_feishu_idle_state(&fifo_cfg_bg).unwrap()
+                })["enabled"],
+                json!(false)
+            );
+            assert_eq!(
+                run_async_without_blocking(
+                    &hosts_fifo,
+                    "private_hosts.json",
+                    get_json(&fifo_data, "/api/v4/private-hosts"),
+                )
+                .await["data"]["hosts"],
+                json!([])
+            );
+            assert_eq!(
+                run_async_without_blocking(
+                    &state_fifo,
+                    "lifecycle_state.json",
+                    get_json(&fifo_data, "/api/v4/update/lifecycle-approvals"),
+                )
+                .await["data"]["cooldownRemainingSec"],
+                json!(0)
+            );
+        }
     }
 }

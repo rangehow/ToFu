@@ -4,7 +4,7 @@ use super::subtitle_publication::{digest, needs_install, sync_directory};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 const PENDING: &str = ".scene_publication";
@@ -137,11 +137,7 @@ fn recover_with_sync(
     if !folder_exists(&pending)? {
         return Ok(());
     }
-    let receipt_path = pending.join(RECEIPT);
-    if !fs::symlink_metadata(&receipt_path)?.is_file() {
-        return Err(invalid("invalid scene publication receipt"));
-    }
-    let receipt: Receipt = serde_json::from_reader(File::open(receipt_path)?)?;
+    let receipt = read_receipt(&pending.join(RECEIPT))?;
     if receipt.owner != owner {
         return Err(invalid("scene publication owner changed"));
     }
@@ -191,6 +187,48 @@ fn recover_with_sync(
 
 pub(super) fn is_pending(job: &Path) -> io::Result<bool> {
     folder_exists(&job.join(PENDING))
+}
+
+fn read_receipt(receipt_path: &Path) -> io::Result<Receipt> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::io::Errno;
+        let fd = open(
+            receipt_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| match error {
+            Errno::LOOP | Errno::ISDIR | Errno::NXIO => {
+                invalid("invalid scene publication receipt")
+            }
+            other => io::Error::from(other),
+        })?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let link_meta = fs::symlink_metadata(receipt_path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(invalid("invalid scene publication receipt"));
+        }
+        File::open(receipt_path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(invalid("invalid scene publication receipt"));
+    }
+    let limit = crate::slides::pptx_qa::MAX_XML_BYTES;
+    if meta.len() > limit {
+        return Err(invalid("scene publication receipt exceeds byte limit"));
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(invalid("scene publication receipt exceeds byte limit"));
+    }
+    serde_json::from_slice(&buf).map_err(Into::into)
 }
 
 fn folder_exists(path: &Path) -> io::Result<bool> {
@@ -330,5 +368,118 @@ mod tests {
         assert!(!job.join(PENDING).exists());
         assert_eq!(fs::read(job.join(target)).unwrap(), b"after scene");
         fs::remove_dir_all(job).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_rejects_symlink_fifo_and_oversize_receipt_and_preserves_not_found() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let make_job = |tag: &str| -> (Cleanup, PathBuf, PathBuf) {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let scratch = std::env::temp_dir().join(format!(
+                "tofu-scene-receipt-{tag}-{}-{nonce}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir(&scratch).unwrap();
+            let job = scratch.canonicalize().unwrap();
+            let pending = job.join(PENDING);
+            fs::create_dir(&pending).unwrap();
+            (Cleanup(job.clone()), job, pending)
+        };
+
+        let valid_bytes = serde_json::to_vec(&Receipt {
+            owner: 1,
+            sources: vec![],
+            replacements: vec![],
+        })
+        .unwrap();
+
+        // Missing receipt -> NotFound.
+        let (_guard, job, _pending) = make_job("missing");
+        assert_eq!(
+            recover(&job, 1)
+                .expect_err("missing receipt must fail")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Symlink receipt -> InvalidData.
+        let (_guard, job, pending) = make_job("symlink");
+        let outside = job.join("outside.json");
+        fs::write(&outside, &valid_bytes).unwrap();
+        symlink(&outside, pending.join(RECEIPT)).unwrap();
+        assert_eq!(
+            recover(&job, 1)
+                .expect_err("symlink receipt must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(pending.exists());
+
+        // FIFO receipt -> InvalidData without blocking.
+        let (_guard, job, pending) = make_job("fifo");
+        let fifo = pending.join(RECEIPT);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let job_thread = job.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(recover(&job_thread, 1));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("scene_publication::recover blocked on FIFO receipt");
+            }
+        };
+        assert_eq!(
+            res.expect_err("FIFO receipt must fail").kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Oversize receipt (MAX_XML_BYTES + 1) -> InvalidData.
+        let (_guard, job, pending) = make_job("oversize");
+        let limit = crate::slides::pptx_qa::MAX_XML_BYTES as usize;
+        let mut oversize = valid_bytes.clone();
+        oversize.resize(limit + 1, b' ');
+        fs::write(pending.join(RECEIPT), &oversize).unwrap();
+        assert_eq!(
+            recover(&job, 1)
+                .expect_err("oversize receipt must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(pending.exists());
+
+        // Exact limit receipt (MAX_XML_BYTES) -> Ok.
+        let (_guard, job, pending) = make_job("exact");
+        let mut exact = valid_bytes;
+        exact.resize(limit, b' ');
+        fs::write(pending.join(RECEIPT), &exact).unwrap();
+        recover(&job, 1).expect("exact limit receipt must succeed");
+        assert!(!pending.exists());
     }
 }

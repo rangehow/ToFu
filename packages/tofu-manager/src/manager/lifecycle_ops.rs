@@ -11,9 +11,11 @@ use crate::lockstatus::port_accepts;
 use crate::mlog;
 use crate::preparation::{self, Parts};
 use crate::procfs::{self, hostname};
+use crate::resource_policy::persistent_data_path;
 use crate::server_binary;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
+use std::path::Path;
 use std::time::Instant;
 
 /// The identity of a restart this manager is performing.
@@ -171,7 +173,14 @@ impl LifecycleManager {
         if server_args.is_some() || server_env.is_some() {
             self.refresh_port(s);
         }
-        let status = self.lock_status(s);
+        let launch_data_dir = if let Some(prepared) = &prepared {
+            persistent_data_path(&self.project, &prepared.environment)
+        } else if explicit || server_env.is_some() {
+            crate::datapaths::storage_data_directory(&self.project, &Self::server_env(s))
+        } else {
+            self.worker_data_directory(s)
+        };
+        let status = crate::lockstatus::read_lock_status(&self.project, &launch_data_dir);
         let (conflict, foreign) = self.port_conflict(s, &status);
         if conflict {
             s.state.insert("desired".into(), json!("running"));
@@ -206,7 +215,8 @@ impl LifecycleManager {
                 self.status_locked(s, false),
             );
         }
-        let lease = self.wait_for_stopped_sidecar_release(s);
+        Self::remember_replacement_data_directory(s, &launch_data_dir);
+        let lease = self.wait_for_stopped_sidecar_release_at(&launch_data_dir);
         if self.storage_lease_blocks_worker(&lease) {
             Self::remember_blocked_replacement(s, source, &lease, prepared, explicit);
             let maintenance = self.defer_for_storage_lease(s, &lease, "");
@@ -563,12 +573,9 @@ impl LifecycleManager {
     pub(super) fn prepare_restart_drain(
         &self,
         s: &Inner,
-        forwarded: &Env,
+        target: &Path,
     ) -> Result<(Object, f64), String> {
-        let dotenv = envpolicy::read_dotenv(&self.project.join(".env")).unwrap_or_default();
-        let directory =
-            |env: &Env| crate::datapaths::worker_data_directory(&self.project, &dotenv, env);
-        let outgoing = directory(&Self::server_env(s));
+        let outgoing = self.worker_data_directory(s);
         let status = crate::lockstatus::read_lock_status(&self.project, &outgoing);
         if !status.truthy("running") {
             let foreign = Self::foreign_owner(s, &status);
@@ -576,9 +583,8 @@ impl LifecycleManager {
                 return Err(foreign);
             }
         }
-        let target = directory(forwarded);
         if target != outgoing {
-            let lock = crate::lockstatus::read_lock_status(&self.project, &target);
+            let lock = crate::lockstatus::read_lock_status(&self.project, target);
             let foreign = Self::foreign_owner(s, &lock);
             if !foreign.is_empty() {
                 return Err(foreign);
@@ -943,7 +949,8 @@ impl LifecycleManager {
             verified.duration_since(frontend_prepared).as_secs_f64(),
             persisted.duration_since(verified).as_secs_f64(),
         );
-        let drain = match self.prepare_restart_drain(&s, &forwarded) {
+        let target_data_dir = persistent_data_path(&self.project, &prepared.environment);
+        let drain = match self.prepare_restart_drain(&s, &target_data_dir) {
             Ok(drain) => drain,
             Err(error) => return self.refuse_restart(&mut s, "admission", &error, Object::new()),
         };

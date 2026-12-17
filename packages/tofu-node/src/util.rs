@@ -84,7 +84,7 @@ pub fn python_platform() -> &'static str {
 /// Truncate to at most `max` characters (Python slicing on code points).
 pub use tofu_bytes_util::truncate_chars;
 
-/// Output captured by [`run_bounded_output`].
+/// Output captured by [`run_bounded_output`] and [`run_bounded_output_with_timeout`].
 #[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub(crate) status: ExitStatus,
@@ -140,8 +140,24 @@ fn spawn_drain<R: Read + Send + 'static>(
 /// On timeout, the child is killed and reaped via `child.kill()` and
 /// `child.wait()`, and both drain threads are joined once the pipes close.
 pub(crate) fn run_bounded_output(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<BoundedOutput> {
+    run_bounded_output_with_timeout(cmd, Some(timeout), max_bytes)
+}
+
+/// Run `cmd` with `stdin(Stdio::null())`, piped stdout/stderr drained
+/// concurrently (each capped at `max_bytes` retained bytes while draining
+/// excess bytes to EOF), and an optional wall-clock `timeout`.
+///
+/// When `timeout` is `None`, the child is allowed to run to completion while
+/// both streams remain bounded in memory and drained to EOF. On timeout, the
+/// child is killed and reaped via `child.kill()` and `child.wait()`, and both
+/// drain threads are joined once the pipes close.
+pub(crate) fn run_bounded_output_with_timeout(
+    mut cmd: Command,
+    timeout: Option<Duration>,
     max_bytes: usize,
 ) -> io::Result<BoundedOutput> {
     let mut child = cmd
@@ -178,7 +194,7 @@ pub(crate) fn run_bounded_output(
             }
         };
 
-    let deadline = Instant::now().checked_add(timeout);
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     let mut timed_out = false;
     let mut status = None;
     let mut yielded_after_close = false;
@@ -392,6 +408,22 @@ mod tests {
         assert_eq!(out.stdout.len(), 1024);
         assert_eq!(out.stderr.len(), 1024);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_run_bounded_output_with_timeout_none_caps_and_drains_without_deadlock() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "cat >/dev/null; dd if=/dev/zero bs=65536 count=4 >&2 2>/dev/null; dd if=/dev/zero bs=65536 count=4 2>/dev/null",
+        ]);
+        let out = run_bounded_output_with_timeout(cmd, None, 1024).unwrap();
+        assert!(out.success(), "expected clean exit, got {out:?}");
+        assert!(!out.timed_out);
+        assert!(out.truncated);
+        assert_eq!(out.stdout.len(), 1024);
+        assert_eq!(out.stderr.len(), 1024);
     }
 
     #[cfg(unix)]

@@ -357,13 +357,21 @@ fn cmd_export(args: &[String]) -> i32 {
     0
 }
 
+fn read_import_bundle_raw(path: &Path) -> Result<String, String> {
+    let bytes = crate::companion::read_bounded_file_nofollow(
+        path,
+        tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES,
+    )?;
+    String::from_utf8(bytes).map_err(|err| err.to_string())
+}
+
 fn cmd_import(args: &[String]) -> i32 {
     let (project_opt, json_out, extra) = take_project_flag(args);
     let Some(file_arg) = extra.first() else {
         eprintln!("error: import requires a bundle file path");
         return 2;
     };
-    let raw = match fs::read_to_string(file_arg) {
+    let raw = match read_import_bundle_raw(Path::new(file_arg)) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("error reading {file_arg}: {err}");
@@ -862,5 +870,77 @@ mod tests {
         assert!(text.contains("Use MCP for external agents"));
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_import_rejects_symlink_fifo_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws1 = dir.path().join("ws1");
+        let ws2 = dir.path().join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+        let store1 = ProjectMemoryStore::new(&ws1);
+        let bundle = store1.export_bundle(None).unwrap();
+        let bundle_path = dir.path().join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&bundle_path, &link).unwrap();
+        assert_eq!(
+            cmd_import(&[
+                link.to_string_lossy().into(),
+                "--project".into(),
+                ws2.to_string_lossy().into(),
+            ]),
+            1
+        );
+
+        let fifo = dir.path().join("bundle.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_import_bundle_raw(&fifo_clone));
+        });
+        let fifo_res = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("read_import_bundle_raw blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert!(fifo_res.is_err());
+
+        let huge = dir.path().join("huge.json");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len(tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES as u64 + 1)
+            .unwrap();
+        assert!(read_import_bundle_raw(&huge)
+            .unwrap_err()
+            .contains("exceeds"));
+        assert_eq!(
+            cmd_import(&[
+                huge.to_string_lossy().into(),
+                "--project".into(),
+                ws2.to_string_lossy().into(),
+            ]),
+            1
+        );
+        assert_eq!(
+            cmd_import(&[
+                bundle_path.to_string_lossy().into(),
+                "--project".into(),
+                ws2.to_string_lossy().into(),
+            ]),
+            0
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::mlog;
 use crate::resource_policy::{self, Composition};
 use crate::timing::now;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 impl LifecycleManager {
@@ -280,13 +280,45 @@ impl LifecycleManager {
         env_from_value(s.state.get("serverEnv"))
     }
 
+    fn selected_data_directory(s: &Inner) -> Option<&Path> {
+        ["worker", "replacementRetry"].into_iter().find_map(|key| {
+            s.state
+                .get(key)
+                .and_then(|record| record.get("dataDirectory"))
+                .and_then(Value::as_str)
+                .map(Path::new)
+                .filter(|directory| directory.is_absolute())
+        })
+    }
+
+    pub(super) fn remember_replacement_data_directory(s: &mut Inner, directory: &Path) {
+        let mut retry = s.state.obj_of("replacementRetry");
+        retry.insert("dataDirectory".into(), json!(directory.to_string_lossy()));
+        s.state
+            .insert("replacementRetry".into(), Value::Object(retry));
+    }
+
+    pub(super) fn server_env_for_recovery(s: &Inner) -> Env {
+        let mut env = Self::server_env(s);
+        if let Some(directory) = Self::selected_data_directory(s) {
+            env.insert(
+                "TOFU_DATA_DIR".into(),
+                directory.to_string_lossy().into_owned(),
+            );
+        }
+        env
+    }
+
     pub(super) fn worker_data_directory(&self, s: &Inner) -> PathBuf {
-        let dotenv = envpolicy::read_dotenv(&self.project.join(".env")).unwrap_or_default();
-        datapaths::worker_data_directory(&self.project, &dotenv, &Self::server_env(s))
+        Self::selected_data_directory(s)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                datapaths::storage_data_directory(&self.project, &Self::server_env(s))
+            })
     }
 
     pub(super) fn storage_data_dir(&self, s: &Inner) -> PathBuf {
-        datapaths::storage_data_directory(&self.project, &Self::server_env(s))
+        self.worker_data_directory(s)
     }
 
     pub(super) fn lock_status(&self, s: &Inner) -> Object {
@@ -511,10 +543,14 @@ impl LifecycleManager {
         }
         let delay = Self::failure_retry_delay(consecutive, recent);
         s.state.insert("nextRetryAt".into(), json!(at + delay));
-        s.state.insert(
-            "replacementRetry".into(),
-            json!({"source": source, "resetFailed": reset_failed, "failedAt": at, "error": message.chars().take(2000).collect::<String>()}),
+        let retry = merge(
+            s.state.obj_of("replacementRetry"),
+            obj(
+                json!({"source": source, "resetFailed": reset_failed, "failedAt": at, "error": message.chars().take(2000).collect::<String>()}),
+            ),
         );
+        s.state
+            .insert("replacementRetry".into(), Value::Object(retry));
         s.replacement_inputs = inputs;
         let retrying = format!("{message}; retrying in {delay:.0}s");
         Self::set_observed(s, "starting", &retrying);

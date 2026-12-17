@@ -7,6 +7,7 @@
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;
+use crate::routes::database_panel::read_regular_nofollow_bounded;
 use crate::routes::{
     now_seconds, optional_str, parse_json_body, random_hex, require_owner_id, tenant_id_str,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
@@ -64,11 +65,15 @@ pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> 
 }
 
 pub(super) async fn read_cached_antigravity_models(data_dir: &Path) -> Vec<Value> {
-    let cached = tokio::fs::read(antigravity_cache_path(data_dir))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
+    let path = antigravity_cache_path(data_dir);
+    let cached = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
     cached
         .as_ref()
         .and_then(|entry| entry.get("models"))
@@ -102,10 +107,14 @@ pub(super) fn opencode_cache_path(data_dir: &Path) -> PathBuf {
 }
 
 pub(super) async fn read_cached_opencode_models(data_dir: &Path) -> Vec<Value> {
-    let cached = tokio::fs::read(opencode_cache_path(data_dir))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let path = opencode_cache_path(data_dir);
+    let cached = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     cached
         .as_ref()
         .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("opencode"))
@@ -1724,6 +1733,96 @@ mod tests {
                 .expect("read_legacy_agent_id must not block on FIFO");
             let _ = handle.join();
             assert_eq!(result, "");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_cached_cli_models_reject_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        let ag_path = antigravity_cache_path(data_dir);
+        let oc_path = opencode_cache_path(data_dir);
+        std::fs::create_dir_all(ag_path.parent().unwrap()).unwrap();
+
+        assert!(read_cached_antigravity_models(data_dir).await.is_empty());
+        assert!(read_cached_opencode_models(data_dir).await.is_empty());
+
+        let valid_ag =
+            r#"{"subscription":"antigravity","models":[{"id":"gemini-x","name":"Gemini X"}]}"#;
+        let valid_oc = r#"{"subscription":"opencode","models":[{"id":"oc-1","name":"OC 1"}]}"#;
+        std::fs::write(&ag_path, valid_ag).unwrap();
+        std::fs::write(&oc_path, valid_oc).unwrap();
+        assert_eq!(read_cached_antigravity_models(data_dir).await.len(), 1);
+        assert_eq!(read_cached_opencode_models(data_dir).await.len(), 1);
+
+        let mut over_ag = valid_ag.as_bytes().to_vec();
+        over_ag.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&ag_path, &over_ag).unwrap();
+        assert!(
+            read_cached_antigravity_models(data_dir).await.is_empty(),
+            "oversized antigravity cache must be rejected"
+        );
+        std::fs::remove_file(&ag_path).unwrap();
+
+        let mut over_oc = valid_oc.as_bytes().to_vec();
+        over_oc.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&oc_path, &over_oc).unwrap();
+        assert!(
+            read_cached_opencode_models(data_dir).await.is_empty(),
+            "oversized opencode cache must be rejected"
+        );
+        std::fs::remove_file(&oc_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+
+            let outside_ag = tmp.path().join("outside-ag.json");
+            let outside_oc = tmp.path().join("outside-oc.json");
+            std::fs::write(&outside_ag, valid_ag).unwrap();
+            std::fs::write(&outside_oc, valid_oc).unwrap();
+            std::os::unix::fs::symlink(&outside_ag, &ag_path).unwrap();
+            std::os::unix::fs::symlink(&outside_oc, &oc_path).unwrap();
+            assert!(
+                read_cached_antigravity_models(data_dir).await.is_empty(),
+                "symlink antigravity cache must be rejected"
+            );
+            assert!(
+                read_cached_opencode_models(data_dir).await.is_empty(),
+                "symlink opencode cache must be rejected"
+            );
+            std::fs::remove_file(&ag_path).unwrap();
+            std::fs::remove_file(&oc_path).unwrap();
+
+            for (label, fifo_path, is_ag) in
+                [("antigravity", ag_path, true), ("opencode", oc_path, false)]
+            {
+                let status = std::process::Command::new("mkfifo")
+                    .arg(&fifo_path)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let dir_bg = data_dir.to_path_buf();
+                let task = tokio::spawn(async move {
+                    if is_ag {
+                        read_cached_antigravity_models(&dir_bg).await.is_empty()
+                    } else {
+                        read_cached_opencode_models(&dir_bg).await.is_empty()
+                    }
+                });
+                match tokio::time::timeout(Duration::from_secs(1), task).await {
+                    Ok(Ok(empty)) => assert!(empty, "FIFO {label} cache must be rejected"),
+                    Ok(Err(e)) => panic!("{label} FIFO task panicked: {e}"),
+                    Err(_) => {
+                        let _ = open(
+                            &fifo_path,
+                            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        );
+                        panic!("{label} cache reader blocked on FIFO");
+                    }
+                }
+            }
         }
     }
 }

@@ -34,6 +34,17 @@ impl LifecycleManager {
         if configured_storage_connection(environment).is_some() {
             return "this launch uses an externally supplied storage connection".into();
         }
+        let selected_dir = crate::resource_policy::persistent_data_path(&self.project, environment);
+        let retained_dir = plan
+            .get("dataRoot")
+            .and_then(Value::as_str)
+            .map(std::path::Path::new);
+        if retained_dir != Some(selected_dir.as_path()) {
+            return format!(
+                "the retained storage host is not bound to the selected data directory {}",
+                selected_dir.display()
+            );
+        }
         let source = native_engine::engine_source_root(&self.project, environment);
         native_engine::retention_refusal_for_source(&self.project, &source, plan)
     }
@@ -141,7 +152,8 @@ impl LifecycleManager {
                 );
                 Self::note_unclean_close(s, "native storage", &retired);
             }
-            let lease = self.wait_for_stopped_sidecar_release(s);
+            let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
+            let lease = self.wait_for_stopped_sidecar_release_at(&data_dir);
             if self.storage_lease_blocks_worker(&lease) {
                 return Err(SpawnError::StorageLeaseStillHeld(lease));
             }
@@ -378,7 +390,8 @@ exec -a "$0" /bin/bash -c '
             "backend": "tofudb",
             "binary": engine,
             "binarySha256": digest,
-            "dataDirectory": fx.dir.join("authority"),
+            "dataRoot": fx.dir.join("data"),
+            "dataDirectory": fx.dir.join("data/tofudb-authority"),
         });
         let environment = Env::new();
         fx.mgr.storage.ensure(&plan, &environment).unwrap();
@@ -405,6 +418,22 @@ exec -a "$0" /bin/bash -c '
         let active_before_drift = fx
             .mgr
             .storage_retention_active(&mut state, &effective_environment);
+        let mut replacement_environment = effective_environment.clone();
+        replacement_environment.insert(
+            "TOFU_DATA_DIR".into(),
+            fx.dir
+                .join("replacement/data")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let replacement = fx.mgr.prepare_resident_services(
+            &replacement_environment,
+            false,
+            true,
+            Some(&runtime),
+            None,
+        );
+        assert!(replacement.unwrap_err().contains("selected data directory"));
         let mut external_environment = effective_environment.clone();
         external_environment.insert(
             "TOFU_STORAGE_CONNECTION_FILE".into(),

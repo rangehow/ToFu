@@ -200,6 +200,15 @@ struct ReleaseAsset {
     sums_url: String,
 }
 
+async fn read_staged_text(path: PathBuf, limit: usize) -> io::Result<String> {
+    let bytes = tokio::task::spawn_blocking(move || {
+        crate::slide_page_inventory::read_regular_nofollow_bounded(&path, limit as u64)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 async fn fetch_and_publish(
     asset_name: &str,
     staging: Staging,
@@ -215,7 +224,7 @@ async fn fetch_and_publish(
         Some(RELEASE_LIMIT),
     )
     .await?;
-    let raw = tokio::fs::read_to_string(&release_doc)
+    let raw = read_staged_text(release_doc, RELEASE_LIMIT)
         .await
         .map_err(|_| "release_invalid")?;
     let doc: Value = serde_json::from_str(&raw).map_err(|_| "release_invalid")?;
@@ -247,7 +256,7 @@ async fn fetch_and_publish(
         Some(SUMS_LIMIT),
     )
     .await?;
-    let sums = tokio::fs::read_to_string(&sums_path)
+    let sums = read_staged_text(sums_path, SUMS_LIMIT)
         .await
         .map_err(|_| "checksum_mismatch")?;
     let expected = parse_sha256sums(&sums, asset_name).ok_or("checksum_mismatch")?;
@@ -850,5 +859,78 @@ mod tests {
             }
         };
         assert_eq!(res, Err("install_failed"), "FIFO lock must be rejected");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_staged_release_and_sums_reject_symlink_oversize_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("tempdir");
+
+        for (label, limit) in [("release", RELEASE_LIMIT), ("sums", SUMS_LIMIT)] {
+            let missing = read_staged_text(root.path().join(format!("{label}-missing")), limit)
+                .await
+                .expect_err("missing staged file must return NotFound");
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{label}");
+
+            let target = root.path().join(format!("{label}-real"));
+            fs::write(&target, b"ok").expect("write target");
+            let link = root.path().join(format!("{label}-link"));
+            symlink(&target, &link).expect("symlink");
+            let err = read_staged_text(link, limit)
+                .await
+                .expect_err("symlink staged file must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+
+            let exact = root.path().join(format!("{label}-exact"));
+            fs::write(&exact, vec![b'a'; limit]).expect("write exact");
+            assert_eq!(
+                read_staged_text(exact, limit)
+                    .await
+                    .expect("exact limit must succeed")
+                    .len(),
+                limit
+            );
+
+            let oversize = root.path().join(format!("{label}-oversize"));
+            File::create(&oversize)
+                .expect("create oversize")
+                .set_len((limit as u64) + 1)
+                .expect("set_len");
+            let err = read_staged_text(oversize, limit)
+                .await
+                .expect_err("oversize staged file must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{label}");
+
+            let fifo = root.path().join(format!("{label}.fifo"));
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed: {status}");
+            let res = match tokio::time::timeout(
+                Duration::from_secs(2),
+                read_staged_text(fifo.clone(), limit),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    #[cfg(target_os = "linux")]
+                    let _unblock = rustix::fs::open(
+                        &fifo,
+                        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                        rustix::fs::Mode::empty(),
+                    );
+                    panic!("opencode {label} read blocked on FIFO");
+                }
+            };
+            assert_eq!(
+                res.expect_err("FIFO staged file must be rejected").kind(),
+                io::ErrorKind::InvalidData,
+                "{label}"
+            );
+        }
     }
 }

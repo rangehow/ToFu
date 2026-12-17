@@ -19,6 +19,9 @@
 
 use crate::auth::AuthContext;
 use crate::push::hub::PushHub;
+use crate::routes::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, TaskExecutionPort};
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
@@ -352,9 +355,13 @@ struct MtProviderConfig {
 }
 
 async fn load_mt_provider_config(config_dir: &Path) -> Option<MtProviderConfig> {
-    let raw = tokio::fs::read(config_dir.join("server_config.json"))
-        .await
-        .ok()?;
+    let cfg_path = config_dir.join("server_config.json");
+    let raw = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&cfg_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .ok()?
+    .ok()?;
     let root: Value = serde_json::from_slice(&raw).ok()?;
     let mt = root.get("mt_provider")?.as_object()?;
     let enabled = mt.get("enabled").and_then(Value::as_bool).unwrap_or(false);
@@ -1533,15 +1540,19 @@ async fn load_search_runtime_config(
     }
 
     let cfg_path = routes.config_dir().join("server_config.json");
-    match tokio::fs::read_to_string(&cfg_path).await {
+    match crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&cfg_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .map_err(|err| format!("Failed to read server_config.json: {err}"))?
+    {
         Ok(raw) if !raw.trim().is_empty() => {
             let parsed =
                 json_lite::parse(&raw).map_err(|e| format!("Invalid server_config.json: {e}"))?;
             cfg.safety.skip_domains = strict_saved_skip_domains(&parsed)?;
             cfg.safety.fetch_skip_domains = saved_fetch_skip_domains(parsed.get("search"));
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) | Err(BoundedReadError::NotFound) => {}
         Err(err) => {
             return Err(format!("Failed to read server_config.json: {err}"));
         }
@@ -3307,5 +3318,125 @@ mod tests {
         let (_, t_extreme) = translate_task_command_id(i64::MIN, &"t".repeat(250), i64::MIN, p1);
         assert!(u_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(t_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    async fn run_async_without_blocking<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_translate_server_config_reads_reject_oversize_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_routes = |data_dir: &Path| {
+            NativeRoutes::with_store(Arc::new(DummyStore::new()))
+                .with_data_dir(data_dir.to_path_buf())
+        };
+
+        // Missing file preserves None for MT config and Ok(_) for search config.
+        let empty = tmp.path().join("empty");
+        assert!(load_mt_provider_config(&empty.join("config"))
+            .await
+            .is_none());
+        assert!(load_search_runtime_config(&make_routes(&empty), None)
+            .await
+            .is_ok());
+
+        // Normal regular file loads cleanly.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let ok_file = ok_cfg.join("server_config.json");
+        std::fs::write(
+            &ok_file,
+            r#"{"mt_provider":{"enabled":true,"api_key":"mt-key","provider":"niutrans"},"search":{"skip_domains":["example.test"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_mt_provider_config(&ok_cfg).await.unwrap().api_key,
+            "mt-key"
+        );
+        let search_cfg = load_search_runtime_config(&make_routes(&ok_data), None)
+            .await
+            .unwrap();
+        assert!(search_cfg
+            .safety
+            .skip_domains
+            .iter()
+            .any(|d| d == "example.test"));
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) is rejected.
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        let prefix = r#"{"mt_provider":{"enabled":true,"api_key":"mt-key"},"search":{"skip_domains":["example.test"]},"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(
+            big_cfg.join("server_config.json"),
+            format!("{prefix}{pad}{suffix}"),
+        )
+        .unwrap();
+        assert!(load_mt_provider_config(&big_cfg).await.is_none());
+        assert!(load_search_runtime_config(&make_routes(&big_data), None)
+            .await
+            .is_err());
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&ok_file, link_cfg.join("server_config.json")).unwrap();
+            assert!(load_mt_provider_config(&link_cfg).await.is_none());
+            assert!(load_search_runtime_config(&make_routes(&link_data), None)
+                .await
+                .is_err());
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let fifo_file = fifo_cfg.join("server_config.json");
+            make_fifo(&fifo_file);
+            assert!(run_async_without_blocking(
+                &fifo_file,
+                "load_mt_provider_config",
+                load_mt_provider_config(&fifo_cfg),
+            )
+            .await
+            .is_none());
+            let fifo_routes = make_routes(&fifo_data);
+            assert!(run_async_without_blocking(
+                &fifo_file,
+                "load_search_runtime_config",
+                load_search_runtime_config(&fifo_routes, None),
+            )
+            .await
+            .is_err());
+        }
     }
 }

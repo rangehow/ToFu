@@ -43,6 +43,7 @@ use tofu_model_routing::catalog_overlay::{
 use tofu_model_routing::upstream_metadata::extract_upstream_model_metadata;
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::routes::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use crate::routes::http_client::{
     request_bytes, request_bytes_public_validated_redirects, validate_public_https_fetch_url_async,
 };
@@ -405,7 +406,7 @@ fn load_auto_discovery_state(
     tenant_id: &str,
 ) -> AutoDiscoveryOwnerState {
     let path = config_dir.join(AUTO_DISCOVERY_STATE_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
+    let Ok(bytes) = read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) else {
         return AutoDiscoveryOwnerState::default();
     };
     let Ok(parsed) = serde_json::from_slice::<AutoDiscoveryStateFile>(&bytes) else {
@@ -430,10 +431,12 @@ fn update_auto_discovery_state(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let path = config_dir.join(AUTO_DISCOVERY_STATE_FILE);
-    let mut file: AutoDiscoveryStateFile = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut file: AutoDiscoveryStateFile =
+        match read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(BoundedReadError::NotFound) => AutoDiscoveryStateFile::default(),
+            Err(_) => return AutoDiscoveryOwnerState::default(),
+        };
     let entry = file
         .owners
         .entry(owner_state_key(owner, tenant_id))
@@ -570,7 +573,7 @@ fn load_codex_curated_specs(
     let mut seen: HashSet<String> = HashSet::new();
 
     for cache_path in codex_cache_paths_ordered(config_dir, allow_host_files) {
-        if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Ok(bytes) = read_regular_nofollow_bounded(&cache_path, MAX_CATALOG_BUNDLE_BYTES) {
             if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
                 if let Some(raw_models) = parsed.get("models").and_then(Value::as_array) {
                     for entry in raw_models {
@@ -862,18 +865,18 @@ async fn fetch_public_registry_source(
         if !allow_file {
             return Err("file:// public registry only permitted via server env".to_owned());
         }
-        let meta = tokio::fs::metadata(&path)
-            .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
-        if meta.len() as usize > MAX_PUBLIC_REGISTRY_BYTES {
-            return Err(format!(
-                "{} exceeds public registry byte limit",
-                path.display()
-            ));
-        }
-        let bytes = tokio::fs::read(&path)
-            .await
-            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let read_path = path.clone();
+        let bytes = crate::spawn_blocking(move || {
+            read_regular_nofollow_bounded(&read_path, MAX_PUBLIC_REGISTRY_BYTES)
+        })
+        .await
+        .map_err(|e| format!("read {}: {e}", path.display()))?
+        .map_err(|e| match e {
+            BoundedReadError::TooLarge { .. } => {
+                format!("{} exceeds public registry byte limit", path.display())
+            }
+            other => format!("read {}: {other}", path.display()),
+        })?;
         let computed_etag = format!("\"sha256:{}\"", sha256_hex(&bytes));
         if let Some(prev) = if_none_match {
             if prev.trim() == computed_etag {
@@ -943,11 +946,15 @@ async fn load_or_refresh_public_metadata_index(
     force_refresh: bool,
 ) -> PublicModelMetadataIndex {
     let cache_path = config_dir.join(PUBLIC_METADATA_CACHE_FILE);
-    let mut cache: PublicRegistryCacheFile = tokio::fs::read(&cache_path)
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let read_cache_path = cache_path.clone();
+    let mut cache: PublicRegistryCacheFile = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&read_cache_path, MAX_PUBLIC_REGISTRY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|b| serde_json::from_slice(&b).ok())
+    .unwrap_or_default();
     let now = now_seconds() as i64;
     let mut cache_dirty = false;
 
@@ -3475,5 +3482,376 @@ mod tests {
             json!("catalog feed returned HTTP 404")
         );
         std::env::remove_var("TOFU_MODEL_CATALOG_URL");
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.prev {
+                std::env::set_var(self.key, prev);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn unblock_fifo_reader(fifo: &Path) {
+        let _ = rustix::fs::open(
+            fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_sync_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_async_without_blocking<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_nofollow_auto_discovery_and_codex_cache_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing files preserve defaults.
+        let empty = tmp.path().join("empty");
+        assert_eq!(
+            load_auto_discovery_state(&empty, 1, "").last_reconciled_digest,
+            None
+        );
+        let created = update_auto_discovery_state(&empty, 1, "tenant-a", |st| {
+            st.last_reconciled_digest = Some("d-a1".to_owned());
+        });
+        assert_eq!(created.last_reconciled_digest.as_deref(), Some("d-a1"));
+        assert_eq!(
+            load_auto_discovery_state(&empty, 1, "tenant-a")
+                .last_reconciled_digest
+                .as_deref(),
+            Some("d-a1")
+        );
+        assert_eq!(
+            load_auto_discovery_state(&empty, 1, "").last_reconciled_digest,
+            None
+        );
+        assert_eq!(
+            load_auto_discovery_state(&empty, 2, "tenant-a").last_reconciled_digest,
+            None
+        );
+        assert!(!load_codex_curated_specs(&empty, "plus", false)
+            .iter()
+            .any(|s| s.model_id == "gpt-9.9-codex-test"));
+
+        // Normal regular files load cleanly with owner/tenant scoping.
+        let ok_cfg = tmp.path().join("ok");
+        std::fs::create_dir_all(ok_cfg.join("oauth")).unwrap();
+        let state_ok = ok_cfg.join(AUTO_DISCOVERY_STATE_FILE);
+        let state_payload = r#"{"owners":{"tenant-a:7":{"last_reconciled_digest":"digest-7"}}}"#;
+        std::fs::write(&state_ok, state_payload).unwrap();
+        assert_eq!(
+            load_auto_discovery_state(&ok_cfg, 7, "tenant-a")
+                .last_reconciled_digest
+                .as_deref(),
+            Some("digest-7")
+        );
+        assert_eq!(
+            load_auto_discovery_state(&ok_cfg, 7, "tenant-b").last_reconciled_digest,
+            None
+        );
+        let codex_ok = ok_cfg.join("oauth").join("codex_models_cache.json");
+        std::fs::write(&codex_ok, r#"{"models":["gpt-9.9-codex-test"]}"#).unwrap();
+        assert!(load_codex_curated_specs(&ok_cfg, "plus", false)
+            .iter()
+            .any(|s| s.model_id == "gpt-9.9-codex-test"));
+
+        // Oversized auto-discovery state (> MAX_NATIVE_JSON_BODY_BYTES) and codex cache (> 8 MiB).
+        let big_cfg = tmp.path().join("big");
+        std::fs::create_dir_all(big_cfg.join("oauth")).unwrap();
+        let big_state = big_cfg.join(AUTO_DISCOVERY_STATE_FILE);
+        std::fs::write(
+            &big_state,
+            padded_json(
+                r#"{"owners":{"tenant-a:7":{"last_reconciled_digest":"digest-7"}},"pad":""#,
+                r#""}"#,
+                crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_auto_discovery_state(&big_cfg, 7, "tenant-a").last_reconciled_digest,
+            None
+        );
+        let upd_big = update_auto_discovery_state(&big_cfg, 7, "tenant-a", |st| {
+            st.auto_discovery_enabled = false;
+        });
+        assert_eq!(upd_big.last_reconciled_digest, None);
+        assert!(
+            std::fs::metadata(&big_state).unwrap().len() as usize
+                > crate::MAX_NATIVE_JSON_BODY_BYTES,
+            "oversized auto-discovery state must not be clobbered"
+        );
+
+        let big_codex = big_cfg.join("oauth").join("codex_models_cache.json");
+        std::fs::write(
+            &big_codex,
+            padded_json(
+                r#"{"models":["gpt-9.9-codex-test"],"pad":""#,
+                r#""}"#,
+                MAX_CATALOG_BUNDLE_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        assert!(!load_codex_curated_specs(&big_cfg, "plus", false)
+            .iter()
+            .any(|s| s.model_id == "gpt-9.9-codex-test"));
+
+        #[cfg(unix)]
+        {
+            let link_cfg = tmp.path().join("link");
+            std::fs::create_dir_all(link_cfg.join("oauth")).unwrap();
+            let state_link = link_cfg.join(AUTO_DISCOVERY_STATE_FILE);
+            let codex_link = link_cfg.join("oauth").join("codex_models_cache.json");
+            std::os::unix::fs::symlink(&state_ok, &state_link).unwrap();
+            std::os::unix::fs::symlink(&codex_ok, &codex_link).unwrap();
+            assert_eq!(
+                load_auto_discovery_state(&link_cfg, 7, "tenant-a").last_reconciled_digest,
+                None
+            );
+            let upd_link = update_auto_discovery_state(&link_cfg, 7, "tenant-a", |st| {
+                st.auto_discovery_enabled = false;
+            });
+            assert_eq!(upd_link.last_reconciled_digest, None);
+            assert!(std::fs::symlink_metadata(&state_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&state_ok).unwrap(), state_payload);
+            assert!(!load_codex_curated_specs(&link_cfg, "plus", false)
+                .iter()
+                .any(|s| s.model_id == "gpt-9.9-codex-test"));
+
+            let fifo_cfg = tmp.path().join("fifo");
+            std::fs::create_dir_all(fifo_cfg.join("oauth")).unwrap();
+            let state_fifo = fifo_cfg.join(AUTO_DISCOVERY_STATE_FILE);
+            let codex_fifo = fifo_cfg.join("oauth").join("codex_models_cache.json");
+            make_fifo(&state_fifo);
+            make_fifo(&codex_fifo);
+
+            let c1 = fifo_cfg.clone();
+            assert_eq!(
+                run_sync_without_blocking(&state_fifo, "load_auto_discovery_state", move || {
+                    load_auto_discovery_state(&c1, 7, "tenant-a").last_reconciled_digest
+                }),
+                None
+            );
+            let c2 = fifo_cfg.clone();
+            assert_eq!(
+                run_sync_without_blocking(&state_fifo, "update_auto_discovery_state", move || {
+                    update_auto_discovery_state(&c2, 7, "tenant-a", |st| {
+                        st.auto_discovery_enabled = false;
+                    })
+                    .last_reconciled_digest
+                }),
+                None
+            );
+            let c3 = fifo_cfg.clone();
+            assert!(!run_sync_without_blocking(
+                &codex_fifo,
+                "load_codex_curated_specs",
+                move || { load_codex_curated_specs(&c3, "plus", false) }
+            )
+            .iter()
+            .any(|s| s.model_id == "gpt-9.9-codex-test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_public_registry_fetch_and_cache_reads() {
+        let _guard = CATALOG_TEST_LOCK.lock().await;
+        let source_url = "file:///nonexistent-tofu-public-registry-w31-test.json";
+        let _env = EnvVarGuard::set("TOFU_PUBLIC_MODEL_METADATA_URLS", source_url);
+        let tmp = tempfile::tempdir().unwrap();
+        let now = now_seconds() as i64;
+
+        // 1. fetch_public_registry_source (file://): valid, missing, oversize, symlink, FIFO.
+        let reg_ok = tmp.path().join("reg-ok.json");
+        std::fs::write(&reg_ok, br#"{"openai":{"id":"openai","models":{}}}"#).unwrap();
+        let ok_url = format!("file://{}", reg_ok.display());
+        assert!(matches!(
+            fetch_public_registry_source(&ok_url, true, None).await,
+            Ok(FetchOutcome::Updated { .. })
+        ));
+        assert!(fetch_public_registry_source(source_url, true, None)
+            .await
+            .is_err());
+
+        let reg_big = tmp.path().join("reg-big.json");
+        std::fs::write(
+            &reg_big,
+            padded_json(r#"{"pad":""#, r#""}"#, MAX_PUBLIC_REGISTRY_BYTES + 1),
+        )
+        .unwrap();
+        let Err(big_err) =
+            fetch_public_registry_source(&format!("file://{}", reg_big.display()), true, None)
+                .await
+        else {
+            panic!("expected oversize public registry error");
+        };
+        assert!(
+            big_err.contains("exceeds public registry byte limit"),
+            "unexpected error: {big_err}"
+        );
+
+        // 2. load_or_refresh_public_metadata_index: missing, valid, oversize, symlink, FIFO.
+        let cache_empty = tmp.path().join("cache-empty");
+        assert!(load_or_refresh_public_metadata_index(&cache_empty, false)
+            .await
+            .is_empty());
+
+        let cache_ok_dir = tmp.path().join("cache-ok");
+        std::fs::create_dir_all(&cache_ok_dir).unwrap();
+        let cache_ok = cache_ok_dir.join(PUBLIC_METADATA_CACHE_FILE);
+        let model_val = json!({
+            "id": "gpt-9.9-pub-test",
+            "name": "GPT-9.9 Pub",
+            "reasoning": true,
+            "modalities": { "input": ["text"], "output": ["text"] },
+            "cost": { "input": 1.0, "output": 2.0 },
+            "limit": { "context": 128_000, "output": 16_384 }
+        });
+        let cache_val = json!({
+            "sources": {
+                source_url: {
+                    "etag": "\"e1\"",
+                    "fetched_at": now,
+                    "payload": {
+                        "openai": {
+                            "id": "openai",
+                            "models": { "gpt-9.9-pub-test": model_val }
+                        }
+                    }
+                }
+            }
+        });
+        let cache_json = serde_json::to_string(&cache_val).unwrap();
+        std::fs::write(&cache_ok, &cache_json).unwrap();
+        assert!(!load_or_refresh_public_metadata_index(&cache_ok_dir, false)
+            .await
+            .is_empty());
+
+        let cache_big_dir = tmp.path().join("cache-big");
+        std::fs::create_dir_all(&cache_big_dir).unwrap();
+        let big_prefix = format!(r#"{},"pad":""#, &cache_json[..cache_json.len() - 1]);
+        std::fs::write(
+            cache_big_dir.join(PUBLIC_METADATA_CACHE_FILE),
+            padded_json(&big_prefix, r#""}"#, MAX_PUBLIC_REGISTRY_BYTES + 1),
+        )
+        .unwrap();
+        assert!(load_or_refresh_public_metadata_index(&cache_big_dir, false)
+            .await
+            .is_empty());
+
+        #[cfg(unix)]
+        {
+            let reg_link = tmp.path().join("reg-link.json");
+            std::os::unix::fs::symlink(&reg_ok, &reg_link).unwrap();
+            assert!(fetch_public_registry_source(
+                &format!("file://{}", reg_link.display()),
+                true,
+                None,
+            )
+            .await
+            .is_err());
+
+            let reg_fifo = tmp.path().join("reg-fifo.json");
+            make_fifo(&reg_fifo);
+            let reg_fifo_url = format!("file://{}", reg_fifo.display());
+            assert!(run_async_without_blocking(
+                &reg_fifo,
+                "fetch_public_registry_source",
+                fetch_public_registry_source(&reg_fifo_url, true, None),
+            )
+            .await
+            .is_err());
+
+            let cache_link_dir = tmp.path().join("cache-link");
+            std::fs::create_dir_all(&cache_link_dir).unwrap();
+            std::os::unix::fs::symlink(&cache_ok, cache_link_dir.join(PUBLIC_METADATA_CACHE_FILE))
+                .unwrap();
+            assert!(
+                load_or_refresh_public_metadata_index(&cache_link_dir, false)
+                    .await
+                    .is_empty()
+            );
+
+            let cache_fifo_dir = tmp.path().join("cache-fifo");
+            std::fs::create_dir_all(&cache_fifo_dir).unwrap();
+            let cache_fifo = cache_fifo_dir.join(PUBLIC_METADATA_CACHE_FILE);
+            make_fifo(&cache_fifo);
+            assert!(run_async_without_blocking(
+                &cache_fifo,
+                "load_or_refresh_public_metadata_index",
+                load_or_refresh_public_metadata_index(&cache_fifo_dir, false),
+            )
+            .await
+            .is_empty());
+        }
     }
 }

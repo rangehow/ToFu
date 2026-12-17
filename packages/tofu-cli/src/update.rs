@@ -284,11 +284,7 @@ fn fetch_bytes_once(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if let Some(path) = file_url_to_path(url) {
-        let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() as usize > max_bytes {
-            return Err(format!("{} exceeds {max_bytes}-byte bound", path.display()));
-        }
-        return fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
+        return crate::companion::read_bounded_file_nofollow(&path, max_bytes);
     }
     let response = agent
         .get(url)
@@ -964,7 +960,8 @@ fn cmd_sign(args: &[String]) -> i32 {
     };
     let out_path =
         out_path.unwrap_or_else(|| PathBuf::from(format!("{}.sig", manifest_path.display())));
-    let raw = match fs::read(&manifest_path) {
+    let raw = match crate::companion::read_bounded_file_nofollow(&manifest_path, MAX_MANIFEST_BYTES)
+    {
         Ok(b) => b,
         Err(e) => {
             eprintln!("tofu update sign: read {}: {e}", manifest_path.display());
@@ -1137,9 +1134,9 @@ fn cmd_verify(args: &[String]) -> i32 {
         return 2;
     };
     let result = (|| -> Result<(ReleaseManifest, String), ReleaseError> {
-        let raw = fs::read(&manifest_path)
+        let raw = crate::companion::read_bounded_file_nofollow(&manifest_path, MAX_MANIFEST_BYTES)
             .map_err(|e| ReleaseError::Io(format!("{}: {e}", manifest_path.display())))?;
-        let sig = fs::read(&sig_path)
+        let sig = crate::companion::read_bounded_file_nofollow(&sig_path, MAX_SIGNATURE_BYTES)
             .map_err(|e| ReleaseError::Io(format!("{}: {e}", sig_path.display())))?;
         let manifest = ReleaseManifest::parse_bytes(&raw)?;
         let env_keys = std::env::var("TOFU_RELEASE_PUBLIC_KEYS").ok();
@@ -1542,6 +1539,188 @@ mod tests {
         assert!(
             err.to_ascii_lowercase().contains("signature"),
             "expected signature verification error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_update_file_reads_reject_symlink_fifo_and_oversized() {
+        let tmp = TempDir::new().unwrap();
+        let secret = tmp.path().join("key.sec");
+        let pubkey = tmp.path().join("key.pub");
+        assert_eq!(
+            run_cli(&[
+                "keygen".into(),
+                "--secret".into(),
+                secret.to_string_lossy().into(),
+                "--public".into(),
+                pubkey.to_string_lossy().into(),
+            ]),
+            0
+        );
+        let platform_key = HostPlatform::detect().primary_target();
+        let manifest = ReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            version: "2.0.0".to_owned(),
+            tag: "v2.0.0".to_owned(),
+            channel: ReleaseChannel::Stable,
+            published_at: "2026-12-16T00:00:00Z".to_owned(),
+            git_commit: None,
+            min_supported_version: None,
+            rollout_percent: 100,
+            notes_url: None,
+            mirrors: vec![format!("file://{}", tmp.path().display())],
+            components: BTreeMap::new(),
+            platforms: BTreeMap::from([(
+                platform_key.clone(),
+                PlatformArtifact {
+                    file: format!("tofu-2.0.0-{platform_key}.tar.zst"),
+                    sha256: "a".repeat(64),
+                    size: 1234,
+                    compression: ArchiveCompression::Zstd,
+                    fallback_file: None,
+                    fallback_sha256: None,
+                    fallback_size: None,
+                    fallback_compression: None,
+                    min_glibc: None,
+                    binaries: BTreeMap::new(),
+                },
+            )]),
+        };
+        let manifest_path = tmp.path().join("manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let sig_path = tmp.path().join("manifest.json.sig");
+        assert_eq!(
+            run_cli(&[
+                "sign".into(),
+                "--manifest".into(),
+                manifest_path.to_string_lossy().into(),
+                "--secret".into(),
+                secret.to_string_lossy().into(),
+                "--out".into(),
+                sig_path.to_string_lossy().into(),
+            ]),
+            0
+        );
+
+        let manifest_link = tmp.path().join("manifest-link.json");
+        let sig_link = tmp.path().join("sig-link.json");
+        std::os::unix::fs::symlink(&manifest_path, &manifest_link).unwrap();
+        std::os::unix::fs::symlink(&sig_path, &sig_link).unwrap();
+
+        let agent = build_http_agent();
+        let sym_err = fetch_bytes_once(
+            &agent,
+            &format!("file://{}", manifest_link.display()),
+            64 * 1024,
+        )
+        .unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+
+        let fifo = tmp.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let fifo_url = format!("file://{}", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(fetch_bytes_once(&build_http_agent(), &fifo_url, 64));
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("fetch_bytes_once blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert!(fifo_res.is_err());
+
+        let over = tmp.path().join("over.bin");
+        fs::File::create(&over).unwrap().set_len(65).unwrap();
+        assert!(
+            fetch_bytes_once(&agent, &format!("file://{}", over.display()), 64)
+                .unwrap_err()
+                .contains("exceeds")
+        );
+
+        let out_sig = tmp.path().join("out.sig");
+        assert_eq!(
+            run_cli(&[
+                "sign".into(),
+                "--manifest".into(),
+                manifest_link.to_string_lossy().into(),
+                "--secret".into(),
+                secret.to_string_lossy().into(),
+                "--out".into(),
+                out_sig.to_string_lossy().into(),
+            ]),
+            1
+        );
+        let huge_manifest = tmp.path().join("huge.json");
+        fs::File::create(&huge_manifest)
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            run_cli(&[
+                "sign".into(),
+                "--manifest".into(),
+                huge_manifest.to_string_lossy().into(),
+                "--secret".into(),
+                secret.to_string_lossy().into(),
+                "--out".into(),
+                out_sig.to_string_lossy().into(),
+            ]),
+            1
+        );
+        assert_eq!(
+            run_cli(&[
+                "verify".into(),
+                "--manifest".into(),
+                manifest_link.to_string_lossy().into(),
+                "--signature".into(),
+                sig_path.to_string_lossy().into(),
+                "--pubkey".into(),
+                pubkey.to_string_lossy().into(),
+            ]),
+            1
+        );
+        assert_eq!(
+            run_cli(&[
+                "verify".into(),
+                "--manifest".into(),
+                manifest_path.to_string_lossy().into(),
+                "--signature".into(),
+                sig_link.to_string_lossy().into(),
+                "--pubkey".into(),
+                pubkey.to_string_lossy().into(),
+            ]),
+            1
+        );
+        let huge_sig = tmp.path().join("huge.sig");
+        fs::File::create(&huge_sig)
+            .unwrap()
+            .set_len(MAX_SIGNATURE_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            run_cli(&[
+                "verify".into(),
+                "--manifest".into(),
+                manifest_path.to_string_lossy().into(),
+                "--signature".into(),
+                huge_sig.to_string_lossy().into(),
+                "--pubkey".into(),
+                pubkey.to_string_lossy().into(),
+            ]),
+            1
         );
     }
 }

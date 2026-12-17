@@ -163,7 +163,15 @@ impl LifecycleManager {
         let Some(pid) = status.i64_of("pid").filter(|pid| *pid != 0) else {
             return;
         };
-        let spawned = Self::worker(s).f64_of("spawnedAt");
+        let previous = Self::worker(s);
+        let spawned = previous.f64_of("spawnedAt");
+        let data_dir = previous.get("dataDirectory").filter(|_| {
+            previous.i64_of("pid") == Some(pid)
+                && previous
+                    .i64_of("processStartTime")
+                    .zip(status.i64_of("processStartTime"))
+                    .is_none_or(|(before, after)| before == after)
+        });
         let host = if status.str_of("host").is_empty() {
             hostname()
         } else {
@@ -175,6 +183,7 @@ impl LifecycleManager {
                 "pid": pid, "host": host,
                 "processStartTime": status.get("processStartTime"), "processCwd": status.get("processCwd"),
                 "spawnedAt": if spawned > 0.0 { spawned } else { now() },
+                "dataDirectory": data_dir,
             }),
         );
         if !source.is_empty() {
@@ -646,6 +655,8 @@ mod tests {
         let first_spawned = s.state.obj_of("worker").f64_of("spawnedAt");
         assert!(first_spawned > 0.0);
         assert_eq!(s.state.str_of("launchSource"), "manual-start");
+        let data_dir = fx.dir.join("worker/data");
+        s.state["worker"]["dataDirectory"] = json!(data_dir);
         LifecycleManager::remember_worker(
             &mut s,
             &obj(json!({"pid": 9001, "processStartTime": 55, "processCwd": "/p"})),
@@ -653,6 +664,14 @@ mod tests {
         );
         assert_eq!(s.state.obj_of("worker").f64_of("spawnedAt"), first_spawned);
         assert_eq!(s.state.str_of("launchSource"), "manual-start");
+        assert_eq!(s.state["worker"]["dataDirectory"], json!(data_dir));
+        // A different process with the same numeric PID cannot inherit the path.
+        LifecycleManager::remember_worker(
+            &mut s,
+            &obj(json!({"pid": 9001, "processStartTime": 56, "processCwd": "/p"})),
+            "",
+        );
+        assert!(s.state["worker"]["dataDirectory"].is_null());
 
         // Boot grace boundaries.
         assert!(LifecycleManager::worker_within_boot_grace(&s));

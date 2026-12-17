@@ -316,12 +316,7 @@ fn request_digest(owner: i64, tenant: &str, model: &str, payload: &Map<String, V
 }
 
 fn lock_admission(jobs: &Path) -> io::Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(jobs.join(".film-admission.lock"))?;
+    let file = crate::instance_lock::open_lockfile_nofollow(&jobs.join(".film-admission.lock"))?;
     FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
@@ -538,5 +533,74 @@ mod nofollow_tests {
             .unwrap();
         assert!(active_film(&runtime, &jobs, 7, "1", digest).is_none());
         drop(finish);
+    }
+
+    #[test]
+    fn motion_film_owner_lock_admission_rejects_symlinks_and_fifo_and_uses_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::mpsc;
+
+        for existing in [true, false] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let jobs = root.path().join("jobs");
+            fs::create_dir_all(&jobs).expect("mkdir jobs");
+            let victim = root.path().join("victim");
+            if existing {
+                fs::write(&victim, b"keep").expect("write victim");
+            }
+            symlink(&victim, jobs.join(".film-admission.lock")).expect("symlink");
+            let err = lock_admission(&jobs).expect_err("symlink admission lock must be rejected");
+            assert_ne!(err.kind(), io::ErrorKind::NotFound);
+            if existing {
+                assert_eq!(fs::read(&victim).expect("read victim"), b"keep");
+            } else {
+                assert!(
+                    !victim.exists(),
+                    "dangling symlink target must not be created"
+                );
+            }
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let jobs = root.path().join("jobs");
+        fs::create_dir_all(&jobs).expect("mkdir jobs");
+        let fifo = jobs.join(".film-admission.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let jobs_thread = jobs.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(lock_admission(&jobs_thread).map(|_| ()));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("lock_admission blocked on FIFO lock");
+            }
+        };
+        assert_eq!(
+            res.expect_err("FIFO admission lock must be rejected")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let ok_root = tempfile::tempdir().expect("tempdir");
+        let _guard = lock_admission(ok_root.path()).expect("regular admission lock");
+        let mode = fs::symlink_metadata(ok_root.path().join(".film-admission.lock"))
+            .expect("lock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "admission lock must be 0o600");
     }
 }

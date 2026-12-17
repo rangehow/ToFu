@@ -12,6 +12,7 @@
 //! - `GET` / `HEAD` `/api/v4/resources/gdrive/files`
 //! - `POST` `/api/v4/resources/gdrive/files/read`
 
+use super::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use super::fernet::{open_bound_secret, seal_bound_secret};
 use super::{
     now_millis, parse_json_body, parse_query_pairs, random_hex, require_owner_id, sha256_hex,
@@ -22,7 +23,7 @@ use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::BoxBody;
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::{future::Future, io, pin::Pin};
+use std::{future::Future, pin::Pin};
 use tofu_resource_fabric::gdrive::{
     self, Authorization, DriveAccessScope, Grant, GrantTokens, OAuthClient, OAuthClientConfig,
     Pending, Tokens, AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH, SECRET_PURPOSE,
@@ -123,17 +124,23 @@ async fn save(
 }
 
 async fn configured_client(routes: &NativeRoutes) -> Result<Option<OAuthClient>, &'static str> {
-    match tokio::fs::read(routes.config_dir().join("gdrive-oauth.json")).await {
+    let path = routes.config_dir().join("gdrive-oauth.json");
+    let read = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .map_err(|_| "Google Drive OAuth configuration could not be loaded.")?;
+    match read {
         Ok(contents) => OAuthClient::from_json(&contents).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(BoundedReadError::NotFound) => Ok(None),
         Err(_) => Err("Google Drive OAuth configuration could not be loaded."),
     }
 }
 
 async fn colab_config_exists(routes: &NativeRoutes) -> bool {
-    tokio::fs::metadata(routes.config_dir().join("colab-oauth.json"))
+    tokio::fs::symlink_metadata(routes.config_dir().join("colab-oauth.json"))
         .await
-        .is_ok_and(|m| m.is_file())
+        .is_ok_and(|m| m.file_type().is_file())
 }
 
 fn seal(routes: &NativeRoutes, owner: i64, key: &str, value: &str) -> Result<String, &'static str> {
@@ -439,18 +446,22 @@ async fn serve(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let cfg = if reuse_colab {
-            let colab_bytes =
-                match tokio::fs::read(routes.config_dir().join("colab-oauth.json")).await {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return v4_bad_request(
-                            method,
-                            "No existing Google Colab OAuth configuration found to reuse.",
-                            path,
-                            request_id,
-                        )
-                    }
-                };
+            let colab_path = routes.config_dir().join("colab-oauth.json");
+            let colab_bytes = match crate::spawn_blocking(move || {
+                read_regular_nofollow_bounded(&colab_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            })
+            .await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(_)) | Err(_) => {
+                    return v4_bad_request(
+                        method,
+                        "No existing Google Colab OAuth configuration found to reuse.",
+                        path,
+                        request_id,
+                    )
+                }
+            };
             let override_uri = parsed
                 .get("redirect_uri")
                 .and_then(Value::as_str)
@@ -1102,5 +1113,206 @@ mod tests {
             suggested_redirect_uri(&h),
             format!("http://[::1]:15000{CALLBACK_PATH}")
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_gdrive_and_reuse_colab_reject_symlink_fifo_and_oversized() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        let admin = crate::auth::local_admin_context();
+        let cfg = routes.config_dir();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let gdrive_path = cfg.join("gdrive-oauth.json");
+        let colab_path = cfg.join("colab-oauth.json");
+
+        assert!(configured_client(&routes).await.unwrap().is_none());
+        let resp = serve(
+            &routes,
+            &Method::PUT,
+            CONFIG_PATH,
+            None,
+            &HeaderMap::new(),
+            br#"{"reuse_colab":true}"#,
+            Some(&admin),
+            "r1",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let valid_gdrive = serde_json::to_vec(&json!({
+            "client_id": "cid.apps.googleusercontent.com",
+            "client_secret": "csec",
+            "redirect_uri": format!("http://localhost:15000{CALLBACK_PATH}"),
+        }))
+        .unwrap();
+        std::fs::write(&gdrive_path, &valid_gdrive).unwrap();
+        assert!(configured_client(&routes).await.unwrap().is_some());
+
+        let valid_colab = serde_json::to_vec(&json!({
+            "client_id": "cid.apps.googleusercontent.com",
+            "client_secret": "csec",
+            "redirect_uri": format!("http://localhost:15000{}", tofu_resource_fabric::colab::CALLBACK_PATH),
+        }))
+        .unwrap();
+        std::fs::write(&colab_path, &valid_colab).unwrap();
+        assert!(colab_config_exists(&routes).await);
+        let resp = serve(
+            &routes,
+            &Method::PUT,
+            CONFIG_PATH,
+            None,
+            &HeaderMap::new(),
+            br#"{"reuse_colab":true}"#,
+            Some(&admin),
+            "r2",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let mut oversized_gdrive = valid_gdrive.clone();
+        oversized_gdrive.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&gdrive_path, &oversized_gdrive).unwrap();
+        assert!(
+            configured_client(&routes).await.is_err(),
+            "oversized gdrive-oauth.json must be rejected"
+        );
+        std::fs::remove_file(&gdrive_path).unwrap();
+
+        let mut oversized_colab = valid_colab.clone();
+        oversized_colab.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&colab_path, &oversized_colab).unwrap();
+        let resp = serve(
+            &routes,
+            &Method::PUT,
+            CONFIG_PATH,
+            None,
+            &HeaderMap::new(),
+            br#"{"reuse_colab":true}"#,
+            Some(&admin),
+            "r3",
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "oversized colab-oauth.json reuse must be rejected"
+        );
+        std::fs::remove_file(&colab_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside_gdrive = tmp.path().join("outside-gdrive.json");
+            std::fs::write(&outside_gdrive, &valid_gdrive).unwrap();
+            std::os::unix::fs::symlink(&outside_gdrive, &gdrive_path).unwrap();
+            assert!(
+                configured_client(&routes).await.is_err(),
+                "symlink gdrive-oauth.json must be rejected"
+            );
+            std::fs::remove_file(&gdrive_path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&gdrive_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let task = tokio::spawn(async move { configured_client(&routes_bg).await.is_err() });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(is_err)) => assert!(is_err, "FIFO gdrive-oauth.json must be rejected"),
+                Ok(Err(e)) => panic!("gdrive FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &gdrive_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("gdrive configured_client blocked on FIFO");
+                }
+            }
+
+            let outside_colab = tmp.path().join("outside-colab.json");
+            std::fs::write(&outside_colab, &valid_colab).unwrap();
+            std::os::unix::fs::symlink(&outside_colab, &colab_path).unwrap();
+            assert!(
+                !colab_config_exists(&routes).await,
+                "symlink colab-oauth.json must not report as available"
+            );
+            let resp = serve(
+                &routes,
+                &Method::PUT,
+                CONFIG_PATH,
+                None,
+                &HeaderMap::new(),
+                br#"{"reuse_colab":true}"#,
+                Some(&admin),
+                "r4",
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "symlink colab-oauth.json reuse must be rejected"
+            );
+            std::fs::remove_file(&colab_path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&colab_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let admin_bg = admin.clone();
+            let task = tokio::spawn(async move {
+                serve(
+                    &routes_bg,
+                    &Method::PUT,
+                    CONFIG_PATH,
+                    None,
+                    &HeaderMap::new(),
+                    br#"{"reuse_colab":true}"#,
+                    Some(&admin_bg),
+                    "r5",
+                )
+                .await
+                .status()
+            });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(status)) => {
+                    assert_eq!(
+                        status,
+                        StatusCode::BAD_REQUEST,
+                        "FIFO reuse must be rejected"
+                    );
+                }
+                Ok(Err(e)) => panic!("gdrive reuse FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &colab_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("gdrive reuse_colab blocked on FIFO");
+                }
+            }
+        }
     }
 }

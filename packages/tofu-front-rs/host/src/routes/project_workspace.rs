@@ -81,9 +81,9 @@ use crate::routes::multipart::{
 };
 use crate::routes::{
     now_seconds, parse_json_body, query_param, random_hex, require_owner_id, require_principal,
-    resolve_realpath_lexical, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_internal_error, v4_json_response, v4_not_found, v4_problem, v4_problem_with_code,
-    v4_storage_problem, v4_unauthorized, NativeRoutes,
+    resolve_realpath_lexical, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -97,8 +97,8 @@ const MAX_ARCHIVE_FILES: usize = 2000;
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECENT_PATHS_BATCH: usize = 20;
 const MAX_RECENT_PATH_CHARS: usize = 4096;
-const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 128;
-const GITIGNORE_REGISTRY_MAX_BASES: usize = 128;
+pub(in crate::routes) const MAX_HUMAN_GATE_REQUEST_ID_LENGTH: usize = 128;
+pub(in crate::routes) const GITIGNORE_REGISTRY_MAX_BASES: usize = 128;
 const GITIGNORE_REGISTRY_TTL_S: f64 = 86_400.0;
 
 const FORBIDDEN_RMDIR_ROOTS: [&str; 14] = [
@@ -120,10 +120,79 @@ struct WorkspaceSnapshot {
     modifications_count: usize,
 }
 
+type GitignoreOwnerKey = (String, i64);
+
 #[derive(Default)]
 struct OwnerGitignoreState {
     registry: tofu_project::gitignore_suggest::GitignoreSuggestionRegistry,
-    dismissed: HashMap<String, HashSet<String>>,
+    dismissed: HashMap<String, (u64, HashSet<String>)>,
+    dismissed_seq: u64,
+    last_used_seq: u64,
+}
+
+impl OwnerGitignoreState {
+    fn dismissed_entry_mut(&mut self, base: String) -> &mut HashSet<String> {
+        if !self.dismissed.contains_key(&base) {
+            while self.dismissed.len() >= GITIGNORE_REGISTRY_MAX_BASES {
+                let Some(evict_base) = self
+                    .dismissed
+                    .iter()
+                    .min_by_key(|(_, (seq, _))| *seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.dismissed.remove(&evict_base);
+            }
+        }
+        self.dismissed_seq = self.dismissed_seq.wrapping_add(1);
+        let seq = self.dismissed_seq;
+        let entry = self.dismissed.entry(base).or_default();
+        entry.0 = seq;
+        &mut entry.1
+    }
+}
+
+#[derive(Default)]
+struct GitignoreStateStore {
+    next_seq: u64,
+    entries: HashMap<GitignoreOwnerKey, OwnerGitignoreState>,
+}
+
+impl GitignoreStateStore {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn get_or_insert_mut(&mut self, key: GitignoreOwnerKey) -> &mut OwnerGitignoreState {
+        if !self.entries.contains_key(&key) {
+            // Evict-only retention bound reusing `GITIGNORE_REGISTRY_MAX_BASES`.
+            while self.entries.len() >= GITIGNORE_REGISTRY_MAX_BASES {
+                let Some(evict_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&evict_key);
+            }
+        }
+        let seq = self.alloc_seq();
+        let entry = self.entries.entry(key).or_default();
+        entry.last_used_seq = seq;
+        entry
+    }
+
+    fn get_mut(&mut self, key: &GitignoreOwnerKey) -> Option<&mut OwnerGitignoreState> {
+        let seq = self.next_seq.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        self.next_seq = seq;
+        entry.last_used_seq = seq;
+        Some(entry)
+    }
 }
 
 fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
@@ -131,9 +200,9 @@ fn workspace_state() -> &'static Mutex<WorkspaceSnapshot> {
     STATE.get_or_init(|| Mutex::new(WorkspaceSnapshot::default()))
 }
 
-fn gitignore_state() -> &'static Mutex<HashMap<i64, OwnerGitignoreState>> {
-    static STATE: OnceLock<Mutex<HashMap<i64, OwnerGitignoreState>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+fn gitignore_state() -> &'static Mutex<GitignoreStateStore> {
+    static STATE: OnceLock<Mutex<GitignoreStateStore>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(GitignoreStateStore::default()))
 }
 
 fn owner_write_radar(owner_id: i64) -> std::sync::Arc<tofu_project::green_spine::IntegrationRadar> {
@@ -1272,6 +1341,7 @@ async fn handle_gitignore_suggestions(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let owner_key = (tenant_id_str(principal), owner_id);
     let explicit = query_param(query, "projectPath").unwrap_or_default();
     let Some(proj) = active_project_path_opt(&explicit) else {
         return Some(v4_bad_request(
@@ -1294,9 +1364,10 @@ async fn handle_gitignore_suggestions(
             .lock()
             .ok()
             .and_then(|map| {
-                map.get(&owner_id)
+                map.entries
+                    .get(&owner_key)
                     .and_then(|st| st.dismissed.get(&base_for_probe))
-                    .cloned()
+                    .map(|(_, set)| set.clone())
             })
             .unwrap_or_default();
         let mut excluded = already_ignored.clone();
@@ -1309,7 +1380,14 @@ async fn handle_gitignore_suggestions(
         let Ok(mut states) = gitignore_state().lock() else {
             return Vec::new();
         };
-        let owner_state = states.entry(owner_id).or_default();
+        let owner_state = if candidates.is_empty() {
+            let Some(existing) = states.get_mut(&owner_key) else {
+                return Vec::new();
+            };
+            existing
+        } else {
+            states.get_or_insert_mut(owner_key)
+        };
         if !candidates.is_empty() {
             owner_state.registry.record_candidates(
                 &base_for_probe,
@@ -1355,6 +1433,7 @@ async fn handle_gitignore_accept(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let owner_key = (tenant_id_str(principal), owner_id);
     let parsed = match parse_json_body(body, headers, false, false, Some(&["dirs", "projectPath"]))
     {
         Ok(m) => m,
@@ -1408,14 +1487,23 @@ async fn handle_gitignore_accept(
             let Ok(mut states) = gitignore_state().lock() else {
                 return (Vec::new(), Vec::new(), Vec::new(), req_dirs);
             };
-            let owner_state = states.entry(owner_id).or_default();
-            owner_state.registry.plan_accept(
-                &base_str,
-                &req_dirs,
-                now,
-                GITIGNORE_REGISTRY_TTL_S,
-                &already_ignored,
-            )
+            if let Some(owner_state) = states.get_mut(&owner_key) {
+                owner_state.registry.plan_accept(
+                    &base_str,
+                    &req_dirs,
+                    now,
+                    GITIGNORE_REGISTRY_TTL_S,
+                    &already_ignored,
+                )
+            } else {
+                tofu_project::gitignore_suggest::GitignoreSuggestionRegistry::default().plan_accept(
+                    &base_str,
+                    &req_dirs,
+                    now,
+                    GITIGNORE_REGISTRY_TTL_S,
+                    &already_ignored,
+                )
+            }
         };
         let added = if to_add.is_empty() {
             Vec::new()
@@ -1436,7 +1524,7 @@ async fn handle_gitignore_accept(
         };
         if !valid.is_empty() {
             if let Ok(mut states) = gitignore_state().lock() {
-                if let Some(owner_state) = states.get_mut(&owner_id) {
+                if let Some(owner_state) = states.get_mut(&owner_key) {
                     let mut settled = skipped_existing.clone();
                     settled.extend(added.iter().cloned());
                     if !settled.is_empty() {
@@ -1479,6 +1567,7 @@ async fn handle_gitignore_dismiss(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let owner_key = (tenant_id_str(principal), owner_id);
     let parsed = match parse_json_body(body, headers, false, false, Some(&["dirs", "projectPath"]))
     {
         Ok(m) => m,
@@ -1533,7 +1622,7 @@ async fn handle_gitignore_dismiss(
                 request_id,
             ));
         };
-        let owner_state = states.entry(owner_id).or_default();
+        let owner_state = states.get_or_insert_mut(owner_key);
         let before: HashSet<String> = owner_state
             .registry
             .get_suggestions(&base_str, now, GITIGNORE_REGISTRY_TTL_S)
@@ -1541,15 +1630,19 @@ async fn handle_gitignore_dismiss(
             .map(|item| item.dir)
             .collect();
         let _ = owner_state.registry.dismiss(&base_str, &req_dirs);
-        let dismissed_entry = owner_state.dismissed.entry(base_str).or_default();
         let mut removed_names = Vec::new();
+        let mut to_record = Vec::new();
         for dir in req_dirs {
             if before.contains(&dir) {
                 removed_names.push(dir.clone());
             }
             if !dir.contains('/') && !dir.starts_with('.') {
-                dismissed_entry.insert(dir);
+                to_record.push(dir);
             }
+        }
+        if !to_record.is_empty() {
+            let dismissed_entry = owner_state.dismissed_entry_mut(base_str);
+            dismissed_entry.extend(to_record);
         }
         removed_names
     };
@@ -2298,4 +2391,159 @@ async fn handle_coordination_dispatch_post(
         }
     };
     Some(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+
+    fn test_principal(owner_id: i64, tenant_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            key_id: format!("k-{owner_id}"),
+            name: format!("user-{owner_id}"),
+            scopes: BTreeSet::from(["chat".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: tenant_id.is_none(),
+            owner_user_id: Some(owner_id),
+            account_user_id: format!("acct-{owner_id}"),
+            tenant_id: tenant_id.map(str::to_owned),
+        }
+    }
+
+    async fn read_json(resp: Response<BoxBody>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn gitignore_state_isolates_same_owner_across_tenants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let big = repo.join("dismiss_me_dir");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..1005 {
+            std::fs::write(big.join(format!("f_{i}.dat")), b"x").unwrap();
+        }
+        let repo_str = repo.to_string_lossy().into_owned();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("projectPath", &repo_str)
+            .finish();
+
+        let owner_id = 88_101;
+        let tenant_a = test_principal(owner_id, Some("tenant-a"));
+        let tenant_b = test_principal(owner_id, Some("tenant-b"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::header::HeaderValue::from_static("application/json"),
+        );
+
+        let (st, _) = read_json(
+            handle_gitignore_suggestions(
+                &Method::GET,
+                "/api/v4/project/gitignore/suggestions",
+                Some(&query),
+                &HeaderMap::new(),
+                Some(&tenant_a),
+                "req-gi-1",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let dismiss_body = serde_json::to_vec(&json!({
+            "projectPath": repo_str,
+            "dirs": ["dismiss_me_dir"],
+        }))
+        .unwrap();
+        let (st, _) = read_json(
+            handle_gitignore_dismiss(
+                &Method::POST,
+                "/api/v4/project/gitignore/dismiss",
+                &headers,
+                &dismiss_body,
+                Some(&tenant_a),
+                "req-gi-2",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, body_a) = read_json(
+            handle_gitignore_suggestions(
+                &Method::GET,
+                "/api/v4/project/gitignore/suggestions",
+                Some(&query),
+                &HeaderMap::new(),
+                Some(&tenant_a),
+                "req-gi-3",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            body_a["data"]["suggestions"].as_array().unwrap().is_empty(),
+            "tenant A should no longer see dismissed dir: {body_a}"
+        );
+
+        let (st, body_b) = read_json(
+            handle_gitignore_suggestions(
+                &Method::GET,
+                "/api/v4/project/gitignore/suggestions",
+                Some(&query),
+                &HeaderMap::new(),
+                Some(&tenant_b),
+                "req-gi-4",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let dirs_b: Vec<&str> = body_b["data"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["dir"].as_str())
+            .collect();
+        assert_eq!(
+            dirs_b,
+            vec!["dismiss_me_dir"],
+            "tenant B with same owner_id must not share tenant A's dismissed gitignore state"
+        );
+    }
+
+    #[test]
+    fn gitignore_state_store_evicts_oldest_beyond_retention_cap() {
+        let mut store = GitignoreStateStore::default();
+        for i in 0..=GITIGNORE_REGISTRY_MAX_BASES {
+            store.get_or_insert_mut(("t".to_owned(), i as i64));
+        }
+        assert_eq!(store.entries.len(), GITIGNORE_REGISTRY_MAX_BASES);
+        assert!(!store.entries.contains_key(&("t".to_owned(), 0)));
+        assert!(store
+            .entries
+            .contains_key(&("t".to_owned(), GITIGNORE_REGISTRY_MAX_BASES as i64)));
+
+        let owner_state = store.get_or_insert_mut(("t".to_owned(), 1));
+        for i in 0..=GITIGNORE_REGISTRY_MAX_BASES {
+            owner_state
+                .dismissed_entry_mut(format!("/repo/{i}"))
+                .insert("cache".to_owned());
+        }
+        assert_eq!(owner_state.dismissed.len(), GITIGNORE_REGISTRY_MAX_BASES);
+        assert!(!owner_state.dismissed.contains_key("/repo/0"));
+    }
 }

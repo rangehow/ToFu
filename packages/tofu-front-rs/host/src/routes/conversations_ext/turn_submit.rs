@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tofu_contracts::document_attachments::submitted_document_ids;
@@ -31,23 +32,66 @@ pub(super) struct ExternalTurnSelection {
     pub(super) resolved_wire_model: Option<String>,
 }
 
-fn canonical_data_dir(data_dir: &Path) -> Option<PathBuf> {
-    static CACHE: OnceLock<RwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(hit) = cache
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(data_dir)
-        .cloned()
-    {
-        return Some(hit);
+/// Reuses the existing route-level evict-only retention cap (`128`,
+/// matching `PROJECTED_ROUTING_CACHE_CAP` in `model_routing.rs`).
+const TURN_SUBMIT_CACHE_CAP: usize = crate::routes::project_workspace::GITIGNORE_REGISTRY_MAX_BASES;
+
+struct CanonicalDataDirEntry {
+    canonical: PathBuf,
+    last_used_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct CanonicalDataDirCache {
+    next_seq: AtomicU64,
+    entries: RwLock<HashMap<PathBuf, CanonicalDataDirEntry>>,
+}
+
+impl CanonicalDataDirCache {
+    fn get_or_insert(&self, data_dir: &Path) -> Option<PathBuf> {
+        if let Some(hit) = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(data_dir)
+        {
+            hit.last_used_seq.store(
+                self.next_seq.fetch_add(1, Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            return Some(hit.canonical.clone());
+        }
+        let canonical = data_dir.canonicalize().ok()?;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(data_dir) {
+            while guard.len() >= TURN_SUBMIT_CACHE_CAP {
+                let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(
+            data_dir.to_path_buf(),
+            CanonicalDataDirEntry {
+                canonical: canonical.clone(),
+                last_used_seq: AtomicU64::new(seq),
+            },
+        );
+        Some(canonical)
     }
-    let canonical = data_dir.canonicalize().ok()?;
-    cache
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(data_dir.to_path_buf(), canonical.clone());
-    Some(canonical)
+}
+
+fn canonical_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    static CACHE: OnceLock<CanonicalDataDirCache> = OnceLock::new();
+    CACHE
+        .get_or_init(CanonicalDataDirCache::default)
+        .get_or_insert(data_dir)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,27 +156,92 @@ struct CachedCompiledAuthority {
     defaults_stamp: DefaultsFileStamp,
     doc: Map<String, Value>,
     authority: Arc<tofu_model_routing::selection::CompiledAuthority>,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct CompiledAuthorityCache {
+    next_seq: u64,
+    entries: HashMap<(String, i64), CachedCompiledAuthority>,
+}
+
+impl CompiledAuthorityCache {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn get_hit(
+        &mut self,
+        key: &(String, i64),
+        revision: i64,
+        stamp: &DefaultsFileStamp,
+        doc_map: &Map<String, Value>,
+    ) -> Option<Arc<tofu_model_routing::selection::CompiledAuthority>> {
+        let next_seq = self.next_seq.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        if entry.revision == revision && entry.defaults_stamp == *stamp && entry.doc == *doc_map {
+            self.next_seq = next_seq;
+            entry.last_used_seq = next_seq;
+            Some(Arc::clone(&entry.authority))
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: (String, i64),
+        revision: i64,
+        defaults_stamp: DefaultsFileStamp,
+        doc: Map<String, Value>,
+        authority: Arc<tofu_model_routing::selection::CompiledAuthority>,
+    ) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= TURN_SUBMIT_CACHE_CAP {
+                let Some(evict_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&evict_key);
+            }
+        }
+        let last_used_seq = self.alloc_seq();
+        self.entries.insert(
+            key,
+            CachedCompiledAuthority {
+                revision,
+                defaults_stamp,
+                doc,
+                authority,
+                last_used_seq,
+            },
+        );
+    }
 }
 
 fn compiled_routing_authority(
     routes: &NativeRoutes,
+    tenant_id: &str,
     owner: i64,
     revision: i64,
     doc_map: &Map<String, Value>,
 ) -> Option<Arc<tofu_model_routing::selection::CompiledAuthority>> {
-    static CACHE: OnceLock<Mutex<HashMap<i64, CachedCompiledAuthority>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<CompiledAuthorityCache>> = OnceLock::new();
     let defaults_path = routes
         .project_root()
         .join("lib/model_info/model_inference_defaults.json");
     let stamp = defaults_file_stamp(&defaults_path);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (tenant_id.trim().to_owned(), owner);
+    let cache = CACHE.get_or_init(|| Mutex::new(CompiledAuthorityCache::default()));
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&owner) {
-            if entry.revision == revision && entry.defaults_stamp == stamp && entry.doc == *doc_map
-            {
-                return Some(Arc::clone(&entry.authority));
-            }
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get_hit(&key, revision, &stamp, doc_map) {
+            return Some(hit);
         }
     }
     let defaults = cached_model_defaults(&stamp);
@@ -143,13 +252,11 @@ fn compiled_routing_authority(
     );
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(
-        owner,
-        CachedCompiledAuthority {
-            revision,
-            defaults_stamp: stamp,
-            doc: doc_map.clone(),
-            authority: Arc::clone(&authority),
-        },
+        key,
+        revision,
+        stamp,
+        doc_map.clone(),
+        Arc::clone(&authority),
     );
     Some(authority)
 }
@@ -1209,9 +1316,14 @@ pub(super) async fn submit(
                 if let Some((revision, doc_map)) =
                     super::super::model_routing::validate_stored_document(routing_row)
                 {
-                    if let Some(authority) =
-                        compiled_routing_authority(routes, owner, revision, doc_map)
-                    {
+                    let routing_tenant = crate::routes::tenant_id_str(Some(principal));
+                    if let Some(authority) = compiled_routing_authority(
+                        routes,
+                        &routing_tenant,
+                        owner,
+                        revision,
+                        doc_map,
+                    ) {
                         let effective_pref = if let Some(ref ext) = explicit_external {
                             ext.get("subscription")
                                 .and_then(Value::as_str)
@@ -3430,5 +3542,116 @@ mod tests {
             Some(&capture_attempt_scope(7, Some("acme"), "conv-acme")),
             "ordinary_config must stamp authoritative {ATTEMPT_SCOPE} with principal.tenant_id"
         );
+    }
+
+    fn minimal_routing_doc(creator_id: &str) -> Map<String, Value> {
+        json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": creator_id, "name": creator_id}],
+            "models": [],
+            "providers": [],
+            "provider_accesses": [],
+            "connections": [],
+            "credentials": [],
+            "offerings": [],
+            "deployments": []
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    #[test]
+    fn compiled_routing_authority_isolates_same_owner_across_tenants() {
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 1,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let owner = 99_401;
+        let doc_a = minimal_routing_doc("creator-a");
+        let doc_b = minimal_routing_doc("creator-b");
+
+        let a1 = compiled_routing_authority(&routes, "tenant-a", owner, 1, &doc_a)
+            .expect("compile tenant-a");
+        let b_same = compiled_routing_authority(&routes, "tenant-b", owner, 1, &doc_a)
+            .expect("compile tenant-b same doc");
+        assert!(
+            !Arc::ptr_eq(&a1, &b_same),
+            "distinct tenants must not share a compiled_routing_authority cache entry"
+        );
+
+        let b1 = compiled_routing_authority(&routes, "tenant-b", owner, 1, &doc_b)
+            .expect("compile tenant-b");
+        let a2 = compiled_routing_authority(&routes, "tenant-a", owner, 1, &doc_a)
+            .expect("re-read tenant-a");
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "tenant-b update must not evict tenant-a's compiled_routing_authority cache entry"
+        );
+
+        let b2 = compiled_routing_authority(&routes, " tenant-b ", owner, 1, &doc_b)
+            .expect("re-read trimmed tenant-b");
+        assert!(
+            Arc::ptr_eq(&b1, &b2),
+            "trimmed tenant_id must normalize to the same cache slot"
+        );
+    }
+
+    #[test]
+    fn turn_submit_caches_evict_oldest_beyond_retention_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_cache = CanonicalDataDirCache::default();
+        let mut dirs = Vec::new();
+        for i in 0..=TURN_SUBMIT_CACHE_CAP {
+            let dir = tmp.path().join(format!("d-{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            let resolved = dir_cache.get_or_insert(&dir).unwrap();
+            assert_eq!(resolved, dir.canonicalize().unwrap());
+            dirs.push(dir);
+        }
+        {
+            let guard = dir_cache.entries.read().unwrap();
+            assert_eq!(guard.len(), TURN_SUBMIT_CACHE_CAP);
+            assert!(!guard.contains_key(&dirs[0]));
+            assert!(guard.contains_key(&dirs[TURN_SUBMIT_CACHE_CAP]));
+        }
+        // Evicted entry still resolves cleanly on re-read.
+        assert_eq!(
+            dir_cache.get_or_insert(&dirs[0]).unwrap(),
+            dirs[0].canonicalize().unwrap()
+        );
+
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 1,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store);
+        let doc = minimal_routing_doc("creator-cap");
+        let auth = compiled_routing_authority(&routes, "tenant-cap-seed", 99_402, 1, &doc)
+            .expect("compile seed authority");
+        let stamp = defaults_file_stamp(
+            &routes
+                .project_root()
+                .join("lib/model_info/model_inference_defaults.json"),
+        );
+        let mut auth_cache = CompiledAuthorityCache::default();
+        for i in 0..=TURN_SUBMIT_CACHE_CAP {
+            auth_cache.insert(
+                (format!("tenant-{i}"), 1),
+                1,
+                stamp.clone(),
+                doc.clone(),
+                Arc::clone(&auth),
+            );
+        }
+        assert_eq!(auth_cache.entries.len(), TURN_SUBMIT_CACHE_CAP);
+        assert!(!auth_cache.entries.contains_key(&("tenant-0".into(), 1)));
+        assert!(auth_cache
+            .entries
+            .contains_key(&(format!("tenant-{TURN_SUBMIT_CACHE_CAP}"), 1)));
     }
 }

@@ -38,8 +38,9 @@ use crate::routes::paper_pipeline::inspect_pdf_bytes;
 use crate::routes::uploads::persist_and_register_vlm_task;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
-    percent_decode_segment, query_param, random_hex, raw_json_response, require_owner_id,
-    serve_conditional_file, tenant_id_str, update_json_file_atomic, NativeRoutes,
+    percent_decode_segment, query_param, random_hex, raw_json_response,
+    raw_json_response_with_headers, require_owner_id, serve_conditional_file, tenant_id_str,
+    update_json_file_atomic, NativeRoutes,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -53,6 +54,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tofu_knowledge_studio::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
 
@@ -109,19 +111,110 @@ async fn executable_digest() -> Option<&'static str> {
     .flatten()
 }
 
+/// Reuses the existing route-level evict-only retention cap (`128`,
+/// matching `LIVE_PROBE_REGISTRY_CAP` and `PROJECTED_ROUTING_CACHE_CAP`).
+const BROWSER_TRANSFER_RETENTION_CAP: usize =
+    super::project_workspace::GITIGNORE_REGISTRY_MAX_BASES;
+/// Reuses the existing 128-byte route identifier bound (matching
+/// `LICENSE_SUBJECT_TENANT_ID_MAX_LEN` and the bridge wire ID limit).
+const BROWSER_TRANSFER_ID_MAX_BYTES: usize =
+    super::project_workspace::MAX_HUMAN_GATE_REQUEST_ID_LENGTH;
+/// Reuses the existing push-bridge idle timeout (`180s`) as the inactivity TTL
+/// for staged browser file transfers and completed summary metadata.
+const BROWSER_TRANSFER_TTL: Duration =
+    Duration::from_secs(crate::push::socket::PUSH_RECEIVE_IDLE_TIMEOUT_SECONDS);
+
+type BrowserTransferKey = (String, i64, String);
+
 #[derive(Clone, Debug)]
 struct FileTransferState {
-    owner_user_id: i64,
     filename: String,
     mime_type: String,
     total_chunks: Option<usize>,
     chunks: HashMap<usize, Vec<u8>>,
+    chunk_count: usize,
+    total_bytes: usize,
     completed: bool,
+    updated_at: Instant,
+    completed_at: Option<Instant>,
+    last_seq: u64,
 }
 
-fn browser_transfers() -> &'static Mutex<HashMap<String, FileTransferState>> {
-    static MAP: OnceLock<Mutex<HashMap<String, FileTransferState>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+impl FileTransferState {
+    fn activity_at(&self) -> Instant {
+        self.completed_at.unwrap_or(self.updated_at)
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.activity_at()) >= BROWSER_TRANSFER_TTL
+    }
+}
+
+#[derive(Default, Debug)]
+struct BrowserTransferStore {
+    next_seq: u64,
+    entries: HashMap<BrowserTransferKey, FileTransferState>,
+}
+
+impl BrowserTransferStore {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, state| !state.is_expired(now));
+    }
+
+    fn evict_for_insert(&mut self, key: &BrowserTransferKey, now: Instant) {
+        self.prune_expired(now);
+        if self.entries.contains_key(key) {
+            return;
+        }
+        // Evict-only retention bound: remove oldest completed entries first,
+        // then oldest inactive entries, without refusing unrelated work.
+        while self.entries.len() >= BROWSER_TRANSFER_RETENTION_CAP {
+            let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| (!state.completed, state.activity_at(), state.last_seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&evict_key);
+        }
+    }
+}
+
+fn browser_transfers() -> &'static Mutex<BrowserTransferStore> {
+    static MAP: OnceLock<Mutex<BrowserTransferStore>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BrowserTransferStore::default()))
+}
+
+fn decode_valid_transfer_id(raw_id: &str) -> Option<String> {
+    if raw_id.len() > BROWSER_TRANSFER_ID_MAX_BYTES.saturating_mul(3) {
+        return None;
+    }
+    let tid = percent_decode_segment(raw_id)?;
+    if tid.is_empty()
+        || tid.len() > BROWSER_TRANSFER_ID_MAX_BYTES
+        || tid.chars().any(char::is_control)
+        || tid.contains('/')
+        || tid.contains('\\')
+        || tid.contains("..")
+    {
+        return None;
+    }
+    Some(tid)
+}
+
+fn transfer_json_response(method: &Method, status: StatusCode, value: &Value) -> Response<BoxBody> {
+    raw_json_response_with_headers(method, status, value, Some("private, no-store"), &[])
+}
+
+fn transfer_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<BoxBody> {
+    transfer_json_response(method, status, &json!({ "ok": false, "error": msg }))
 }
 
 fn is_safe_filename(name: &str) -> bool {
@@ -1150,16 +1243,23 @@ pub(crate) async fn handle(
     }
     if let Some(rest) = path.strip_prefix("/api/browser/file-transfers/") {
         let Some(owner_id) = require_owner_id(principal) else {
-            return Some(plain_json_error(
+            return Some(transfer_json_error(
                 method,
                 StatusCode::UNAUTHORIZED,
                 "Authentication required",
             ));
         };
+        let tenant = tenant_id_str(principal);
         if *method == Method::POST {
             if let Some(raw_id) = rest.strip_suffix("/start") {
-                if !raw_id.is_empty() && !raw_id.contains('/') {
-                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
+                if !raw_id.contains('/') {
+                    let Some(tid) = decode_valid_transfer_id(raw_id) else {
+                        return Some(transfer_json_error(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "Invalid transfer id",
+                        ));
+                    };
                     let obj = parse_json_body(body, headers, true, false, None).unwrap_or_default();
                     let filename = obj
                         .get("filename")
@@ -1174,24 +1274,49 @@ pub(crate) async fn handle(
                     let total_chunks = obj
                         .get("total_chunks")
                         .and_then(Value::as_u64)
-                        .map(|v| v as usize);
-                    {
+                        .and_then(|v| usize::try_from(v).ok());
+                    let key = (tenant, owner_id, tid.clone());
+                    let now = Instant::now();
+                    let already_active = {
                         let mut guard = browser_transfers()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        guard.insert(
-                            tid.clone(),
-                            FileTransferState {
-                                owner_user_id: owner_id,
-                                filename: filename.clone(),
-                                mime_type,
-                                total_chunks,
-                                chunks: HashMap::new(),
-                                completed: false,
-                            },
-                        );
+                        guard.prune_expired(now);
+                        if guard
+                            .entries
+                            .get(&key)
+                            .is_some_and(|state| !state.completed)
+                        {
+                            true
+                        } else {
+                            guard.evict_for_insert(&key, now);
+                            let last_seq = guard.alloc_seq();
+                            guard.entries.insert(
+                                key,
+                                FileTransferState {
+                                    filename: filename.clone(),
+                                    mime_type,
+                                    total_chunks,
+                                    chunks: HashMap::new(),
+                                    chunk_count: 0,
+                                    total_bytes: 0,
+                                    completed: false,
+                                    updated_at: now,
+                                    completed_at: None,
+                                    last_seq,
+                                },
+                            );
+                            false
+                        }
+                    };
+                    if already_active {
+                        return Some(transfer_json_error(
+                            method,
+                            StatusCode::CONFLICT,
+                            "Transfer already active",
+                        ));
                     }
-                    return Some(raw_json_response(
+                    return Some(transfer_json_response(
                         method,
                         StatusCode::OK,
                         &json!({ "ok": true, "transfer_id": tid, "filename": filename, "status": "open" }),
@@ -1199,32 +1324,48 @@ pub(crate) async fn handle(
                 }
             }
             if let Some(raw_id) = rest.strip_suffix("/complete") {
-                if !raw_id.is_empty() && !raw_id.contains('/') {
-                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
-                    let mut guard = browser_transfers()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let Some(state) = guard.get_mut(&tid) else {
-                        return Some(plain_json_error(
+                if !raw_id.contains('/') {
+                    let Some(tid) = decode_valid_transfer_id(raw_id) else {
+                        return Some(transfer_json_error(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "Invalid transfer id",
+                        ));
+                    };
+                    let key = (tenant, owner_id, tid.clone());
+                    let now = Instant::now();
+                    let summary = {
+                        let mut guard = browser_transfers()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.prune_expired(now);
+                        let next_seq = guard.alloc_seq();
+                        guard.entries.get_mut(&key).map(|state| {
+                            if !state.completed {
+                                state.chunk_count = state.chunks.len();
+                                state.completed = true;
+                                state.updated_at = now;
+                                state.completed_at = Some(now);
+                                state.chunks = HashMap::new();
+                            }
+                            state.last_seq = next_seq;
+                            (
+                                state.filename.clone(),
+                                state.mime_type.clone(),
+                                state.chunk_count,
+                                state.total_chunks,
+                                state.total_bytes,
+                            )
+                        })
+                    };
+                    let Some((fname, mime, chunk_count, expected, total_bytes)) = summary else {
+                        return Some(transfer_json_error(
                             method,
                             StatusCode::NOT_FOUND,
                             "Transfer not found",
                         ));
                     };
-                    if state.owner_user_id != owner_id {
-                        return Some(plain_json_error(
-                            method,
-                            StatusCode::NOT_FOUND,
-                            "Transfer not found",
-                        ));
-                    }
-                    state.completed = true;
-                    let total_bytes: usize = state.chunks.values().map(Vec::len).sum();
-                    let chunk_count = state.chunks.len();
-                    let fname = state.filename.clone();
-                    let mime = state.mime_type.clone();
-                    let expected = state.total_chunks;
-                    return Some(raw_json_response(
+                    return Some(transfer_json_response(
                         method,
                         StatusCode::OK,
                         &json!({
@@ -1243,34 +1384,66 @@ pub(crate) async fn handle(
         }
         if *method == Method::PUT {
             if let Some((raw_id, seq_str)) = rest.split_once("/chunks/") {
-                if !raw_id.is_empty() && !raw_id.contains('/') && !seq_str.contains('/') {
-                    let tid = percent_decode_segment(raw_id).unwrap_or_default();
+                if !raw_id.contains('/') && !seq_str.contains('/') {
+                    let Some(tid) = decode_valid_transfer_id(raw_id) else {
+                        return Some(transfer_json_error(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "Invalid transfer id",
+                        ));
+                    };
                     let Ok(seq) = seq_str.parse::<usize>() else {
-                        return Some(plain_json_error(
+                        return Some(transfer_json_error(
                             method,
                             StatusCode::BAD_REQUEST,
                             "Invalid chunk sequence",
                         ));
                     };
-                    let mut guard = browser_transfers()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let Some(state) = guard.get_mut(&tid) else {
-                        return Some(plain_json_error(
-                            method,
-                            StatusCode::NOT_FOUND,
-                            "Transfer not found",
-                        ));
+                    // Reuse the existing upload body ceiling configured in
+                    // `routes/dispatcher.rs` for `/api/browser/file-transfers/*/chunks/*`.
+                    let max_bytes = routes.max_mutation_body_bytes(method, path);
+                    let key = (tenant, owner_id, tid.clone());
+                    let now = Instant::now();
+                    let outcome: Result<(), (StatusCode, &'static str)> = {
+                        let mut guard = browser_transfers()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.prune_expired(now);
+                        let next_seq = guard.alloc_seq();
+                        if let Some(state) = guard.entries.get_mut(&key) {
+                            if state.completed {
+                                Err((StatusCode::CONFLICT, "Transfer already completed"))
+                            } else if state.total_chunks.is_some_and(|n| seq >= n) {
+                                Err((StatusCode::BAD_REQUEST, "Chunk sequence out of range"))
+                            } else {
+                                let prev_len = state.chunks.get(&seq).map_or(0, Vec::len);
+                                match state
+                                    .total_bytes
+                                    .checked_sub(prev_len)
+                                    .and_then(|base| base.checked_add(body.len()))
+                                {
+                                    Some(next_total) if next_total <= max_bytes => {
+                                        state.chunks.insert(seq, body.to_vec());
+                                        state.total_bytes = next_total;
+                                        state.chunk_count = state.chunks.len();
+                                        state.updated_at = now;
+                                        state.last_seq = next_seq;
+                                        Ok(())
+                                    }
+                                    _ => Err((
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "Transfer exceeds maximum size",
+                                    )),
+                                }
+                            }
+                        } else {
+                            Err((StatusCode::NOT_FOUND, "Transfer not found"))
+                        }
                     };
-                    if state.owner_user_id != owner_id {
-                        return Some(plain_json_error(
-                            method,
-                            StatusCode::NOT_FOUND,
-                            "Transfer not found",
-                        ));
+                    if let Err((status, msg)) = outcome {
+                        return Some(transfer_json_error(method, status, msg));
                     }
-                    state.chunks.insert(seq, body.to_vec());
-                    return Some(raw_json_response(
+                    return Some(transfer_json_response(
                         method,
                         StatusCode::OK,
                         &json!({ "ok": true, "transfer_id": tid, "sequence": seq, "bytes": body.len() }),
@@ -1278,21 +1451,31 @@ pub(crate) async fn handle(
                 }
             }
         }
-        if *method == Method::DELETE && !rest.is_empty() && !rest.contains('/') {
-            let tid = percent_decode_segment(rest).unwrap_or_default();
-            let mut guard = browser_transfers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let removed = guard.get(&tid).is_some_and(|s| s.owner_user_id == owner_id)
-                && guard.remove(&tid).is_some();
+        if *method == Method::DELETE && !rest.contains('/') {
+            let Some(tid) = decode_valid_transfer_id(rest) else {
+                return Some(transfer_json_error(
+                    method,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid transfer id",
+                ));
+            };
+            let key = (tenant, owner_id, tid.clone());
+            let now = Instant::now();
+            let removed = {
+                let mut guard = browser_transfers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.prune_expired(now);
+                guard.entries.remove(&key).is_some()
+            };
             if removed {
-                return Some(raw_json_response(
+                return Some(transfer_json_response(
                     method,
                     StatusCode::OK,
                     &json!({ "ok": true, "deleted": true, "transfer_id": tid }),
                 ));
             }
-            return Some(plain_json_error(
+            return Some(transfer_json_error(
                 method,
                 StatusCode::NOT_FOUND,
                 "Transfer not found",
@@ -2445,4 +2628,518 @@ pub(crate) async fn handle(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct NoopStore;
+
+    impl ApiStoragePort for NoopStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn test_routes() -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(Arc::new(NoopStore))
+    }
+
+    fn bridge_principal(owner_id: i64, tenant_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            key_id: format!("k-{owner_id}"),
+            name: format!("user-{owner_id}"),
+            scopes: BTreeSet::from(["agents:bridge".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: tenant_id.is_none(),
+            owner_user_id: Some(owner_id),
+            account_user_id: format!("acct-{owner_id}"),
+            tenant_id: tenant_id.map(str::to_owned),
+        }
+    }
+
+    async fn call_transfer(
+        routes: &NativeRoutes,
+        method: Method,
+        path: &str,
+        body: &[u8],
+        principal: &AuthContext,
+    ) -> Option<(StatusCode, HeaderMap, Value)> {
+        let mut headers = HeaderMap::new();
+        if method == Method::POST && !body.is_empty() {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let resp = handle(
+            routes,
+            &method,
+            path,
+            None,
+            &headers,
+            body,
+            Some(principal),
+            "req-ft",
+        )
+        .await?;
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Some((status, resp_headers, json))
+    }
+
+    fn chunk_count_in_map(tid: &str, tenant: &str, owner: i64) -> Option<usize> {
+        let guard = browser_transfers().lock().unwrap();
+        guard
+            .entries
+            .get(&(tenant.to_owned(), owner, tid.to_owned()))
+            .map(|s| s.chunks.len())
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_start_does_not_overwrite_other_owner() {
+        let routes = test_routes();
+        let user_a = bridge_principal(7001, Some("t-iso"));
+        let user_b = bridge_principal(7002, Some("t-iso"));
+        let tid = "ft-cross-owner-iso";
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"a.bin","total_chunks":1}"#,
+            &user_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+            b"secret-a",
+            &user_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        // User B starting the same transfer id must NOT overwrite User A's transfer.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"b.bin","total_chunks":1}"#,
+            &user_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, body_a) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/complete"),
+            b"",
+            &user_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "User A's transfer was overwritten: {body_a}"
+        );
+        assert_eq!(body_a["filename"], "a.bin");
+        assert_eq!(body_a["size_bytes"], 8);
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_isolates_same_owner_across_tenants() {
+        let routes = test_routes();
+        let tenant_a = bridge_principal(7010, Some("tenant-alpha"));
+        let tenant_b = bridge_principal(7010, Some("tenant-beta"));
+        let tid = "ft-cross-tenant-iso";
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"alpha.bin"}"#,
+            &tenant_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+            b"alpha",
+            &tenant_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"beta.bin"}"#,
+            &tenant_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, body_a) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/complete"),
+            b"",
+            &tenant_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "{body_a}");
+        assert_eq!(body_a["filename"], "alpha.bin");
+        assert_eq!(body_a["size_bytes"], 5);
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_rejects_invalid_transfer_ids_on_all_endpoints() {
+        let routes = test_routes();
+        let user = bridge_principal(7020, Some("t-val"));
+        let too_long = "a".repeat(129);
+        let bad_ids = [
+            "", "a%2Fb", "a%5Cb", "a..b", "a%0Ab", "a%00b", "bad%ZZ", &too_long,
+        ];
+
+        for bad in bad_ids {
+            for (method, path) in [
+                (
+                    Method::POST,
+                    format!("/api/browser/file-transfers/{bad}/start"),
+                ),
+                (
+                    Method::PUT,
+                    format!("/api/browser/file-transfers/{bad}/chunks/0"),
+                ),
+                (
+                    Method::POST,
+                    format!("/api/browser/file-transfers/{bad}/complete"),
+                ),
+                (Method::DELETE, format!("/api/browser/file-transfers/{bad}")),
+            ] {
+                let res = call_transfer(&routes, method.clone(), &path, b"", &user).await;
+                assert_eq!(
+                    res.as_ref().map(|(s, _, _)| *s),
+                    Some(StatusCode::BAD_REQUEST),
+                    "expected 400 for {method} {path}, got {res:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_enforces_chunk_bounds_completion_and_drops_chunks() {
+        let routes = test_routes();
+        let user = bridge_principal(7030, Some("t-mem"));
+        let tid = "ft-lifecycle-mem";
+
+        let (st, headers, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"doc.bin","total_chunks":2}"#,
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let cc = headers
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            cc.contains("private") && cc.contains("no-store"),
+            "cc={cc:?}"
+        );
+
+        // Duplicate active start by same owner returns 409.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"doc.bin","total_chunks":2}"#,
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // seq >= total_chunks returns 400.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/2"),
+            b"bad",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Overwriting seq 0 updates total bytes accurately.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+            b"hello",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+            b"hi",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/1"),
+            b"world",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, done) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/complete"),
+            b"",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "{done}");
+        assert_eq!(done["chunks"], 2);
+        assert_eq!(done["size_bytes"], 7);
+
+        // Chunks must be immediately dropped on complete while summary remains accurate.
+        assert_eq!(chunk_count_in_map(tid, "t-mem", 7030), Some(0));
+
+        // Repeat complete keeps accurate counts (idempotent retry).
+        let (st, _, done_again) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/complete"),
+            b"",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "{done_again}");
+        assert_eq!(done_again["chunks"], 2);
+        assert_eq!(done_again["size_bytes"], 7);
+
+        // PUT after complete returns 409.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+            b"late",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::CONFLICT);
+
+        // DELETE removes completed summary metadata; second DELETE is 404.
+        let (st, _, deleted) = call_transfer(
+            &routes,
+            Method::DELETE,
+            &format!("/api/browser/file-transfers/{tid}"),
+            b"",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK, "{deleted}");
+        assert_eq!(deleted["deleted"], true);
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::DELETE,
+            &format!("/api/browser/file-transfers/{tid}"),
+            b"",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_enforces_byte_cap_on_chunk_insert_and_overwrite() {
+        let routes = test_routes();
+        let user = bridge_principal(7040, Some("t-cap"));
+        let tid = "ft-byte-cap";
+        let max_bytes = routes.max_mutation_body_bytes(
+            &Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/0"),
+        );
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::POST,
+            &format!("/api/browser/file-transfers/{tid}/start"),
+            br#"{"filename":"big.bin"}"#,
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        // Seed total_bytes near the cap without allocating 32 MiB in the unit test.
+        {
+            let mut guard = browser_transfers().lock().unwrap();
+            let state = guard
+                .entries
+                .get_mut(&("t-cap".to_owned(), 7040, tid.to_owned()))
+                .unwrap();
+            state.total_bytes = max_bytes - 2;
+        }
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/1"),
+            b"abc",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Exact-fit insert succeeds.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/1"),
+            b"ab",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+
+        // Same-size overwrite succeeds; +1 byte overwrite fails with 413 without mutating state.
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/1"),
+            b"xy",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::PUT,
+            &format!("/api/browser/file-transfers/{tid}/chunks/1"),
+            b"xyz",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (st, _, _) = call_transfer(
+            &routes,
+            Method::DELETE,
+            &format!("/api/browser/file-transfers/{tid}"),
+            b"",
+            &user,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[test]
+    fn browser_transfer_store_prunes_expired_and_evicts_completed_first() {
+        let mut store = BrowserTransferStore::default();
+        let now = Instant::now();
+        let make = |completed: bool, at: Instant, seq: u64| FileTransferState {
+            filename: "f.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            total_chunks: None,
+            chunks: HashMap::new(),
+            chunk_count: 0,
+            total_bytes: 0,
+            completed,
+            updated_at: at,
+            completed_at: completed.then_some(at),
+            last_seq: seq,
+        };
+
+        // Insert active entries, plus one newer completed entry to fill the cap.
+        for i in 0..(BROWSER_TRANSFER_RETENTION_CAP - 1) {
+            let seq = store.alloc_seq();
+            store.entries.insert(
+                ("t".into(), 1, format!("active-{i}")),
+                make(false, now, seq),
+            );
+        }
+        let completed_seq = store.alloc_seq();
+        store.entries.insert(
+            ("t".into(), 1, "done-newest".into()),
+            make(true, now, completed_seq),
+        );
+        assert_eq!(store.entries.len(), BROWSER_TRANSFER_RETENTION_CAP);
+
+        let incoming = ("t".into(), 1, "new-entry".into());
+        store.evict_for_insert(&incoming, now);
+        assert!(!store
+            .entries
+            .contains_key(&("t".into(), 1, "done-newest".into())));
+        assert!(store
+            .entries
+            .contains_key(&("t".into(), 1, "active-0".into())));
+
+        // When all remaining entries expire at `now + BROWSER_TRANSFER_TTL`, pruning clears them.
+        store.prune_expired(now + BROWSER_TRANSFER_TTL);
+        assert!(store.entries.is_empty());
+    }
 }

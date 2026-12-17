@@ -356,7 +356,6 @@ target/
 target-*/
 *.spec.bak
 installer_output/
-static/icons/tofu.ico
 static/icons/tofu.icns
 static/icons/installer/
 .icon-backups/

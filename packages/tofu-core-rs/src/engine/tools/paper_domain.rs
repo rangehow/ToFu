@@ -580,6 +580,19 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                                 )));
                             }
                         }
+                        if let Ok(out) = Command::new("pdftotext")
+                            .arg("-bbox-layout")
+                            .arg(&pdf_path)
+                            .arg("-")
+                            .output()
+                        {
+                            if out.status.success() {
+                                let txt = String::from_utf8_lossy(&out.stdout);
+                                pdf_rows.extend(
+                                    tofu_paper::tex_diagnostics::lonely_float_page_rows(Some(&txt)),
+                                );
+                            }
+                        }
                     }
                 } else if scope == "pdf" {
                     return Err(paper_err(format!(

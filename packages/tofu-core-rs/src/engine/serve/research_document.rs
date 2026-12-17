@@ -1127,6 +1127,42 @@ fn run(
                                         &workdir.join("previews").join("pages_sheet.jpg"),
                                     );
                                 }
+                                let layout_errors: Vec<String> = visual_geometry_audit
+                                    ["layout_findings"]
+                                    .as_array()
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter(|f| f["severity"].as_str() == Some("error"))
+                                            .filter_map(|f| {
+                                                let code = f["code"].as_str().unwrap_or("layout");
+                                                let msg = f["message"].as_str().unwrap_or("");
+                                                (!msg.is_empty()).then(|| format!("[{code}] {msg}"))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if attempt < 2 && !layout_errors.is_empty() {
+                                    let layout_findings =
+                                        build_layout_repair_findings(&sections, &layout_errors);
+                                    if let Ok(repaired) = revise_sections(
+                                        &session,
+                                        &writer,
+                                        &brief,
+                                        &record,
+                                        &sections,
+                                        &layout_findings,
+                                        &references_bib,
+                                        &sources_text,
+                                    ) {
+                                        sections = repaired;
+                                        advance(
+                                            &mut record,
+                                            "draft",
+                                            json!({"sections": sections.clone()}),
+                                        );
+                                        continue;
+                                    }
+                                }
                                 let main_tex_written =
                                     std::fs::read_to_string(src_dir.join("main.tex"))
                                         .unwrap_or_default();
@@ -3176,6 +3212,22 @@ fn build_compile_repair_findings(sections: &[Value], error_summary: &str) -> Vec
     vec![json!({
         "section": target,
         "text": format!("pdflatex compilation failed with diagnostic:\n{error_summary}\nFix any invalid LaTeX commands, mismatched braces/environments, or unescaped characters while preserving all verified facts and citations.")
+    })]
+}
+
+fn build_layout_repair_findings(sections: &[Value], layout_errors: &[String]) -> Vec<Value> {
+    let target = sections
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .find(|sid| matches!(*sid, "experiments" | "method" | "introduction"))
+        .unwrap_or("experiments")
+        .to_string();
+    vec![json!({
+        "section": target,
+        "text": format!(
+            "Compiled PDF failed blocking layout QA gates:\n{}\nFix the LaTeX float placement, sizing (keep figure* max totalheight <= 0.58\\textheight, use [t]/[tb], never stall the float queue), main-body figure placement (keep flagship figures before \\appendix / References), and skinny table layouts while preserving all verified facts and citations.",
+            layout_errors.join("\n")
+        )
     })]
 }
 

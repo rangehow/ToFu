@@ -1917,10 +1917,24 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
                     vga["margin_overflows"].as_array().map_or(0, Vec::len)
                 ));
             }
+            let mut promoted_layout_warnings: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            if let Some(findings) = vga["layout_findings"].as_array() {
+                for finding in findings {
+                    if finding["severity"].as_str() == Some("error") {
+                        let code = finding["code"].as_str().unwrap_or("layout");
+                        let msg = finding["message"].as_str().unwrap_or("");
+                        errors.push(format!("pdf.layout.{code}: {msg}"));
+                        promoted_layout_warnings.insert(format!("[{code}] {msg}"));
+                    }
+                }
+            }
             if let Some(arr) = vga["warnings"].as_array() {
                 for w in arr {
                     if let Some(s) = w.as_str() {
-                        warnings.push(s.to_string());
+                        if !promoted_layout_warnings.contains(s) {
+                            warnings.push(s.to_string());
+                        }
                     }
                 }
             }

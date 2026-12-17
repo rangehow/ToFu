@@ -25,7 +25,7 @@ pub const MAX_BIB_ENTRIES: usize = 4096;
 pub const MAX_BIB_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUTHORS: usize = 8;
 const SIMILARITY_THRESHOLD: f64 = 0.85;
-const YEAR_TOLERANCE: i64 = 1;
+const YEAR_TOLERANCE: u64 = 1;
 const MIN_ANCHOR_CHARS: usize = 4;
 const MAX_ANCHOR_CHARS: usize = 300;
 const PDF_URL_MAX_LEN: usize = 2000;
@@ -551,16 +551,15 @@ pub fn normalize_work(work: &Value) -> Value {
     let mut authors = Vec::new();
     if let Some(arr) = work.get("authorships").and_then(Value::as_array) {
         for authorship in arr.iter().take(MAX_AUTHORS) {
-            if let Some(name) = authorship
+            // Preserve positions. Dropping an unnamed author would promote a
+            // later coauthor to first author during verification and insertion.
+            let name = authorship
                 .get("author")
                 .and_then(|a| a.get("display_name"))
-                .filter(|v| !v.is_null())
-            {
-                let s = value_as_string(Some(name));
-                if !s.is_empty() {
-                    authors.push(Value::String(s));
-                }
-            }
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            authors.push(Value::String(name.to_owned()));
         }
     }
 
@@ -684,7 +683,7 @@ pub fn synthesize_bibtex(work: &Value, raw_type: &str) -> (String, String) {
             .iter()
             .map(|a| escape_bibtex_field(&value_as_string(Some(a))))
             .collect();
-        if !names.is_empty() {
+        if !names.is_empty() && names.iter().all(|name| !name.is_empty()) {
             fields.push(("author", names.join(" and ")));
         }
     }
@@ -909,6 +908,27 @@ fn citation_doi(value: &str) -> Option<&str> {
     .then_some(doi)
 }
 
+fn first_author_matches(entry: &Value, authors: &[Value]) -> bool {
+    let claimed = entry
+        .get("author")
+        .filter(|v| !v.is_null() && *v != "")
+        .or_else(|| entry.get("authors")?.get(0));
+    let Some(claimed) = claimed else {
+        return true;
+    };
+    let (Some(claimed), Some(first)) = (claimed.as_str(), authors.first().and_then(Value::as_str))
+    else {
+        return false;
+    };
+    let expected = surname(claimed);
+    if expected.is_empty() {
+        // Two names that both disappear under ASCII folding are not evidence
+        // of a match. An identical full name can still be compared directly.
+        return claimed.trim() == first.trim() && claimed.chars().any(char::is_alphabetic);
+    }
+    expected == surname(first)
+}
+
 pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -> Value {
     let entry_key = value_as_string(entry.get("key"));
     let entry_doi = value_as_string(entry.get("doi"));
@@ -973,26 +993,18 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
         let title_ok = entry_title.is_empty() || similarity >= SIMILARITY_THRESHOLD;
 
         let entry_year_str = value_as_string(entry.get("year"));
-        let norm_year_str = value_as_string(Some(&norm_year));
-        let year_ok = if !entry_year_str.is_empty() && !norm_year_str.is_empty() {
+        let year_ok = if entry_year_str.is_empty() {
+            true
+        } else {
             let ey: String = entry_year_str.chars().take(4).collect();
-            match (ey.parse::<i64>(), norm_year_str.parse::<i64>()) {
-                (Ok(a), Ok(b)) => (a - b).abs() <= YEAR_TOLERANCE,
+            let norm_year_str = value_as_string(Some(&norm_year));
+            match (ey.parse::<u64>(), norm_year_str.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.abs_diff(b) <= YEAR_TOLERANCE,
                 _ => false,
             }
-        } else {
-            true
         };
 
-        let entry_author = value_as_string(entry.get("author"));
-        let author_ok = if entry_author.is_empty() || norm_authors.is_empty() {
-            true
-        } else {
-            let first_norm = value_as_string(norm_authors.first());
-            surname(&entry_author) == surname(&first_norm)
-        };
-
-        if pid_ok && title_ok && year_ok && author_ok {
+        if pid_ok && title_ok && year_ok && first_author_matches(entry, &norm_authors) {
             "verified"
         } else {
             "mismatch"
@@ -1045,27 +1057,17 @@ pub fn crossref_item_to_work(item: &Value) -> Value {
     let mut authorships = Vec::new();
     if let Some(arr) = item.get("author").and_then(Value::as_array) {
         for author in arr.iter().take(MAX_AUTHORS) {
-            if !author.is_object() {
-                continue;
-            }
-            let given = value_as_string(author.get("given")).trim().to_owned();
-            let family = {
-                let f = value_as_string(author.get("family"));
-                if !f.trim().is_empty() {
-                    f.trim().to_owned()
-                } else {
-                    value_as_string(author.get("name")).trim().to_owned()
-                }
-            };
-            let full_raw = format!("{given} {family}");
-            let full = if !full_raw.trim().is_empty() {
-                full_raw.trim().to_owned()
+            let field = |key: &str| author.get(key).and_then(Value::as_str).unwrap_or("").trim();
+            let family = field("family");
+            let full = if family.is_empty() {
+                // A group name is usable, a given name alone supplies no surname.
+                field("name").to_owned()
             } else {
-                family
+                format!("{} {family}", field("given"))
+                    .trim_start()
+                    .to_owned()
             };
-            if !full.is_empty() {
-                authorships.push(json!({"author": {"display_name": full}}));
-            }
+            authorships.push(json!({"author": {"display_name": full}}));
         }
     }
     let venue = match item.get("container-title") {
@@ -2901,6 +2903,13 @@ mod deep_pass2_tests {
         assert_eq!(verified["status"], "verified");
         assert_eq!(verified["evidence"]["doi"], "10.48550/arXiv.2501.00001");
 
+        let missing_author = parse_arxiv_verify_atom(&json!({
+            "xml": xml.replace("<author><name>Alice Smith</name></author>", ""),
+            "entry": {"key": "smith2025", "title": "Attention Is All & Everything", "authors": ["Alice Smith"]},
+        }))
+        .unwrap();
+        assert_eq!(missing_author["status"], "mismatch");
+
         for id in [
             "",
             "not-an-id",
@@ -3127,6 +3136,77 @@ mod deep_pass2_tests {
             collect_bib_entries(same, "refs.bib")[0]["doi"],
             "10.1000/Edition"
         );
+    }
+
+    #[test]
+    fn citation_verification_requires_evidence_for_claimed_year_and_first_author() {
+        let entry = collect_bib_entries(
+            "@article{edition, title={Same Title}, doi={10.1000/edition},
+                author={Smith, Alice}, year={2024}}",
+            "refs.bib",
+        )
+        .remove(0);
+        let work = json!({
+            "display_name": "Same Title", "doi": "10.1000/edition",
+            "publication_year": 2025,
+            "authorships": [{"author": {"display_name": "Alice Smith"}}]
+        });
+        assert_eq!(
+            classify_citation(&entry, Some(&work), 1.0)["status"],
+            "verified"
+        );
+        for field in ["authorships", "publication_year"] {
+            let mut incomplete = work.clone();
+            incomplete[field] = Value::Null;
+            for candidate in [&incomplete, &normalize_work(&incomplete)] {
+                let row = classify_citation(&entry, Some(candidate), 1.0);
+                assert_eq!(row["status"], "mismatch", "{field}: {row}");
+                assert_eq!(row["evidence"]["doi"], "10.1000/edition");
+            }
+        }
+    }
+
+    #[test]
+    fn citation_verification_cannot_promote_a_later_author() {
+        let entry = json!({"key": "edition", "title": "Same Title", "author": "Smith, Alice"});
+        let work = json!({
+            "display_name": "Same Title", "id": "W123",
+            "authorships": [{}, {"author": {"display_name": "Alice Smith"}}]
+        });
+        let normalized = normalize_work(&work);
+        let openalex = select_and_classify_openalex_results(&json!({
+            "entry": entry, "data": {"results": [work]},
+        }))
+        .unwrap();
+        let crossref = select_and_classify_crossref_items(&json!({
+            "entry": entry,
+            "data": {"message": {"items": [{"DOI": "10.1000/edition", "title": ["Same Title"],
+                "author": [{}, {"given": "Alice", "family": "Smith"}]}]}},
+        }))
+        .unwrap();
+        for row in [
+            openalex,
+            crossref,
+            classify_citation(&entry, Some(&normalized), 1.0),
+        ] {
+            assert_eq!(row["status"], "mismatch", "{row}");
+            assert_eq!(
+                row["evidence"]["matched_authors"],
+                json!(["", "Alice Smith"])
+            );
+        }
+        let (bibtex, _) = synthesize_bibtex(&normalized, "article");
+        assert!(!bibtex.contains("author ="), "{bibtex}");
+    }
+
+    #[test]
+    fn citation_verification_needs_comparable_names_when_ascii_folding_loses_the_surname() {
+        let entry = json!({"key": "edition", "doi": "10.1000/edition", "author": "李明"});
+        for (name, expected) in [("李明", "verified"), ("王伟", "mismatch"), ("", "mismatch")] {
+            let work = json!({"doi": "10.1000/edition", "authorships": [{"author": {"display_name": name}}]});
+            let row = classify_citation(&entry, Some(&work), 1.0);
+            assert_eq!(row["status"], expected, "{row}");
+        }
     }
 
     #[test]

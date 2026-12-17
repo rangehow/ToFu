@@ -20,7 +20,6 @@ use super::*;
 #[cfg(target_os = "linux")]
 #[test]
 fn web_fetch_keeps_batch_evidence_and_opens_only_valid_home_reviews() {
-    use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
     use tofu_resource_fabric::{
         changes::{PublicWebReview, PublicWebReviewReason},
@@ -34,9 +33,9 @@ fn web_fetch_keeps_batch_evidence_and_opens_only_valid_home_reviews() {
     let root = archive_root("web-shared-review");
     std::fs::create_dir_all(&root).unwrap();
     let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
-    let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unavailable = tokio::net::TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let proxy = format!("http://{}", unavailable.local_addr().unwrap());
-    drop(unavailable);
     let cached = "https://assets.example/cached";
     let pending = "https://assets.example/pending";
     let other = "https://assets.example/other";
@@ -114,7 +113,8 @@ fn web_fetch_keeps_batch_evidence_and_opens_only_valid_home_reviews() {
     else {
         panic!("the batch must retain its successful response");
     };
-    let result: Value = serde_json::from_str(&output).unwrap();
+    let result: Value = serde_json::from_str(&output)
+        .unwrap_or_else(|err| panic!("missing batch review envelope: {err}: {output}"));
     assert_eq!(result["service_reviews"], json!([expected]));
     assert!(result["output"]
         .as_str()

@@ -468,11 +468,7 @@ fn process_token() -> String {
         bytes[..16].copy_from_slice(&mixed.to_le_bytes());
         bytes[16..].copy_from_slice(&mixed.rotate_left(64).to_le_bytes());
     }
-    let mut token = String::with_capacity(64);
-    for byte in bytes {
-        token.push_str(&format!("{byte:02x}"));
-    }
-    token
+    hex::encode(bytes)
 }
 
 fn command_line(program: &Path) -> Command {

@@ -77,10 +77,7 @@ fn now_ms() -> i64 {
 }
 
 fn hex_digest(seed: &str) -> String {
-    Sha256::digest(seed.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(seed.as_bytes()))
 }
 
 fn build_id(owner: u64, conversation: &str, task: &str) -> String {

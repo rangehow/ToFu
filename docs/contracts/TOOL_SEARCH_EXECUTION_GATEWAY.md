@@ -457,6 +457,11 @@ An error after successful children adds only their names and call IDs to `comple
 
 ### Task-local evidence and action reconciliation
 
+For a multi-action summary the host indexes retained receipts once per
+query, then counts each planned occurrence in its original order. A single
+status lookup searches the retained entries directly. Neither path consumes
+evidence or changes its retention.
+
 **Problem.** A fresh program loses prior reads, computed data and the distinction between a missing record and a failed lookup. A loop can count proposed writes, duplicated attempts or guest-authored JSON as completed work. Replaying that loop risks repeating external effects.
 
 **Decision.** The Rust host in `engine/tools/workflow.rs` observes settled JSON batch and JavaScript children of the same production tool port. All dispatches still run fresh through normal admission, effect recording and cancellation. No host operation infers a service-wide outage from an error string. An optional lookup failure remains visible by tool name in `failedTools`, with consecutive failure counts in `repeatedFailures`. A later success clears the streak. Check the error, use another authorized source when appropriate and report missing evidence as unknown.

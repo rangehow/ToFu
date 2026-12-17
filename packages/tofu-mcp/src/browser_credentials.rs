@@ -56,10 +56,7 @@ fn cookie_octet(ch: char) -> bool {
 
 /// `_fingerprint`.
 pub fn fingerprint(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(value.as_bytes()))
 }
 
 /// `_entropy_bits`.
@@ -391,11 +388,7 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
     let mut outer = Sha256::new();
     outer.update(block.map(|b| b ^ 0x5c));
     outer.update(inner.finalize());
-    outer
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(outer.finalize())
 }
 
 /// RFC 4648 base64 with padding.

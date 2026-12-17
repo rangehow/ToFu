@@ -7,6 +7,9 @@ design-system data, cost experiments, durable workers, error envelopes, file
 history, key stats, model catalog, pricing, provider endpoint, repo map,
 runtime install-tree layout, self-update, server config and video analysis.
 
+`pyjson` owns the shared provider JSON writer and byte counts. The engine
+re-exports it for live traffic and `llm_sanitize` uses it for snapshot replay.
+
 ## Boundaries
 
 - Prefer a domain crate when the behavior has a clear owner. Add here only a

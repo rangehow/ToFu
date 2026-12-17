@@ -442,13 +442,7 @@ pub fn source_fingerprint(root: &Path) -> Result<Option<String>, String> {
     for (key, path) in entries {
         update_source_digest(&mut digest, &key, &path)?;
     }
-    Ok(Some(
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    ))
+    Ok(Some(hex::encode(digest.finalize())))
 }
 
 fn generated_engine_sources(root: &Path) -> BTreeMap<String, PathBuf> {
@@ -493,11 +487,7 @@ pub fn storage_contract_sha256(root: &Path) -> Result<String, String> {
         }
         update_source_digest(&mut digest, &key, &path)?;
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// `native_engine.engine_input_paths`.
@@ -1397,10 +1387,7 @@ fn uncertified_engine_override(
         return Ok(None);
     }
     let decision = Sha256::digest(format!("tofu-owner-engine-rebuild:{source}").as_bytes());
-    let decision_id: String = decision[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let decision_id: String = hex::encode(&decision[..16]);
     Ok(Some(json!({
         "decisionId": decision_id,
         "operator": "owner-policy",

@@ -1522,6 +1522,7 @@ async fn handle_conversation_diagnostic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::model_catalog_sync::CATALOG_TEST_LOCK;
 
     #[test]
     fn provider_id_matcher_excludes_reserved_routes() {
@@ -1799,6 +1800,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_routing_cache_hits_and_exact_invalidations() {
+        let _catalog = CATALOG_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let model_info_dir = tmp.path().join("lib/model_info");
@@ -2156,6 +2158,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_get_model_routing_with_raw_returns_snapshot_for_empty_tenant_only() {
+        let _catalog = CATALOG_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();

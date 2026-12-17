@@ -4181,10 +4181,7 @@ impl ProductionToolPort {
                 )
                 .as_bytes(),
             );
-            digest[..16]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            hex::encode(&digest[..16])
         };
         let planned = super::tool_effect::plan_effect(
             &child_call,

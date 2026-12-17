@@ -99,7 +99,7 @@ impl EvidenceArchive {
     fn key(url: &str) -> String {
         let canonical = canonical_url_key(url);
         let digest = Sha256::digest(canonical.as_bytes());
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        hex::encode(digest)
     }
 
     /// Mark a revalidated entry as recently used without rewriting its body.
@@ -328,7 +328,7 @@ fn term_counts(tokens: &[String]) -> BTreeMap<String, u32> {
 
 fn text_sha256(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(digest)
 }
 
 fn now_unix() -> u64 {

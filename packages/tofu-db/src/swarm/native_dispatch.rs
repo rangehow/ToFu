@@ -169,11 +169,7 @@ fn task_id(digest: &str, agent: &str, group: bool) -> String {
 }
 
 fn hex_digest(digest: impl AsRef<[u8]>) -> String {
-    digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(digest.as_ref())
 }
 
 fn worker_payload(identity: &Value, plan: &NativeSwarmLaunch, caller: &str) -> Value {
@@ -303,10 +299,7 @@ fn retire_predecessor(
 }
 
 fn sha256_text(value: &Value) -> io::Result<String> {
-    Ok(Sha256::digest(serde_json::to_vec(value)?)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 fn verify_free_price(

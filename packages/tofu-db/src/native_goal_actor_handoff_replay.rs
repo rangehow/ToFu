@@ -269,12 +269,7 @@ impl NativeCheckpointStore {
         let proof = Replay {
             source_uuid: source_uuid.into(),
             archive,
-            digest: record
-                .identity
-                .request_digest
-                .iter()
-                .map(|v| format!("{v:02x}"))
-                .collect(),
+            digest: hex::encode(record.identity.request_digest),
             context_sha256: mutation.context_sha256.clone(),
             now: mutation.updated_at_ms,
         };

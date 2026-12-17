@@ -123,6 +123,12 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
             &[("minted", "false".to_owned()), ("error", error)],
         ),
     }
+    // The supervisor can signal as soon as it sees the listener announcement.
+    // Install both Unix handlers synchronously, before publishing readiness.
+    #[cfg(unix)]
+    let shutdown = shutdown_signal()?;
+    #[cfg(not(unix))]
+    let shutdown = shutdown_signal();
     composition.lifecycle.transition(LifecycleState::Ready);
 
     let report = composition.boot_report();
@@ -184,7 +190,7 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let signal_started = Arc::clone(&shutdown_started);
     let signal_logger = Arc::clone(&logger);
     let signal_task = tokio::spawn(async move {
-        let signal_name = shutdown_signal().await;
+        let signal_name = shutdown.await;
         let budget = shutdown_budget();
         signal_logger.info(
             "server.shutdown.signal",
@@ -435,20 +441,25 @@ async fn recover_orphaned_turns_on_boot(
     }
 }
 
-/// Wait for a process termination request. SIGTERM is the supervisor's normal
-/// path on Unix; on Windows, the supervisor closes the worker's piped stdin to
-/// request graceful shutdown; Ctrl-C is the interactive equivalent everywhere.
-async fn shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            return tokio::select! {
-                _ = tokio::signal::ctrl_c() => "sigint",
-                _ = terminate.recv() => "sigterm",
-            };
+#[cfg(unix)]
+fn shutdown_signal() -> Result<impl std::future::Future<Output = &'static str>, ServerError> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let subscribe = |kind| {
+        signal(kind).map_err(|error| ServerError::Serve(format!("register {kind:?}: {error}")))
+    };
+    let mut terminate = subscribe(SignalKind::terminate())?;
+    let mut interrupt = subscribe(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => "sigterm",
+            _ = interrupt.recv() => "sigint",
         }
-    }
+    })
+}
+
+/// The Windows supervisor requests shutdown by closing the worker's piped stdin.
+#[cfg(not(unix))]
+async fn shutdown_signal() -> &'static str {
     #[cfg(windows)]
     {
         let supervised = std::env::var("TOFU_MANAGED_BY")

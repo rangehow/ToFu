@@ -1575,10 +1575,7 @@ pub(crate) fn maybe_spawn_background_auto_discovery(
     tenant_id: &str,
 ) {
     #[cfg(test)]
-    {
-        let _ = (routes, owner, tenant_id);
-        return;
-    }
+    let _ = (routes, owner, tenant_id);
 
     #[cfg(not(test))]
     {
@@ -2413,6 +2410,10 @@ async fn finish_catalog_sync_with_fetch(
     }
 }
 
+// A signed sync replaces both global overlays used by routing cache keys.
+#[cfg(test)]
+pub(super) static CATALOG_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2425,8 +2426,6 @@ mod tests {
     use tofu_model_routing::catalog_overlay::clear_catalog_overlay;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct InMemoryRoutingStore {
         revision: Mutex<i64>,
@@ -2523,7 +2522,7 @@ mod tests {
     #[tokio::test]
     async fn signed_cloud_sync_hot_reloads_reconciles_supports_304_rejects_tamper_and_persists_restart(
     ) {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = CATALOG_TEST_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
 
@@ -2849,7 +2848,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_body_rejects_file_oracle_http_and_ssrf_without_poisoning_persisted_feed_url() {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = CATALOG_TEST_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
         std::env::remove_var("TOFU_MODEL_CATALOG_URL");
@@ -2956,7 +2955,7 @@ mod tests {
     #[tokio::test]
     async fn startup_builtin_reconciliation_upgrades_opencode_pending_and_surfaces_astra_and_ds1214(
     ) {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = CATALOG_TEST_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
 
@@ -3066,7 +3065,7 @@ mod tests {
     #[tokio::test]
     async fn one_click_discover_providers_enriches_unseen_future_model_and_toggles_auto_discovery()
     {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = CATALOG_TEST_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
 
@@ -3294,7 +3293,7 @@ mod tests {
     #[tokio::test]
     async fn unconfigured_default_feed_404_falls_back_cleanly_while_explicit_custom_404_reports_error(
     ) {
-        let _guard = ENV_LOCK.lock().await;
+        let _guard = CATALOG_TEST_LOCK.lock().await;
         clear_catalog_overlay();
         clear_pricing_overlay();
         std::env::remove_var("TOFU_MODEL_CATALOG_URL");

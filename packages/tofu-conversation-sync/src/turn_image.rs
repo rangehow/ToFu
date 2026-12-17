@@ -209,11 +209,7 @@ pub fn turn_image_owner_scope(user_id: i64, conversation_id: &str) -> Result<Str
     material.push(0);
     material.extend_from_slice(conversation_id.as_bytes());
     let digest = blake2s_personalized(&material, 12, b"tofuimg");
-    let mut hex = String::with_capacity(24);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(hex::encode(digest))
 }
 
 /// Validate request parameters for a lazy historical turn image read.

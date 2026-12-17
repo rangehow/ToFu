@@ -1042,11 +1042,7 @@ pub fn snapshot_identity_hex(directory: &str, scope: &str) -> String {
     hasher.update(b"\0");
     hasher.update(directory.as_bytes());
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex[..32].to_string()
+    format!("{digest:x}")[..32].to_owned()
 }
 
 pub type SnapshotEntryList = Vec<(String, Map<String, Value>)>;

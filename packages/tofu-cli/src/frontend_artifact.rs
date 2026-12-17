@@ -221,7 +221,7 @@ pub fn authoring_digest(root: &Path) -> Result<String, String> {
         digest.update(bytes);
         digest.update([0]);
     }
-    Ok(hex(&digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn collect_sources(
@@ -263,14 +263,6 @@ fn collect_sources(
 fn is_test_source(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains(".test.") || lower.contains(".spec.")
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
 }
 
 #[cfg(test)]

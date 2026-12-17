@@ -1532,9 +1532,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         "agent_id":"file-consumer",
         "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
     }).to_string()).unwrap();
-    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_proxy = tokio::net::TcpSocket::new_v4().unwrap();
+    closed_proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
-    drop(closed_proxy);
     let mut web_forward = if named {
         let spoof = json!({"node_id":"file-provider", "url":url}).to_string();
         assert_eq!(

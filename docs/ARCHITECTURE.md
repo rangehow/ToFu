@@ -6,6 +6,21 @@ layer boundaries, and cross-crate invariants; domain contracts under
 [`docs/README.md`](README.md) and [`docs/PACKAGE_MAP.md`](PACKAGE_MAP.md) to
 jump straight to a crate owner.
 
+## Stable byte identities
+
+Git blob IDs, UUIDv5 names and existing provider digests must survive upgrades.
+Independent padding and string encoders duplicated that work and could copy
+entire files. Owners now use the workspace SHA-1 and UUIDv5 libraries, retaining
+their input bytes, namespace and output format. Existing MD5 wire and path
+identities share the block reader in `tofu-bytes-util`. It borrows full blocks
+and pads only the tail. Changing algorithms would invalidate stored identities.
+
+Binary digests and correlation IDs use the workspace `hex` encoder to avoid a
+temporary string for every byte. Fixed-width hex inputs use byte decoders.
+String slicing on byte offsets could panic on malformed UTF-8 boundaries.
+TofuDB rejects malformed observation digests as invalid data. The manager
+keeps an invalid percent escape literal and continues decoding query text.
+
 ## Non-negotiable invariants
 
 1. **Single default-deny access boundary.** Authentication and authorization are
@@ -73,6 +88,9 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   rollback, source-fingerprint verification, child storage startup, and resident
   replacement belong exclusively to `tofu-manager`; `tofu-server` reports
   `restartSupported: false` rather than acquiring supervisor duties.
+  On Unix the server registers SIGTERM and SIGINT before announcing readiness.
+  An immediate stop request then follows the same drain path as a later one,
+  even if the shutdown task has yet to run.
 - **Storage attachment**: attaches one shared loopback `StorageV2Client` from
   `TOFU_STORAGE_CONNECTION_FILE` (or `data/native-storage-connection.json`) across
   `StorageAuth`, `ConversationSse`, `NativeRoutes`, and `NativeExecutionHost`.

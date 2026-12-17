@@ -547,11 +547,7 @@ pub fn manifest_digest(rows: &[SourceRow]) -> String {
     let mut ordered: Vec<&SourceRow> = rows.iter().collect();
     ordered.sort_by(|a, b| a.path.cmp(&b.path));
     let text = dumps(&Value::Array(ordered.iter().map(|r| r.to_json()).collect()));
-    hex(&Sha256::digest(text.as_bytes()))
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    tofu_bytes_util::sha256_hex_str(&text)
 }
 
 fn copy_snapshot(
@@ -590,10 +586,10 @@ fn copy_snapshot(
             size += chunk.len() as u64;
             Ok(())
         })?;
-        let digest = digest.finalize().to_vec();
+        let digest = digest.finalize();
         rows.push(SourceRow {
             path: relative.clone(),
-            sha256: hex(&digest),
+            sha256: hex::encode(digest),
             size_bytes: size,
         });
         checks.push((path, digest));
@@ -606,7 +602,7 @@ fn copy_snapshot(
             current.update(chunk);
             Ok(())
         })?;
-        if current.finalize().as_slice() != digest.as_slice() {
+        if current.finalize() != *digest {
             return Err(changed());
         }
     }

@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 hex.workspace = true
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+uuid = { workspace = true, features = ["v5"] }
 sha2.workspace = true
 
 [lints]

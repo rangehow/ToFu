@@ -611,10 +611,7 @@ pub(crate) fn execute(
                 return Err(invalid("frozen transcript chunk offset exceeds page"));
             }
             let end = (p.offset + MIGRATION_SESSION_MAX_SOURCE_CHUNK_BYTES).min(raw.len());
-            let hex: String = raw[p.offset..end]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let hex: String = hex::encode(&raw[p.offset..end]);
             Ok(
                 json!({"page":m.pages[p.page_index],"offset":p.offset,"hex":hex,"final":end==raw.len()}),
             )
@@ -906,7 +903,7 @@ mod tests {
             .chunks(MIGRATION_SESSION_MAX_SOURCE_CHUNK_BYTES)
             .enumerate()
         {
-            let hex: String = chunk.iter().map(|b| format!("{b:02x}")).collect();
+            let hex: String = hex::encode(chunk);
             let p = json!({"offset":i*MIGRATION_SESSION_MAX_SOURCE_CHUNK_BYTES,"hex":hex});
             let accepted = upload
                 .execute(

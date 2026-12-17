@@ -7,7 +7,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::frontmatter::py_json_dumps;
 
@@ -54,12 +53,7 @@ pub fn tool_source_page_size() -> usize {
 
 pub fn canonical_digest(value: &Value) -> String {
     let compact = py_json_dumps(value, true, true);
-    let digest = Sha256::digest(compact.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
+    tofu_bytes_util::sha256_hex_str(&compact)
 }
 
 pub fn record_payload(owner: &Value, tenant: &Value, conversation_id: &str) -> Value {

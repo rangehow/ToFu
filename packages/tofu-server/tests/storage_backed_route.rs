@@ -1613,7 +1613,14 @@ fn every_v4_mutation_is_storage_wired_on_a_fresh_authority() {
         checked += 1;
         let concrete = fill_census_path_params(template);
         let (status, code) = census_mutation(server.address, method, &concrete);
-        if status >= 500 {
+        if method == "POST" && template == "/api/v4/desktop/build" {
+            // Only the external workflow builds desktop artifacts.
+            assert_eq!(
+                (status, code.as_deref()),
+                (501, Some("desktop_builder_unavailable"))
+            );
+            accepted += 1;
+        } else if status >= 500 {
             if census_mutation_accepted(status, template, code.as_deref()) {
                 accepted += 1;
                 eprintln!("accepted {status} {method} {template} code={code:?}");

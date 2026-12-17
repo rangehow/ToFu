@@ -53,6 +53,9 @@ rules (`scripts/check_frontend_parallel.mjs` + `vitest related --run`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores. A selected Vitest track requires
 the checkout's Vitest executable even when no specs import the changed module.
+Changing Vitest or TypeScript configuration, the npm manifest or its lockfile
+selects the entire unit suite once. Dependency changes also run the Node
+checks. TypeScript and dependency changes include type checking.
 
 For crate source changes the default plan tests the owner and its direct
 normal, build, and development dependents. `--direct-only` selects the

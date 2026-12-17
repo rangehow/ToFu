@@ -474,13 +474,26 @@ fn plan_sources(
         }
 
         // 5. Frontend authoring sources, shell HTML, styles, i18n, and scripts.
+        // Runner and dependency changes have no importing source for Vitest
+        // to follow. Select the suites themselves.
+        if matches!(
+            path.as_str(),
+            "vitest.config.mjs" | "tsconfig.json" | "package.json" | "package-lock.json"
+        ) {
+            plan.frontend_checks.insert("test:unit".to_owned());
+            if path != "vitest.config.mjs" {
+                plan.frontend_checks.insert("typecheck".to_owned());
+            }
+            if matches!(path.as_str(), "package.json" | "package-lock.json") {
+                plan.frontend_checks.insert("check:node-tests".to_owned());
+            }
+            reasons.insert(format!("{path} -> full frontend unit suite"));
+            continue;
+        }
         if path.starts_with("frontend/src/")
             || path == "index.html"
             || path.starts_with("static/settings_panels/")
-            || matches!(
-                path.as_str(),
-                "vite.config.mjs" | "vitest.config.mjs" | "tsconfig.json" | "package.json"
-            )
+            || path == "vite.config.mjs"
         {
             if path.starts_with("frontend/src/runtime/")
                 || path == "index.html"
@@ -646,6 +659,9 @@ fn plan_sources(
     let full_pkgs: Vec<String> = plan.rust_packages.iter().cloned().collect();
     for pkg in full_pkgs {
         plan.rust_targets.remove(&pkg);
+    }
+    if plan.frontend_checks.contains("test:unit") {
+        plan.vitest_related.clear();
     }
 
     plan.reasons = reasons.into_iter().collect();
@@ -1479,6 +1495,33 @@ mod tests {
             parse_cli_args(&["--files".into()]).unwrap_err(),
             "test-behavior: --files requires comma-separated paths"
         );
+    }
+
+    #[test]
+    fn frontend_configuration_checks_the_whole_affected_suite_once() {
+        for path in [
+            "vitest.config.mjs",
+            "tsconfig.json",
+            "package.json",
+            "package-lock.json",
+        ] {
+            let plan = plan_behavior(&sample_graph(), &[path.into()], false, false);
+            assert!(plan.frontend_checks.contains("test:unit"), "{path}");
+            if path != "vitest.config.mjs" {
+                assert!(plan.frontend_checks.contains("typecheck"), "{path}");
+            }
+            if path.starts_with("package") {
+                assert!(plan.frontend_checks.contains("check:node-tests"), "{path}");
+            }
+        }
+        let files = [
+            "vitest.config.mjs".to_owned(),
+            "frontend/src/api/client.ts".to_owned(),
+        ];
+        let plan = plan_behavior(&sample_graph(), &files, false, false);
+        assert!(plan.frontend_checks.contains("test:unit"));
+        assert!(plan.frontend_checks.contains("check:api-contract"));
+        assert!(plan.vitest_related.is_empty());
     }
 
     #[test]

@@ -95,6 +95,11 @@ pub(crate) fn reclaim_allocator_memory() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn allocator_reclaim_generation_for_test() -> u64 {
+    ALLOCATOR_RECLAIM_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
 mod artifact;
 pub mod at_rest;
 pub mod authority;

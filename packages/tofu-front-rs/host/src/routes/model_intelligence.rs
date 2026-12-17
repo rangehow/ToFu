@@ -7,6 +7,7 @@
 
 use crate::auth::AuthContext;
 use crate::auth_mode::AuthMode;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::fernet::{mark_model_routing_secrets_changed, seal_bound_secret, secret_hint};
 use crate::routes::http_client::request_bytes;
 use crate::routes::{
@@ -44,6 +45,9 @@ const AA_PERFORMANCE_FIELDS: &[(&str, &str)] = &[
     ),
 ];
 const MAX_OPENROUTER_ROWS: usize = 2048;
+/// Fetch and disk-cache byte ceiling shared by OpenRouter and Artificial
+/// Analysis payloads (reuses the existing 16 MiB `request_bytes` limit).
+const MAX_MODEL_INTELLIGENCE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const DRIFT_TOLERANCE: f64 = 0.25;
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -69,7 +73,9 @@ fn read_legacy_aa_key(routes: &NativeRoutes) -> String {
         return String::new();
     }
     let path = routes.config_dir().join("server_config.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return String::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -260,7 +266,8 @@ fn parse_openrouter_dataset(payload: &Value) -> Result<Vec<Value>, String> {
 
 fn read_openrouter_disk_cache(data_dir: &Path) -> Option<(f64, Vec<Value>)> {
     let path = data_dir.join("openrouter").join("models.json");
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_regular_nofollow_to_string_bounded(&path, MAX_MODEL_INTELLIGENCE_PAYLOAD_BYTES)
+        .ok()?;
     let Value::Object(obj) = serde_json::from_str::<Value>(&text).ok()? else {
         return None;
     };
@@ -519,7 +526,7 @@ async fn fetch_openrouter_dataset_live() -> Result<Vec<Value>, String> {
         None,
         12,
         true,
-        16 * 1024 * 1024,
+        MAX_MODEL_INTELLIGENCE_PAYLOAD_BYTES,
     )
     .await
     .map_err(|e| e.detail)?;
@@ -746,7 +753,8 @@ fn hydrate_aa_cached_rows(raw_models: &[Value]) -> Vec<Value> {
 
 fn read_aa_disk_cache(data_dir: &Path) -> Option<(f64, Value, Vec<Value>)> {
     let path = data_dir.join("aa_index").join("models.json");
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = read_regular_nofollow_to_string_bounded(&path, MAX_MODEL_INTELLIGENCE_PAYLOAD_BYTES)
+        .ok()?;
     let Value::Object(cached) = serde_json::from_str::<Value>(&text).ok()? else {
         return None;
     };
@@ -981,7 +989,7 @@ async fn fetch_aa_dataset_from_base_url(
             None,
             AA_FETCH_TIMEOUT_SECS,
             true,
-            16 * 1024 * 1024,
+            MAX_MODEL_INTELLIGENCE_PAYLOAD_BYTES,
         )
         .await
         .map_err(|e| format!("AA fetch failed on page {page}: {}", e.detail))?;
@@ -1714,5 +1722,248 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["aa_slug"], json!("model-a"));
         assert_eq!(rows[1]["aa_slug"], json!("model-b"));
+    }
+
+    struct StubStore;
+    impl crate::routes::ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn run_sync_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_nofollow_model_intelligence_reads_and_16mib_cache_ceiling() {
+        const EXPECTED_CACHE_LIMIT: usize = 16 * 1024 * 1024;
+        let between_2_and_16_mib = crate::MAX_NATIVE_JSON_BODY_BYTES + 4096;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let make_routes = |data_dir: &Path, mode: AuthMode| {
+            NativeRoutes::with_store(std::sync::Arc::new(StubStore))
+                .with_data_dir(data_dir.to_path_buf())
+                .with_auth_mode_provider(std::sync::Arc::new(move || {
+                    crate::auth_mode::AuthModeState {
+                        mode,
+                        since: 0.0,
+                        set_by: "test".to_owned(),
+                        source: "test",
+                    }
+                }))
+        };
+
+        // Missing files return empty/None.
+        let empty = tmp.path().join("empty");
+        assert_eq!(read_legacy_aa_key(&make_routes(&empty, AuthMode::Open)), "");
+        assert!(read_openrouter_disk_cache(&empty).is_none());
+        assert!(read_aa_disk_cache(&empty).is_none());
+
+        // Normal regular files load cleanly (and MultiUser skips legacy server_config key).
+        let ok_data = tmp.path().join("ok");
+        std::fs::create_dir_all(ok_data.join("config")).unwrap();
+        std::fs::create_dir_all(ok_data.join("openrouter")).unwrap();
+        std::fs::create_dir_all(ok_data.join("aa_index")).unwrap();
+        let sc_ok = ok_data.join("config").join("server_config.json");
+        let or_ok = ok_data.join("openrouter").join("models.json");
+        let aa_ok = ok_data.join("aa_index").join("models.json");
+        std::fs::write(&sc_ok, r#"{"aa_api_key":"aa-secret"}"#).unwrap();
+        std::fs::write(&or_ok, r#"{"fetched_at":1.0,"models":[{"or_id":"a/b"}]}"#).unwrap();
+        std::fs::write(
+            &aa_ok,
+            format!(
+                r#"{{"schema":{AA_CACHE_SCHEMA},"fetched_at":1.0,"index_version":5,"models":[]}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_legacy_aa_key(&make_routes(&ok_data, AuthMode::Open)),
+            "aa-secret"
+        );
+        assert_eq!(
+            read_legacy_aa_key(&make_routes(&ok_data, AuthMode::MultiUser)),
+            ""
+        );
+        assert!(read_openrouter_disk_cache(&ok_data).is_some());
+        assert!(read_aa_disk_cache(&ok_data).is_some());
+
+        // Cache JSON in (2 MiB, 16 MiB] is accepted (must NOT clamp to 2 MiB).
+        let mid_data = tmp.path().join("mid");
+        std::fs::create_dir_all(mid_data.join("openrouter")).unwrap();
+        std::fs::create_dir_all(mid_data.join("aa_index")).unwrap();
+        std::fs::write(
+            mid_data.join("openrouter").join("models.json"),
+            padded_json(
+                r#"{"fetched_at":2.0,"models":[{"or_id":"a/b"}],"pad":""#,
+                r#""}"#,
+                between_2_and_16_mib,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mid_data.join("aa_index").join("models.json"),
+            padded_json(
+                &format!(
+                    r#"{{"schema":{AA_CACHE_SCHEMA},"fetched_at":2.0,"index_version":5,"models":[],"pad":""#
+                ),
+                r#""}"#,
+                between_2_and_16_mib,
+            ),
+        )
+        .unwrap();
+        assert!(
+            read_openrouter_disk_cache(&mid_data).is_some(),
+            "openrouter cache > 2 MiB and <= 16 MiB must be accepted"
+        );
+        assert!(
+            read_aa_disk_cache(&mid_data).is_some(),
+            "aa cache > 2 MiB and <= 16 MiB must be accepted"
+        );
+
+        // Oversized server_config (> 2 MiB) and caches (> 16 MiB) are rejected.
+        let big_data = tmp.path().join("big");
+        std::fs::create_dir_all(big_data.join("config")).unwrap();
+        std::fs::create_dir_all(big_data.join("openrouter")).unwrap();
+        std::fs::create_dir_all(big_data.join("aa_index")).unwrap();
+        std::fs::write(
+            big_data.join("config").join("server_config.json"),
+            padded_json(
+                r#"{"aa_api_key":"aa-secret","pad":""#,
+                r#""}"#,
+                crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_data.join("openrouter").join("models.json"),
+            padded_json(
+                r#"{"fetched_at":3.0,"models":[{"or_id":"a/b"}],"pad":""#,
+                r#""}"#,
+                EXPECTED_CACHE_LIMIT + 1,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_data.join("aa_index").join("models.json"),
+            padded_json(
+                &format!(
+                    r#"{{"schema":{AA_CACHE_SCHEMA},"fetched_at":3.0,"index_version":5,"models":[],"pad":""#
+                ),
+                r#""}"#,
+                EXPECTED_CACHE_LIMIT + 1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_legacy_aa_key(&make_routes(&big_data, AuthMode::Open)),
+            ""
+        );
+        assert!(read_openrouter_disk_cache(&big_data).is_none());
+        assert!(read_aa_disk_cache(&big_data).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            std::fs::create_dir_all(link_data.join("config")).unwrap();
+            std::fs::create_dir_all(link_data.join("openrouter")).unwrap();
+            std::fs::create_dir_all(link_data.join("aa_index")).unwrap();
+            std::os::unix::fs::symlink(&sc_ok, link_data.join("config").join("server_config.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(&or_ok, link_data.join("openrouter").join("models.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(&aa_ok, link_data.join("aa_index").join("models.json"))
+                .unwrap();
+            assert_eq!(
+                read_legacy_aa_key(&make_routes(&link_data, AuthMode::Open)),
+                ""
+            );
+            assert!(read_openrouter_disk_cache(&link_data).is_none());
+            assert!(read_aa_disk_cache(&link_data).is_none());
+
+            let fifo_data = tmp.path().join("fifo");
+            std::fs::create_dir_all(fifo_data.join("config")).unwrap();
+            std::fs::create_dir_all(fifo_data.join("openrouter")).unwrap();
+            std::fs::create_dir_all(fifo_data.join("aa_index")).unwrap();
+            let sc_fifo = fifo_data.join("config").join("server_config.json");
+            let or_fifo = fifo_data.join("openrouter").join("models.json");
+            let aa_fifo = fifo_data.join("aa_index").join("models.json");
+            make_fifo(&sc_fifo);
+            make_fifo(&or_fifo);
+            make_fifo(&aa_fifo);
+
+            let routes_bg = make_routes(&fifo_data, AuthMode::Open);
+            assert_eq!(
+                run_sync_without_blocking(&sc_fifo, "read_legacy_aa_key", move || {
+                    read_legacy_aa_key(&routes_bg)
+                }),
+                ""
+            );
+            let d1 = fifo_data.clone();
+            assert!(
+                run_sync_without_blocking(&or_fifo, "read_openrouter_disk_cache", move || {
+                    read_openrouter_disk_cache(&d1)
+                },)
+                .is_none()
+            );
+            let d2 = fifo_data.clone();
+            assert!(
+                run_sync_without_blocking(&aa_fifo, "read_aa_disk_cache", move || {
+                    read_aa_disk_cache(&d2)
+                })
+                .is_none()
+            );
+        }
     }
 }

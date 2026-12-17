@@ -11,6 +11,9 @@
 //! - `POST` `/api/v4/mobile/client-report` (bounded JSONL intake + rotation)
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, MOBILE_APK_SCOPE};
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded,
+};
 use crate::routes::{
     attachment_content_disposition, civil_from_unix_secs, local_utc_offset_seconds, now_millis,
     now_seconds, optional_str, parse_json_body, query_param, random_hex, require_owner_id,
@@ -190,7 +193,6 @@ fn env_non_empty(name: &str) -> Option<String> {
 /// Reject empty files and e.g. HTML error pages before advertising the APK or
 /// issuing a download credential. Signing and manifest checks belong to publication.
 async fn local_apk(routes: &NativeRoutes) -> Option<(PathBuf, std::fs::Metadata, bool)> {
-    use tokio::io::AsyncReadExt;
     let explicit = env_non_empty("TOFU_ANDROID_APK_PATH");
     let path = explicit.as_ref().map(PathBuf::from).unwrap_or_else(|| {
         routes
@@ -203,14 +205,22 @@ async fn local_apk(routes: &NativeRoutes) -> Option<(PathBuf, std::fs::Metadata,
             .join("release")
             .join("app-release.apk")
     });
-    let meta = tokio::fs::metadata(&path).await.ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut file = tokio::fs::File::open(&path).await.ok()?;
-    let mut magic = [0; 4];
-    file.read_exact(&mut magic).await.ok()?;
-    (magic == *b"PK\x03\x04").then_some((path, meta, explicit.is_none()))
+    let probe_path = path.clone();
+    let meta = crate::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = open_regular_nofollow(&probe_path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic).ok()?;
+        (magic == *b"PK\x03\x04").then_some(meta)
+    })
+    .await
+    .ok()
+    .flatten()?;
+    Some((path, meta, explicit.is_none()))
 }
 
 fn client_url(url: String) -> Option<String> {
@@ -258,9 +268,10 @@ async fn parse_android_gradle_version_async(project_root: &Path) -> Option<Strin
         .join("android")
         .join("app")
         .join("build.gradle.kts");
-    let stamp = tokio::fs::metadata(&gradle)
+    let stamp = tokio::fs::symlink_metadata(&gradle)
         .await
         .ok()
+        .filter(|meta| meta.file_type().is_file())
         .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
     if let Ok(guard) = gradle_version_cache().lock() {
         if let Some((cached_stamp, cached_ver)) = guard.get(&gradle) {
@@ -269,10 +280,14 @@ async fn parse_android_gradle_version_async(project_root: &Path) -> Option<Strin
             }
         }
     }
-    let parsed = tokio::fs::read_to_string(&gradle)
-        .await
-        .ok()
-        .and_then(|raw| parse_android_gradle_version_text(&raw));
+    let gradle_path = gradle.clone();
+    let parsed = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&gradle_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|raw| parse_android_gradle_version_text(&raw));
     if let Ok(mut guard) = gradle_version_cache().lock() {
         guard.insert(gradle, (stamp, parsed.clone()));
     }
@@ -480,23 +495,85 @@ fn prune_rotated_segments(dir: &Path) {
     }
 }
 
+fn open_report_append_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-reports log must not be a symlink",
+            ),
+            rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-reports log must be a regular file",
+            ),
+            other => other.into(),
+        })?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "client-reports log must not be a symlink",
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "client-reports log must be a regular file",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(true)
+            .open(path)?
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "client-reports log must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 pub(crate) fn append_report_line(dir: &Path, line: &str) -> std::io::Result<usize> {
     let bytes = line.as_bytes();
     let _guard = report_lock().lock().unwrap_or_else(|p| p.into_inner());
     std::fs::create_dir_all(dir)?;
     let path = dir.join(CURRENT_NAME);
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len().saturating_add(bytes.len() as u64) > MAX_SEGMENT_BYTES {
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_file()
+            && meta.len().saturating_add(bytes.len() as u64) > MAX_SEGMENT_BYTES
+        {
             let segment = dir.join(format!("client-reports.{}.jsonl", now_millis()));
             if std::fs::rename(&path, &segment).is_ok() {
                 prune_rotated_segments(dir);
             }
         }
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
+    let mut file = open_report_append_nofollow(&path)?;
     file.write_all(bytes)?;
     Ok(bytes.len())
 }
@@ -743,7 +820,9 @@ pub(crate) async fn handle(
             let file_path = dir.join(CURRENT_NAME);
             let path_display = file_path.to_string_lossy().into_owned();
             let reports = crate::spawn_blocking(move || {
-                let Ok(text) = std::fs::read_to_string(&file_path) else {
+                let Ok(text) =
+                    read_regular_nofollow_to_string_bounded(&file_path, MAX_SEGMENT_BYTES as usize)
+                else {
                     return Vec::new();
                 };
                 let mut records: Vec<Value> = Vec::new();
@@ -2299,5 +2378,357 @@ mod qr_tests {
                 .is_none());
         }
         assert!(store.commands.lock().unwrap().is_empty());
+    }
+
+    struct BoundedStubStore;
+    impl crate::routes::ApiStoragePort for BoundedStubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn padded_line(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    async fn run_async_fifo_read<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    fn apk_rel_path(root: &Path) -> PathBuf {
+        root.join("android")
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("release")
+            .join("app-release.apk")
+    }
+
+    fn gradle_rel_path(root: &Path) -> PathBuf {
+        root.join("android").join("app").join("build.gradle.kts")
+    }
+
+    async fn fetch_client_reports(data_dir: &Path, owner_id: i64) -> Vec<Value> {
+        use http_body_util::BodyExt;
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_data_dir(data_dir.to_path_buf());
+        let principal = crate::auth::open_mode_admin_context(owner_id, None).unwrap();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/client-report",
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            Some(&principal),
+            "req-mob-read",
+        )
+        .await
+        .expect("matched client-report GET");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["data"]["reports"].as_array().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_mobile_reads_and_append_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. local_apk: missing, valid, symlink, FIFO.
+        let empty_root = tmp.path().join("apk-empty");
+        let empty_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_project_root(empty_root);
+        assert!(local_apk(&empty_routes).await.is_none());
+
+        let ok_root = tmp.path().join("apk-ok");
+        let ok_apk = apk_rel_path(&ok_root);
+        std::fs::create_dir_all(ok_apk.parent().unwrap()).unwrap();
+        std::fs::write(&ok_apk, b"PK\x03\x04payload").unwrap();
+        let ok_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+            .with_project_root(ok_root);
+        assert!(local_apk(&ok_routes).await.is_some());
+
+        // 2. parse_android_gradle_version_async: missing, valid, oversize, symlink, FIFO.
+        let gradle_empty = tmp.path().join("gradle-empty");
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_empty).await,
+            None
+        );
+
+        let gradle_ok_root = tmp.path().join("gradle-ok");
+        let gradle_ok = gradle_rel_path(&gradle_ok_root);
+        std::fs::create_dir_all(gradle_ok.parent().unwrap()).unwrap();
+        std::fs::write(&gradle_ok, "versionName = \"9.8.7\"\n").unwrap();
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_ok_root)
+                .await
+                .as_deref(),
+            Some("9.8.7")
+        );
+
+        let gradle_big_root = tmp.path().join("gradle-big");
+        let gradle_big = gradle_rel_path(&gradle_big_root);
+        std::fs::create_dir_all(gradle_big.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gradle_big,
+            padded_line(
+                "versionName = \"9.8.7\"\n// ",
+                "\n",
+                crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_android_gradle_version_async(&gradle_big_root).await,
+            None
+        );
+
+        // 3. client-reports.jsonl read: missing, valid + owner_id scoping, oversize.
+        let rep_empty = tmp.path().join("rep-empty");
+        assert!(fetch_client_reports(&rep_empty, 1).await.is_empty());
+
+        let rep_ok = tmp.path().join("rep-ok");
+        let rep_ok_dir = rep_ok.join("client_reports");
+        let rep_ok_file = rep_ok_dir.join(CURRENT_NAME);
+        assert!(append_report_line(&rep_ok_dir, "{\"owner\":1,\"id\":\"r1\"}\n").is_ok());
+        assert!(append_report_line(&rep_ok_dir, "{\"owner\":2,\"id\":\"r2\"}\n").is_ok());
+        let owner1 = fetch_client_reports(&rep_ok, 1).await;
+        assert_eq!(owner1.len(), 1);
+        assert_eq!(owner1[0]["id"], json!("r1"));
+        let owner2 = fetch_client_reports(&rep_ok, 2).await;
+        assert_eq!(owner2.len(), 1);
+        assert_eq!(owner2[0]["id"], json!("r2"));
+
+        let rep_big = tmp.path().join("rep-big");
+        let rep_big_dir = rep_big.join("client_reports");
+        std::fs::create_dir_all(&rep_big_dir).unwrap();
+        std::fs::write(
+            rep_big_dir.join(CURRENT_NAME),
+            padded_line(
+                "{\"owner\":1,\"id\":\"big\",\"pad\":\"",
+                "\"}\n",
+                (MAX_SEGMENT_BYTES as usize) + 1,
+            ),
+        )
+        .unwrap();
+        assert!(fetch_client_reports(&rep_big, 1).await.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Fresh append creates 0o600.
+            let mode = std::fs::symlink_metadata(&rep_ok_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "client-reports.jsonl must be created 0o600");
+
+            // local_apk refuses symlink and FIFO.
+            let apk_link_root = tmp.path().join("apk-link");
+            let apk_link = apk_rel_path(&apk_link_root);
+            std::fs::create_dir_all(apk_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&ok_apk, &apk_link).unwrap();
+            let apk_link_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+                .with_project_root(apk_link_root);
+            assert!(local_apk(&apk_link_routes).await.is_none());
+
+            let apk_fifo_root = tmp.path().join("apk-fifo");
+            let apk_fifo = apk_rel_path(&apk_fifo_root);
+            std::fs::create_dir_all(apk_fifo.parent().unwrap()).unwrap();
+            make_fifo(&apk_fifo);
+            let apk_fifo_routes = NativeRoutes::with_store(std::sync::Arc::new(BoundedStubStore))
+                .with_project_root(apk_fifo_root);
+            assert!(
+                run_async_fifo_read(&apk_fifo, "local_apk", local_apk(&apk_fifo_routes))
+                    .await
+                    .is_none()
+            );
+
+            // gradle version refuses symlink (fresh and after replacing cached regular file) & FIFO.
+            let gradle_link_root = tmp.path().join("gradle-link");
+            let gradle_link = gradle_rel_path(&gradle_link_root);
+            std::fs::create_dir_all(gradle_link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&gradle_ok, &gradle_link).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_link_root).await,
+                None
+            );
+
+            let gradle_swap_root = tmp.path().join("gradle-swap");
+            let gradle_swap = gradle_rel_path(&gradle_swap_root);
+            std::fs::create_dir_all(gradle_swap.parent().unwrap()).unwrap();
+            std::fs::copy(&gradle_ok, &gradle_swap).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_swap_root)
+                    .await
+                    .as_deref(),
+                Some("9.8.7")
+            );
+            std::fs::remove_file(&gradle_swap).unwrap();
+            std::os::unix::fs::symlink(&gradle_ok, &gradle_swap).unwrap();
+            assert_eq!(
+                parse_android_gradle_version_async(&gradle_swap_root).await,
+                None
+            );
+
+            let gradle_fifo_root = tmp.path().join("gradle-fifo");
+            let gradle_fifo = gradle_rel_path(&gradle_fifo_root);
+            std::fs::create_dir_all(gradle_fifo.parent().unwrap()).unwrap();
+            make_fifo(&gradle_fifo);
+            assert_eq!(
+                run_async_fifo_read(
+                    &gradle_fifo,
+                    "parse_android_gradle_version_async",
+                    parse_android_gradle_version_async(&gradle_fifo_root),
+                )
+                .await,
+                None
+            );
+
+            // client-reports read refuses symlink and FIFO.
+            let rep_link = tmp.path().join("rep-link");
+            let rep_link_dir = rep_link.join("client_reports");
+            std::fs::create_dir_all(&rep_link_dir).unwrap();
+            std::os::unix::fs::symlink(&rep_ok_file, rep_link_dir.join(CURRENT_NAME)).unwrap();
+            assert!(fetch_client_reports(&rep_link, 1).await.is_empty());
+
+            let rep_fifo = tmp.path().join("rep-fifo");
+            let rep_fifo_dir = rep_fifo.join("client_reports");
+            std::fs::create_dir_all(&rep_fifo_dir).unwrap();
+            let rep_fifo_file = rep_fifo_dir.join(CURRENT_NAME);
+            make_fifo(&rep_fifo_file);
+            assert!(run_async_fifo_read(
+                &rep_fifo_file,
+                "client-report read",
+                fetch_client_reports(&rep_fifo, 1),
+            )
+            .await
+            .is_empty());
+
+            // append_report_line refuses symlink to existing file without modifying target.
+            let target = tmp.path().join("existing-target.jsonl");
+            std::fs::write(&target, "untouched\n").unwrap();
+            let append_link_dir = tmp.path().join("append-link");
+            std::fs::create_dir_all(&append_link_dir).unwrap();
+            std::os::unix::fs::symlink(&target, append_link_dir.join(CURRENT_NAME)).unwrap();
+            assert!(append_report_line(&append_link_dir, "{\"id\":\"x\"}\n").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+
+            // append_report_line refuses dangling symlink without creating target.
+            let dangling_target = tmp.path().join("dangling-target.jsonl");
+            let append_dangling_dir = tmp.path().join("append-dangling");
+            std::fs::create_dir_all(&append_dangling_dir).unwrap();
+            std::os::unix::fs::symlink(&dangling_target, append_dangling_dir.join(CURRENT_NAME))
+                .unwrap();
+            assert!(append_report_line(&append_dangling_dir, "{\"id\":\"x\"}\n").is_err());
+            assert!(!dangling_target.exists());
+
+            // append_report_line refuses symlink to > MAX_SEGMENT_BYTES target without rotating it.
+            let big_target = tmp.path().join("big-target.jsonl");
+            std::fs::File::create(&big_target)
+                .unwrap()
+                .set_len(MAX_SEGMENT_BYTES + 1)
+                .unwrap();
+            let append_big_link_dir = tmp.path().join("append-big-link");
+            std::fs::create_dir_all(&append_big_link_dir).unwrap();
+            std::os::unix::fs::symlink(&big_target, append_big_link_dir.join(CURRENT_NAME))
+                .unwrap();
+            assert!(append_report_line(&append_big_link_dir, "{\"id\":\"x\"}\n").is_err());
+            assert!(
+                std::fs::symlink_metadata(append_big_link_dir.join(CURRENT_NAME))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            // append_report_line refuses FIFO (no reader) without blocking.
+            let append_fifo_dir = tmp.path().join("append-fifo");
+            std::fs::create_dir_all(&append_fifo_dir).unwrap();
+            let append_fifo = append_fifo_dir.join(CURRENT_NAME);
+            make_fifo(&append_fifo);
+            let dir_bg = append_fifo_dir.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let join = std::thread::spawn(move || {
+                let _ = tx.send(append_report_line(&dir_bg, "{\"id\":\"fifo\"}\n"));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(res) => {
+                    let _ = join.join();
+                    assert!(res.is_err(), "append_report_line must reject FIFO");
+                }
+                Err(_) => {
+                    let _reader = rustix::fs::open(
+                        &append_fifo,
+                        rustix::fs::OFlags::RDONLY
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    );
+                    let _ = join.join();
+                    panic!("append_report_line blocked on FIFO");
+                }
+            }
+
+            // append_report_line refuses FIFO even with an open reader (post-open is_file check).
+            let reader_fd = rustix::fs::open(
+                &append_fifo,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap();
+            assert!(append_report_line(&append_fifo_dir, "{\"id\":\"fifo2\"}\n").is_err());
+            let mut reader_file = std::fs::File::from(reader_fd);
+            let mut buf = [0u8; 32];
+            match std::io::Read::read(&mut reader_file, &mut buf) {
+                Ok(0) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                other => panic!("expected 0 bytes written to FIFO, got {other:?}"),
+            }
+        }
     }
 }

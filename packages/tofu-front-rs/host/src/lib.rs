@@ -12,6 +12,7 @@
 use bytes::Bytes;
 use http::header::{
     HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, SET_COOKIE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 pub mod auth;
 pub mod auth_mode;
@@ -540,6 +541,8 @@ impl FrontHost {
             ));
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
+        let finalize_base =
+            |resp: Response<BoxBody>| finalize_response(resp, None, None, &request_id);
         let cors_match = cors::resolve_cors_match(
             self.cors_policy.as_ref(),
             request.uri().path(),
@@ -551,12 +554,10 @@ impl FrontHost {
             request.uri().path(),
             request.headers(),
         ) {
-            return Ok(with_request_id(resp, &request_id));
+            return Ok(finalize_base(resp));
         }
         let finalize = |resp: Response<BoxBody>, rl: Option<&rate_limit::RateLimitHeaders>| {
-            let resp = rate_limit::apply_rate_limit_headers(resp, rl);
-            let resp = cors::apply_cors_headers(resp, cors_match.as_ref());
-            with_request_id(resp, &request_id)
+            finalize_response(resp, rl, cors_match.as_ref(), &request_id)
         };
         if let Some(resp) = routes::pages::retired_api_major_response(
             request.method(),
@@ -852,10 +853,10 @@ impl FrontHost {
             let path = request.uri().path();
             let query = request.uri().query();
             match path {
-                "/healthz" => return Ok(with_request_id(self.health(method), &request_id)),
+                "/healthz" => return Ok(finalize_base(self.health(method))),
                 "/" | "/index.html" => {
                     if let Some(response) = self.serve_index_file(method, headers).await {
-                        return Ok(with_request_id(response, &request_id));
+                        return Ok(finalize_base(response));
                     }
                 }
                 "/login" | "/login/" | "/signup" | "/signup/" => {
@@ -876,7 +877,7 @@ impl FrontHost {
                         )
                         .await
                     {
-                        return Ok(with_request_id(response, &request_id));
+                        return Ok(finalize_base(response));
                     }
                 }
                 "/dashboard" | "/dashboard/" => {
@@ -897,23 +898,17 @@ impl FrontHost {
                         )
                         .await
                     {
-                        return Ok(with_request_id(response, &request_id));
+                        return Ok(finalize_base(response));
                     }
                 }
                 "/favicon.ico" | "/favicon.svg" => {
-                    return Ok(with_request_id(
-                        self.favicon(method, headers, path).await,
-                        &request_id,
-                    ));
+                    return Ok(finalize_base(self.favicon(method, headers, path).await));
                 }
                 "/apple-touch-icon.png" | "/apple-touch-icon-precomposed.png" => {
-                    return Ok(with_request_id(
-                        self.apple_touch_icon(method, headers).await,
-                        &request_id,
-                    ));
+                    return Ok(finalize_base(self.apple_touch_icon(method, headers).await));
                 }
                 "/sw.js" => {
-                    return Ok(with_request_id(
+                    return Ok(finalize_base(
                         self.root_static_file(
                             method,
                             headers,
@@ -922,11 +917,10 @@ impl FrontHost {
                             "no-cache",
                         )
                         .await,
-                        &request_id,
                     ));
                 }
                 "/manifest.json" => {
-                    return Ok(with_request_id(
+                    return Ok(finalize_base(
                         self.root_static_file(
                             method,
                             headers,
@@ -935,11 +929,10 @@ impl FrontHost {
                             "public, max-age=86400",
                         )
                         .await,
-                        &request_id,
                     ));
                 }
                 "/robots.txt" => {
-                    return Ok(with_request_id(
+                    return Ok(finalize_base(
                         self.root_static_file(
                             method,
                             headers,
@@ -948,13 +941,11 @@ impl FrontHost {
                             "public, max-age=86400",
                         )
                         .await,
-                        &request_id,
                     ));
                 }
                 _ if path.starts_with("/static/") => {
-                    return Ok(with_request_id(
+                    return Ok(finalize_base(
                         self.static_file(method, headers, path, query).await,
-                        &request_id,
                     ));
                 }
                 _ => {}
@@ -962,10 +953,11 @@ impl FrontHost {
         }
         let req_method = request.method().clone();
         let req_path = request.uri().path().to_owned();
-        Ok(with_request_id(
-            not_found_response(&req_method, &req_path, &request_id),
+        Ok(finalize_base(not_found_response(
+            &req_method,
+            &req_path,
             &request_id,
-        ))
+        )))
     }
 
     fn refusal_response(
@@ -1389,6 +1381,24 @@ pub(crate) fn resolve_request_id(headers: &HeaderMap, query: Option<&str>) -> St
     format!("{:012x}", mixed & 0xFFFF_FFFF_FFFF)
 }
 
+fn finalize_response(
+    resp: Response<BoxBody>,
+    rl: Option<&rate_limit::RateLimitHeaders>,
+    cors_match: Option<&cors::CorsMatch>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return resp;
+    }
+    let resp = rate_limit::apply_rate_limit_headers(resp, rl);
+    let resp = cors::apply_cors_headers(resp, cors_match);
+    let mut resp = with_request_id(resp, request_id);
+    resp.headers_mut()
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    resp
+}
+
 pub(crate) fn with_request_id(
     mut response: Response<BoxBody>,
     request_id: &str,
@@ -1655,10 +1665,13 @@ pub(crate) fn full_body(bytes: Bytes) -> BoxBody {
 fn text_response(status: StatusCode, message: &str) -> Response<BoxBody> {
     let mut response = Response::new(full_body(Bytes::from(message.to_owned())));
     *response.status_mut() = status;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
 }
 
@@ -1666,10 +1679,13 @@ fn json_response(status: StatusCode, value: serde_json::Value) -> Response<BoxBo
     let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
     let mut response = Response::new(full_body(Bytes::from(bytes)));
     *response.status_mut() = status;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     response
 }
 
@@ -1885,5 +1901,91 @@ mod tests {
         let provider = build_id_provider_for_static_root(tmp.clone());
         assert_eq!(provider().as_deref(), Some("main-AbCd1234.js"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn text_response_sets_no_store_and_nosniff() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let resp = text_response(status, "denied");
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE),
+                Some(&HeaderValue::from_static("text/plain; charset=utf-8"))
+            );
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store")),
+                "status {status}"
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_response_sets_no_store_and_nosniff() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+            let resp = json_response(status, serde_json::json!({"ok": false}));
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE),
+                Some(&HeaderValue::from_static("application/json; charset=utf-8"))
+            );
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store")),
+                "status {status}"
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn finalize_response_defaults_nosniff_preserves_existing_and_skips_101() {
+        let ok = finalize_response(Response::new(full_body(Bytes::new())), None, None, "req-1");
+        assert_eq!(
+            ok.headers().get(X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            ok.headers().get(&X_REQUEST_ID),
+            Some(&HeaderValue::from_static("req-1"))
+        );
+        assert_eq!(ok.headers().get(CACHE_CONTROL), None);
+
+        let mut custom = Response::new(full_body(Bytes::new()));
+        custom
+            .headers_mut()
+            .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("custom"));
+        let preserved = finalize_response(custom, None, None, "req-2");
+        assert_eq!(
+            preserved.headers().get(X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("custom"))
+        );
+
+        let policy = cors::CorsPolicy::parse("https://example.com");
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            http::header::ORIGIN,
+            HeaderValue::from_static("https://example.com"),
+        );
+        let cors_match = cors::resolve_cors_match(policy.as_ref(), "/api/v4/test", &req_headers);
+        let mut upgrade = Response::new(full_body(Bytes::new()));
+        *upgrade.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let upgraded = finalize_response(upgrade, None, cors_match.as_ref(), "req-101");
+        assert_eq!(upgraded.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(upgraded.headers().get(X_CONTENT_TYPE_OPTIONS), None);
+        assert!(upgraded.headers().is_empty());
     }
 }

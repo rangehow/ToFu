@@ -62,6 +62,11 @@ be truncated, the audit keeps the key, file and line but withholds metadata
 to prevent a title-only match. Appending such a record fails with
 `bibtex_invalid`.
 
+Source citation audits and frozen builds index top-level BibTeX keys across
+all supplied bibliographies. A repeated key produces one `duplicate_bib_key`
+warning at its first definition. For a conflict between files, the message
+also names the second file and line. Build warnings remain advisory.
+
 For title-only audits the tool passes the OpenAlex search response intact
 to the selector. Skipped entries keep their citation key. Local source
 checks report `local_audit_only` separately from a failed lookup.
@@ -91,7 +96,8 @@ insert-path integrity guarantee.
   anchor?, anchor_position?, path?}` — WRITE tool (approval-gated in the
   registry). Keys must match `^[A-Za-z0-9:_./-]{1,64}$`; anchors are 4–300
   chars and must occur exactly once; an existing `\cite{key}` at the anchor
-  makes the call an idempotent no-op. The verdict reports whether any
+  makes the call an idempotent no-op. Comma-separated keys match in full,
+  so a citation of `smith:2024` does not suppress `smith`. The verdict reports whether any
   `\bibliography`/`\addbibresource` wires the target .bib into the TeX.
 - `paper_citation_audit {path?, cursor?}` — read-only; verifies ≤8 entries per
   call within a 25s network budget. Follow `next_cursor` with the same `path`

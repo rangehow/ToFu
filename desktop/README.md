@@ -41,6 +41,10 @@ packaging path verifies the built frontend bundle with
 `scripts/frontend_bundle_digest.mjs` before and after staging, and writes
 `.sha256` and `.attestation.json` files beside the package.
 
+Linux tarballs and Debian packages use the ELF architecture of the staged
+launcher. Cross builds can pass an ARM64 or x86-64 output directory via
+`--bin-dir`. Packaging stops if any bundled Tofu binary targets another CPU.
+
 ## What is included
 
 - `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the

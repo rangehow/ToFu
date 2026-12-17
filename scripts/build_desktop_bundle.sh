@@ -157,11 +157,7 @@ fi
 
 case "$TARGET_OS" in
   Linux)
-    case "$(uname -m)" in
-      x86_64|amd64) ARCH=x86_64 ;;
-      aarch64|arm64) ARCH=aarch64 ;;
-      *) echo "unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
-    esac
+    ARCH="$(node scripts/linux_desktop_arch.mjs "$STAGE")"
     TARBALL="$OUT/Tofu-${VERSION}-linux-${ARCH}.tar.gz"
     tar -C "$STAGE" -czf "$TARBALL" .
     TAR_ENTRIES="$(tar -tzf "$TARBALL")"

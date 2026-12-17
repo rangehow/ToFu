@@ -50,6 +50,7 @@ function makeSyntheticCheckout(root) {
   for (const rel of [
     "scripts/stage_native_bundle.sh",
     "scripts/build_desktop_bundle.sh",
+    "scripts/linux_desktop_arch.mjs",
     "scripts/package_release.sh",
     "scripts/verify_macos_dmg.sh",
     "scripts/frontend_bundle_digest.mjs",
@@ -543,9 +544,15 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     // Linux desktop tarball still preserves hardlinks and includes .tofu-prebuilt + tofu.ico.
     const linBins = path.join(work, "lin-bins");
     fs.mkdirSync(linBins);
+    const arch = os.arch() === "arm64" ? "x86_64" : "aarch64";
     for (const [name, sz] of Object.entries(sizes)) {
       if (name === "tofu-manager") continue;
-      writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
+      const file = writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
+      const elf = fs.readFileSync(file);
+      elf.write("\x7fELF\x02\x01");
+      elf.writeUInt16LE(3, 16);
+      elf.writeUInt16LE(arch === "aarch64" ? 183 : 62, 18);
+      fs.writeFileSync(file, elf);
     }
     const linOut = path.join(work, "lin-out");
     // Exercise a full-size directory listing, including entries after the
@@ -555,9 +562,9 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
       fs.writeFileSync(path.join(assets, `icon-${String(i).padStart(128, "0")}.svg`), "<svg/>");
     }
     execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", linBins, "--out", linOut]);
-    const arch = os.arch() === "arm64" ? "aarch64" : "x86_64";
     const tarball = path.join(linOut, `Tofu-0.20.0-linux-${arch}.tar.gz`);
     assert.ok(fs.existsSync(tarball));
+    assert.equal(JSON.parse(fs.readFileSync(tarball + ".attestation.json", "utf8")).arch, arch);
     const listing = execFileSync("tar", ["-tvzf", tarball], { encoding: "utf8" });
     const hardlinkLines = listing.split("\n").filter((l) => l.startsWith("h"));
     assert.ok(hardlinkLines.length >= 10, `expected >=10 POSIX hardlinks in tarball, got ${hardlinkLines.length}`);
@@ -565,6 +572,13 @@ fs.copyFileSync(path.join(stage, "Tofu.exe"), path.join(opt("/O"), opt("/F") + "
     assert.match(listing, /\.tofu-prebuilt/);
     assert.match(listing, /bin\/tofu-fabric/);
     assert.match(listing, /static\/icons\/tofu\.ico/);
+    const fabric = path.join(linOut, "desktop/Tofu/bin/tofu-fabric");
+    const foreignElf = fs.readFileSync(fabric);
+    foreignElf.writeUInt16LE(arch === "aarch64" ? 62 : 183, 18);
+    fs.writeFileSync(fabric, foreignElf);
+    const mixed = spawnSync("node", [path.join(repo, "scripts/linux_desktop_arch.mjs"), path.dirname(path.dirname(fabric))]);
+    assert.notEqual(mixed.status, 0);
+    assert.match(mixed.stderr.toString(), /tofu-fabric/);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

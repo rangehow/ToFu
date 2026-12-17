@@ -15,6 +15,8 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tofu_business_domains::myday::{dispatch, MyDayState};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 use tofu_knowledge_studio::daily_report::llm::extract_json;
 use tokio::sync::watch;
 
@@ -430,12 +432,18 @@ async fn authorized_text_target_with_health(
 }
 
 async fn read_key_health(config: &std::path::Path) -> Result<Value, Failure> {
-    let unavailable = Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
-    match tokio::fs::read(config.join("key_stats.json")).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(_) => Err(unavailable),
-    }
+    let unavailable = || Failure::Model(StatusCode::SERVICE_UNAVAILABLE);
+    let path = config.join("key_stats.json");
+    let bytes = match crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, MAX_FRAME_BODY_BYTES)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Ok(Err(_)) | Err(_) => return Err(unavailable()),
+    };
+    serde_json::from_slice(&bytes).map_err(|_| unavailable())
 }
 
 fn key_is_enabled(snapshot: &Value, key: &str, model: &str) -> Result<bool, Failure> {
@@ -569,4 +577,77 @@ pub(crate) async fn resolve_authorized_text_target(
         tenant: tenant.to_owned(),
         target,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn decomposition_key_stats_rejects_symlink_fifo_and_oversized() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_key_health(missing_dir.path()).await.ok(),
+            Some(Value::Null)
+        );
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_file = ok_dir.path().join("key_stats.json");
+        std::fs::write(&ok_file, r#"{"stats":{}}"#).unwrap();
+        assert_eq!(
+            read_key_health(ok_dir.path()).await.ok(),
+            Some(json!({ "stats": {} }))
+        );
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&ok_file, sym_dir.path().join("key_stats.json")).unwrap();
+            assert!(matches!(
+                read_key_health(sym_dir.path()).await,
+                Err(Failure::Model(StatusCode::SERVICE_UNAVAILABLE))
+            ));
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo = fifo_dir.path().join("key_stats.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                read_key_health(fifo_dir.path()),
+            )
+            .await
+            {
+                Ok(res) => assert!(matches!(
+                    res,
+                    Err(Failure::Model(StatusCode::SERVICE_UNAVAILABLE))
+                )),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("read_key_health blocked on FIFO");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let mut buf = br#"{"stats":{}}"#.to_vec();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_dir.path().join("key_stats.json"), buf).unwrap();
+        assert!(matches!(
+            read_key_health(big_dir.path()).await,
+            Err(Failure::Model(StatusCode::SERVICE_UNAVAILABLE))
+        ));
+    }
 }

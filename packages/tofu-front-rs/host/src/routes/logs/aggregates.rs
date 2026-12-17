@@ -1,6 +1,8 @@
 //! Log aggregates, differential digest, client log relay, log compression, and 7-pass log-noise cleaning handlers.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 pub(super) async fn handle_aggregates(
     routes: &NativeRoutes,
@@ -190,11 +192,12 @@ pub(super) async fn handle_digest(
     let interval_s = snapshot_interval_sec();
     let rows_for_baseline = rows.clone();
     let (baseline_doc, baseline_refreshed) = crate::spawn_blocking(move || {
-        let doc: Value = std::fs::read_to_string(&baseline_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .filter(|v: &Value| v.is_object())
-            .unwrap_or_else(|| json!({}));
+        let doc: Value =
+            read_regular_nofollow_to_string_bounded(&baseline_path, MAX_FRAME_BODY_BYTES)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .filter(|v: &Value| v.is_object())
+                .unwrap_or_else(|| json!({}));
         let last_ts = doc
             .get("_meta")
             .and_then(|m| m.get("ts"))
@@ -1893,5 +1896,130 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         assert!(extract_device_ids(&["中文测试普通消息"]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregates_digest_baseline_rejects_symlink_fifo_and_oversized() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+
+        struct EmptyAggregateStore;
+        impl ApiStoragePort for EmptyAggregateStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "items": [], "total_rows": 0, "total_events": 0 }))
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let store = Arc::new(EmptyAggregateStore);
+        let run_digest = |data_dir: &Path| {
+            let routes = NativeRoutes::with_store(store.clone()).with_data_dir(data_dir);
+            async move {
+                let resp = handle_digest(
+                    &routes,
+                    &Method::GET,
+                    "/api/v4/logs/digest",
+                    None,
+                    &HeaderMap::new(),
+                    None,
+                    "req-digest-nofollow",
+                    1,
+                )
+                .await
+                .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                body["data"].clone()
+            }
+        };
+
+        let fresh_ts = now_millis();
+        let valid_json = json!({ "_meta": { "ts": fresh_ts } }).to_string();
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_cfg = ok_dir.path().join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let ok_file = ok_cfg.join("log_digest_baseline.json");
+        std::fs::write(&ok_file, &valid_json).unwrap();
+        let ok_data = run_digest(ok_dir.path()).await;
+        assert!(!ok_data["baseline_age_s"].is_null());
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_cfg = sym_dir.path().join("config");
+            std::fs::create_dir_all(&sym_cfg).unwrap();
+            let link = sym_cfg.join("log_digest_baseline.json");
+            std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+            let sym_data = run_digest(sym_dir.path()).await;
+            assert!(
+                sym_data["baseline_age_s"].is_null(),
+                "symlink baseline must be ignored"
+            );
+            assert_eq!(sym_data["baseline_refreshed"], json!(false));
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read_to_string(&ok_file).unwrap(), valid_json);
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_cfg = fifo_dir.path().join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let fifo = fifo_cfg.join("log_digest_baseline.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                run_digest(fifo_dir.path()),
+            )
+            .await
+            {
+                Ok(data) => assert!(data["baseline_age_s"].is_null()),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("handle_digest blocked on FIFO baseline");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let big_cfg = big_dir.path().join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        let mut buf = valid_json.into_bytes();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_cfg.join("log_digest_baseline.json"), buf).unwrap();
+        let big_data = run_digest(big_dir.path()).await;
+        assert!(
+            big_data["baseline_age_s"].is_null(),
+            "oversized baseline must be ignored"
+        );
+        assert_eq!(big_data["baseline_refreshed"], json!(false));
     }
 }

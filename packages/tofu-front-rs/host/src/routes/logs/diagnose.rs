@@ -1,6 +1,8 @@
 //! Storage-independent native diagnostics scanner and `/api/v4/logs/diagnostics` handler.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 pub(super) async fn handle_diagnostics(
     routes: &NativeRoutes,
@@ -744,8 +746,11 @@ pub(super) fn diagnose_logs_native(
     inv_insecure.truncate(24);
     let over_budget_bytes = inv_total.saturating_sub(budget_bytes);
 
-    let maintenance_val: Value = std::fs::read_to_string(data_dir.join("log-maintenance-last.json"))
-        .ok()
+    let maintenance_val: Value = read_regular_nofollow_to_string_bounded(
+        &data_dir.join("log-maintenance-last.json"),
+        MAX_FRAME_BODY_BYTES,
+    )
+    .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
         .map(|v| {
@@ -985,4 +990,92 @@ pub(super) fn diagnose_logs_native(
     let sz2 = encoded_len(&report);
     report["output_bytes"] = Value::from(sz2);
     Some(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnose_maintenance_rejects_symlink_fifo_and_oversized() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let run = |data_dir: &Path| {
+            diagnose_logs_native(
+                log_dir.path(),
+                data_dir,
+                24.0,
+                20,
+                32 * 1024,
+                &Map::new(),
+                "1",
+                true,
+            )
+            .unwrap()
+        };
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_file = ok_dir.path().join("log-maintenance-last.json");
+        let valid_json = r#"{"timestamp":"2026-12-18T00:00:00Z","dry_run":true}"#;
+        std::fs::write(&ok_file, valid_json).unwrap();
+        let ok_report = run(ok_dir.path());
+        assert_eq!(
+            ok_report["maintenance"]["timestamp"],
+            json!("2026-12-18T00:00:00Z")
+        );
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&ok_file, sym_dir.path().join("log-maintenance-last.json"))
+                .unwrap();
+            assert_eq!(run(sym_dir.path())["maintenance"], json!({}));
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo = fifo_dir.path().join("log-maintenance-last.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let log_path = log_dir.path().to_path_buf();
+            let data_path = fifo_dir.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let report = diagnose_logs_native(
+                    &log_path,
+                    &data_path,
+                    24.0,
+                    20,
+                    32 * 1024,
+                    &Map::new(),
+                    "1",
+                    true,
+                )
+                .unwrap();
+                let _ = tx.send(report);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(report) => assert_eq!(report["maintenance"], json!({})),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("diagnose_logs_native blocked on FIFO");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let mut buf = valid_json.as_bytes().to_vec();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_dir.path().join("log-maintenance-last.json"), buf).unwrap();
+        assert_eq!(run(big_dir.path())["maintenance"], json!({}));
+    }
 }

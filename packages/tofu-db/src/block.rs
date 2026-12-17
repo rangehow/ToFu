@@ -6530,6 +6530,21 @@ impl BlockStore {
         id: BlockId,
         references: &[PayloadSegmentReference],
     ) -> io::Result<Option<Vec<u8>>> {
+        let Some((segment_id, payload)) = self.read_payload_segment_references(id, references)?
+        else {
+            return Ok(None);
+        };
+        if let Ok(mut hints) = self.read_hints.write() {
+            hints.remember(id, segment_id);
+        }
+        Ok(Some(payload))
+    }
+
+    fn read_payload_segment_references(
+        &self,
+        id: BlockId,
+        references: &[PayloadSegmentReference],
+    ) -> io::Result<Option<(Uuid, Vec<u8>)>> {
         if references.is_empty() {
             return Ok(None);
         }
@@ -6543,10 +6558,7 @@ impl BlockStore {
         {
             let segment = self.open_catalogued_payload_segment(reference)?;
             if let Some(payload) = store.get_with_handle(&segment, id)? {
-                if let Ok(mut hints) = self.read_hints.write() {
-                    hints.remember(id, reference.segment_id);
-                }
-                return Ok(Some(payload));
+                return Ok(Some((reference.segment_id, payload)));
             }
         }
         Ok(None)
@@ -6562,9 +6574,12 @@ impl BlockStore {
         };
         // A stale/corrupt hint only loses its fast path. The ordinary read
         // below remains responsible for the final integrity/error verdict.
-        self.get_from_payload_segment_references(id, &[reference])
+        // This location was already learned. Re-admitting it would take a
+        // write lock and could overwrite a newer hint published during I/O.
+        self.read_payload_segment_references(id, &[reference])
             .ok()
             .flatten()
+            .map(|(_, payload)| payload)
     }
 
     pub(crate) fn save_read_hints(&self) -> io::Result<()> {

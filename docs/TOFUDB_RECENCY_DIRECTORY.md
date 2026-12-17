@@ -23,12 +23,20 @@ the legacy comparator (`updated_at` desc, `id` desc), maintained **in the
 same transaction** as every recency-affecting mutation.
 
 * **Coverage-gated read path.** `conversation.list` uses the directory only
-  when the request is updated-descending, carries no filters (ids /
-  project / title / time bounds), the directory state is `Complete`, its
-  recorded live count equals the count key, and `limit ≤ 128`. The page's
-  headers are then point-hydrated and every hydrated `updated_at` must
-  equal the directory's claim — any disagreement returns the exact answer
-  from the stable-catalog selection (`STORAGE_TOFUDB.md`, "Stable recency
+  when the request is updated-descending, carries no non-timestamp filters
+  (`ids` / `project_path` / `title_contains`), the directory state is
+  `Complete`, its recorded live count equals the count key, and at least
+  one of three coverage conditions holds: (a) `entries.len() == live_count`
+  (the directory holds every live conversation for the owner, including
+  `live_count == 0`), (b) the directory is non-empty and its oldest entry
+  is strictly excluded by the requested `updated_at_gte` (`> oldest`) or
+  `updated_at_gt` (`>= oldest`), or (c) no timestamp filter is set and
+  `limit ≤ entries.len()`. Matching headers are point-hydrated in
+  descending order until `limit` emitted rows are reached or the lower
+  `updated_at` bound is passed; every hydrated header's `updated_at` and
+  `id` must equal the directory's claim, and any `created_at_lt` bound is
+  applied after hydration — any disagreement returns the exact answer from
+  the stable-catalog selection (`STORAGE_TOFUDB.md`, "Stable recency
   selection"). The directory is a derived index, never an authority.
 * **Bounded inline value.** Entries are `(u64 timestamp)(u8 len)(id bytes)`
   ≈24 B each; 128 entries + 15 B header ≈ 3.1 KB — under the 8 KiB entity
@@ -138,6 +146,43 @@ inside a row breaks the whole-row page contract.
 Verification: `catalog_page_shrinks_to_the_byte_budget_and_reports_more`,
 `catalog_page_refuses_only_a_single_oversized_row`, and the coordinator
 tool's `list_conversations_tests`.
+
+## Timestamp-bounded and full-owner lists (2026-12-17)
+
+Problem: `conversation.list` callers that query recent activity windows with
+large limits (such as `GET /api/v4/router/office/payroll`, `daily_report`, and
+`oauth_accounts/usage`, passing `updated_at_gte`, `created_at_lt`,
+`order_by: "updated_at_desc"`, and `limit: 10_000`) failed the original
+`try_directory_list_encoded` gates even when every matching conversation sat
+inside the 128-entry directory, forcing a full-history
+`scan_complete_candidates` scan against cold caches (2,721 ms cold vs 9 ms
+warm on `office/payroll`).
+
+Decision: keep the existing 128-entry directory unchanged and relax
+`try_directory_list_encoded` strictly within the monotonic invariant using
+`i128` comparisons (exact across signed `i64` bounds and unsigned `u64`
+timestamps). When `order` is `UpdatedDescending` and all non-timestamp filters
+are absent (checked via exhaustive `ListRequest` destructuring), serve from
+the directory whenever `covered_entries` succeeds and either
+`entries.len() == live_count` (full owner coverage, including empty
+`Complete` owners), the oldest entry strictly fails the `updated_at_gte` /
+`updated_at_gt` lower bound (`gte > oldest` or `gt >= oldest`, so no evicted
+row can match even when `limit > 128`), or the request is unfiltered with
+`limit ≤ entries.len()`. Equal-timestamp boundaries (`updated_at_gte ==
+oldest` or `updated_at_gt < oldest` on a truncated directory) and any stale
+`updated_at`, mismatched `id`, missing header, or malformed `created_at` fall
+back to `newest_list_encoded`.
+
+Alternatives rejected: raising `MAX_RECENCY_DIRECTORY_ENTRIES` or adding a
+separate timestamp-window index adds write amplification, tuning knobs, and a
+new consistency surface without fixing the exact coverage check.
+
+Verification: five unit specs in `conversation_header::recency::tests` cover
+strictly bounded truncated directories with `limit = 10_000` and
+`created_at_lt` (including `limit` applied after `created_at_lt`), strict
+`gte == oldest` fallback vs `gt == oldest` hit across tied timestamps,
+full-owner and empty `Complete` owners up to 128 rows, non-timestamp filter
+and `IdAscending` fallbacks, and stale directory timestamp fallback.
 
 ## Invariants (certification surface)
 

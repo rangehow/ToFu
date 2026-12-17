@@ -7,6 +7,7 @@ import { projectCoordinationGraph,
 import { t } from '../i18n';
 import { createDisclosureSummary } from '../ui';
 import { createCoordinationCanvas, type CoordinationCanvasElement, type CoordinationCanvasState } from './project-coordination-canvas';
+import { coordinationText } from './project-coordination-text';
 import type { CoordinationWork } from './project-coordination';
 
 export interface CoordinationRenderHooks {
@@ -27,10 +28,6 @@ export interface CoordinationRenderHooks {
   reuseCanvas?: CoordinationCanvasElement | null;
   onCanvasMount?(canvas: CoordinationCanvasElement): void;
 }
-
-export const coordinationText = (content: string, tag = 'p'): HTMLElement => {
-  const node = document.createElement(tag); node.textContent = content; return node;
-};
 
 export function projectCoordinationWorkGroups(active: readonly CoordinationWork[], recent: readonly CoordinationWork[]) {
   return {

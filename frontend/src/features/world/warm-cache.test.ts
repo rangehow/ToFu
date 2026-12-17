@@ -2,18 +2,57 @@
 /** Round-trip warm-asset cache reuse, eviction, teardown, and layout-read ordering specs for `#/world`. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorldLive } from './live';
+import type { WorldShell } from './app';
 import { ATLAS } from './assets/manifest.generated';
 
 const liveMocks = vi.hoisted(() => {
-  const instances: Array<{ start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }> = [];
-  return { instances };
+  const instances: Array<{
+    start: ReturnType<typeof vi.fn>;
+    stop: ReturnType<typeof vi.fn>;
+    park: ReturnType<typeof vi.fn>;
+    resume: ReturnType<typeof vi.fn>;
+  }> = [];
+  const bindings = new Map<string, unknown>();
+  let licensingStatusImpl: () => Promise<{ tier?: string | null } | null> = async () => ({ tier: 'self_hosted' });
+  const licensingStatus = vi.fn(() => licensingStatusImpl());
+  let projectModuleLoads = 0;
+  const confirmOwnerQuestionDefault = vi.fn(async () => ({}));
+  let lastShell: WorldShell | null = null;
+  return {
+    instances,
+    bindings,
+    licensingStatus,
+    setLicensingStatus(fn: () => Promise<{ tier?: string | null } | null>) { licensingStatusImpl = fn; },
+    get projectModuleLoads() { return projectModuleLoads; },
+    incProjectModuleLoads() { projectModuleLoads += 1; },
+    confirmOwnerQuestionDefault,
+    get lastShell() { return lastShell; },
+    set lastShell(shell: WorldShell | null) { lastShell = shell; },
+  };
+});
+
+vi.mock('./app', async importOriginal => {
+  const actual = await importOriginal<typeof import('./app')>();
+  return {
+    ...actual,
+    mountWorld: ((root, shell, options) => {
+      liveMocks.lastShell = shell;
+      return actual.mountWorld(root, shell, options);
+    }) as typeof actual.mountWorld,
+  };
 });
 
 vi.mock('./live', () => ({
-  createWorldLive: (onChange: () => void): WorldLive => {
-    const start = vi.fn(async () => { onChange(); });
-    const stop = vi.fn();
-    liveMocks.instances.push({ start, stop });
+  createWorldLive: (initialOnChange: () => void): WorldLive => {
+    let currentOnChange: (() => void) | null = initialOnChange;
+    const start = vi.fn(async () => { currentOnChange?.(); });
+    const stop = vi.fn(() => { currentOnChange = null; });
+    const park = vi.fn(() => { currentOnChange = null; });
+    const resume = vi.fn((next?: () => void) => {
+      if (next) currentOnChange = next;
+      currentOnChange?.();
+    });
+    liveMocks.instances.push({ start, stop, park, resume });
     return {
       state: {
         started: true,
@@ -37,6 +76,8 @@ vi.mock('./live', () => ({
       },
       start,
       stop,
+      park,
+      resume,
       retryDiscovery() {},
       cancelFacts() {},
       retryFacts() {},
@@ -44,12 +85,30 @@ vi.mock('./live', () => ({
   },
 }));
 
+vi.mock('../../api/endpoint-registry/licensing', () => ({
+  createLicensingEndpoints: () => ({
+    status: liveMocks.licensingStatus,
+  }),
+}));
+
+vi.mock('../../api/endpoint-registry/project', () => {
+  liveMocks.incProjectModuleLoads();
+  return {
+    createProjectEndpoints: () => ({
+      confirmOwnerQuestionDefault: liveMocks.confirmOwnerQuestionDefault,
+      reviveCoordinatorProgress: vi.fn(async () => ({})),
+      pruneCoordinatorProgress: vi.fn(async () => ({})),
+      ensureGlobalRouter: vi.fn(async () => null),
+    }),
+  };
+});
+
 vi.mock('../../runtime-bridge', () => ({
   invokeFeatureEntry: vi.fn(),
 }));
 vi.mock('../../feature-registry', () => ({
   featureRegistry: {},
-  readLiveRuntimeBinding: () => undefined,
+  readLiveRuntimeBinding: (name: string) => liveMocks.bindings.get(name),
 }));
 vi.mock('../lead-deliverables/open', () => ({
   cancelPendingReveal: vi.fn(),
@@ -134,6 +193,11 @@ describe('#/world warm-asset cache lifecycle', () => {
     document.body.dataset.workspace = 'chat';
     setDpr(1);
     liveMocks.instances.length = 0;
+    liveMocks.bindings.clear();
+    liveMocks.setLicensingStatus(async () => ({ tier: 'self_hosted' }));
+    liveMocks.licensingStatus.mockClear();
+    liveMocks.confirmOwnerQuestionDefault.mockClear();
+    liveMocks.lastShell = null;
     createdCanvases = [];
     bitmapsByUrl = new Map();
     imageDecodeCalls = 0;
@@ -479,5 +543,152 @@ describe('#/world warm-asset cache lifecycle', () => {
     layers.clear();
     expect(baked.width).toBe(0);
     expect(baked.height).toBe(0);
+  });
+
+  it('parks and resumes the warm WorldLive instance across round trips and stops it on eviction or non-persisted pagehide', async () => {
+    openWorld();
+    expect(liveMocks.instances).toHaveLength(1);
+    const first = liveMocks.instances[0];
+    expect(first.start).toHaveBeenCalledTimes(1);
+    expect(first.park).toHaveBeenCalledTimes(0);
+    expect(first.stop).toHaveBeenCalledTimes(0);
+
+    // Leaving #/world parks instead of stopping.
+    showWorkspace('chat', false);
+    expect(first.park).toHaveBeenCalledTimes(1);
+    expect(first.stop).toHaveBeenCalledTimes(0);
+
+    // Theme flip while parked does not destroy warm WorldLive.
+    document.documentElement.dataset.theme = 'light';
+    await flushMicrotasks();
+    expect(first.stop).toHaveBeenCalledTimes(0);
+
+    // Returning reuses and resumes the same WorldLive instance without calling start() again.
+    openWorld();
+    expect(liveMocks.instances).toHaveLength(1);
+    expect(first.start).toHaveBeenCalledTimes(1);
+    expect(first.resume).toHaveBeenCalledTimes(1);
+
+    showWorkspace('chat', false);
+    expect(first.park).toHaveBeenCalledTimes(2);
+    expect(first.stop).toHaveBeenCalledTimes(0);
+
+    // Persisted pagehide retains warm WorldLive; non-persisted pagehide stops it once.
+    const persisted = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(persisted, 'persisted', { value: true });
+    window.dispatchEvent(persisted);
+    expect(first.stop).toHaveBeenCalledTimes(0);
+
+    const unload = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(unload, 'persisted', { value: false });
+    window.dispatchEvent(unload);
+    expect(first.stop).toHaveBeenCalledTimes(1);
+
+    // Subsequent openWorld creates a fresh instance; evictWarmWorldAssets stops it once even if disposed afterward.
+    openWorld();
+    expect(liveMocks.instances).toHaveLength(2);
+    const second = liveMocks.instances[1];
+    evictWarmWorldAssets();
+    expect(second.stop).toHaveBeenCalledTimes(1);
+    showWorkspace('chat', false);
+    expect(second.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('caches resolved editionTier without caching failures and clears on evict, non-persisted pagehide, and reconnect', async () => {
+    const reconnectListeners = new Set<() => void>();
+    liveMocks.bindings.set('pushSubscribe', vi.fn());
+    liveMocks.bindings.set('pushUnsubscribe', vi.fn());
+    liveMocks.bindings.set('pushIsConnected', () => true);
+    liveMocks.bindings.set('pushOnReconnect', (fn: () => void) => {
+      reconnectListeners.add(fn);
+      return () => { reconnectListeners.delete(fn); };
+    });
+
+    const settleEdition = async () => {
+      await vi.dynamicImportSettled();
+      await flushMicrotasks();
+    };
+
+    // Rejected read is never cached.
+    liveMocks.setLicensingStatus(async () => { throw new Error('offline'); });
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(1);
+
+    // Resolved tier is cached across round trips.
+    showWorkspace('chat', false);
+    liveMocks.setLicensingStatus(async () => ({ tier: 'pro' }));
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(2);
+    expect(document.querySelector<HTMLElement>('[data-tier="pro"]')).not.toBeNull();
+
+    showWorkspace('chat', false);
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(2);
+    expect(document.querySelector<HTMLElement>('[data-tier="pro"]')).not.toBeNull();
+
+    // evictWarmWorldAssets clears cached tier.
+    showWorkspace('chat', false);
+    evictWarmWorldAssets();
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(3);
+
+    // Persisted pagehide keeps cached tier; non-persisted pagehide clears it.
+    showWorkspace('chat', false);
+    const persisted = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(persisted, 'persisted', { value: true });
+    window.dispatchEvent(persisted);
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(3);
+
+    showWorkspace('chat', false);
+    const unload = new Event('pagehide') as PageTransitionEvent;
+    Object.defineProperty(unload, 'persisted', { value: false });
+    window.dispatchEvent(unload);
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(4);
+
+    // Push reconnect clears cached tier.
+    showWorkspace('chat', false);
+    for (const fn of [...reconnectListeners]) fn();
+    openWorld();
+    await settleEdition();
+    expect(liveMocks.licensingStatus).toHaveBeenCalledTimes(5);
+  });
+
+  it('pre-warms ensureMarkdownVendors on dock(chat), swallows rejections, and skips dock(brief)', async () => {
+    const flushDeferredPresence = vi.fn();
+    const ensureMarkdownVendors = vi.fn(() => Promise.reject(new Error('offline')));
+    liveMocks.bindings.set('flushDeferredPresence', flushDeferredPresence);
+    liveMocks.bindings.set('ensureMarkdownVendors', ensureMarkdownVendors);
+
+    openWorld();
+    expect(liveMocks.lastShell).not.toBeNull();
+
+    liveMocks.lastShell!.dock('brief');
+    expect(ensureMarkdownVendors).not.toHaveBeenCalled();
+    expect(flushDeferredPresence).not.toHaveBeenCalled();
+
+    liveMocks.lastShell!.dock('chat');
+    expect(flushDeferredPresence).toHaveBeenCalledTimes(1);
+    expect(ensureMarkdownVendors).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+  });
+
+  it('lazily imports project endpoints only when a mutation callback is invoked', async () => {
+    openWorld();
+    expect(liveMocks.projectModuleLoads).toBe(0);
+
+    await liveMocks.lastShell!.confirmDefault('coord-1', 'guid-1');
+    expect(liveMocks.projectModuleLoads).toBe(1);
+    expect(liveMocks.confirmOwnerQuestionDefault).toHaveBeenCalledWith({
+      coordinatorId: 'coord-1',
+      guidanceId: 'guid-1',
+    });
   });
 });

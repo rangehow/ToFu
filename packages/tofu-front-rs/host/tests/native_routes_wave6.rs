@@ -1771,7 +1771,7 @@ async fn wave6_users_admin_create_readback_login_skills_and_provider_secrets() {
 #[tokio::test]
 async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
     #[derive(Default)]
-    struct AbortRecorder(Mutex<Vec<(i64, String)>>);
+    struct AbortRecorder(Mutex<Vec<(i64, String)>>, tokio::sync::Notify);
 
     impl tofu_front_host::routes::execution::TaskExecutionPort for AbortRecorder {
         fn start_task(
@@ -1788,6 +1788,7 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
             task_id: &str,
         ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
             self.0.lock().unwrap().push((owner, task_id.to_owned()));
+            self.1.notify_one();
             Ok(json!({"accepted": true}))
         }
     }
@@ -1878,6 +1879,9 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
             serde_json::from_slice::<Value>(&pong).unwrap(),
             json!({"channel":"system","type":"pong","t":17}),
         );
+        // The socket can pong before the blocking execution callback runs.
+        // Await the callback within the existing socket journey deadline.
+        aborts.1.notified().await;
         assert_eq!(*aborts.0.lock().unwrap(), vec![(1, "owned-task".to_owned())]);
         let event: Arc<str> = Arc::from(r#"{"type":"timer_changed"}"#);
         assert_eq!(hub.deliver("timer", "*", "2", None, Arc::clone(&event)), 0);

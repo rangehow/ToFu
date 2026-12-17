@@ -29,7 +29,8 @@ pub use hub::PushEventEnvelope;
 use hub::PushHub;
 use hyper::body::Incoming;
 use hyper::header::{
-    HeaderValue, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+    HeaderValue, CACHE_CONTROL, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -72,6 +73,11 @@ fn empty(status: StatusCode) -> Response<PushBody> {
             .boxed(),
     );
     *response.status_mut() = status;
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    }
     response
 }
 
@@ -225,5 +231,37 @@ impl PushFrontDoor {
     /// 1001 so the front door's connection drain is not held by push.
     pub fn shutdown(&self) -> usize {
         self.hub.close_for_shutdown()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_sets_no_store_and_nosniff_except_switching_protocols() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let resp = empty(status);
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store")),
+                "status {status}"
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "status {status}"
+            );
+        }
+
+        let upgrade = empty(StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(upgrade.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(upgrade.headers().get(CACHE_CONTROL), None);
+        assert_eq!(upgrade.headers().get(X_CONTENT_TYPE_OPTIONS), None);
     }
 }

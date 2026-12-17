@@ -15,7 +15,10 @@ use futures_util::{SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
-use hyper::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL, UPGRADE};
+use hyper::header::{
+    CACHE_CONTROL, CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -57,6 +60,11 @@ fn empty_response(status: StatusCode) -> Response<BoxBody> {
             .boxed(),
     );
     *response.status_mut() = status;
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    }
     response
 }
 
@@ -424,5 +432,32 @@ mod tests {
 
         let absent = HeaderMap::new();
         assert!(origin_permitted(&absent, "127.0.0.1:15000"));
+    }
+
+    #[test]
+    fn empty_response_sets_no_store_and_nosniff_except_switching_protocols() {
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let resp = empty_response(status);
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store")),
+                "status {status}"
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "status {status}"
+            );
+        }
+
+        let upgrade = empty_response(StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(upgrade.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(upgrade.headers().get(CACHE_CONTROL), None);
+        assert_eq!(upgrade.headers().get(X_CONTENT_TYPE_OPTIONS), None);
     }
 }

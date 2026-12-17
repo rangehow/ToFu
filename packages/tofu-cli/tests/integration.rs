@@ -1853,23 +1853,46 @@ fn ctl_start_wait_polls_until_ready_and_filters_forwarded_env() {
 }
 
 #[test]
-fn ctl_start_forwards_native_listener_and_reports_its_port_on_duplicate_start() {
+fn ctl_start_verifies_the_requested_listener_port() {
     let project = TempDir::new("start-native-listener");
     init_fake_project(project.path());
-    let server = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/start") => (
-            200,
-            json!({"ok": true, "alreadyRunning": true, "ready": true, "running": true,
-                   "liveness": true, "storageReady": true, "observed": "running", "port": 15888}),
-        ),
-        _ => (404, json!({"ok": false})),
+    let starting_new = Arc::new(AtomicBool::new(false));
+    let omit_port = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let starting_new = Arc::clone(&starting_new);
+        let omit_port = Arc::clone(&omit_port);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") if starting_new.load(Ordering::SeqCst) => (
+                200,
+                json!({"ok": true, "launcherPid": 8080, "observed": "starting"}),
+            ),
+            ("POST", "/start") => (
+                200,
+                json!({"ok": true, "alreadyRunning": true, "observed": "starting",
+                             "launcherPid": 8080, "port": 15888}),
+            ),
+            ("GET", "/status") => {
+                let mut status = json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": true, "pid": 8081,
+                });
+                if !omit_port.load(Ordering::SeqCst) {
+                    status["port"] = json!(15888);
+                }
+                (200, status)
+            }
+            _ => (404, json!({"ok": false})),
+        }
     });
-    let start = |args: &[&str]| {
+    let start = |options: &[&str], args: &[&str]| {
         Command::new(tofu_bin())
             .args(["ctl", "start", "--json", "--project"])
             .arg(project.path())
-            .args(["--supervisor-port", &server.port.to_string(), "--"])
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(options)
+            .arg("--")
             .args(args)
+            .env_remove("TOFU_DATA_DIR")
             .env_remove("PORT")
             .env_remove("TOFU_TLS")
             .env_remove("TLS_CERTFILE")
@@ -1879,7 +1902,7 @@ fn ctl_start_forwards_native_listener_and_reports_its_port_on_duplicate_start() 
     };
 
     let valid = ["--port", "15432", "--listen", "[::1]:15888", "--workers=1"];
-    let output = start(&valid);
+    let output = start(&["--no-wait"], &valid);
     assert!(
         output.status.success(),
         "{}",
@@ -1889,17 +1912,42 @@ fn ctl_start_forwards_native_listener_and_reports_its_port_on_duplicate_start() 
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body["serverArgs"], json!(valid));
 
-    let output = start(&["--listen", "127.0.0.1:15999"]);
-    assert_eq!(output.status.code(), Some(1));
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["requestedPort"], 15999);
-    assert_eq!(result["port"], 15888);
+    for options in [&["--no-wait"][..], &["--wait", "2"][..]] {
+        let output = start(options, &["--listen", "127.0.0.1:15999"]);
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{result}");
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["requestedPort"], 15999);
+        assert_eq!(result["port"], 15888);
+    }
+    assert_eq!(
+        server.requests().len(),
+        3,
+        "a known mismatch should finish before polling"
+    );
 
-    let output = start(&["--listen", "127.0.0.1:0"]);
+    let output = start(&[], &["--listen", "127.0.0.1:0"]);
     assert_eq!(output.status.code(), Some(2));
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(result["error"].as_str().unwrap().contains("fixed port"));
-    assert_eq!(server.requests().len(), 2);
+    assert_eq!(server.requests().len(), 3);
+
+    starting_new.store(true, Ordering::SeqCst);
+    let output = start(&["--wait", "2"], &["--port", "15999"]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert_eq!(result["requestedPort"], 15999);
+    assert_eq!(result["port"], 15888);
+    assert!(start(&["--wait", "2"], &["--port", "15888"])
+        .status
+        .success());
+
+    omit_port.store(true, Ordering::SeqCst);
+    let output = start(&["--wait", "2"], &["--port", "15888"]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert!(result["error"].as_str().unwrap().contains("did not report"));
+    assert!(start(&["--no-wait"], &["--port", "15888"]).status.success());
 }
 
 #[test]

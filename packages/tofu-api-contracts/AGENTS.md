@@ -1,6 +1,6 @@
 # Tofu HTTP API Contracts
 
-Leaf crate isolating Tofu's HTTP/OpenAPI v1 contract surface (~41k LOC) from
+Leaf crate isolating Tofu's HTTP/OpenAPI v1 contract surface from
 `packages/tofu-contracts` so endpoint changes recompile only `tofu-api-contracts`,
 `tofu-front-host`, `tofu-server`, and `tofu-xtask` instead of the entire 41-crate
 workspace.

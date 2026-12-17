@@ -214,6 +214,7 @@ function loadConversation(id, options = {}) {
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
+      toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || '';
@@ -827,6 +828,7 @@ function _buildToolbarOverrides() {
     activeFlow: activeFlow || '',
     chatMode: (typeof chatMode !== 'undefined' ? chatMode : 'chat'),
     planMode: (typeof planMode !== 'undefined' ? !!planMode : false),
+    toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     autoTranslate: !!autoTranslate,
     // OUTPUT-side translate target: the UI language the reply is rendered into
     // (model → human). The backend maps this code to a language name and

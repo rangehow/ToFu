@@ -50,7 +50,7 @@ rolling scan is preconfigured in `evaluations/research-radar/definition.json`:
 3. **ideate** — candidates must link a real survey gap, name a failure cause
    and a new invariant, and survive structural gates plus novelty judging
    against retrieved neighbours (parameter-level deltas are capped).
-4. **evaluate** — independent judges critique; evidenced objections trigger
+4. **evaluate** — separate judge calls critique the ideas. Evidenced objections trigger
    targeted revision; silence is not resolution.
 5. **publish** — survey + accepted/rejected idea artifacts.
 
@@ -69,13 +69,19 @@ observations against the frozen protocol. A compiled PDF or a self-reported
 `status=verified` is never scientific support. Refuted hypotheses with scoped
 negative results are valid outcomes — do not cherry-pick favourable runs.
 
+Read `comparison_plan` on the workspace. Account for every approved seed
+pair at matched per-system cost. Separate the control that could disprove
+the mechanism from replication, failure slices and efficiency curves.
+Prioritize additional tests by which decision they could change. Unknown
+allowances stay unknown. Follow-ups require separate confirmation.
+
 ## 4. Write and gate the paper
 
 Two paths:
 
 - **Fixed CCF-A pipeline job** — `research_document {title, direction, idea,
   survey_md, sources_text, references_bib, page_limit, venue_label,
-  judge_model, writer_provider_id?, judge_provider_id?, venue?, venue_year?,
+  judge_model?, writer_provider_id?, judge_provider_id?, venue?, venue_year?,
   figures_spec?, tables_spec?, required_arms?, palette?, verify_citations_online?}`
   runs intake (official pinned venue archive verification & extraction) →
   dossier (self-healing retry) → evidence → novelty (arXiv 2025–2026 + OpenAlex
@@ -122,6 +128,23 @@ evidence (runs/claims/selection are protected fields).
   result file or figure caption.
 
 ### Human-reader layout & prose standards
+
+- **Single-model runs.** Select Muse Ember 1.1 in the conversation and omit
+  `judge_model` for self-review in separate calls. Set `writer_provider_id`
+  to `opencode_go` for the OpenCode Go preference. A review by the same model
+  cannot certify independent agreement.
+- **Study the nearest papers first.** Verify their venue and selection
+  evidence. Inspect the actual opening pages, mechanism and strongest
+  comparison. Use the [six examples](../../../docs/CCFA_CORPUS_ANALYSIS.md)
+  to identify reader questions. Write original prose and draw from the
+  project's own evidence. Retain the nearest paper's ID or citation key
+  alongside the exact supporting passage in the survey.
+- **Check the opening in the PDF.** Follow the same input through the prior
+  and proposed operations, show the measured anomaly, or lead with the
+  argument if it needs definitions first. Read `overview_page` on the task
+  and check the reference, labels and caption at final column width.
+  In `paper_figure`, use `label: "fig:overview"` and `wide: false` for a
+  single-column `paradigm_contrast`. Give both branches the same input text.
 
 - **Flagship figures belong in the main body:** never banish all figures to the appendix or let oversized `figure*[t]` floats (without `[p]`, height + caption `> \dbltopfraction * \textheight`) stall the entire double-column float queue and defer past References (`main_body_zero_figures`, `oversized_double_column_float`, `deferred_body_figures`, `appendix_figure_dump`). Both `frame_main_tex` and `frame_fallback_ccfa_tex` emit venue-safe float hygiene (`\topfraction`/`\dbltopfraction` = `0.9`, `\floatpagefraction` = `0.85`), and `wrap_figure_float` caps `max totalheight=0.58\textheight,keepaspectratio` on `figure*`.
 - **No lonely single-float pages:** avoid bare `[p]` half-empty pages (`lonely_float_page`); pair complementary floats or trim height so text flows underneath.

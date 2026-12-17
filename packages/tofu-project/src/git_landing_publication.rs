@@ -2109,7 +2109,7 @@ fn recover_verified(
     ) {
         let _ = crate::worktree_prune::reclaim_settled_integration_worktrees_on_land(
             Path::new(&top),
-            Some(&record.branch_ref),
+            None,
             Some(&record.source),
             Some(&record.head),
             env,

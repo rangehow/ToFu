@@ -134,6 +134,7 @@ function makeStore(): DevicesStore {
         query: '',
         writable: true,
         files: [
+          { id: 'd1', name: 'research', path: '/research', is_folder: true, size_bytes: 0 },
           { id: 'f1', name: 'report.pdf', path: '/research/report.pdf', is_folder: false, size_bytes: 1024 },
         ],
       }),
@@ -175,6 +176,12 @@ describe('resource-mount-picker', () => {
     await vi.waitFor(() => {
       expect(document.querySelector('[data-mount-insert="@drive://baidu-main/research/report.pdf"]')).not.toBeNull();
     });
+    const browseNames = Array.from(document.querySelectorAll('.resource-mount-popover__name'));
+    expect(browseNames.length).toBe(2);
+    for (const el of browseNames) {
+      expect(el.textContent).not.toMatch(/📁|📄/);
+      expect(el.querySelector('svg')).not.toBeNull();
+    }
     document.querySelector<HTMLButtonElement>('[data-mount-insert="@drive://baidu-main/research/report.pdf"]')!.click();
     expect(input.value).toContain('@drive://baidu-main/research/report.pdf');
 

@@ -231,6 +231,15 @@ in `packages/tofu-api-contracts/src/generated_api_v1.rs`. `make contracts-check`
 checks those generated artifacts. The front-host endpoint audit exercises
 native registration against the index.
 
+The domain tables in `packages/tofu-api-contracts/src/route_registry/` use
+constant constructors to keep repeated metadata consistent. Every entry
+chooses public access, authentication, or required scopes. The displayed
+scope may differ from the enforced list. Unpublished paths and undocumented
+operations remain independent. The native rule is also the default OpenAPI
+path for published operations. Capture paths are explicit because parameter
+names can differ between the handler and its clients. Compilation produces
+the same flat registry without interpreting route definitions at startup.
+
 Frontend callers use the shared API transport. Rust handlers use the native
 route helpers for request validation and v4 envelopes.
 
@@ -1973,7 +1982,7 @@ classified `code` label (see
 **Backend**
 
 1. Define the route registration (method, rule, transport, scopes, owner,
-   handler) in `packages/tofu-api-contracts/src/route_registry.rs`; add the OpenAPI
+   handler) in the owning module under `packages/tofu-api-contracts/src/route_registry/`. Add the OpenAPI
    operation to `contracts/api_v1.paths.yaml`; add any new schema to
    `packages/tofu-api-contracts/src/openapi_components.rs`. Run `make contracts` to
    render `api_v1.yaml`, the endpoint index and Rust operation types.

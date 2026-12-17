@@ -152,9 +152,31 @@ pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Res
 /// An explicit `TOFU_CLI_BINARY` wins, then the checkout's release/debug
 /// outputs, then a sibling next to the manager, then `PATH`.
 pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf> {
-    let bin = crate::win32::exe_name("tofu");
+    discover_companion_binary(project, source_root, env, "tofu", "TOFU_CLI_BINARY")
+}
+
+/// Resolve the project hygiene CLI (`tofu-project-cli`) used for fail-closed
+/// multi-repo worktree pruning.
+pub fn discover_project_cli(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf> {
+    discover_companion_binary(
+        project,
+        source_root,
+        env,
+        "tofu-project-cli",
+        "TOFU_PROJECT_CLI_BINARY",
+    )
+}
+
+fn discover_companion_binary(
+    project: &Path,
+    source_root: &Path,
+    env: &Env,
+    name: &str,
+    override_env: &str,
+) -> Option<PathBuf> {
+    let bin = crate::win32::exe_name(name);
     if let Some(raw) = env
-        .get("TOFU_CLI_BINARY")
+        .get(override_env)
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {

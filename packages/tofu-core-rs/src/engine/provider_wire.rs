@@ -22,7 +22,7 @@
 //! Raised has no partial text in the parser API; its bytes, not an invented
 //! partial projection, are retained.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -40,6 +40,7 @@ use tofu_core_utils::network_auth::route_service::{
     OutboundRouteService, ProbeRequest, ProxyVault, RouteProbe, RouteServiceError,
 };
 use tofu_core_utils::network_auth::route_specs::{ProxyEnvironment, RoutePolicyError};
+use tofu_model_routing::health::extract_provider_error_envelope;
 use tofu_storage_client::CredentialFiles;
 
 use crate::canonical::{self, BodySpec};
@@ -1924,17 +1925,26 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
     };
 
     let trimmed = body.trim();
-    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(root) = parsed.as_object() {
-            check_obj(root, &mut observe);
-            if let Some(err) = root.get("error").and_then(Value::as_object) {
-                check_obj(err, &mut observe);
+    if let Some(env) = extract_provider_error_envelope(trimmed) {
+        for obj in env.error_objects() {
+            check_obj(obj, &mut observe);
+        }
+        for detail in &env.details {
+            if let Some(delay) = detail
+                .get("retryDelay")
+                .or_else(|| detail.get("retry_delay"))
+                .and_then(Value::as_str)
+            {
+                observe(
+                    parse_protocol_duration_ms(delay).map(|delta| now_ms.saturating_add(delta)),
+                );
             }
         }
-    } else {
-        observe(parse_reset_timestamp_from_text(trimmed, now_ms));
+        if let Some(ref msg) = env.message {
+            observe(parse_reset_timestamp_from_text(msg, now_ms));
+        }
     }
-    best
+    best.or_else(|| parse_reset_timestamp_from_text(trimmed, now_ms).filter(|&ms| ms > now_ms))
 }
 
 /// Deterministically classify an HTTP error as upstream quota exhaustion (monthly/daily
@@ -6378,7 +6388,9 @@ impl ProviderCircuitBreaker {
                 .map_or(reset_until_ms, |prev| prev.max(reset_until_ms)),
         );
         if !detail.is_empty() {
-            entry.exhausted_detail = Some(detail.chars().take(400).collect());
+            let normalized =
+                unwrap_provider_error_message(detail).unwrap_or_else(|| detail.trim().to_owned());
+            entry.exhausted_detail = Some(normalized.chars().take(400).collect());
         }
     }
 
@@ -6397,7 +6409,9 @@ impl ProviderCircuitBreaker {
         let reset_until = exact_reset_at_ms
             .filter(|&ms| ms > now)
             .unwrap_or_else(|| next_utc_midnight_ms(now));
-        let bounded_detail: String = detail.trim().chars().take(400).collect();
+        let normalized_detail =
+            unwrap_provider_error_message(detail).unwrap_or_else(|| detail.trim().to_owned());
+        let bounded_detail: String = normalized_detail.chars().take(400).collect();
         let ep_key = target.endpoint_key();
         let cred_key = target.credential_scope_key();
         {
@@ -7230,6 +7244,75 @@ fn build_failed_source_entry(
     Value::Object(obj)
 }
 
+fn unwrap_provider_error_message(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = match extract_provider_error_envelope(trimmed) {
+        Some(env) => env.message?,
+        None => trimmed.to_owned(),
+    };
+    let clean = extracted.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn is_model_not_found_detail(detail: &str) -> bool {
+    extract_provider_error_envelope(detail).is_some_and(|env| {
+        env.has_any_code(&[
+            "model_not_found",
+            "deployment_not_found",
+            "upstream_model_not_found",
+        ])
+    })
+}
+
+fn enrich_multi_source_error_detail(
+    status: u16,
+    model: &str,
+    raw_detail: &str,
+    failed_sources: &[Value],
+) -> String {
+    let env = extract_provider_error_envelope(raw_detail);
+    let base_msg = unwrap_provider_error_message(raw_detail)
+        .unwrap_or_else(|| format!("HTTP {status} for model `{model}`"));
+    let summary: Vec<String> = failed_sources
+        .iter()
+        .map(|s| {
+            let prov = s
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let st = s
+                .get("status")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(status));
+            let kind = s.get("kind").and_then(Value::as_str).unwrap_or("error");
+            format!("{prov} ({st} {kind})")
+        })
+        .collect();
+    let message = if summary.is_empty() {
+        base_msg
+    } else {
+        format!("{base_msg} [failed sources: {}]", summary.join(", "))
+    };
+    let mut err_obj = serde_json::Map::new();
+    if let Some(ref e) = env {
+        if let Some(ref code) = e.code {
+            err_obj.insert("code".to_owned(), json!(code));
+        }
+        if let Some(ref st) = e.status {
+            err_obj.insert("status".to_owned(), json!(st));
+        }
+        if let Some(ref ty) = e.err_type {
+            err_obj.insert("type".to_owned(), json!(ty));
+        }
+    }
+    err_obj.insert("message".to_owned(), json!(message));
+    err_obj.insert("sources".to_owned(), Value::Array(failed_sources.to_vec()));
+    json!({ "error": err_obj }).to_string()
+}
+
 fn build_all_open_error_detail(
     model: &str,
     targets: &[WireEndpointTarget],
@@ -7245,7 +7328,9 @@ fn build_all_open_error_detail(
         all_quota &= is_quota;
         earliest_ms = Some(earliest_ms.map_or(reset_ms, |prev| prev.min(reset_ms)));
         if first_prev_detail.is_none() {
-            first_prev_detail = prev_detail.filter(|s| !s.trim().is_empty());
+            first_prev_detail = prev_detail
+                .as_deref()
+                .and_then(unwrap_provider_error_message);
         }
         let kind = if is_quota { "quota" } else { "ratelimit" };
         sources.push(build_failed_source_entry(
@@ -7318,25 +7403,8 @@ fn enrich_rate_limit_error_detail(
         .iter()
         .filter_map(|s| s.get("retry_after_seconds").and_then(Value::as_u64))
         .min();
-    let raw_message = serde_json::from_str::<Value>(raw_detail.trim())
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| e.get("message"))
-                .or_else(|| v.get("message"))
-                .or_else(|| v.get("detail"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let trimmed = raw_detail.trim();
-            if trimmed.is_empty() {
-                format!("HTTP {status} for model `{model}`")
-            } else {
-                trimmed.to_owned()
-            }
-        });
+    let raw_message = unwrap_provider_error_message(raw_detail)
+        .unwrap_or_else(|| format!("HTTP {status} for model `{model}`"));
     let (err_type, err_code) = if was_quota {
         ("insufficient_quota", "insufficient_quota")
     } else if status == 529 {
@@ -7865,6 +7933,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let mut total_attempts: u32 = 0;
         let mut last_outcome: Option<ProviderOutcome> = None;
         let mut failed_sources: Vec<Value> = Vec::new();
+        let mut skipped_endpoint_keys: HashSet<String> = HashSet::new();
         let mut first_failed_provider: Option<(String, &'static str)> = None;
         let max_backoff_secs = self.retry.max_backoff.as_secs();
         let max_backoff_ms = u64::try_from(self.retry.max_backoff.as_millis()).unwrap_or(u64::MAX);
@@ -7905,7 +7974,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
                 Some(cb) => cb.select_available_for_lineage(targets, &lineage_model_key),
                 None => targets.iter().collect(),
-            };
+            }
+            .into_iter()
+            .filter(|t| !skipped_endpoint_keys.contains(&t.endpoint_key()))
+            .collect();
             if candidate_targets.is_empty() {
                 if let Some(ref cb) = self.circuit_breaker {
                     let now_ms = cb.now_ms();
@@ -8346,6 +8418,28 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     if self.transport.heal_geo_blocked(&prepared.sealed.url) {
                                         continue;
                                     }
+                                    if cand_idx + 1 < total_candidates || !failed_sources.is_empty()
+                                    {
+                                        let now_ms = self
+                                            .circuit_breaker
+                                            .as_ref()
+                                            .map(|cb| cb.now_ms())
+                                            .unwrap_or_else(current_unix_ms);
+                                        failed_sources.push(build_failed_source_entry(
+                                            target,
+                                            *status,
+                                            "geo_blocked",
+                                            now_ms,
+                                            None,
+                                        ));
+                                        if first_failed_provider.is_none() {
+                                            first_failed_provider =
+                                                Some((target_source_label(target), "geo_blocked"));
+                                        }
+                                        skipped_endpoint_keys.insert(ep_key);
+                                        last_outcome = Some(report.outcome);
+                                        break;
+                                    }
                                     return (report.outcome, total_attempts);
                                 }
                                 ProviderOutcome::HttpError {
@@ -8572,6 +8666,81 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     }
                                     return (report.outcome, total_attempts);
                                 }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && (matches!(*status, 401 | 403 | 404)
+                                        || (matches!(*status, 400 | 422)
+                                            && is_model_not_found_detail(detail))
+                                        || is_geo_blocked_http_error(*status, detail))
+                                    && (cand_idx + 1 < total_candidates
+                                        || !failed_sources.is_empty()) =>
+                                {
+                                    let now_ms = self
+                                        .circuit_breaker
+                                        .as_ref()
+                                        .map(|cb| cb.now_ms())
+                                        .unwrap_or_else(current_unix_ms);
+                                    let skip_kind = if is_geo_blocked_http_error(*status, detail) {
+                                        "geo_blocked"
+                                    } else if *status == 404 || is_model_not_found_detail(detail) {
+                                        "not_found"
+                                    } else if *status == 401 {
+                                        "unauthorized"
+                                    } else {
+                                        "permission"
+                                    };
+                                    failed_sources.push(build_failed_source_entry(
+                                        target, *status, skip_kind, now_ms, None,
+                                    ));
+                                    if first_failed_provider.is_none() {
+                                        first_failed_provider =
+                                            Some((target_source_label(target), skip_kind));
+                                    }
+                                    skipped_endpoint_keys.insert(ep_key);
+                                    last_outcome = Some(report.outcome);
+                                    break;
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if !emitted_any
+                                    && partial_text.is_empty()
+                                    && !failed_sources.is_empty() =>
+                                {
+                                    let now_ms = self
+                                        .circuit_breaker
+                                        .as_ref()
+                                        .map(|cb| cb.now_ms())
+                                        .unwrap_or_else(current_unix_ms);
+                                    let skip_kind = if matches!(*status, 400 | 422) {
+                                        "bad_request"
+                                    } else {
+                                        "http_error"
+                                    };
+                                    failed_sources.push(build_failed_source_entry(
+                                        target, *status, skip_kind, now_ms, None,
+                                    ));
+                                    return (
+                                        ProviderOutcome::HttpError {
+                                            status: *status,
+                                            partial_text: String::new(),
+                                            detail: enrich_multi_source_error_detail(
+                                                *status,
+                                                &request.model,
+                                                detail,
+                                                &failed_sources,
+                                            ),
+                                        },
+                                        total_attempts,
+                                    );
+                                }
                                 _ => return (report.outcome, total_attempts),
                             }
                         }
@@ -8625,6 +8794,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     ),
                 }
             }
+            Some(ProviderOutcome::HttpError {
+                status,
+                partial_text,
+                detail,
+            }) if !failed_sources.is_empty() => ProviderOutcome::HttpError {
+                status,
+                partial_text,
+                detail: enrich_multi_source_error_detail(
+                    status,
+                    &request.model,
+                    &detail,
+                    &failed_sources,
+                ),
+            },
             Some(other) => other,
             None => ProviderOutcome::Internal {
                 detail: "provider retry budget exhausted without outcome".into(),
@@ -8856,7 +9039,7 @@ fn fold_system_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
     rest
 }
 
-fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
+pub(super) fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
     if !matches!(status, 400 | 403) {
         return false;
     }
@@ -10322,5 +10505,267 @@ mod context_overflow_classification_tests {
             out,
             ProviderOutcome::HttpError { status: 429, .. }
         ));
+    }
+
+    #[test]
+    fn parse_rate_limit_reset_handles_gemini_array_and_text_fallback() {
+        let now_ms = utc_components_to_ms(2026, 12, 17, 10, 0, 0, 0).unwrap();
+        let gemini_arr = r#"[{"error":{"details":[{"retryDelay":"42s"}]}}]"#;
+        assert_eq!(
+            parse_rate_limit_reset_from_body(gemini_arr, now_ms),
+            Some(now_ms + 42_000)
+        );
+        let double_encoded = r#"{"error":{"message":"{\"error\":{\"message\":\"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.\"}}"}}"#;
+        assert_eq!(
+            parse_rate_limit_reset_from_body(double_encoded, now_ms),
+            utc_components_to_ms(2026, 12, 24, 16, 0, 0, 0)
+        );
+        // JSON envelope without a standard reset key still falls back to text scanning.
+        let nonstandard_json = r#"[{"note":"quota will reset at 2026-12-20 00:00:00 UTC"}]"#;
+        assert_eq!(
+            parse_rate_limit_reset_from_body(nonstandard_json, now_ms),
+            utc_components_to_ms(2026, 12, 20, 0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn all_open_and_enriched_error_details_never_double_encode_error_message() {
+        let now_ms = 1_800_000_000_000u64;
+        let reset_ms = now_ms + 3_600_000;
+        let target = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://token-plan.example/v1".into(),
+            wire_model_id: "qwen4-max".into(),
+            provider_id: "bailian_token_plan".into(),
+            credential_id: "cred-1".into(),
+            account_id: "acct-1".into(),
+            ..WireEndpointTarget::default()
+        };
+        let double_encoded = r#"{"error":{"message":"{\"error\":{\"message\":\"Your token-plan 1-month quota has been exhausted.\",\"id\":\"req-9\"}}"}}"#;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        cb.record_quota_exhausted(&target, Some(reset_ms), double_encoded, None);
+        let detail =
+            build_all_open_error_detail("qwen4-max", std::slice::from_ref(&target), &cb, now_ms)
+                .expect("all-open detail");
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        let msg = parsed["error"]["message"].as_str().unwrap();
+        assert_eq!(msg, "Your token-plan 1-month quota has been exhausted.");
+        assert!(!msg.contains("{\"error\""));
+
+        // Hydrated Gemini array detail is also unwrapped to plain text.
+        let cb_arr = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        cb_arr.hydrate_quota_exhausted(
+            &target.credential_scope_key(),
+            reset_ms,
+            r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Gemini quota hit"}}]"#,
+        );
+        let detail_arr = build_all_open_error_detail(
+            "qwen4-max",
+            std::slice::from_ref(&target),
+            &cb_arr,
+            now_ms,
+        )
+        .expect("all-open arr detail");
+        let parsed_arr: Value = serde_json::from_str(&detail_arr).unwrap();
+        assert_eq!(parsed_arr["error"]["message"], "Gemini quota hit");
+
+        // `enrich_rate_limit_error_detail` unwraps Gemini array & double-encoded JSON too.
+        let failed = vec![build_failed_source_entry(
+            &target,
+            429,
+            "quota",
+            now_ms,
+            Some(reset_ms),
+        )];
+        let enriched = enrich_rate_limit_error_detail(429, "qwen4-max", double_encoded, &failed);
+        let enriched_val: Value = serde_json::from_str(&enriched).unwrap();
+        assert_eq!(
+            enriched_val["error"]["message"],
+            "Your token-plan 1-month quota has been exhausted."
+        );
+    }
+
+    #[test]
+    fn resilient_provider_fails_over_to_sibling_on_404_model_not_found_and_unhealed_geo_block() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct SiblingTransport {
+            first_status: u16,
+            first_body: String,
+            second_status: u16,
+            second_body: String,
+            hits_first: Arc<AtomicUsize>,
+            hits_second: Arc<AtomicUsize>,
+        }
+
+        impl StreamingTransportPort for SiblingTransport {
+            fn heal_geo_blocked(&self, _url: &str) -> bool {
+                false
+            }
+
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                if request.url.contains("primary.example") {
+                    self.hits_first.fetch_add(1, Ordering::SeqCst);
+                    return Ok(StreamingHttpBody {
+                        status: self.first_status,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(self.first_body.as_bytes().to_vec())),
+                    });
+                }
+                self.hits_second.fetch_add(1, Ordering::SeqCst);
+                Ok(StreamingHttpBody {
+                    status: self.second_status,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(self.second_body.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"from-secondary\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let run_case =
+            |first_status: u16, first_body: &str, second_status: u16, second_body: &str| {
+                let hits_first = Arc::new(AtomicUsize::new(0));
+                let hits_second = Arc::new(AtomicUsize::new(0));
+                let t0 = WireEndpointTarget {
+                    protocol: Protocol::OpenAi,
+                    base_url: "https://primary.example/v1".into(),
+                    api_key: "sk-0".into(),
+                    wire_model_id: "gemini-3-flash".into(),
+                    provider_id: "prov_primary".into(),
+                    credential_id: "cred-0".into(),
+                    max_tokens: 128,
+                    ..WireEndpointTarget::default()
+                };
+                let t1 = WireEndpointTarget {
+                    protocol: Protocol::OpenAi,
+                    base_url: "https://secondary.example/v1".into(),
+                    api_key: "sk-1".into(),
+                    wire_model_id: "gemini-3-flash".into(),
+                    provider_id: "prov_secondary".into(),
+                    credential_id: "cred-1".into(),
+                    max_tokens: 128,
+                    ..WireEndpointTarget::default()
+                };
+                let mut routes = HashMap::new();
+                routes.insert("gemini-3-flash".into(), vec![t0, t1]);
+                let provider = ResilientStreamingProvider {
+                    routes,
+                    transport: SiblingTransport {
+                        first_status,
+                        first_body: first_body.to_owned(),
+                        second_status,
+                        second_body: second_body.to_owned(),
+                        hits_first: Arc::clone(&hits_first),
+                        hits_second: Arc::clone(&hits_second),
+                    },
+                    retry: RetryBackoffConfig::default(),
+                    temperature: None,
+                    tools: None,
+                    reasoning: None,
+                    lineage: String::new(),
+                    working_dir: String::new(),
+                    trace_id: "t-sib".into(),
+                    sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+                    circuit_breaker: None,
+                    wire_extras: None,
+                    oauth_manager: None,
+                };
+                let req = ProviderRequest::new(
+                    "gemini-3-flash".into(),
+                    vec![Message::text(super::super::types::Role::User, "hi")],
+                    1,
+                    false,
+                );
+                let (out, attempts) =
+                    provider.stream_with_stats(&req, &mut |_| {}, &CancelToken::new());
+                (
+                    out,
+                    attempts,
+                    hits_first.load(Ordering::SeqCst),
+                    hits_second.load(Ordering::SeqCst),
+                )
+            };
+
+        for (label, status, body) in [
+            (
+                "404 model_not_found",
+                404,
+                r#"{"error":{"code":"model_not_found","message":"missing"}}"#,
+            ),
+            (
+                "Codex 400 model_not_found",
+                400,
+                r#"{"error":{"code":"model_not_found","message":"unsupported on this source"}}"#,
+            ),
+            (
+                "unhealed 400 geo-block",
+                400,
+                r#"[{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use."}}]"#,
+            ),
+            (
+                "401 non-oauth",
+                401,
+                r#"{"error":{"message":"unauthorized"}}"#,
+            ),
+            ("403 forbidden", 403, r#"{"error":{"message":"forbidden"}}"#),
+        ] {
+            let (out, attempts, h0, h1) = run_case(status, body, 200, ok_sse);
+            assert!(
+                matches!(out, ProviderOutcome::Completed { ref text, .. } if text == "from-secondary"),
+                "{label}: expected secondary success, got {out:?}"
+            );
+            assert_eq!((attempts, h0, h1), (2, 1, 1), "{label}");
+        }
+
+        // Plain 400 INVALID_ARGUMENT (not model_not_found / geo-block) stops on primary.
+        let (out_bad, attempts_bad, h0_bad, h1_bad) = run_case(
+            400,
+            r#"[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad payload"}}]"#,
+            200,
+            ok_sse,
+        );
+        assert!(matches!(
+            out_bad,
+            ProviderOutcome::HttpError { status: 400, .. }
+        ));
+        assert_eq!((attempts_bad, h0_bad, h1_bad), (1, 1, 0));
+
+        // When both siblings fail, final error preserves both sources and never double-encodes.
+        let (out_both, attempts_both, h0_both, h1_both) = run_case(
+            400,
+            r#"[{"error":{"code":400,"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use."}}]"#,
+            404,
+            r#"[{"error":{"code":404,"status":"NOT_FOUND","message":"models/gemini-3-flash not found"}}]"#,
+        );
+        assert_eq!((attempts_both, h0_both, h1_both), (2, 1, 1));
+        let ProviderOutcome::HttpError {
+            status: 404,
+            detail,
+            ..
+        } = out_both
+        else {
+            panic!("expected 404 HttpError, got {out_both:?}");
+        };
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(parsed["error"]["sources"].as_array().unwrap().len(), 2);
+        let msg = parsed["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("prov_primary (400 geo_blocked)"), "{msg}");
+        assert!(msg.contains("prov_secondary (404 not_found)"), "{msg}");
+        assert!(!msg.contains("{\"error\""), "{msg}");
     }
 }

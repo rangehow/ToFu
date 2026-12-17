@@ -686,6 +686,9 @@ selection.
 | Installer download | `packages/tofu-front-rs/host/src/routes/devices/` | `desktop_status_offers_the_latest_downloadable_windows_installer` in `native_routes_wave6.rs` |
 
 ## Test map
+
+In `packages/tofu-node/tests/`, `public_page_egress.rs` exercises the node with process-wide proxy and config settings. `public_page_cli.rs` exercises sharing and fetching in subprocesses with per-command settings. Cargo runs the fixtures in separate processes so they cannot inherit each other’s proxy configuration.
+
 Run focused tests under the owning crate's test suite, desktop distribution and installer
 parity under the owning crate's test suite, remote worktree routing under the owning crate's test suite
 and the owning crate's test suite, and asynchronous polling under the owning crate's test suite. Device waits:

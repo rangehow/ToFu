@@ -240,8 +240,11 @@ export async function sitePackInstall(): Promise<void> {
       return;
     }
     input.value = '';
-    setMessage(translate('settings.sitePackInstalled', '已安装，热生效。'), 'ok');
+    const genBefore = renderGeneration;
     await renderSitePacks();
+    if (renderGeneration <= genBefore + 1) {
+      setMessage(translate('settings.sitePackInstalled', '已安装，热生效。'), 'ok');
+    }
   } catch (error: unknown) {
     if (currentInput() !== input) return;
     console.warn('[SitePacks] install failed', error);
@@ -260,7 +263,12 @@ export async function sitePackRemove(packId: string): Promise<void> {
     await renderSitePacks();
   } catch (error: unknown) {
     console.warn('[SitePacks] remove failed', error);
-    setMessage(translate('settings.sitePackInstallFail', '安装失败'), 'err');
+    setMessage(
+      error instanceof Error && error.message
+        ? error.message
+        : translate('settings.sitePackRemoveFail', '移除失败'),
+      'err',
+    );
   }
 }
 

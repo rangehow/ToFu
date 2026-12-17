@@ -105,6 +105,25 @@ describe('settings/edition controller', () => {
     ctrl.destroy();
   });
 
+  it('offers a private commercial inquiry and honors the department package', async () => {
+    const status = sampleStatus('community');
+    status.subject.owner_user_id = 'private-owner';
+    const controller = createEditionPanelController({
+      status: async () => status, activate: vi.fn(), deactivate: vi.fn(),
+    }, document);
+    await controller.refresh();
+    choose('edCurrencyToggle', 'cny');
+    choose('edQuoteSeats', '100');
+    choose('edQuoteYears', '3');
+    expect(document.querySelector('.ed-quote-total')?.textContent).toBe('¥126,990');
+    const mail = document.querySelector<HTMLAnchorElement>('#edQuoteSummary a')!;
+    expect(mail.href).toMatch(/^mailto:rangehow@foxmail.com/);
+    expect(decodeURIComponent(mail.href)).toContain('126,990');
+    expect(mail.href).not.toContain('private-owner');
+    expect(document.querySelector('[data-tier="pro"] a')).not.toBeNull();
+    controller.destroy();
+  });
+
   it('leaves edition and prices unknown when the licensing status read fails', async () => {
     const controller = createEditionPanelController({
       status: vi.fn().mockRejectedValue(new Error('503')),

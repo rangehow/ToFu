@@ -18,7 +18,7 @@ use crate::webhooks_engine::deliver_single_webhook;
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -217,6 +217,72 @@ pub(crate) async fn list_owner_subscriptions(
     Ok(subs)
 }
 
+/// Load webhook subscriptions across all owners from pluggable `record.*`
+/// storage (`webhooks.subscriptions.v1`), grouped by explicit `owner_id`.
+///
+/// Used for dispatcher startup hydration and deactivation refreshes when the
+/// full-owner snapshot is not yet cached, keeping `PushHub` observer gating
+/// exact across owners without polling on the hot path.
+// TODO(enterprise): when a single host spans multiple isolated per-tenant
+// `StorageV2Client` authorities, hydrate per tenant/owner authority instead of
+// issuing one host-scoped `record.list`.
+pub(crate) async fn list_all_subscriptions(
+    routes: &NativeRoutes,
+) -> Result<HashMap<i64, Vec<Value>>, RouteStorageError> {
+    let mut after_key: Option<String> = None;
+    let mut by_owner: HashMap<i64, Vec<Value>> = HashMap::new();
+
+    loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(WEBHOOK_SUBS_NAMESPACE.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String("u".to_owned()));
+        payload.insert("include_value".to_owned(), Value::Bool(true));
+        payload.insert(
+            "limit".to_owned(),
+            Value::from(WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE as i64),
+        );
+        if let Some(ref cursor) = after_key {
+            payload.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let raw = routes.query("record.list", payload).await?;
+        let rows = record_list_rows(raw);
+        let page_len = rows.len();
+        let mut last_key: Option<String> = None;
+        for row in rows {
+            let Some(key) = row.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            last_key = Some(key.to_owned());
+            let Some(val) = row.get("value").filter(|v| v.is_object()) else {
+                continue;
+            };
+            let Some(owner_id) = parse_sub_owner_id(val) else {
+                continue;
+            };
+            if !key.starts_with(&sub_owner_prefix(owner_id))
+                || !owner_matches(val, &owner_id.to_string())
+            {
+                continue;
+            }
+            by_owner.entry(owner_id).or_default().push(val.clone());
+        }
+        if page_len < WEBHOOK_RECORD_LIST_PROTOCOL_MAX_PAGE {
+            break;
+        }
+        let Some(next) = last_key else {
+            break;
+        };
+        if after_key.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        after_key = Some(next);
+    }
+    Ok(by_owner)
+}
+
 async fn get_owner_subscription(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -265,6 +331,7 @@ async fn put_owner_subscription(
         "key".to_owned(),
         Value::String(sub_record_key(owner_id, sub_id)),
     );
+    let is_enabled = crate::webhooks_engine::subscription_is_enabled(&entry);
     payload.insert("value".to_owned(), entry);
     payload.insert("expected_version".to_owned(), Value::from(expected_version));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -272,6 +339,9 @@ async fn put_owner_subscription(
         .command("record.put", payload, Some(format!("webhook-sub:{suffix}")))
         .await?;
     routes.webhook_cache().invalidate_owner(owner_id);
+    if !is_enabled && routes.webhook_cache().has_attached_observer() {
+        crate::webhooks_engine::refresh_owner_after_deactivation(routes, owner_id).await;
+    }
     Ok(())
 }
 
@@ -303,6 +373,9 @@ async fn delete_owner_subscription(
         )
         .await?;
     routes.webhook_cache().invalidate_owner(owner_id);
+    if routes.webhook_cache().has_attached_observer() {
+        crate::webhooks_engine::refresh_owner_after_deactivation(routes, owner_id).await;
+    }
     // Best-effort evict delivery receipts for the deleted subscription.
     evict_excess_deliveries(routes, owner_id, sub_id, 0).await;
     Ok(())
@@ -332,13 +405,19 @@ pub(crate) async fn record_delivery_receipt(
     payload.insert("value".to_owned(), receipt);
     payload.insert("expected_version".to_owned(), Value::from(0));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let _ = routes
+    if let Err(err) = routes
         .command(
             "record.put",
             payload,
             Some(format!("webhook-delivery:{suffix}")),
         )
-        .await;
+        .await
+    {
+        eprintln!(
+            "[Webhooks] receipt_write_failed owner={owner_id} sub_id={sub_id} delivery_id={delivery_id} code={} retryable={} detail={}",
+            err.code, err.retryable, err.message
+        );
+    }
     evict_excess_deliveries(routes, owner_id, sub_id, max_retained).await;
 }
 
@@ -518,6 +597,25 @@ pub(crate) async fn validate_public_webhook_url(raw_url: &str) -> Result<(), Str
     .await
 }
 
+/// Route-scoped SSRF validation. In `cfg(test)`, honors the explicit per-route
+/// `NativeRoutes::with_test_webhook_loopback` opt-in (matching `webhook_bridge`)
+/// so unit tests can exercise loopback receivers without mutating process-wide
+/// `TOFU_WEBHOOK_ALLOW_HOSTS`.
+pub(crate) async fn validate_webhook_url_for_routes(
+    routes: &NativeRoutes,
+    raw_url: &str,
+) -> Result<(), String> {
+    if cfg!(test) && routes.test_webhook_loopback_allowed() {
+        let parsed =
+            url::Url::parse(raw_url.trim()).map_err(|e| format!("Invalid webhook URL: {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("Webhook URL must use http or https".to_owned());
+        }
+        return Ok(());
+    }
+    validate_public_webhook_url(raw_url).await
+}
+
 fn parse_event_types(map: &Map<String, Value>) -> Result<Vec<String>, String> {
     let Some(raw) = map.get("event_types") else {
         return Ok(Vec::new());
@@ -581,9 +679,14 @@ pub(crate) async fn handle(
 
     match route {
         WebhookRoute::List => {
+            let start_epoch = routes.webhook_cache().owner_epoch(owner_id);
             let subs: Vec<Value> = match list_owner_subscriptions(routes, owner_id).await {
                 Ok(items) => {
-                    routes.webhook_cache().set_cached(owner_id, items.clone());
+                    routes.webhook_cache().set_cached_if_epoch(
+                        owner_id,
+                        items.clone(),
+                        start_epoch,
+                    );
                     items.iter().map(public_sub).collect()
                 }
                 Err(error) => {
@@ -624,7 +727,7 @@ pub(crate) async fn handle(
                 Ok(v) => v,
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
-            if let Err(detail) = validate_public_webhook_url(&url).await {
+            if let Err(detail) = validate_webhook_url_for_routes(routes, &url).await {
                 return Some(v4_bad_request(method, &detail, path, request_id));
             }
             let sub_id = match random_hex(16) {
@@ -682,7 +785,7 @@ pub(crate) async fn handle(
             let new_url = if parsed.contains_key("url") {
                 match require_str(&parsed, "url", Some(2000)) {
                     Ok(u) => {
-                        if let Err(detail) = validate_public_webhook_url(&u).await {
+                        if let Err(detail) = validate_webhook_url_for_routes(routes, &u).await {
                             return Some(v4_bad_request(method, &detail, path, request_id));
                         }
                         Some(u)

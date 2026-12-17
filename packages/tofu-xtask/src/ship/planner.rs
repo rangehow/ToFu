@@ -151,6 +151,8 @@ pub(crate) struct LiveSnapshot {
     pub live_frontend_degraded: bool,
     pub manager_running_sha: Option<String>,
     pub manager_published_sha: Option<String>,
+    pub manager_published: Option<bool>,
+    pub manager_identity: Option<String>,
     pub has_slot_server: bool,
     pub has_slot_engine: bool,
     pub has_slot_sql_authority: bool,
@@ -347,19 +349,33 @@ pub(crate) fn compute_ship_plan(
         }
     }
 
-    let manager_drifted = match (&live.manager_running_sha, &live.manager_published_sha) {
+    let manager_sha_drifted = match (&live.manager_running_sha, &live.manager_published_sha) {
         (Some(running), Some(pub_sha)) => running != pub_sha,
         (Some(_), None) => true,
         _ => false,
     };
+    let manager_path_drifted = live.has_slot_manager
+        && (live.manager_published == Some(false)
+            || matches!(
+                live.manager_identity.as_deref(),
+                Some("path-replaced" | "path-missing")
+            ));
+    let manager_drifted = manager_sha_drifted || manager_path_drifted;
 
     if build.any_rust() && manager_drifted && !build.manager {
-        // Ensure manager-current is aligned with the running manager before confirming a Rust release.
-        build.manager = true;
-        reasons.push(
-            "running tofu-manager differs from manager-current -> publish & activate manager"
-                .into(),
-        );
+        if manager_sha_drifted || !live.has_slot_manager {
+            // Ensure manager-current is aligned with the running manager before confirming a Rust release.
+            build.manager = true;
+            reasons.push(
+                "running tofu-manager differs from manager-current -> publish & activate manager"
+                    .into(),
+            );
+        } else {
+            reasons.push(
+                "running tofu-manager is not executing the live published manager-current inode -> activate manager"
+                    .into(),
+            );
+        }
     }
 
     let slot_matches_live = live.server_up
@@ -392,6 +408,14 @@ pub(crate) fn compute_ship_plan(
             "binaries already match HEAD; reverifying receipt & live frontend in place".into(),
         );
         ShipMode::ReverifyOnly
+    } else if manager_drifted && live.has_slot_manager {
+        reasons.push(if manager_path_drifted && !manager_sha_drifted {
+            "running tofu-manager is not executing the live published manager-current inode -> activate manager"
+                .into()
+        } else {
+            "running tofu-manager differs from manager-current -> activate manager".into()
+        });
+        ShipMode::Incremental
     } else {
         reasons.push(
             "live server, binaries, frontend, and deploy receipt are already up to date".into(),

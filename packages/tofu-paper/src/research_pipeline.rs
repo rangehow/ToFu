@@ -769,6 +769,11 @@ pub fn compact_gaps(open_gaps: &Value) -> String {
         "counterevidence",
         "counter_evidence",
         "failure_cause",
+        "consequence",
+        "closest_work",
+        "scoped_claim",
+        "unknowns",
+        "falsifier",
     ];
     if let Some(arr) = open_gaps
         .as_object()
@@ -903,7 +908,7 @@ pub fn judge_system_prompt(lang: &str) -> String {
 3. 若下方给出了【确定性重合度预警】，必须逐条回应其与最接近论文的实质差异。\n";
         let axes = "四轴打分(1-5 整数，严格拉开差距，5 分仅授予可冲顶会 Oral 的突破性机理)：\
 novelty(相对检索近邻的机理新颖度)、falsifiability(预测与对照消融是否锋利可证伪)、\
-mechanism_depth(是否给出严格因果/形式化机理而非步骤罗列)、value(若成立是否根本解决 linked gap 并产生高引用影响)。";
+mechanism_depth(是否给出严格因果/形式化机理而非步骤罗列)、value(指出具体决策及现有失败的后果，检索空白和预期引用量不能证明价值)。";
         let fmt = "只返回一个 JSON:{\"mechanism_delta\":\"mechanism-level|parameter-level\",\
 \"closest_neighbor\":\"arxiv_id\",\"scores\":{\"novelty\":n,\"falsifiability\":n,\
 \"mechanism_depth\":n,\"value\":n},\"justifications\":{轴:一句话},\"verdict\":\"一句话\"}";
@@ -915,7 +920,7 @@ Audit rigorously:\n\
 1. Compare the idea's core_mechanism and new_invariant against the CLOSEST neighbor's method excerpt: is the delta **mechanism-level (overturns a field-wide shared assumption or establishes a new formal invariant / algorithmic principle)** or **parameter-level (new dataset/backbone, two existing modules glued together, heuristic loss/gating/detector wrapper)**? Any parameter-level delta or A+B stitch CAPS the novelty axis at 2.\n\
 2. Audit formal_claim (non-trivial mathematical/algorithmic guarantee or insight) and distinguishing_ablation (whether the control directly falsifies the claimed mechanism).\n\
 3. If DETERMINISTIC OVERLAP WARNINGS appear below, explicitly verify whether the mechanism truly differs from those flagged papers.\n";
-        let axes = "Score four axes (integers 1-5; reserve 5 for Oral-grade breakthroughs): novelty (mechanism novelty vs retrieved neighbors), falsifiability (sharp testable prediction & distinguishing ablation), mechanism_depth (rigorous causal/formal WHY, not just WHAT), value (fundamentally resolves linked gap with broad CCF-A impact).";
+        let axes = "Score four axes (integers 1-5; reserve 5 for Oral-grade breakthroughs): novelty (mechanism novelty vs retrieved neighbors), falsifiability (sharp testable prediction & distinguishing ablation), mechanism_depth (rigorous causal/formal WHY, not just WHAT), value (identify whose decision changes and the consequence of the documented failure. Citation potential and retrieval silence are insufficient).";
         let fmt = "Return ONLY one JSON: {\"mechanism_delta\":\"mechanism-level|parameter-level\",\"closest_neighbor\":\"arxiv_id\",\"scores\":{\"novelty\":n,\"falsifiability\":n,\"mechanism_depth\":n,\"value\":n},\"justifications\":{axis:one-line},\"verdict\":\"one-line\"}";
         format!("{head}\n{axes}\n\n{fmt}")
     }
@@ -1338,6 +1343,7 @@ pub fn ideate_system_prompt(lang: &str, n_ideas: i64) -> String {
 铁律：每个 idea 必须 `linked_gap_id` 指向给定 open_gaps 里的一个真实 id —— \
 **不许凭空发明问题**。`core_mechanism` 必须讲清「为什么 work」的因果与形式化机理（而非操作步骤）；\
 `why_not_AB` 必须正面驳倒「这只是两个已有组件的拼接或换数据集」；`novelty_claim` 有证据时必须点名具体 arxiv_id。\n\
+选题先看证据。failure_cause 写出谁在什么条件下做错了什么决策及其后果。删去不能改变预测的组件。distinguishing_ablation 必须给出同预算下最简单的竞争解释和两种解释预测相反的观测。明确写出哪些情形下方法不会获益。\n\
 请显式从以下 5 种正交突破算子中分散选题（避免同质化，每个候选标明 `discovery_operator`）：\n\
 1. `assumption_inversion`：识别全领域共享的隐含假设（参见下方的 Assumption Landscape），正面推翻它并展示被解锁的解空间。\n\
 2. `exact_invariant`：用严格数学/算法不变量、守恒律或闭式等价替换领域里的启发式近似，消除根本误差源。\n\
@@ -1351,7 +1357,7 @@ pub fn ideate_system_prompt(lang: &str, n_ideas: i64) -> String {
 只返回 JSON:{{\"ideas\":[{{...}} × {n_ideas}]}}，每个 idea 必须包含：\
 title / kind / linked_gap_id / corpus_anchor_id / corpus_delta / failure_cause / new_invariant / \
 intervention_level / core_mechanism / novelty_claim / prior_art / falsifiable_prediction / why_not_AB / retrieval_query，\
-并强烈建议补充：discovery_operator（五选一）/ shared_assumption_broken / formal_claim（可检验的数学或算法命题与条件）/ \
+另外必须提供 distinguishing_ablation。其余推荐字段为 discovery_operator（五选一）/ shared_assumption_broken / formal_claim（可检验的数学或算法命题与条件）/ \
 distinguishing_ablation（将本机理与最接近基线清晰剥离的对照实验）/ adversarial_queries（2-3 条专门用来「试图证伪本 idea 新颖性」的英文检索词串）。\n\
 **kind 只能是 methodology 或 analysis 两个值之一**（提出新方法/新机制写 methodology；做度量/实证分析写 analysis），可参考对应 open_gap 的 kind_hint。\n\
 `retrieval_query` 必须是 3-8 个英文检索**术语**（空格分隔，不要标点/星号/整句）。"
@@ -1360,6 +1366,7 @@ distinguishing_ablation（将本机理与最接近基线清晰剥离的对照实
         format!(
             "You are a CCF-A Best-Paper / Oral-winning principal investigator proposing {n_ideas} GENUINELY BREAKTHROUGH ideas for a direction.\n\
 Iron rule: every idea MUST set `linked_gap_id` to a real id from the given open_gaps — do NOT invent your own problem. `core_mechanism` must explain WHY it works causally/formally (not a recipe); `why_not_AB` must refute why this is not two existing pieces glued together or a domain swap; `novelty_claim` must cite concrete arxiv_id anchors where supported.\n\
+Choose consequential failures first. In failure_cause identify whose decision goes wrong, under what conditions and with what consequence. Delete components that leave the prediction unchanged. In distinguishing_ablation give the simplest competing explanation and an equal-budget test on which predictions diverge. State when gains should disappear.\n\
 Spread candidates across these 5 orthogonal breakthrough operators (tag each with `discovery_operator`):\n\
 1. `assumption_inversion`: identify a field-wide tacit assumption (see the Assumption Landscape below), invert it, and expose the previously unreachable regime.\n\
 2. `exact_invariant`: replace a ubiquitous heuristic/approximation with a provable mathematical or algorithmic invariant that eliminates the root error mode.\n\
@@ -1371,7 +1378,7 @@ Every idea must choose a `corpus_anchor_id` from its linked gap's evidence and u
 Return ONLY JSON: {{\"ideas\":[{{...}} × {n_ideas}]}}, each idea containing: \
 title / kind / linked_gap_id / corpus_anchor_id / corpus_delta / failure_cause / new_invariant / \
 intervention_level / core_mechanism / novelty_claim / prior_art / falsifiable_prediction / why_not_AB / retrieval_query, \
-plus strongly recommended breakthrough fields: discovery_operator (one of the 5 above) / shared_assumption_broken / \
+also require distinguishing_ablation. Recommended supporting fields include discovery_operator (one of the 5 above) / shared_assumption_broken / \
 formal_claim (a crisp falsifiable mathematical or algorithmic proposition with assumptions) / \
 distinguishing_ablation (the exact control isolating this mechanism from its closest baseline) / \
 adversarial_queries (2-3 terse keyword strings designed specifically to TRY TO KILL this idea's novelty against prior art).\n\
@@ -3653,6 +3660,32 @@ mod tests {
         assert_eq!(gm["open_gaps"][0]["library_evidence_count"], 1);
         assert_eq!(gm["open_gaps"][0]["grounded_evidence_count"], 1);
         assert_eq!(gm["method_matrix"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ideation_and_prosecution_share_the_survey_boundary_and_decisive_test() {
+        let gap = json!({"id":"gap","scoped_claim":"only on repeated inputs",
+            "closest_work":"pooling","unknowns":"generalization","falsifier":"equal loss",
+            "counterevidence":"strong control","consequence":"lost retrievals"});
+        let built = build_ideate_generation_messages(&json!({"direction":"cache",
+            "open_gaps":{"open_gaps":[gap]}}))
+        .unwrap();
+        let judge = judge_evidence_prompt(&json!({}), &json!({}), Some(&gap));
+        for field in [
+            "scoped_claim",
+            "closest_work",
+            "unknowns",
+            "falsifier",
+            "counterevidence",
+            "consequence",
+        ] {
+            let value = gap[field].as_str().unwrap();
+            assert!(built["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(value));
+            assert!(judge.contains(value));
+        }
     }
 
     #[test]

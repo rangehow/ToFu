@@ -14,6 +14,7 @@ pub mod envelope;
 pub mod error;
 pub mod headers;
 pub mod health;
+pub use health::{extract_provider_error_envelope, ProviderErrorEnvelope};
 pub mod inference;
 pub mod json_util;
 pub mod locality;

@@ -1879,22 +1879,49 @@ if (typeof window !== "undefined") {
     catch (e) { return true; }
   }
 
-  function _push(lv, args) {
-    var parts = [];
-    for (var i = 0; i < args.length; i++) {
-      var a = args[i];
-      if (typeof a === 'string') { parts.push(a); continue; }
-      if (a && typeof a === 'object' && typeof a.message === 'string') {
-        parts.push(String(a.stack || ((a.name || 'Error') + ': ' + a.message)));
-        continue;
-      }
-      try {
-        var encoded = JSON.stringify(a);
-        parts.push(encoded === undefined ? String(a) : encoded);
-      }
-      catch (e) { parts.push(String(a)); }
+  function _formatArg(a) {
+    if (typeof a === 'string') return a;
+    if (a && typeof a === 'object' && typeof a.message === 'string') {
+      return String(a.stack || ((a.name || 'Error') + ': ' + a.message));
     }
-    var msg = parts.join(' ');
+    try {
+      var encoded = JSON.stringify(a);
+      return encoded === undefined ? String(a) : encoded;
+    } catch (e) {
+      return String(a);
+    }
+  }
+
+  function _formatArgs(args) {
+    if (!args.length) return '';
+    var parts = [];
+    var start = 0;
+    if (typeof args[0] === 'string' && args.length > 1) {
+      var idx = 1;
+      parts.push(args[0].replace(/%([%sdifoOc])/g, function (match, spec) {
+        if (spec === '%') return '%';
+        if (idx >= args.length) return match;
+        var val = args[idx++];
+        if (spec === 'c') return '';
+        if (spec === 'd' || spec === 'i') {
+          if (typeof val === 'bigint') return String(val);
+          return typeof val === 'symbol' ? 'NaN' : String(parseInt(String(val), 10));
+        }
+        if (spec === 'f') {
+          return typeof val === 'symbol' ? 'NaN' : String(parseFloat(String(val)));
+        }
+        return _formatArg(val);
+      }));
+      start = idx;
+    }
+    for (var i = start; i < args.length; i++) {
+      parts.push(_formatArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function _push(lv, args) {
+    var msg = _formatArgs(args);
     if (!msg) return;
     // Recursion guard: transport.ts logs onError:'null' failures without the URL,
     // so filter both the endpoint path and the server's relay failure message.
@@ -2853,6 +2880,15 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
     conv.disabledTools = Array.isArray(settings.disabledTools)
       ? settings.disabledTools.filter(item => typeof item === 'string' && item.trim())
       : [];
+  }
+  if (settings.toolProfile !== undefined) {
+    const rawProfile = typeof settings.toolProfile === 'string'
+      ? settings.toolProfile.trim().toLowerCase() : '';
+    conv.toolProfile = (rawProfile === 'minimal' || rawProfile === 'minimal_coding' || rawProfile === 'minimal-coding')
+      ? 'minimal'
+      : (rawProfile === 'coding' || rawProfile === 'coding_with_search' || rawProfile === 'coding-with-search')
+        ? 'coding'
+        : 'full';
   }
   if (settings.autoApply !== undefined) conv.autoApply = settings.autoApply !== false;
   if (settings.imageGenProviderId !== undefined) conv.imageGenProviderId = settings.imageGenProviderId || '';
@@ -4532,6 +4568,58 @@ function _toggleConvGroup(key) {
 let _lastConvListHash = "";
 let _lastConvStructHash = "";        // struct part of the split hash (row identity/order/title/date/folder)
 let _lastRenderedSearchQuery = "";   // guard: skip background re-renders in search mode
+let _convListRenderDirty = false;
+let _convListVisibilityObserver = null;
+let _convListVisibilityWatching = false;
+
+/** True while the sidebar holding `#convList` is hidden (e.g. full-viewport `#/world`). */
+function _isConvListHidden() {
+  if (typeof document === 'undefined') return false;
+  const ws = document.body?.dataset?.workspace;
+  if (ws) return ws === 'world';
+  if (document.documentElement?.dataset?.landing === 'world') return true;
+  const hash = typeof location === 'object' && typeof location.hash === 'string'
+    ? location.hash : '';
+  if (hash === '#/world' || hash.startsWith('#/world/')) return true;
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar && (sidebar.hidden || sidebar.style.display === 'none')) return true;
+  return false;
+}
+
+function _unwatchConvListVisibility() {
+  if (_convListVisibilityObserver) {
+    try { _convListVisibilityObserver.disconnect(); } catch (_e) { /* ignore */ }
+    _convListVisibilityObserver = null;
+  }
+  if (_convListVisibilityWatching && typeof window !== 'undefined') {
+    window.removeEventListener('hashchange', _flushDeferredConvListRender);
+    window.removeEventListener('popstate', _flushDeferredConvListRender);
+    _convListVisibilityWatching = false;
+  }
+}
+
+function _flushDeferredConvListRender() {
+  if (!_convListRenderDirty || _isConvListHidden()) return;
+  _convListRenderDirty = false;
+  _unwatchConvListVisibility();
+  renderConversationList();
+}
+runtimeScope.flushDeferredConversationList = _flushDeferredConvListRender;
+
+function _watchConvListVisibility() {
+  if (_convListVisibilityWatching || typeof window === 'undefined' || typeof document === 'undefined') return;
+  _convListVisibilityWatching = true;
+  window.addEventListener('hashchange', _flushDeferredConvListRender);
+  window.addEventListener('popstate', _flushDeferredConvListRender);
+  if (typeof MutationObserver === 'function') {
+    const obs = new MutationObserver(() => _flushDeferredConvListRender());
+    if (document.body) obs.observe(document.body, { attributes: true, attributeFilter: ['data-workspace'] });
+    if (document.documentElement) obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-landing'] });
+    const sidebar = document.getElementById('sidebar');
+    if (sidebar) obs.observe(sidebar, { attributes: true, attributeFilter: ['hidden', 'style'] });
+    _convListVisibilityObserver = obs;
+  }
+}
 
 /* Streamed Turn projections of every bound conversation (mostly background
  * Workers, many per second) only request the list: one render per display
@@ -4622,7 +4710,11 @@ window.addEventListener('tofu:language-change', function () {
   _lastFolderTabsHash = '';
   _lastFolderTabsContentHash = '';
   _lastFolderTabsStructHash = '';
+  _sharedConvActionsLang = '';
   if (typeof renderConversationList === 'function') renderConversationList();
+  if (_sharedConvActionsRow && _sharedConvActionsRow.isConnected) {
+    _attachSharedConvActions(_sharedConvActionsRow);
+  }
   if (!runtimeScope.paperMode) {
     const active = conversations.find(item => item.id === activeConvId);
     const topbar = document.getElementById('topbarTitle');
@@ -5006,7 +5098,7 @@ function _renderConvWindow(listEl, filtered) {
   for (let i = 0; i < firstEnd; i++) {
     html += _planItemHtml(plan[i]);
   }
-  listEl.innerHTML = html;
+  _withPreservedConvActions(listEl, () => { listEl.innerHTML = html; });
 
   /* Everything fits in the first window — no sentinel/observer needed. */
   if (firstEnd >= plan.length) return;
@@ -5021,6 +5113,7 @@ function _renderConvWindow(listEl, filtered) {
   const obs = new IntersectionObserver((entries) => {
     /* Ignore stale callbacks from a sentinel that's been torn down. */
     if (_convVirtual.sentinel !== sentinel) return;
+    if (_isConvListHidden()) return;
     if (!entries.some(e => e.isIntersecting)) return;
 
     const end = Math.min(cursor + _CONV_WINDOW_PAGE, plan.length);
@@ -5111,6 +5204,7 @@ function _appendLoadMoreAffordance(listEl) {
       _convVirtual.loadMoreObserver = null;
     }
     const obs = new IntersectionObserver((entries) => {
+      if (_isConvListHidden()) return;
       if (!entries.some(e => e.isIntersecting)) return;
       obs.disconnect();
       if (_convVirtual.loadMoreObserver === obs) _convVirtual.loadMoreObserver = null;
@@ -5147,15 +5241,24 @@ function renderConversationList() {
   _conversationListRender.settle();
   // The list view (not search) reconciles the Coordinator groups itself below.
   runtimeScope.presenceRefresh?.({ withoutGroups: !sidebarSearchQuery });
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
+  _convListRenderDirty = false;
+  _unwatchConvListVisibility();
   const listEl = document.getElementById("convList"),
     statsEl = document.getElementById("sidebarSearchStats");
+  if (!listEl) return;
+  _ensureSharedConvActionsBound(listEl);
   if (!sidebarSearchQuery) {
     const _wasSearching = !!_lastRenderedSearchQuery;
 
     _sidebarSearchController.clear();
     _lastRenderedSearchQuery = "";   // reset when exiting search mode
     // Runs on every projected Turn change of any conversation.
-    if (statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
+    if (statsEl && statsEl.classList.contains("visible")) statsEl.classList.remove("visible");
     const all = conversations.filter((c) =>
       (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired || Number.isInteger(c._serverRev)
       || (runtimeScope.ConversationTurnRead?.state?.(c)?.laneOrder?.main?.length || 0) > 0);
@@ -5283,7 +5386,7 @@ function renderConversationList() {
      *    many thousands of conversations exist. ── */
     if (listHtml !== null) {
       _teardownConvVirtual();
-      listEl.innerHTML = listHtml;
+      _withPreservedConvActions(listEl, () => { listEl.innerHTML = listHtml; });
     } else {
       _renderConvWindow(listEl, filtered);
       /* C3/C4: global list only — hang the keyset "load earlier" affordance
@@ -5312,6 +5415,12 @@ function renderConversationList() {
 }
 
 function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
+  _ensureSharedConvActionsBound(listEl);
   /* Search replaces the whole list DOM — stop any list-mode windowing
    * observer so it can't append conv rows into the search results. */
   _teardownConvVirtual();
@@ -5320,6 +5429,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
   const countText = t(results.length !== 1 ? "sidebar.searchResults" : "sidebar.searchResult", { n: results.length });
   statsEl.innerHTML = `${escapeHtml(countText)}${suffix}`;
   if (results.length === 0 && isPartial) {
+    _detachSharedConvActions();
     listEl.innerHTML = `<div class="sidebar-search-empty"><div class="sidebar-search-empty-icon"></div>${escapeHtml(t("sidebar.searching"))}</div>`;
     _lastConvListHash = "";
     return;
@@ -5330,6 +5440,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
     const noMatch = escapeHtml(t("sidebar.searchNoMatches"))
       .split("{q}")
       .join(`<strong>${escapeHtml(query)}</strong>`);
+    _detachSharedConvActions();
     listEl.innerHTML = `<div class="sidebar-search-empty"><div class="sidebar-search-empty-icon"></div>${noMatch}</div>`;
     _lastConvListHash = "";
     return;
@@ -5363,7 +5474,7 @@ function _renderSearchResults(results, query, listEl, statsEl, isPartial) {
   const newHtml = items.join("");
   if (newHtml === _lastConvListHash) return;
   _lastConvListHash = newHtml;
-  listEl.innerHTML = newHtml;
+  _withPreservedConvActions(listEl, () => { listEl.innerHTML = newHtml; });
 }
 
 /* PERF: static action-button SVGs hoisted to module scope — these never
@@ -5375,6 +5486,231 @@ const _CONV_DUP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="non
 const _CONV_EXPORT_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
 const _CONV_FOLDER_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
 const _CONV_RENAME_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>`;
+
+/* PERF: Single shared floating `.conv-actions` bar moved into whichever
+ * `.conv-item` is hovered or focused, eliminating 23+ hover-only DOM/SVG nodes
+ * per sidebar row while keeping all existing CSS and delegated click/keyboard
+ * contracts (`application-shell/interactions/sidebar.ts`) unchanged. */
+const _CONV_ACTION_BTN_CLASSES = [
+  'conv-copy-id', 'conv-rename', 'conv-ref', 'conv-folder-assign',
+  'conv-export', 'conv-dup', 'conv-delete',
+];
+let _sharedConvActionsBar = null;
+let _sharedConvActionsBtns = null;
+let _sharedConvActionsHost = null;
+let _sharedConvActionsCleanup = null;
+let _sharedConvActionsRow = null;
+let _sharedConvActionsId = '';
+let _sharedConvActionsTitle = '';
+let _sharedConvActionsDebug = null;
+let _sharedConvActionsCopyOnly = null;
+let _sharedConvActionsLang = '';
+
+function _createSharedConvActionsBar() {
+  const bar = document.createElement('div');
+  bar.className = 'conv-actions';
+  const makeBtn = (cls, html) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `conv-action-btn ${cls}`;
+    btn.innerHTML = html;
+    return btn;
+  };
+  _sharedConvActionsBtns = {
+    copyId: makeBtn('conv-copy-id', _CONV_CP_SVG),
+    rename: makeBtn('conv-rename', _CONV_RENAME_SVG),
+    ref: makeBtn('conv-ref', '@'),
+    folder: makeBtn('conv-folder-assign', _CONV_FOLDER_SVG),
+    exportTx: makeBtn('conv-export', _CONV_EXPORT_SVG),
+    dup: makeBtn('conv-dup', _CONV_DUP_SVG),
+    del: makeBtn('conv-delete', _CONV_DEL_SVG),
+  };
+  _sharedConvActionsBar = bar;
+  _sharedConvActionsDebug = null;
+  _sharedConvActionsCopyOnly = null;
+  _sharedConvActionsLang = '';
+  return bar;
+}
+
+function _detachSharedConvActions() {
+  if (_sharedConvActionsBar && _sharedConvActionsBar.parentNode) {
+    _sharedConvActionsBar.remove();
+  }
+  _sharedConvActionsRow = null;
+  _sharedConvActionsId = '';
+}
+
+function _attachSharedConvActions(row) {
+  if (!row || !row.isConnected) {
+    _detachSharedConvActions();
+    return;
+  }
+  const id = row.getAttribute('data-conv-id');
+  if (!id) {
+    _detachSharedConvActions();
+    return;
+  }
+  const isDebug = typeof _featureFlags !== 'undefined' && Boolean(_featureFlags.debug_mode);
+  const copyOnly = Boolean(
+    typeof row.closest === 'function'
+    && row.closest('.coordinator-conversations-body, .coordinator-history-entry'),
+  );
+  if (copyOnly && !isDebug) {
+    _detachSharedConvActions();
+    return;
+  }
+  const bar = _sharedConvActionsBar || _createSharedConvActionsBar();
+  const btns = _sharedConvActionsBtns;
+  const rawTitle = row.getAttribute('data-conv-title');
+  const title = rawTitle !== null
+    ? (rawTitle || 'Untitled')
+    : ((Array.isArray(conversations) && conversations.find(c => c && c.id === id)?.title) || 'Untitled');
+  const lang = `${document.documentElement?.lang || ''}|${t('sidebar.renameConv')}`;
+  if (_sharedConvActionsLang !== lang) {
+    const setLabel = (btn, key) => {
+      const label = t(key);
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+    };
+    setLabel(btns.copyId, 'sidebar.copyConvId');
+    setLabel(btns.rename, 'sidebar.renameConv');
+    setLabel(btns.ref, 'sidebar.refConv');
+    setLabel(btns.folder, 'sidebar.moveToFolder');
+    setLabel(btns.exportTx, 'sidebar.exportTranscript');
+    setLabel(btns.dup, 'sidebar.duplicate');
+    setLabel(btns.del, 'sidebar.deleteConv');
+    _sharedConvActionsLang = lang;
+  }
+  if (_sharedConvActionsDebug !== isDebug || _sharedConvActionsCopyOnly !== copyOnly) {
+    const active = [];
+    if (isDebug) active.push(btns.copyId);
+    if (!copyOnly) active.push(btns.rename, btns.ref, btns.folder, btns.exportTx, btns.dup, btns.del);
+    bar.replaceChildren(...active);
+    _sharedConvActionsDebug = isDebug;
+    _sharedConvActionsCopyOnly = copyOnly;
+  }
+  if (_sharedConvActionsId !== id) {
+    if (btns.copyId.textContent === '✓') {
+      btns.copyId.innerHTML = _CONV_CP_SVG;
+      btns.copyId.style.removeProperty('color');
+    }
+    btns.copyId.dataset.convId = id;
+    btns.rename.dataset.convId = id;
+    btns.ref.dataset.convId = id;
+    btns.folder.dataset.convId = id;
+    btns.exportTx.dataset.convId = id;
+    btns.dup.dataset.convId = id;
+    btns.del.dataset.convId = id;
+    _sharedConvActionsId = id;
+  }
+  if (_sharedConvActionsTitle !== title || btns.ref.dataset.convTitle !== title) {
+    btns.ref.dataset.convTitle = title;
+    _sharedConvActionsTitle = title;
+  }
+  if (bar.parentElement !== row) {
+    row.appendChild(bar);
+  }
+  _sharedConvActionsRow = row;
+}
+
+function _unbindSharedConvActions() {
+  if (_sharedConvActionsCleanup) {
+    _sharedConvActionsCleanup();
+    _sharedConvActionsCleanup = null;
+  }
+  _sharedConvActionsHost = null;
+  _detachSharedConvActions();
+}
+
+function _ensureSharedConvActionsBound(listEl) {
+  if (typeof document === 'undefined' || !listEl) return;
+  const host = document.getElementById('sidebarBody')
+    || (typeof listEl.closest === 'function' ? listEl.closest('.coordination-conversation-column') : null)
+    || listEl;
+  if (_sharedConvActionsHost === host) return;
+  _unbindSharedConvActions();
+  const rowFromEvent = (event) => {
+    const el = event?.target;
+    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return null;
+    const row = el.closest('.conv-item[data-conv-id]');
+    return row && host.contains(row) ? row : null;
+  };
+  const onEnter = (event) => {
+    const row = rowFromEvent(event);
+    if (row) {
+      _attachSharedConvActions(row);
+    } else if (!_sharedConvActionsBar || !_sharedConvActionsBar.contains(document.activeElement)) {
+      _detachSharedConvActions();
+    }
+  };
+  const onFocusIn = (event) => {
+    const row = rowFromEvent(event);
+    if (row) _attachSharedConvActions(row);
+  };
+  const onLeave = () => {
+    if (!_sharedConvActionsBar || !_sharedConvActionsBar.contains(document.activeElement)) {
+      _detachSharedConvActions();
+    }
+  };
+  const onFocusOut = (event) => {
+    const next = event?.relatedTarget;
+    if (next && host.contains(next)) return;
+    if (_sharedConvActionsRow && typeof _sharedConvActionsRow.matches === 'function') {
+      try { if (_sharedConvActionsRow.matches(':hover')) return; } catch (_e) { /* ignore */ }
+    }
+    _detachSharedConvActions();
+  };
+  const onKeyDown = (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const el = event?.target;
+    if (!el || el.nodeType !== 1 || typeof el.matches !== 'function' || !el.matches('.conv-item[data-conv-id]')) return;
+    if (el.closest('.coordinator-conversations-body, .coordinator-history-entry')) return;
+    event.preventDefault();
+    el.click();
+  };
+  host.addEventListener('pointerover', onEnter);
+  host.addEventListener('mouseover', onEnter);
+  host.addEventListener('focusin', onFocusIn);
+  host.addEventListener('pointerleave', onLeave);
+  host.addEventListener('mouseleave', onLeave);
+  host.addEventListener('focusout', onFocusOut);
+  host.addEventListener('keydown', onKeyDown);
+  _sharedConvActionsHost = host;
+  _sharedConvActionsCleanup = () => {
+    host.removeEventListener('pointerover', onEnter);
+    host.removeEventListener('mouseover', onEnter);
+    host.removeEventListener('focusin', onFocusIn);
+    host.removeEventListener('pointerleave', onLeave);
+    host.removeEventListener('mouseleave', onLeave);
+    host.removeEventListener('focusout', onFocusOut);
+    host.removeEventListener('keydown', onKeyDown);
+  };
+}
+
+function _withPreservedConvActions(listEl, mutate) {
+  const hadBar = Boolean(_sharedConvActionsBar && listEl.contains(_sharedConvActionsBar));
+  const prevId = hadBar ? _sharedConvActionsId : '';
+  const activeEl = hadBar ? document.activeElement : null;
+  const focusedBtnCls = activeEl && _sharedConvActionsBar.contains(activeEl)
+    ? _CONV_ACTION_BTN_CLASSES.find(cls => activeEl.classList?.contains(cls)) || ''
+    : '';
+  if (hadBar) _detachSharedConvActions();
+  mutate();
+  if (!prevId) return;
+  const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(prevId) : prevId;
+  const nextRow = listEl.querySelector(`.conv-item[data-conv-id="${esc}"]`);
+  if (!nextRow) return;
+  let hovered = false;
+  if (typeof nextRow.matches === 'function') {
+    try { hovered = nextRow.matches(':hover'); } catch (_e) { /* ignore */ }
+  }
+  if (focusedBtnCls || hovered) {
+    _attachSharedConvActions(nextRow);
+    if (focusedBtnCls && _sharedConvActionsBar) {
+      _sharedConvActionsBar.querySelector(`.${focusedBtnCls}`)?.focus?.({ preventScroll: true });
+    }
+  }
+}
 
 /**
  * Compute the four mutually-relevant status flags for a conversation row.
@@ -5550,6 +5886,11 @@ function _applyConvItemStatus(row, c) {
 /** Thin activity adapter: status-only paint, including server-only search hits.
  * No catalog invalidation, Turn hydration, search request, or list rebuild. */
 function refreshBackgroundConversationStatuses(conversationIds) {
+  if (_isConvListHidden()) {
+    _convListRenderDirty = true;
+    _watchConvListVisibility();
+    return;
+  }
   const list = document.getElementById('convList');
   if (!list) return;
   const changed = new Set(conversationIds);
@@ -5573,6 +5914,7 @@ function _buildConvItemHTML(c, titleHtml, snippetHtml, matchTurn = null) {
   const f = _convStatusFlags(c);
   const { dotHtml, statusTag } = _convStatusHtml(f);
   const eid = escapeHtml(c.id);
+  const etitle = escapeHtml(c.title || 'Untitled');
   const turnAttrs = matchTurn
     ? ` data-match-turn-id="${escapeHtml(matchTurn.turnId)}" data-match-turn-ordinal="${matchTurn.ordinal}"`
     : '';
@@ -5583,10 +5925,8 @@ function _buildConvItemHTML(c, titleHtml, snippetHtml, matchTurn = null) {
   // Sidebar conversation summaries are paused: backend generation is disabled,
   // so the row intentionally has no dormant presentation/action surface.
   const summaryBadge = '';
-  const _isDebug = typeof _featureFlags !== 'undefined' && _featureFlags.debug_mode;
-  const copyIdBtn = _isDebug ? `<button class="conv-action-btn conv-copy-id" data-conv-id="${eid}" title="${t('sidebar.copyConvId')}">${_CONV_CP_SVG}</button>` : '';
   const folderClass = c.folderId ? ' in-folder' : '';
-  return `<div class="conv-item${isActive}${folderClass}" data-conv-id="${eid}"${turnAttrs} draggable="true" title="ID: ${eid}">${dotHtml}<div class="conv-text"><div class="conv-title">${feishuBadge}${summaryBadge}${titleHtml}</div>${snippetHtml || ""}<div class="conv-date">${formatConvTime(c.updatedAt || c.createdAt)}${copyBadge}${coordinatorBadge}${statusTag}</div></div><div class="conv-actions">${copyIdBtn}<button class="conv-action-btn conv-rename" data-conv-id="${eid}" title="${t('sidebar.renameConv')}">${_CONV_RENAME_SVG}</button><button class="conv-action-btn conv-ref" data-conv-id="${eid}" data-conv-title="${escapeHtml(c.title || 'Untitled')}" title="${t('sidebar.refConv')}">@</button><button class="conv-action-btn conv-folder-assign" data-conv-id="${eid}" title="${t('sidebar.moveToFolder')}">${_CONV_FOLDER_SVG}</button><button class="conv-action-btn conv-export" data-conv-id="${eid}" title="${t('sidebar.exportTranscript')}">${_CONV_EXPORT_SVG}</button><button class="conv-action-btn conv-dup" data-conv-id="${eid}" title="${t('sidebar.duplicate')}">${_CONV_DUP_SVG}</button><button class="conv-action-btn conv-delete" data-conv-id="${eid}" title="${t('sidebar.deleteConv')}">${_CONV_DEL_SVG}</button></div></div>`;
+  return `<div class="conv-item${isActive}${folderClass}" data-conv-id="${eid}" data-conv-title="${etitle}"${turnAttrs} draggable="true" tabindex="0" title="ID: ${eid}">${dotHtml}<div class="conv-text"><div class="conv-title">${feishuBadge}${summaryBadge}${titleHtml}</div>${snippetHtml || ""}<div class="conv-date">${formatConvTime(c.updatedAt || c.createdAt)}${copyBadge}${coordinatorBadge}${statusTag}</div></div></div>`;
 }
 
 function highlightMatch(text, query) {
@@ -5661,7 +6001,11 @@ const _sidebarSearchController = createSidebarSearchController({
     if (more) addButton('sidebar.searchLoadMore', () => _sidebarSearchController.loadMore());
   },
 });
-retainedCompositionLifecycle.add(() => _sidebarSearchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  _sidebarSearchController.destroy();
+  _unbindSharedConvActions();
+  _unwatchConvListVisibility();
+});
 // Search hits intentionally omit settings. Do not merge them into the catalog:
 // loadConversation's shared resolveMissing owner fetches exact owned metadata
 // on selection, before navigation. Otherwise an empty worker loses its project
@@ -7087,7 +7431,7 @@ function _enrichConvProjectContext(conv, eligible) {
   if (!id || activeConvId !== id || !conversations.some(x => x && x.id === id)
       || (eligible && !eligible())) return;
   const primaryPath = typeof _getConvProjectPath === 'function' ? _getConvProjectPath(conv) : (conv.projectPath || '');
-  const extraPaths = typeof _getConvExtraProjectPaths === 'function' ? _getConvExtraProjectPaths(conv) : (conv.extraProjectPaths || []);
+  const extraPaths = conv.extraProjectPaths || [];
   const pathsKey = JSON.stringify([primaryPath, extraPaths]);
   const last = _enrichConvProjectContext._last;
   if (eligible && last && last.eligible === eligible && last.id === id && last.pathsKey === pathsKey) {
@@ -9526,8 +9870,11 @@ runtimeScope.renderAuthoritativeConversationSurface = function (conversationId, 
 runtimeScope.requestAuthoritativeConversationRender = function (
   conversationId, repaint,
 ) {
+  const skipHydrate = repaint?.hydrate === false;
+  const surfaceRepaint = skipHydrate ? { ...repaint } : (repaint || {});
+  if (skipHydrate) delete surfaceRepaint.hydrate;
   if (runtimeScope.renderAuthoritativeConversationSurface(
-    conversationId, repaint || {},
+    conversationId, surfaceRepaint,
   )) return true;
   const service = runtimeScope.ConversationTurnStore;
   const conv = service?.findConversation?.(conversationId)
@@ -9537,8 +9884,8 @@ runtimeScope.requestAuthoritativeConversationRender = function (
   const store = service.ensureRuntimeStore(conversationId);
   const state = store?.getState?.();
   const rendered = state
-    ? _renderConversationSurfaceState(conv, state, repaint || {}) : false;
-  if (store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
+    ? _renderConversationSurfaceState(conv, state, surfaceRepaint) : false;
+  if (skipHydrate || store?._snapshotLoaded || conv._localOnly) return Boolean(rendered);
   if (!service.hydrateConversation) return Boolean(rendered);
   Promise.resolve(service.hydrateConversation(conv)).catch((error) => {
     console.warn(
@@ -9748,11 +10095,16 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       console.warn('[ConversationSync] snapshot recovery failed for turn',
                    turnId, error?.message || error);
     },
-    onHealth(conversationId) {
-      if (typeof renderConversationList === 'function') renderConversationList();
+    onHealth(conversationId, health) {
+      if (typeof requestConversationListRender === 'function') requestConversationListRender();
       if (conversationId === activeConvId) {
+        const state = health?.state;
+        const passiveHealth = state === 'recovering' || state === 'offline' || state === 'connecting';
         runtimeScope.requestAuthoritativeConversationRender?.(
-          conversationId, { force: false, forceScroll: false },
+          conversationId,
+          passiveHealth
+            ? { force: false, forceScroll: false, hydrate: false }
+            : { force: false, forceScroll: false },
         );
       }
     },
@@ -9976,6 +10328,7 @@ function loadConversation(id, options = {}) {
       imageGenMode: !!imageGenMode,
       humanGuidanceEnabled: !!humanGuidanceEnabled,
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
+      toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     };
     if (imageGenMode) {
       outgoingSettings.imageGenModel = _igSelectedModel || '';
@@ -10589,6 +10942,7 @@ function _buildToolbarOverrides() {
     activeFlow: activeFlow || '',
     chatMode: (typeof chatMode !== 'undefined' ? chatMode : 'chat'),
     planMode: (typeof planMode !== 'undefined' ? !!planMode : false),
+    toolProfile: typeof getConversationToolProfile === 'function' ? getConversationToolProfile() : 'full',
     autoTranslate: !!autoTranslate,
     // OUTPUT-side translate target: the UI language the reply is rendered into
     // (model → human). The backend maps this code to a language name and
@@ -11094,8 +11448,7 @@ async function _submitComposerDraft() {
     return;
   }
 
-  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean)
-    || (typeof _pendingLogClean !== 'undefined' ? _pendingLogClean : null);
+  const pendingLogClean = (typeof runtimeScope !== 'undefined' && runtimeScope._pendingLogClean) || null;
   if (pendingLogClean) {
     const cleanup = pendingLogClean;
     const descriptions = cleanup.ops.map((operation) => operation.desc).join('、');
@@ -11117,8 +11470,6 @@ async function _submitComposerDraft() {
     }
     if (typeof runtimeScope !== 'undefined' && typeof runtimeScope.hideLogCleanBanner === 'function') {
       runtimeScope.hideLogCleanBanner();
-    } else if (typeof hideLogCleanBanner === 'function') {
-      hideLogCleanBanner();
     }
   }
 
@@ -12081,7 +12432,7 @@ function _getModelPickerUi(list = document.getElementById('presetDropdownList') 
     },
     icon: (brand, size) => typeof _brandSvg === 'function' ? _brandSvg(brand, size) : '', text: t,
     select: model => (model.external_runtime || model.routing_v2) ? selectModelRoute(model) : selectModel(model.model_id),
-    restartRuntime: () => { if (typeof restartServer === 'function') restartServer(); },
+    restartRuntime: () => { runtimeScope.restartServer?.(); },
     isCoordinatorConversation: () => {
       const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
       const id = conv?.id || '';
@@ -12846,15 +13197,12 @@ let _flowMenuRenderGeneration = 0;
 function openOrchestrationFromAgentMode() {
   _closeAgentModeMenu();
   if (typeof closeMobileSheet === 'function') closeMobileSheet();
-  /* The Studio stylesheet lives in the lazy features/orchestration chunk.
-   * Only the feature-bridge stub on runtimeScope loads that chunk; calling
-   * the lexical openOrchestration directly mounts the shell unstyled. */
-  const lexical = typeof openOrchestration === 'function' ? openOrchestration : null;
-  const routed = (typeof runtimeScope !== 'undefined'
-      && typeof runtimeScope.openOrchestration === 'function'
-      && runtimeScope.openOrchestration !== lexical)
+  /* The Studio stylesheet lives in the lazy features/orchestration chunk;
+   * route through the feature-bridge stub on runtimeScope so it loads styled. */
+  const routed = typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.openOrchestration === 'function'
     ? runtimeScope.openOrchestration
-    : lexical;
+    : null;
   if (!routed) return false;
   routed();
   return true;
@@ -14276,6 +14624,34 @@ function toggleImageGenTool() {
   debugLog(`Image Gen Tool: ${imageGenEnabled ? 'ON' : 'OFF'}`, imageGenEnabled ? 'success' : 'info');
 }
 const _GATEWAY_TOOLS = new Set(['search_tools', 'execute', 'execute_tools', 'execute_program']);
+let toolProfile = 'full';
+function _normalizeToolProfile(raw) {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
+function _applyToolProfileUI(profile) {
+  toolProfile = _normalizeToolProfile(profile);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    disabledTools.length > 0 || toolProfile !== 'full',
+  );
+  runtimeScope._onConversationToolProfileChanged?.(toolProfile);
+}
+function getConversationToolProfile() { return toolProfile; }
+function setConversationToolProfile(nextProfile) {
+  const clean = _normalizeToolProfile(nextProfile);
+  if (clean === toolProfile) return false;
+  _applyToolProfileUI(clean);
+  const conv = getActiveConv();
+  if (conv) {
+    conv.toolProfile = clean;
+    reconcileConversationCatalogMetadata(null);
+    scheduleConversationSettingsPersist(conv, 150);
+  }
+  return true;
+}
 function _normalizeDisabledToolRules(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -14290,7 +14666,10 @@ function _normalizeDisabledToolRules(raw) {
 function _applyDisabledToolsUI(list) {
   disabledTools = _normalizeDisabledToolRules(list);
   const count = disabledTools.length;
-  document.getElementById('convToolsTrigger')?.classList.toggle('has-active', count > 0);
+  document.getElementById('convToolsTrigger')?.classList.toggle(
+    'has-active',
+    count > 0 || (typeof toolProfile !== 'undefined' && toolProfile !== 'full'),
+  );
   const badge = document.getElementById('convToolsDisabledBadge');
   if (badge) {
     badge.textContent = count > 0 ? `-${count}` : '';
@@ -14359,11 +14738,14 @@ function restoreAllConversationTools() {
 if (typeof window !== 'undefined') {
   Object.assign(runtimeScope, {
     _applyDisabledToolsUI,
+    _applyToolProfileUI,
     _getActiveConvId: () => getActiveConv()?.id || '',
     getConversationDisabledTools,
     setConversationToolDisabled,
     toggleConversationToolDisabled,
     restoreAllConversationTools,
+    getConversationToolProfile,
+    setConversationToolProfile,
   });
 }
 function _applyHumanGuidanceUI(enabled) {
@@ -14554,6 +14936,9 @@ function captureActiveConversationSettings() {
   conv.planMode = !!planMode;
   conv.delegateMode = !!delegateMode;
   conv.disabledTools = _normalizeDisabledToolRules(disabledTools);
+  conv.toolProfile = typeof _normalizeToolProfile === 'function'
+    ? _normalizeToolProfile(typeof toolProfile !== 'undefined' ? toolProfile : 'full')
+    : 'full';
   /* Tool/settings capture is not a project selection. A draft may deliberately
    * carry a different composer project across conversation navigation. */
   /* Do not overwrite autoTranslate on a conversation with an active Turn.
@@ -14635,6 +15020,7 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _applyImageGenUI(_restoredWorkflowMode ? false : !!conv.imageGenMode);
   _applyHumanGuidanceUI(_restoredPlanMode ? true : !!conv.humanGuidanceEnabled);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI(conv.disabledTools || []);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI(conv.toolProfile || 'full');
   /* Per-conv write-mode override; absent means the global default (Auto). */
   autoApplyWrites = conv.autoApply !== undefined ? !!conv.autoApply : true;
   _updateAutoApplyUI();
@@ -14687,7 +15073,6 @@ function _resetToolsToDefaults() {
   _applyFlowUI('');
   _applyImageGenToolUI(false);
   _applyImageGenUI(false);
-  if (typeof _applyCinemaModeUI === 'function') _applyCinemaModeUI(false);
   /* Human Guidance was never reset here, so a new chat silently inherited it
    * from whatever conversation came before — and since entering Plan mode
    * force-enables it (setAgentMode('plan') → _applyHumanGuidanceUI(true)),
@@ -14695,6 +15080,7 @@ function _resetToolsToDefaults() {
    * class of bug as the Desktop flag above: reset it to the default OFF. */
   _applyHumanGuidanceUI(false);
   if (typeof _applyDisabledToolsUI === 'function') _applyDisabledToolsUI([]);
+  if (typeof _applyToolProfileUI === 'function') _applyToolProfileUI('full');
   /* New chat defaults to the Chat tier (everyday all-rounder). This runs the
    * derivation setters again, but they were just set to matching defaults
    * above, so it's a no-op paint + segmented-control highlight. */

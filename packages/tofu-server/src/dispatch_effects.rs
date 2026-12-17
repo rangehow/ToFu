@@ -1189,17 +1189,18 @@ impl NativeDispatchEffects {
                             if !std::path::Path::new(path).starts_with(root) {
                                 return None;
                             }
-                            let head = row
-                                .get("head")
-                                .and_then(Value::as_str)
-                                .filter(|sha| is_valid_git_sha(sha))
-                                .map(str::to_owned);
-                            Some((path.to_owned(), head))
+                            // Git prints an all-zero HEAD for an unborn
+                            // branch. It cannot identify a replayable lane.
+                            let head = row["head"].as_str()?;
+                            if !is_valid_git_sha(head) || head.bytes().all(|b| b == b'0') {
+                                return None;
+                            }
+                            Some((path.to_owned(), Some(head.to_owned())))
                         }))
                 };
                 let _branch_guard = self.lock_branch(project, &branch);
-                // Creating a new branch is exclusive. Only a replay or
-                // competing creation needs the repository-wide inventory.
+                // Re-read the registration on failure: another creator
+                // may have won since the worker's preflight.
                 match tofu_project::git_lanes_engine::create_worker_lane(
                     project,
                     &branch,
@@ -2195,7 +2196,7 @@ mod tests {
             .unwrap();
         assert_eq!(replay, ws_iso);
         assert_eq!(replay_branch, branch_iso);
-        // A duplicate registration must release its own empty reservation.
+        // A replay must not leave a second reservation.
         assert_eq!(
             std::fs::read_dir(worktrees.path().join("7"))
                 .unwrap()
@@ -2207,6 +2208,32 @@ mod tests {
             replay_head.unwrap(),
             tofu_project::git_lanes_engine::lanes_head_commit(repo.path()).unwrap()
         );
+
+        // An attached HEAD can claim a name before a first commit exists.
+        // It is not a completed registration the DAG may resume.
+        let unborn = "dag/7/unborn";
+        assert!(std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(&ws_iso)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "symbolic-ref",
+                "HEAD",
+                &format!("refs/heads/{unborn}")
+            ])
+            .status()
+            .unwrap()
+            .success());
+        iso_cmd.isolation = WriteIsolationMode::IsolatedTaskWorktree {
+            lane_branch: unborn.into(),
+        };
+        assert!(port
+            .workspace_with_head(7, project, "attempt-new", &iso_cmd)
+            .is_err());
+        assert!(!git_branch_exists(repo.path(), unborn));
+        assert_eq!(port.branch_locks.active_entry_count(), 0);
     }
 
     #[test]

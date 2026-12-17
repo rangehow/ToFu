@@ -1557,6 +1557,41 @@ fn reserve_worker_path(root: &Path, slug: &str) -> ProjectResult<PathBuf> {
     }
 }
 
+/// Git can create a ref before noticing that another worktree's unborn
+/// HEAD already claims it. Check names before reserving a worker path.
+/// Git still enforces exclusive creation under the repository lock.
+fn check_worker_branch(
+    top: &Path,
+    branch: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<()> {
+    let reference = format!("refs/heads/{branch}");
+    let claimed = match crate::workspace_meta::wt_branch_claimed(top, &reference) {
+        Some(claimed) => claimed,
+        None => {
+            let snapshot = lanes_git(
+                top,
+                &["worktree", "list", "--porcelain", "-z"],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?;
+            snapshot
+                .stdout_str()
+                .split('\0')
+                .any(|record| record.strip_prefix("branch ") == Some(reference.as_str()))
+        }
+    };
+    if claimed {
+        return Err(ProjectError::workspace_busy(format!(
+            "branch {branch} already exists or is reserved by a worktree"
+        )));
+    }
+    Ok(())
+}
+
 fn create_lane<F, G>(
     top: &str,
     branch: &str,
@@ -1586,6 +1621,9 @@ where
         )?;
     }
     let start = lane_start_commit(top_p, base, caller_env)?;
+    if matches!(root, LaneRoot::Workers(_)) {
+        check_worker_branch(top_p, branch, caller_env)?;
+    }
     let root_p = match root {
         LaneRoot::RepositoryPool(path) | LaneRoot::Workers(path) => Path::new(path),
     };
@@ -4104,19 +4142,25 @@ mod tests {
             "trace2.eventTarget",
             trace.to_str().unwrap(),
         ]);
-        let created = lanes_create_with_admin_lock(top, branch, None, parent, &env, || {
+        let commands = || {
             let events = fs::read_to_string(&trace).unwrap();
-            let commands: Vec<_> = events
+            events
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap())
                 .filter(|event| event["event"] == "cmd_name")
                 .map(|event| event["name"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(commands, ["rev-parse"]);
+                .collect::<Vec<_>>()
+        };
+        let created = lanes_create_with_admin_lock(top, branch, None, parent, &env, || {
+            assert_eq!(commands(), ["rev-parse"]);
         })
         .unwrap();
         assert_eq!(created["head"], head.trim());
         assert_eq!(branch_tip(&repo, branch, &env), head.trim());
+        fs::write(&trace, "").unwrap();
+        let error = create_worker_lane(top, branch, None, parent, &env).unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(commands(), ["rev-parse"]);
         assert!(lanes_create(top, "swarm/abc/bad..name", None, parent, &env).is_err());
         assert_eq!(fs::read_dir(&lanes).unwrap().count(), 1);
 

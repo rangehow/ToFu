@@ -434,6 +434,7 @@
 .pfr-assessment-plan { white-space: pre-wrap; }
 .pfr-subtabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1);
@@ -445,7 +446,8 @@
 }
 .pfr-subtabs::-webkit-scrollbar { display: none; }
 .pfr-subtab {
-  flex: 0 0 auto;
+  flex: 1 1 auto;
+  justify-content: center;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1-5);
@@ -469,7 +471,7 @@
   font-weight: var(--weight-semibold);
 }
 @container (max-width: 470px) {
-  .pfr-subtab { padding: 0 var(--space-2); font-size: var(--font-size-xs); gap: var(--space-1); }
+  .pfr-subtab { flex-basis: 40%; padding: 0 var(--space-2); font-size: var(--font-size-xs); gap: var(--space-1); }
 }
 .pfr-subtab-count {
   padding: 0 var(--space-1-5);
@@ -497,12 +499,17 @@
   transition: border-color var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard);
 }
 .pfr-step-card[data-highlighted="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.pfr-step-card[data-done="true"] { opacity: .72; }
+.pfr-step-card[data-done="true"] .paper-workbench-number { color: var(--success-text); }
 .pfr-step-card[data-status="attention"] { border-inline-start: 3px solid var(--error-text); }
 .pfr-step-head { display: flex; align-items: center; gap: var(--space-2); }
 .pfr-step-check { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; }
 .pfr-step-heading { margin: 0; font-size: var(--font-size-md); font-weight: var(--weight-semibold); color: var(--text-primary); flex: 1; min-width: 0; }
-.pfr-step-desc { margin: 0; font-size: var(--font-size-sm); line-height: 1.6; color: var(--text-secondary); }
+.pfr-step-desc { margin: 0; font-size: var(--font-size-md); line-height: var(--leading-body); color: var(--text-primary); }
+.pfr-step-card[data-status="empty"] .pfr-step-desc { color: var(--text-secondary); font-size: var(--font-size-sm); }
+.pfr-step-details > summary { cursor: pointer; color: var(--accent); font-size: var(--font-size-sm); }
+.pfr-step-details[open] > summary { margin-block-end: var(--space-2); }
+.pfr-step-actions > button, .pfr-issue-actions > button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.pfr-shell [data-source-file][aria-expanded="true"] { background: var(--accent-subtle); color: var(--accent); }
 .pfr-step-bullets {
   margin: 0;
   padding-inline-start: var(--space-4-5);
@@ -513,7 +520,6 @@
   line-height: 1.5;
   color: var(--text-primary);
 }
-.pfr-step-more { font-size: var(--font-size-xs); color: var(--text-tertiary); padding-inline-start: var(--space-4-5); }
 .pfr-step-thumbs { display: flex; gap: var(--space-2); overflow-x: auto; padding-top: var(--space-1); }
 .pfr-step-thumb-img { height: 68px; max-width: 128px; object-fit: cover; border-radius: var(--radius-xs); border: 1px solid var(--border); background: var(--artifact-canvas-bg); }
 .pfr-step-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1-5); }
@@ -551,7 +557,9 @@
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-standard);
 }
-.pfr-outline-btn:hover { background: var(--bg-hover); }
+.pfr-outline-item > .pfr-step-actions { padding-block-end: var(--space-2); }
+.pfr-outline-item > div.pfr-outline-btn { cursor: auto; }
+button.pfr-outline-btn:hover { background: var(--bg-hover); }
 .pfr-outline-btn[data-level="2"] { padding-inline-start: var(--space-5); }
 .pfr-outline-btn[data-level="3"] { padding-inline-start: var(--space-8); }
 .pfr-outline-main { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; flex: 1; }
@@ -561,10 +569,6 @@
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
   line-height: 1.45;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .pfr-outline-meta { display: flex; align-items: center; gap: var(--space-1-5); flex-shrink: 0; }
 .pfr-outline-words { font-size: var(--font-size-xs); color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -605,7 +609,7 @@
   text-transform: uppercase;
   letter-spacing: .05em;
 }
-.pfr-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: var(--space-2-5); }
+.pfr-gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: var(--space-2-5); }
 .pfr-gallery-card {
   display: flex;
   flex-direction: column;
@@ -649,10 +653,6 @@
   font-size: var(--font-size-xs);
   line-height: 1.5;
   color: var(--text-secondary);
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
   flex: 1;
 }
 
@@ -669,7 +669,7 @@
 }
 .pfr-table-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: start;
   gap: var(--space-2-5);
   padding: var(--space-2-5) var(--space-3);
@@ -694,10 +694,6 @@
   font-size: var(--font-size-xs);
   line-height: 1.5;
   color: var(--text-primary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .pfr-table-section { font-size: var(--font-size-xs); color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -728,6 +724,7 @@
 .pfr-issue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1-5); }
 .pfr-issue-row {
   display: flex;
+  flex-direction: column;
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--space-2);
@@ -741,7 +738,7 @@
 .pfr-issue-text { display: flex; flex-direction: column; gap: var(--space-0-5); min-width: 0; flex: 1; }
 .pfr-issue-msg { font-size: var(--font-size-sm); color: var(--text-primary); line-height: 1.45; overflow-wrap: anywhere; }
 .pfr-issue-loc { font-size: var(--font-size-xs); color: var(--text-tertiary); font-family: var(--font-mono); }
-.pfr-issue-actions { display: flex; align-items: center; gap: var(--space-1); flex-shrink: 0; }
+.pfr-issue-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); max-width: 100%; }
 .pfr-empty {
   padding: var(--space-5);
   border: 1px dashed var(--border);
@@ -769,6 +766,10 @@
 
 /* ── Inline LaTeX Source Inspector Drawer ── */
 .pfr-source-drawer {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -790,11 +791,12 @@
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
+.pfr-source-notice { padding: var(--space-2); }
 .pfr-source-code {
+  position: relative;
+  overscroll-behavior: contain;
   max-height: 280px;
   overflow: auto;
   margin: 0;
@@ -805,9 +807,9 @@
   line-height: 1.55;
   color: var(--text-primary);
 }
-.pfr-source-line { display: flex; gap: var(--space-3); padding: 0 var(--space-3); white-space: pre; }
+.pfr-source-line { display: flex; gap: var(--space-3); padding: 0 var(--space-3); white-space: pre-wrap; overflow-wrap: anywhere; }
 .pfr-source-line[data-highlight="true"] { background: var(--accent-subtle); color: var(--text-primary); }
-.pfr-source-ln { min-width: 36px; text-align: right; color: var(--text-tertiary); user-select: none; font-variant-numeric: tabular-nums; }
+.pfr-source-ln { flex-shrink: 0; min-width: 36px; text-align: right; color: var(--text-tertiary); user-select: none; font-variant-numeric: tabular-nums; }
 
 /* ── Shared Manuscript Picker (standalone Paper Mode loads without showcase CSS) ── */
 .pfr-shell .paper-status-dot { width: 7px; height: 7px; border-radius: var(--radius-pill); flex-shrink: 0; background: var(--text-tertiary); }

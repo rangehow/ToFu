@@ -205,6 +205,64 @@ fn reconcile_desired_running_detects_foreign_host_owner_and_live_launcher_boot_g
 }
 
 #[test]
+fn deferred_start_keeps_its_lease_directory_across_configuration_changes_and_manager_load() {
+    let fx = ScratchManager::new("deferred-data-root");
+    let original = fx.dir.join("data");
+    let replacement = fx.dir.join("replacement/data");
+    let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+    let port = probe.local_addr().expect("addr").port();
+    drop(probe);
+    {
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(port));
+    }
+    let hold_maintenance = |directory: &Path| {
+        std::fs::create_dir_all(directory).unwrap();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(directory.join(".storage-sidecar.lock"))
+            .unwrap();
+        file.lock().unwrap();
+        std::fs::write(
+            directory.join(".storage-sidecar-lease.json"),
+            json!({"owner_kind": "offline_maintenance", "host": hostname()}).to_string(),
+        )
+        .unwrap();
+        file
+    };
+    let original_lease = hold_maintenance(&original);
+    let start = fx.mgr.start(None, None, "manual-start", true);
+    assert!(start.truthy("waitingForMaintenance"), "{start:?}");
+    std::fs::write(fx.dir.join(".env"), "TOFU_DATA_DIR=replacement/data\n").unwrap();
+
+    let resumed = LifecycleManager::new(&fx.dir, fx.dir.clone()).unwrap();
+    let status = resumed.status(false);
+    assert_eq!(status["workerDataDir"], json!(original));
+    assert_eq!(status["observed"], json!("maintenance"));
+    resumed.reconcile();
+    assert_eq!(resumed.state_snapshot()["observed"], "maintenance");
+
+    let replacement_lease = hold_maintenance(&replacement);
+    original_lease.unlock().unwrap();
+    drop(original_lease);
+    {
+        let mut s = resumed.lock();
+        s.state.insert("nextRetryAt".into(), json!(now() + 30.0));
+    }
+    resumed.reconcile();
+    assert!(resumed.state_snapshot().obj_of("storageBlocker").is_empty());
+    assert_eq!(resumed.status(false)["workerDataDir"], json!(original));
+
+    let explicit = resumed.start(None, None, "manual-start", true);
+    assert!(explicit.truthy("waitingForMaintenance"), "{explicit:?}");
+    assert_eq!(explicit["workerDataDir"], json!(replacement));
+    replacement_lease.unlock().unwrap();
+}
+
+#[test]
 fn reconcile_handles_storage_blocker_deferral_release_and_crashloop_transition() {
     let fx = ScratchManager::new("blocker-and-crashloop");
     let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");

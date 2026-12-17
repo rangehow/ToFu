@@ -4,7 +4,6 @@ use super::*;
 use fs2::FileExt;
 use serde_json::Map;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use tofu_front_host::routes::motion::FILM_TASK_PREFIX;
 use tofu_media_studio::motion::audio::scene_text_sha256;
@@ -13,7 +12,7 @@ use tofu_media_studio::motion::film::{
     write_manifest, FilmRequest,
 };
 
-const SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) fn start(
     runtime: &MotionSubtitles,
@@ -41,10 +40,9 @@ pub(super) fn start(
             .trim()
     };
     let audio_plan = if !text("audio_plan_path").is_empty() {
-        let plan_path = Path::new(text("audio_plan_path"))
-            .canonicalize()
-            .map_err(input_error)?;
-        let content = read_source(&plan_path).map_err(input_error)?;
+        let raw_plan_path = Path::new(text("audio_plan_path"));
+        let content = read_source(raw_plan_path).map_err(input_error)?;
+        let plan_path = raw_plan_path.canonicalize().map_err(input_error)?;
         let plan = serde_json::from_str(&content).map_err(|error| input_error(error.into()))?;
         let base = if text("audio_base_dir").is_empty() {
             plan_path.parent().expect("plan file parent").to_owned()
@@ -287,14 +285,15 @@ pub(super) fn check_parent(
     task: &str,
 ) -> Result<(), TaskExecutionFailure> {
     let not_found = || TaskExecutionFailure::not_found(task);
-    let path = directory.join("job.json");
-    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir())
-        || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
-    {
+    if !fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(not_found());
     }
-    let manifest: Value = serde_json::from_slice(&fs::read(path).map_err(|_| not_found())?)
-        .map_err(|_| not_found())?;
+    let bytes = crate::slide_page_inventory::read_regular_nofollow_bounded(
+        &directory.join("job.json"),
+        SOURCE_BYTES,
+    )
+    .map_err(|_| not_found())?;
+    let manifest: Value = serde_json::from_slice(&bytes).map_err(|_| not_found())?;
     if manifest.get("tenant_id").is_none() && manifest.get("film_publication_version").is_none() {
         return Ok(());
     }
@@ -345,8 +344,16 @@ fn active_film(
         {
             return None;
         }
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(jobs.join(&task.id).join("job.json")).ok()?).ok()?;
+        let job_dir = jobs.join(&task.id);
+        if !fs::symlink_metadata(&job_dir).is_ok_and(|metadata| metadata.is_dir()) {
+            return None;
+        }
+        let bytes = crate::slide_page_inventory::read_regular_nofollow_bounded(
+            &job_dir.join("job.json"),
+            SOURCE_BYTES,
+        )
+        .ok()?;
+        let manifest: Value = serde_json::from_slice(&bytes).ok()?;
         (manifest["initial_request_digest"].as_str() == Some(digest)
             && manifest["task_id"] == task.id
             && manifest["user_id"] == owner
@@ -382,22 +389,8 @@ pub(super) fn speak_owned(
 }
 
 fn read_source(path: &Path) -> io::Result<String> {
-    let file = fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "motion source must be a regular file",
-        ));
-    }
-    let mut content = String::new();
-    file.take(SOURCE_BYTES + 1).read_to_string(&mut content)?;
-    if content.len() as u64 > SOURCE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "motion source exceeds 2 MiB",
-        ));
-    }
-    Ok(content)
+    let bytes = crate::slide_page_inventory::read_regular_nofollow_bounded(path, SOURCE_BYTES)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn read_storyboard(path: &Path) -> io::Result<Vec<Value>> {
@@ -476,3 +469,74 @@ fn input_error(error: io::Error) -> TaskExecutionFailure {
 #[cfg(test)]
 #[path = "motion_film_owner_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod nofollow_tests {
+    use super::*;
+    use crate::execution_host::NativeEngineConfig;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn motion_film_read_source_and_manifests_reject_symlinks_and_oversized_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_srt = root.path().join("real.srt");
+        fs::write(&real_srt, "1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        let link_srt = root.path().join("link.srt");
+        symlink(&real_srt, &link_srt).unwrap();
+        let err = read_source(&link_srt).expect_err("symlinked source refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let legacy_dir = root.path().join("legacy-huge");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let mut padded = br#"{"task_id":"legacy","state":"done"}"#.to_vec();
+        padded.resize((SOURCE_BYTES as usize) + 1, b' ');
+        fs::write(legacy_dir.join("job.json"), &padded).unwrap();
+        let err = check_parent(&legacy_dir, 7, "1", "legacy")
+            .expect_err("oversized parent manifest refused");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let jobs = root.path().join("motion_video/jobs");
+        let id = format!("{FILM_TASK_PREFIX}symlink01");
+        fs::create_dir_all(jobs.join(&id)).unwrap();
+        let digest = "abc123";
+        let real_manifest = root.path().join("outside-job.json");
+        fs::write(
+            &real_manifest,
+            json!({
+                "task_id": id,
+                "initial_request_digest": digest,
+                "state": "running",
+                "user_id": 7,
+                "tenant_id": "1",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(&real_manifest, jobs.join(&id).join("job.json")).unwrap();
+        let runtime = MotionSubtitles::new(
+            root.path().to_path_buf(),
+            Arc::new(PushHub::new()),
+            Arc::new(NativeEnginePortsFactory::new(NativeEngineConfig::default())),
+            None,
+        );
+        let task = Arc::new(Task {
+            id: id.clone(),
+            owner: 7,
+            tenant: "1".into(),
+            request_id: "req".into(),
+            created_at: now_millis(),
+            cancel: CancelToken::new(),
+            phase: Mutex::new(Phase::Rendering),
+            initial_phase: "render",
+        });
+        let (finish, waiting) = std::sync::mpsc::channel::<()>();
+        runtime
+            .spawn(task, move |_| {
+                let _ = waiting.recv();
+                Ok(json!({}))
+            })
+            .unwrap();
+        assert!(active_film(&runtime, &jobs, 7, "1", digest).is_none());
+        drop(finish);
+    }
+}

@@ -11,13 +11,62 @@ use super::ooxml::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TOTAL_XML_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
 
 // ── PPTX Package QA ───────────────────────────────────────
+
+/// Read a non-empty PPTX regular file up to [`MAX_PACKAGE_BYTES`] without
+/// following a symlink at `path` (`tofu-media-studio` has no `rustix`/`libc`).
+pub(super) fn read_package_bytes(path: &str) -> Result<Vec<u8>, String> {
+    read_package_bytes_with_len(path).map_err(|(_, err)| err)
+}
+
+fn read_package_bytes_with_len(path: &str) -> Result<Vec<u8>, (Option<u64>, String)> {
+    use std::io::Read;
+
+    let link_meta = std::fs::symlink_metadata(path).map_err(|e| (None, e.to_string()))?;
+    if link_meta.file_type().is_symlink() {
+        return Err((None, "refusing to follow symbolic link".to_string()));
+    }
+    if !link_meta.is_file() {
+        return Err((None, "package path must be a regular file".to_string()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| (None, e.to_string()))?;
+    let meta = file.metadata().map_err(|e| (None, e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (link_meta.dev(), link_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Err((None, "package file changed while opening".to_string()));
+        }
+    }
+    if !meta.is_file() {
+        return Err((None, "package path must be a regular file".to_string()));
+    }
+    let file_bytes = meta.len();
+    if file_bytes == 0 || file_bytes > MAX_PACKAGE_BYTES {
+        return Err((
+            Some(file_bytes),
+            "package byte limit exceeded or empty".to_string(),
+        ));
+    }
+    let mut archive_bytes = Vec::new();
+    file.take(MAX_PACKAGE_BYTES.saturating_add(1))
+        .read_to_end(&mut archive_bytes)
+        .map_err(|e| (Some(file_bytes), e.to_string()))?;
+    let read_bytes = archive_bytes.len() as u64;
+    if read_bytes == 0 || read_bytes > MAX_PACKAGE_BYTES {
+        return Err((
+            Some(read_bytes),
+            "package byte limit exceeded or empty".to_string(),
+        ));
+    }
+    Ok(archive_bytes)
+}
 
 pub fn inspect_pptx_package(path: &str, expected_pages: Option<usize>) -> Value {
     let mut result = json!({
@@ -33,13 +82,18 @@ pub fn inspect_pptx_package(path: &str, expected_pages: Option<usize>) -> Value 
     });
 
     let check = (|| -> Result<(), String> {
-        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-        let file_bytes = meta.len();
-        result["bytes"] = json!(file_bytes);
-        if file_bytes == 0 || file_bytes > MAX_PACKAGE_BYTES {
-            return Err("package byte limit exceeded or empty".to_string());
-        }
-        let archive_bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let archive_bytes = match read_package_bytes_with_len(path) {
+            Ok(bytes) => {
+                result["bytes"] = json!(bytes.len() as u64);
+                bytes
+            }
+            Err((bytes, err)) => {
+                if let Some(file_bytes) = bytes {
+                    result["bytes"] = json!(file_bytes);
+                }
+                return Err(err);
+            }
+        };
         let entries = parse_zip_directory(&archive_bytes)?;
         if entries.len() > MAX_PARTS {
             return Err("package part count exceeds limit".to_string());
@@ -437,4 +491,68 @@ pub fn inspect_pptx_package(path: &str, expected_pages: Option<usize>) -> Value 
         result["findings"] = json!([msg]);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-media-pptx-qa-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn inspect_pptx_package_rejects_oversized_sparse_directory_and_symlink() {
+        let dir = temp_dir("bounds");
+
+        let huge = dir.join("huge.pptx");
+        let file = std::fs::File::create(&huge).expect("create sparse");
+        file.set_len(MAX_PACKAGE_BYTES + 1).expect("set_len");
+        let res = inspect_pptx_package(huge.to_str().expect("utf8"), None);
+        assert_eq!(res["ok"], false);
+        assert!(res["findings"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("byte limit"));
+
+        let subdir = dir.join("dir.pptx");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        let res = inspect_pptx_package(subdir.to_str().expect("utf8"), None);
+        assert_eq!(res["ok"], false);
+        assert!(res["findings"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("regular file"));
+
+        #[cfg(unix)]
+        {
+            let real = dir.join("real.pptx");
+            std::fs::write(&real, b"not-a-zip").expect("write real");
+            let link = dir.join("link.pptx");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let res = inspect_pptx_package(link.to_str().expect("utf8"), None);
+            assert_eq!(res["ok"], false);
+            assert!(
+                res["findings"][0]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("symbolic link"),
+                "unexpected findings: {}",
+                res["findings"]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

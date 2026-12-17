@@ -27,7 +27,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +36,7 @@ use http::header::{HeaderName, HeaderValue, CONTENT_DISPOSITION};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, OnceCell};
 
 use tofu_contracts::generated_media_generation::{
     CreateMediaGenerationRequest, ListMediaGenerationsResponse, MediaCapabilitiesCatalog,
@@ -46,10 +45,11 @@ use tofu_contracts::generated_media_generation::{
 };
 use tofu_media_studio::generation::adapters::{
     adapter_for, AdapterContext, AdapterPollOutcome, AdapterSubmitOutcome, GenerationSubmitInput,
-    PreparedHttpRequest, RawGeneratedAsset, RemoteAssetRef, ResolvedMediaInputs,
+    MediaGenerationAdapter, PreparedHttpRequest, RawGeneratedAsset, RemoteAssetRef,
+    ResolvedMediaInputs,
 };
 use tofu_media_studio::generation::state_machine::{
-    next_generation_id, sniff_media_mime_ext, transition_job, GenerationStore,
+    next_generation_id, sniff_media_mime_ext, transition_job, GenerationStore, JobCommitOutcome,
 };
 use tofu_media_studio::motion::cinema::{
     resolve_binary,
@@ -61,13 +61,19 @@ use tofu_model_routing::media_capabilities::{
     compile_media_routes, select_media_routes, CompiledMediaRoute, MediaDiscoveryContext,
 };
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::push::hub::PushHub;
 use crate::routes::fernet::open_bound_secret;
 use crate::routes::http_client::{
-    request_bytes, resolve_secret_plaintext, validate_public_fetch_url_async,
+    request_bytes, request_bytes_public_validated_redirects,
+    request_bytes_validated_redirects_after_initial, resolve_secret_plaintext,
+    validate_public_fetch_url_async,
 };
-use crate::routes::oauth_live_quota::{resolve_claude_bearer, resolve_codex_bearer};
+use crate::routes::oauth_live_quota::{
+    resolve_claude_bearer, resolve_claude_bearer_for_owner, resolve_codex_bearer,
+    resolve_codex_bearer_for_owner,
+};
 use crate::routes::{
     attachment_content_disposition, now_millis, now_seconds, parse_json_body,
     percent_decode_segment, query_param, random_hex, require_owner_id, tenant_id_str,
@@ -86,13 +92,18 @@ const MAX_MEDIA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 const POLL_INTERVAL_MS: u64 = 2_000;
 const MAX_POLL_WALL_SECS: u64 = 30 * 60;
 
+struct ActiveJobControl {
+    cancel_tx: watch::Sender<bool>,
+    upstream_cancel_sent: bool,
+}
+
 /// Instance-scoped runtime coordinator attached to [`NativeRoutes`] (zero
 /// process globals so multi-tenant and test instances stay fully isolated).
 #[derive(Clone)]
 pub(crate) struct MediaGenerationRuntime {
-    active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_cancels: Arc<Mutex<HashMap<String, ActiveJobControl>>>,
     health: Arc<Mutex<HealthTable>>,
-    recovered: Arc<AtomicBool>,
+    recovered: Arc<OnceCell<()>>,
 }
 
 impl Default for MediaGenerationRuntime {
@@ -100,20 +111,45 @@ impl Default for MediaGenerationRuntime {
         Self {
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             health: Arc::new(Mutex::new(HealthTable::new(1024, 3600.0))),
-            recovered: Arc::new(AtomicBool::new(false)),
+            recovered: Arc::new(OnceCell::new()),
         }
     }
 }
 
 impl MediaGenerationRuntime {
     fn register_cancel(&self, generation_id: &str) -> watch::Receiver<bool> {
-        let (tx, rx) = watch::channel(false);
+        let (cancel_tx, rx) = watch::channel(false);
         let mut guard = self
             .active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(generation_id.to_owned(), tx);
+        guard.insert(
+            generation_id.to_owned(),
+            ActiveJobControl {
+                cancel_tx,
+                upstream_cancel_sent: false,
+            },
+        );
         rx
+    }
+
+    fn try_register_cancel(&self, generation_id: &str) -> Option<watch::Receiver<bool>> {
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains_key(generation_id) {
+            return None;
+        }
+        let (cancel_tx, rx) = watch::channel(false);
+        guard.insert(
+            generation_id.to_owned(),
+            ActiveJobControl {
+                cancel_tx,
+                upstream_cancel_sent: false,
+            },
+        );
+        Some(rx)
     }
 
     fn unregister_cancel(&self, generation_id: &str) {
@@ -129,11 +165,47 @@ impl MediaGenerationRuntime {
             .active_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = guard.get(generation_id) {
-            let _ = tx.send(true);
+        if let Some(ctrl) = guard.get(generation_id) {
+            let _ = ctrl.cancel_tx.send(true);
             true
         } else {
             false
+        }
+    }
+
+    /// Claim the single upstream cancel dispatch for a caller that just won
+    /// the non-terminal -> `Cancelled` transition (must run before `trigger_cancel`).
+    fn claim_upstream_cancel_for_terminal_transition(&self, generation_id: &str) -> bool {
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(generation_id) {
+            Some(ctrl) => {
+                if ctrl.upstream_cancel_sent {
+                    false
+                } else {
+                    ctrl.upstream_cancel_sent = true;
+                    true
+                }
+            }
+            None => true,
+        }
+    }
+
+    /// Claim the single upstream cancel dispatch from an active worker task
+    /// (covers jobs whose `provider_task_id` arrived after `GenerationCancel` won).
+    fn claim_active_upstream_cancel(&self, generation_id: &str) -> bool {
+        let mut guard = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get_mut(generation_id) {
+            Some(ctrl) if !ctrl.upstream_cancel_sent => {
+                ctrl.upstream_cancel_sent = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -184,14 +256,146 @@ impl MediaGenerationRuntime {
         }
     }
 
-    fn ensure_recovered(&self, store: &GenerationStore) {
-        if self
-            .recovered
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            let _ = store.recover_inflight_jobs(now_millis());
+    async fn ensure_recovered(&self, routes: &NativeRoutes, store: &GenerationStore) {
+        if self.recovered.initialized() {
+            return;
         }
+        let _ = self
+            .recovered
+            .get_or_try_init(|| async {
+                let store_clone = store.clone();
+                let now_ms = now_millis();
+                let resumable =
+                    crate::spawn_blocking(move || store_clone.recover_inflight_jobs(now_ms))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                if resumable.is_empty() {
+                    return Ok(());
+                }
+                let mut owner_cache: HashMap<
+                    (i64, String),
+                    (Vec<CompiledMediaRoute>, Map<String, Value>),
+                > = HashMap::new();
+                let mut had_storage_error = false;
+                let push_hub = routes.push_hub().cloned();
+                for mut job in resumable {
+                    let Some(provider_task_id) = job
+                        .provider_task_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let key = (job.owner_user_id, job.tenant_id.clone());
+                    if !owner_cache.contains_key(&key) {
+                        match compile_owner_capabilities(routes, job.owner_user_id, &job.tenant_id)
+                            .await
+                        {
+                            Ok((_, compiled, doc)) => {
+                                owner_cache.insert(key.clone(), (compiled, doc));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[media_generations] deferring recovery for owner={} tenant={}: {}",
+                                    job.owner_user_id, job.tenant_id, err.message
+                                );
+                                had_storage_error = true;
+                                continue;
+                            }
+                        }
+                    }
+                    let Some((compiled, doc)) = owner_cache.get(&key) else {
+                        continue;
+                    };
+                    let Some(route) = match_job_route(compiled, &job).cloned() else {
+                        settle_recovery_failure(
+                            store,
+                            push_hub.as_ref(),
+                            &mut job,
+                            "recovery_unavailable",
+                            "Original provider route for in-flight generation is no longer configured",
+                        )
+                        .await;
+                        continue;
+                    };
+                    let ctx = resolve_route_adapter_context(
+                        routes,
+                        job.owner_user_id,
+                        &job.tenant_id,
+                        None,
+                        doc,
+                        &route,
+                    )
+                    .await;
+                    if context_missing_required_credentials(&route, &ctx) {
+                        settle_recovery_failure(
+                            store,
+                            push_hub.as_ref(),
+                            &mut job,
+                            "recovery_unavailable",
+                            "Provider credentials could not be resolved to resume in-flight generation",
+                        )
+                        .await;
+                        continue;
+                    }
+                    let adapter = adapter_for(job.provider_adapter);
+                    let Some(poll_request) =
+                        adapter.prepare_poll(&ctx, job.modality, &provider_task_id)
+                    else {
+                        settle_recovery_failure(
+                            store,
+                            push_hub.as_ref(),
+                            &mut job,
+                            "recovery_unavailable",
+                            "Adapter does not support resuming async polling for this generation",
+                        )
+                        .await;
+                        continue;
+                    };
+                    let remaining = remaining_poll_wall(&job, now_millis());
+                    if remaining.is_zero() {
+                        settle_recovery_failure(
+                            store,
+                            push_hub.as_ref(),
+                            &mut job,
+                            "generation_timeout",
+                            "Provider generation timed out before settling",
+                        )
+                        .await;
+                        continue;
+                    }
+                    let Some(cancel_rx) = self.try_register_cancel(&job.generation_id) else {
+                        continue;
+                    };
+                    let runtime = self.clone();
+                    let store_for_task = store.clone();
+                    let hub_for_task = push_hub.clone();
+                    crate::spawn_task(async move {
+                        resume_generation_job(
+                            runtime,
+                            hub_for_task,
+                            store_for_task,
+                            route,
+                            ctx,
+                            job,
+                            provider_task_id,
+                            poll_request,
+                            remaining,
+                            cancel_rx,
+                        )
+                        .await;
+                    });
+                }
+                if had_storage_error {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            })
+            .await;
     }
 }
 
@@ -514,25 +718,52 @@ async fn resolve_route_adapter_context(
             .as_deref()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if let Some(ctx) = principal {
-            if matches!(sub_id.as_str(), "codex" | "openai" | "chatgpt") {
-                if let Some(bearer) =
-                    resolve_codex_bearer(routes, owner_user_id, ctx, Some(doc)).await
-                {
-                    api_key = bearer.access_token;
-                    if let Some(acct) = bearer.chatgpt_account_id {
-                        extra_headers.push(("chatgpt-account-id".to_owned(), acct));
-                    }
+        if matches!(sub_id.as_str(), "codex" | "openai" | "chatgpt") {
+            let bearer = match principal {
+                Some(ctx) => resolve_codex_bearer(routes, owner_user_id, ctx, Some(doc)).await,
+                None => {
+                    let allow_host_files =
+                        can_use_host_oauth_files_for_owner(routes, owner_user_id, tenant_id);
+                    resolve_codex_bearer_for_owner(
+                        routes,
+                        owner_user_id,
+                        tenant_id,
+                        allow_host_files,
+                        Some(doc),
+                    )
+                    .await
                 }
-            } else if sub_id == "claude" {
-                if let Some(bearer) =
-                    resolve_claude_bearer(routes, owner_user_id, ctx, Some(doc)).await
-                {
-                    api_key = bearer.access_token;
+            };
+            if let Some(bearer) = bearer {
+                api_key = bearer.access_token;
+                if let Some(acct) = bearer.chatgpt_account_id {
+                    extra_headers.push(("chatgpt-account-id".to_owned(), acct));
                 }
             }
+        } else if sub_id == "claude" {
+            let bearer = match principal {
+                Some(ctx) => resolve_claude_bearer(routes, owner_user_id, ctx, Some(doc)).await,
+                None => {
+                    let allow_host_files =
+                        can_use_host_oauth_files_for_owner(routes, owner_user_id, tenant_id);
+                    resolve_claude_bearer_for_owner(
+                        routes,
+                        owner_user_id,
+                        tenant_id,
+                        allow_host_files,
+                        Some(doc),
+                    )
+                    .await
+                }
+            };
+            if let Some(bearer) = bearer {
+                api_key = bearer.access_token;
+            }
         }
-        if api_key.is_empty() && !sub_id.is_empty() {
+        if api_key.is_empty()
+            && !sub_id.is_empty()
+            && !matches!(sub_id.as_str(), "codex" | "claude")
+        {
             let oauth_ref = super::oauth_ext::oauth_token_secret_reference(&sub_id);
             if let Some(plain) =
                 read_bound_secret_plaintext(routes, owner_user_id, tenant_id, &oauth_ref).await
@@ -556,6 +787,116 @@ async fn resolve_route_adapter_context(
         use_oauth_bearer,
         extra_headers,
     }
+}
+
+fn can_use_host_oauth_files_for_owner(routes: &NativeRoutes, owner: i64, tenant_id: &str) -> bool {
+    owner == PERSONAL_USER_ID
+        && (tenant_id.is_empty() || tenant_id == "1" || tenant_id == "default")
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        )
+}
+
+fn route_allows_anonymous(route: &CompiledMediaRoute) -> bool {
+    matches!(
+        route.credential_kind.trim().to_ascii_lowercase().as_str(),
+        "none" | "anonymous" | "no_auth" | "auth_optional"
+    ) || route.protocol.trim().eq_ignore_ascii_case("local")
+}
+
+fn context_missing_required_credentials(route: &CompiledMediaRoute, ctx: &AdapterContext) -> bool {
+    ctx.api_key.trim().is_empty()
+        && !is_loopback_base(&ctx.base_url)
+        && !route_allows_anonymous(route)
+}
+
+/// Match the exact compiled route that owns an already-submitted generation job
+/// so recovery polling and upstream cancellation never target a different
+/// provider, adapter, or subscription account.
+fn match_job_route<'a>(
+    compiled: &'a [CompiledMediaRoute],
+    job: &MediaGenerationJob,
+) -> Option<&'a CompiledMediaRoute> {
+    let want_cred = job
+        .subscription_source
+        .credential_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let want_acct = job
+        .subscription_source
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut best: Option<(u8, &'a CompiledMediaRoute)> = None;
+    for route in compiled {
+        if route.capability.modality != job.modality
+            || !route
+                .capability
+                .provider_id
+                .eq_ignore_ascii_case(&job.provider_id)
+            || route.capability.provider_adapter != job.provider_adapter
+        {
+            continue;
+        }
+        let exact_wire = route
+            .capability
+            .wire_model_id
+            .eq_ignore_ascii_case(&job.wire_model_id);
+        let exact_model = route
+            .capability
+            .model_id
+            .eq_ignore_ascii_case(&job.model_id);
+        if !exact_wire && !exact_model {
+            continue;
+        }
+        if let Some(acct) = want_acct {
+            if route.account_id.as_deref().map(str::trim) != Some(acct) {
+                continue;
+            }
+        }
+        if let Some(cid) = want_cred {
+            if route.credential_id.trim() != cid {
+                continue;
+            }
+        }
+        let rank = if exact_wire { 0 } else { 1 };
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, route));
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+fn remaining_poll_wall(job: &MediaGenerationJob, now_ms: i64) -> Duration {
+    let origin_ms = job.started_at_ms.unwrap_or(job.created_at_ms);
+    let elapsed_ms = now_ms.saturating_sub(origin_ms).max(0) as u64;
+    Duration::from_secs(MAX_POLL_WALL_SECS).saturating_sub(Duration::from_millis(elapsed_ms))
+}
+
+/// Parse RFC 9110 §10.2.3 `Retry-After` (`delay-seconds` or `HTTP-date`).
+fn parse_retry_after_delay(headers: &HashMap<String, String>, now_secs: i64) -> Option<Duration> {
+    let raw = headers
+        .get("retry-after")
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, v)| v)
+        })?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target_secs = crate::static_http::parse_http_date(raw)?;
+    Some(Duration::from_secs(
+        target_secs.saturating_sub(now_secs).max(0) as u64,
+    ))
 }
 
 fn same_origin_host(a: &str, b: &str) -> bool {
@@ -636,20 +977,46 @@ async fn resolve_single_input_ref(
     }
 
     if let Some(raw_url) = item.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(legacy_name) = raw_url.strip_prefix("/uploads/images/") {
-            let clean = legacy_name.split('?').next().unwrap_or(legacy_name).trim();
+        if let Some(legacy_name) = raw_url
+            .strip_prefix("/uploads/images/")
+            .or_else(|| raw_url.strip_prefix("/api/images/"))
+        {
+            // TODO(enterprise): scope legacy uploads/images/ by owner_user_id/tenant_id
+            // once `/api/images/{filename}` stores per-owner ownership metadata.
+            let raw_segment = legacy_name
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(legacy_name)
+                .trim();
+            if raw_segment.is_empty() || raw_segment.contains('/') {
+                return Err("Invalid legacy upload image reference".to_owned());
+            }
+            let clean = percent_decode_segment(raw_segment).unwrap_or_default();
             if clean.is_empty()
+                || clean == "."
                 || clean.contains('/')
                 || clean.contains('\\')
                 || clean.contains("..")
+                || clean.contains('\0')
             {
                 return Err("Invalid legacy upload image reference".to_owned());
             }
-            let path = routes.uploads_dir().join("images").join(clean);
-            let bytes = crate::spawn_blocking(move || std::fs::read(&path))
-                .await
-                .map_err(|e| format!("legacy image task failed: {e}"))?
-                .map_err(|e| format!("legacy image '{clean}' not found: {e}"))?;
+            let images_dir = routes.uploads_dir().join("images");
+            let path = images_dir.join(&clean);
+            let bytes = crate::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                let canon_dir = std::fs::canonicalize(&images_dir)?;
+                let canon_file = std::fs::canonicalize(&path)?;
+                if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "path escapes uploads/images directory",
+                    ));
+                }
+                std::fs::read(&canon_file)
+            })
+            .await
+            .map_err(|e| format!("legacy image task failed: {e}"))?
+            .map_err(|e| format!("legacy image '{clean}' not found: {e}"))?;
             let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
             return Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)));
         }
@@ -669,11 +1036,7 @@ async fn resolve_media_inputs(
     owner_user_id: i64,
     refs: &[MediaInputRef],
 ) -> Result<ResolvedMediaInputs, String> {
-    let mut out = ResolvedMediaInputs {
-        reference_image_uris: Vec::new(),
-        first_frame_uri: None,
-        last_frame_uri: None,
-    };
+    let mut out = ResolvedMediaInputs::default();
     for item in refs {
         let resolved = resolve_single_input_ref(routes, store, owner_user_id, item).await?;
         match item.role {
@@ -683,10 +1046,14 @@ async fn resolve_media_inputs(
             MediaInputRole::LastFrame => {
                 out.last_frame_uri = Some(resolved);
             }
-            MediaInputRole::ReferenceImage
-            | MediaInputRole::SourceAudio
-            | MediaInputRole::SourceVideo => {
+            MediaInputRole::ReferenceImage => {
                 out.reference_image_uris.push(resolved);
+            }
+            MediaInputRole::SourceAudio => {
+                out.source_audio_uris.push(resolved);
+            }
+            MediaInputRole::SourceVideo => {
+                out.source_video_uris.push(resolved);
             }
         }
     }
@@ -751,10 +1118,131 @@ fn publish_job_settled(push_hub: Option<&Arc<PushHub>>, job: &MediaGenerationJob
     }
 }
 
-async fn persist_job(store: &GenerationStore, job: &MediaGenerationJob) {
+async fn commit_job_async(
+    store: &GenerationStore,
+    job: &MediaGenerationJob,
+) -> Option<JobCommitOutcome> {
     let store_clone = store.clone();
     let job_clone = job.clone();
-    let _ = crate::spawn_blocking(move || store_clone.save_job(&job_clone)).await;
+    let gen_id = job.generation_id.clone();
+    match crate::spawn_blocking(move || store_clone.commit_job(&job_clone)).await {
+        Ok(Ok(outcome)) => Some(outcome),
+        Ok(Err(err)) => {
+            eprintln!("[media_generations] failed to persist job={gen_id}: {err}");
+            None
+        }
+        Err(err) => {
+            eprintln!("[media_generations] failed to join job save task job={gen_id}: {err}");
+            None
+        }
+    }
+}
+
+/// Persist a non-terminal progress update under the terminal fence. Returns
+/// `false` if a concurrent caller already settled the job to a terminal state
+/// (updating `job` to that authoritative terminal record).
+async fn persist_non_terminal_and_publish(
+    store: &GenerationStore,
+    push_hub: Option<&Arc<PushHub>>,
+    job: &mut MediaGenerationJob,
+) -> bool {
+    if let Some(outcome) = commit_job_async(store, job).await {
+        if outcome.job.status.is_terminal() && !job.status.is_terminal() {
+            *job = outcome.job;
+            return false;
+        }
+    }
+    publish_job_updated(push_hub, job);
+    true
+}
+
+async fn cancel_job_if_non_terminal(
+    store: &GenerationStore,
+    owner_user_id: i64,
+    generation_id: &str,
+) -> Result<Option<JobCommitOutcome>, String> {
+    let store_clone = store.clone();
+    let gen_id = generation_id.to_owned();
+    crate::spawn_blocking(move || {
+        store_clone.update_job_if_non_terminal(owner_user_id, &gen_id, |job| {
+            let pct = job.progress_percent;
+            job.error = Some("Generation cancelled by user".to_owned());
+            job.error_code = Some("cancelled".to_owned());
+            let _ = transition_job(
+                job,
+                MediaGenerationStatus::Cancelled,
+                pct,
+                Some("Cancelled".to_owned()),
+                now_millis(),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("failed to join cancel task: {e}"))?
+    .map_err(|e| format!("failed to update media generation: {e}"))
+}
+
+async fn settle_recovery_failure(
+    store: &GenerationStore,
+    push_hub: Option<&Arc<PushHub>>,
+    job: &mut MediaGenerationJob,
+    code: &str,
+    message: &str,
+) {
+    let pct = job.progress_percent;
+    job.error = Some(message.to_owned());
+    job.error_code = Some(code.to_owned());
+    let _ = transition_job(
+        job,
+        MediaGenerationStatus::Failed,
+        pct,
+        Some(message.to_owned()),
+        now_millis(),
+    );
+    if let Some(outcome) = commit_job_async(store, job).await {
+        *job = outcome.job;
+        if outcome.transitioned_to_terminal {
+            publish_job_updated(push_hub, job);
+            publish_job_settled(push_hub, job);
+        }
+    }
+}
+
+fn spawn_upstream_cancel(generation_id: String, provider_id: String, req: PreparedHttpRequest) {
+    crate::spawn_task(async move {
+        match request_bytes(
+            req.method,
+            &req.url,
+            &req.headers,
+            req.body,
+            POLL_TIMEOUT_SECS,
+            false,
+            MAX_CONTROL_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(resp) if (200..300).contains(&resp.status) => {}
+            Ok(resp) => {
+                let snippet: String = String::from_utf8_lossy(&resp.body)
+                    .chars()
+                    .take(240)
+                    .collect();
+                eprintln!(
+                    "[media_generations] upstream cancel returned HTTP {} for generation={} provider={}: {}",
+                    resp.status,
+                    generation_id,
+                    provider_id,
+                    snippet.trim()
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[media_generations] upstream cancel failed for generation={} provider={}: {}",
+                    generation_id, provider_id, err.detail
+                );
+            }
+        }
+    });
 }
 
 fn is_overflowable_http_status(status: u16, body: &[u8]) -> Option<&'static str> {
@@ -814,22 +1302,40 @@ async fn download_remote_assets(
         if *cancel_rx.borrow() {
             return Ok(None);
         }
-        if !same_origin_host(&item.url, provider_base_url) {
-            validate_public_fetch_url_async(&item.url, Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"))
-                .await?;
-        }
+        let same_origin = same_origin_host(&item.url, provider_base_url);
         let resp = tokio::select! {
             biased;
             _ = cancel_rx.wait_for(|v| *v) => return Ok(None),
-            res = request_bytes(
-                "GET",
-                &item.url,
-                &item.headers,
-                None,
-                DOWNLOAD_TIMEOUT_SECS,
-                true,
-                MAX_MEDIA_ASSET_BYTES,
-            ) => res.map_err(|e| format!("asset download failed: {}", e.detail))?,
+            res = async {
+                if same_origin {
+                    // Owner-configured provider origins may be loopback in local
+                    // deployments/tests, while every redirect hop is strictly
+                    // SSRF-validated against public hosts.
+                    request_bytes_validated_redirects_after_initial(
+                        "GET",
+                        &item.url,
+                        &item.headers,
+                        None,
+                        DOWNLOAD_TIMEOUT_SECS,
+                        MAX_MEDIA_ASSET_BYTES,
+                        false,
+                        Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
+                    )
+                    .await
+                } else {
+                    request_bytes_public_validated_redirects(
+                        "GET",
+                        &item.url,
+                        &item.headers,
+                        None,
+                        DOWNLOAD_TIMEOUT_SECS,
+                        MAX_MEDIA_ASSET_BYTES,
+                        false,
+                        Some("TOFU_IMAGE_FETCH_ALLOW_HOSTS"),
+                    )
+                    .await
+                }
+            } => res.map_err(|e| format!("asset download failed: {}", e.detail))?,
         };
         if !(200..300).contains(&resp.status) {
             return Err(format!("asset download returned HTTP {}", resp.status));
@@ -848,6 +1354,206 @@ async fn download_remote_assets(
         });
     }
     Ok(Some(out))
+}
+
+#[derive(Debug)]
+enum PollLoopOutcome {
+    Cancelled,
+    Failed {
+        code: String,
+        message: String,
+    },
+    Ready {
+        assets: Vec<RawGeneratedAsset>,
+        cost_usd: Option<f64>,
+    },
+}
+
+/// Shared asynchronous poll + follow-up fetch + remote asset download loop
+/// used by both fresh submissions and crash-recovery resumptions.
+#[allow(clippy::too_many_arguments)]
+async fn poll_async_generation(
+    push_hub: Option<&Arc<PushHub>>,
+    store: &GenerationStore,
+    adapter: &dyn MediaGenerationAdapter,
+    job: &mut MediaGenerationJob,
+    ctx: &AdapterContext,
+    provider_task_id: &str,
+    mut poll_request: PreparedHttpRequest,
+    max_poll_wall: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> PollLoopOutcome {
+    let poll_started = tokio::time::Instant::now();
+    let mut poll_round: u32 = 0;
+    let mut expecting_followup = false;
+    let mut skip_next_sleep = false;
+    let mut next_delay_override: Option<Duration> = None;
+    let mut last_transient_error: Option<String> = None;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return PollLoopOutcome::Cancelled;
+        }
+        let Some(remaining) = max_poll_wall
+            .checked_sub(poll_started.elapsed())
+            .filter(|d| !d.is_zero())
+        else {
+            let message = match last_transient_error {
+                Some(detail) => {
+                    format!("Provider generation timed out before settling (last error: {detail})")
+                }
+                None => "Provider generation timed out before settling".to_owned(),
+            };
+            return PollLoopOutcome::Failed {
+                code: "generation_timeout".to_owned(),
+                message,
+            };
+        };
+
+        if !skip_next_sleep {
+            let base_delay = if let Some(override_delay) = next_delay_override.take() {
+                override_delay
+            } else if is_loopback_base(&ctx.base_url) {
+                Duration::from_millis(if poll_round == 0 { 20 } else { 40 })
+            } else {
+                Duration::from_millis(POLL_INTERVAL_MS)
+            };
+            let sleep_for = base_delay.min(remaining);
+            if !sleep_for.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel_rx.wait_for(|v| *v) => return PollLoopOutcome::Cancelled,
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+        }
+        skip_next_sleep = false;
+        poll_round = poll_round.saturating_add(1);
+
+        let poll_resp = match execute_prepared_http(
+            &poll_request,
+            POLL_TIMEOUT_SECS,
+            MAX_CONTROL_RESPONSE_BYTES,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) => return PollLoopOutcome::Cancelled,
+            Err(msg) => {
+                // Retry transient poll network errors until `max_poll_wall` expires
+                // rather than abandoning a live paid provider render.
+                last_transient_error = Some(msg);
+                continue;
+            }
+        };
+
+        if poll_resp.status == 429 || (500..600).contains(&poll_resp.status) {
+            next_delay_override = parse_retry_after_delay(&poll_resp.headers, now_seconds() as i64);
+            let snippet: String = String::from_utf8_lossy(&poll_resp.body)
+                .chars()
+                .take(240)
+                .collect();
+            last_transient_error = Some(format!("HTTP {}: {}", poll_resp.status, snippet.trim()));
+            continue;
+        }
+        last_transient_error = None;
+
+        let is_followup = expecting_followup;
+        expecting_followup = false;
+        let outcome = if is_followup {
+            adapter.parse_followup(ctx, job.modality, poll_resp.status, &poll_resp.body)
+        } else {
+            adapter.parse_poll(
+                ctx,
+                job.modality,
+                provider_task_id,
+                poll_resp.status,
+                &poll_resp.body,
+            )
+        };
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(msg) => {
+                return PollLoopOutcome::Failed {
+                    code: "provider_poll_parse_failed".to_owned(),
+                    message: msg,
+                };
+            }
+        };
+
+        match outcome {
+            AdapterPollOutcome::Pending {
+                progress_percent,
+                stage_message,
+                next_poll,
+            } => {
+                if let Some(next_req) = next_poll {
+                    poll_request = next_req;
+                }
+                let computed_pct = progress_percent.unwrap_or_else(|| {
+                    let base = job.progress_percent.unwrap_or(15);
+                    base.saturating_add(5).min(85)
+                });
+                let _ = transition_job(
+                    job,
+                    MediaGenerationStatus::Rendering,
+                    Some(computed_pct),
+                    Some(stage_message),
+                    now_millis(),
+                );
+                if !persist_non_terminal_and_publish(store, push_hub, job).await {
+                    return PollLoopOutcome::Cancelled;
+                }
+            }
+            AdapterPollOutcome::FollowUpFetch {
+                next_request,
+                stage_message,
+            } => {
+                poll_request = next_request;
+                expecting_followup = true;
+                skip_next_sleep = true;
+                let _ = transition_job(
+                    job,
+                    MediaGenerationStatus::Downloading,
+                    Some(86),
+                    Some(stage_message),
+                    now_millis(),
+                );
+                if !persist_non_terminal_and_publish(store, push_hub, job).await {
+                    return PollLoopOutcome::Cancelled;
+                }
+            }
+            AdapterPollOutcome::ReadyAssets { assets, cost_usd } => {
+                return PollLoopOutcome::Ready { assets, cost_usd };
+            }
+            AdapterPollOutcome::ReadyUrls { urls, cost_usd } => {
+                let _ = transition_job(
+                    job,
+                    MediaGenerationStatus::Downloading,
+                    Some(90),
+                    Some("Downloading final media files...".to_owned()),
+                    now_millis(),
+                );
+                if !persist_non_terminal_and_publish(store, push_hub, job).await {
+                    return PollLoopOutcome::Cancelled;
+                }
+                match download_remote_assets(&urls, &ctx.base_url, cancel_rx).await {
+                    Ok(Some(assets)) => return PollLoopOutcome::Ready { assets, cost_usd },
+                    Ok(None) => return PollLoopOutcome::Cancelled,
+                    Err(msg) => {
+                        return PollLoopOutcome::Failed {
+                            code: "asset_download_failed".to_owned(),
+                            message: msg,
+                        };
+                    }
+                }
+            }
+            AdapterPollOutcome::Failed { message, code } => {
+                return PollLoopOutcome::Failed { code, message };
+            }
+        }
+    }
 }
 
 enum AttemptOutcome {
@@ -1004,11 +1710,12 @@ async fn run_single_route_attempt(
                     job,
                     MediaGenerationStatus::Downloading,
                     Some(82),
-                    Some("正在下载生成资产...".to_owned()),
+                    Some("Downloading generated assets...".to_owned()),
                     now_millis(),
                 );
-                persist_job(store, job).await;
-                publish_job_updated(push_hub, job);
+                if !persist_non_terminal_and_publish(store, push_hub, job).await {
+                    return AttemptOutcome::Cancelled;
+                }
                 match download_remote_assets(&urls, &ctx.base_url, cancel_rx).await {
                     Ok(Some(downloaded)) => all_assets.extend(downloaded),
                     Ok(None) => return AttemptOutcome::Cancelled,
@@ -1022,7 +1729,7 @@ async fn run_single_route_attempt(
             }
             AdapterSubmitOutcome::AsyncJob {
                 provider_task_id,
-                mut poll_request,
+                poll_request,
                 stage_message,
             } => {
                 final_task_id = Some(provider_task_id.clone());
@@ -1034,154 +1741,31 @@ async fn run_single_route_attempt(
                     Some(stage_message),
                     now_millis(),
                 );
-                persist_job(store, job).await;
-                publish_job_updated(push_hub, job);
-
-                let poll_started = tokio::time::Instant::now();
-                let mut poll_round: u32 = 0;
-                let mut expecting_followup = false;
-                loop {
-                    if *cancel_rx.borrow() {
-                        return AttemptOutcome::Cancelled;
+                if !persist_non_terminal_and_publish(store, push_hub, job).await {
+                    return AttemptOutcome::Cancelled;
+                }
+                match poll_async_generation(
+                    push_hub,
+                    store,
+                    adapter.as_ref(),
+                    job,
+                    ctx,
+                    &provider_task_id,
+                    poll_request,
+                    Duration::from_secs(MAX_POLL_WALL_SECS),
+                    cancel_rx,
+                )
+                .await
+                {
+                    PollLoopOutcome::Cancelled => return AttemptOutcome::Cancelled,
+                    PollLoopOutcome::Failed { code, message } => {
+                        return AttemptOutcome::Failed { code, message };
                     }
-                    if poll_started.elapsed() > Duration::from_secs(MAX_POLL_WALL_SECS) {
-                        return AttemptOutcome::Failed {
-                            code: "generation_timeout".to_owned(),
-                            message: "Provider generation timed out before settling".to_owned(),
-                        };
-                    }
-                    // Wait between polls (skip sleep on follow-up fetch or very fast local test on round 0 after brief yield).
-                    if !expecting_followup {
-                        let delay_ms = if poll_round == 0 && is_loopback_base(&ctx.base_url) {
-                            20
-                        } else if is_loopback_base(&ctx.base_url) {
-                            40
-                        } else {
-                            POLL_INTERVAL_MS
-                        };
-                        tokio::select! {
-                            biased;
-                            _ = cancel_rx.wait_for(|v| *v) => return AttemptOutcome::Cancelled,
-                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    PollLoopOutcome::Ready { assets, cost_usd } => {
+                        if let Some(c) = cost_usd {
+                            final_cost = Some(final_cost.unwrap_or(0.0) + c);
                         }
-                    }
-                    poll_round = poll_round.saturating_add(1);
-
-                    let poll_resp = match execute_prepared_http(
-                        &poll_request,
-                        POLL_TIMEOUT_SECS,
-                        MAX_CONTROL_RESPONSE_BYTES,
-                        cancel_rx,
-                    )
-                    .await
-                    {
-                        Ok(Some(r)) => r,
-                        Ok(None) => return AttemptOutcome::Cancelled,
-                        Err(msg) => {
-                            return AttemptOutcome::Failed {
-                                code: "provider_poll_network_error".to_owned(),
-                                message: msg,
-                            };
-                        }
-                    };
-                    let outcome = if expecting_followup {
-                        expecting_followup = false;
-                        adapter.parse_followup(ctx, job.modality, poll_resp.status, &poll_resp.body)
-                    } else {
-                        adapter.parse_poll(
-                            ctx,
-                            job.modality,
-                            &provider_task_id,
-                            poll_resp.status,
-                            &poll_resp.body,
-                        )
-                    };
-                    let outcome = match outcome {
-                        Ok(o) => o,
-                        Err(msg) => {
-                            return AttemptOutcome::Failed {
-                                code: "provider_poll_parse_failed".to_owned(),
-                                message: msg,
-                            };
-                        }
-                    };
-
-                    match outcome {
-                        AdapterPollOutcome::Pending {
-                            progress_percent,
-                            stage_message,
-                            next_poll,
-                        } => {
-                            if let Some(next_req) = next_poll {
-                                poll_request = next_req;
-                            }
-                            let computed_pct = progress_percent.unwrap_or_else(|| {
-                                let base = job.progress_percent.unwrap_or(15);
-                                base.saturating_add(5).min(85)
-                            });
-                            let _ = transition_job(
-                                job,
-                                MediaGenerationStatus::Rendering,
-                                Some(computed_pct),
-                                Some(stage_message),
-                                now_millis(),
-                            );
-                            persist_job(store, job).await;
-                            publish_job_updated(push_hub, job);
-                        }
-                        AdapterPollOutcome::FollowUpFetch {
-                            next_request,
-                            stage_message,
-                        } => {
-                            poll_request = next_request;
-                            expecting_followup = true;
-                            let _ = transition_job(
-                                job,
-                                MediaGenerationStatus::Downloading,
-                                Some(86),
-                                Some(stage_message),
-                                now_millis(),
-                            );
-                            persist_job(store, job).await;
-                            publish_job_updated(push_hub, job);
-                        }
-                        AdapterPollOutcome::ReadyAssets { assets, cost_usd } => {
-                            if let Some(c) = cost_usd {
-                                final_cost = Some(final_cost.unwrap_or(0.0) + c);
-                            }
-                            all_assets.extend(assets);
-                            break;
-                        }
-                        AdapterPollOutcome::ReadyUrls { urls, cost_usd } => {
-                            if let Some(c) = cost_usd {
-                                final_cost = Some(final_cost.unwrap_or(0.0) + c);
-                            }
-                            let _ = transition_job(
-                                job,
-                                MediaGenerationStatus::Downloading,
-                                Some(90),
-                                Some("正在下载最终媒体文件...".to_owned()),
-                                now_millis(),
-                            );
-                            persist_job(store, job).await;
-                            publish_job_updated(push_hub, job);
-                            match download_remote_assets(&urls, &ctx.base_url, cancel_rx).await {
-                                Ok(Some(downloaded)) => {
-                                    all_assets.extend(downloaded);
-                                    break;
-                                }
-                                Ok(None) => return AttemptOutcome::Cancelled,
-                                Err(msg) => {
-                                    return AttemptOutcome::Failed {
-                                        code: "asset_download_failed".to_owned(),
-                                        message: msg,
-                                    };
-                                }
-                            }
-                        }
-                        AdapterPollOutcome::Failed { message, code } => {
-                            return AttemptOutcome::Failed { code, message };
-                        }
+                        all_assets.extend(assets);
                     }
                 }
             }
@@ -1233,6 +1817,244 @@ fn estimate_settled_cost(job: &MediaGenerationJob, provider_cost: Option<f64>) -
     est.estimated_cost
 }
 
+/// Shared single-publish terminal settlement for both fresh and resumed jobs.
+#[allow(clippy::too_many_arguments)]
+async fn settle_job_terminal(
+    runtime: &MediaGenerationRuntime,
+    push_hub: Option<&Arc<PushHub>>,
+    store: &GenerationStore,
+    owner_user_id: i64,
+    job: &mut MediaGenerationJob,
+    succeeded: Option<(
+        &CompiledMediaRoute,
+        Vec<RawGeneratedAsset>,
+        Option<String>,
+        Option<f64>,
+    )>,
+    cancel_ctx: Option<&AdapterContext>,
+    last_error: Option<(String, String)>,
+    cancelled: bool,
+) {
+    let mut ready_committed = false;
+    let mut failure = last_error;
+
+    if let Some((route, raw_assets, provider_task_id, cost_usd)) = succeeded {
+        runtime.record_route_success(route);
+        if let Some(tid) = provider_task_id {
+            job.provider_task_id = Some(tid);
+        }
+
+        let mut saved_assets = Vec::with_capacity(raw_assets.len());
+        let mut save_err: Option<String> = None;
+        for raw in raw_assets {
+            if job.revised_prompt.is_none() {
+                job.revised_prompt = raw.revised_prompt;
+            }
+            if job.response_text.is_none() {
+                job.response_text = raw.response_text;
+            }
+            let store_clone = store.clone();
+            let gen_id = job.generation_id.clone();
+            let modality = job.modality;
+            let bytes = raw.bytes;
+            let mime_hint = raw.mime_hint;
+            let duration_s = raw.duration_s;
+            let ts = now_millis();
+            match crate::spawn_blocking(move || {
+                store_clone.save_asset(
+                    owner_user_id,
+                    &gen_id,
+                    modality,
+                    &bytes,
+                    mime_hint.as_deref(),
+                    duration_s,
+                    ts,
+                )
+            })
+            .await
+            {
+                Ok(Ok(asset)) => saved_assets.push(asset),
+                Ok(Err(e)) => {
+                    save_err = Some(format!("failed to save asset: {e}"));
+                    break;
+                }
+                Err(e) => {
+                    save_err = Some(format!("save asset task failed: {e}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = save_err {
+            failure = Some(("asset_persist_failed".to_owned(), err));
+        } else {
+            let local_task_id = job.provider_task_id.clone();
+            job.assets = saved_assets;
+            job.actual_cost_usd = estimate_settled_cost(job, cost_usd);
+            job.currency = job
+                .pricing_estimate
+                .as_ref()
+                .map(|p| p.currency.clone())
+                .or_else(|| Some("USD".to_owned()));
+            let _ = transition_job(
+                job,
+                MediaGenerationStatus::Ready,
+                Some(100),
+                Some("Completed".to_owned()),
+                now_millis(),
+            );
+            if let Some(outcome) = commit_job_async(store, job).await {
+                *job = outcome.job;
+                if outcome.transitioned_to_terminal {
+                    if let Some(cost) = job.actual_cost_usd {
+                        let store_clone = store.clone();
+                        let job_clone = job.clone();
+                        let _ = crate::spawn_blocking(move || {
+                            store_clone.record_ledger_spend(&job_clone, cost)
+                        })
+                        .await;
+                    }
+                    publish_job_updated(push_hub, job);
+                    publish_job_settled(push_hub, job);
+                } else if job.provider_task_id.is_none() {
+                    job.provider_task_id = local_task_id;
+                }
+            }
+            ready_committed = true;
+        }
+    }
+
+    let local_task_id = job.provider_task_id.clone();
+    if !ready_committed {
+        let pct = job.progress_percent;
+        if cancelled {
+            job.error = Some("Generation cancelled by user".to_owned());
+            job.error_code = Some("cancelled".to_owned());
+            let _ = transition_job(
+                job,
+                MediaGenerationStatus::Cancelled,
+                pct,
+                Some("Cancelled".to_owned()),
+                now_millis(),
+            );
+        } else {
+            let (code, msg) = failure.unwrap_or_else(|| {
+                (
+                    "no_available_provider".to_owned(),
+                    "No configured multimodal provider succeeded".to_owned(),
+                )
+            });
+            job.error = Some(msg.clone());
+            job.error_code = Some(code);
+            let _ = transition_job(
+                job,
+                MediaGenerationStatus::Failed,
+                pct,
+                Some(msg),
+                now_millis(),
+            );
+        }
+        if let Some(outcome) = commit_job_async(store, job).await {
+            *job = outcome.job;
+            if outcome.transitioned_to_terminal {
+                publish_job_updated(push_hub, job);
+                publish_job_settled(push_hub, job);
+            }
+        }
+    }
+
+    if job.status == MediaGenerationStatus::Cancelled {
+        let task_id = job
+            .provider_task_id
+            .as_deref()
+            .or(local_task_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(ctx), Some(tid)) = (cancel_ctx, task_id) {
+            if runtime.claim_active_upstream_cancel(&job.generation_id) {
+                if let Some(req) = adapter_for(job.provider_adapter).prepare_cancel(ctx, tid) {
+                    spawn_upstream_cancel(job.generation_id.clone(), job.provider_id.clone(), req);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_generation_job(
+    runtime: MediaGenerationRuntime,
+    push_hub: Option<Arc<PushHub>>,
+    store: GenerationStore,
+    route: CompiledMediaRoute,
+    ctx: AdapterContext,
+    mut job: MediaGenerationJob,
+    provider_task_id: String,
+    poll_request: PreparedHttpRequest,
+    remaining_wall: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let generation_id = job.generation_id.clone();
+    let owner_user_id = job.owner_user_id;
+    let adapter = adapter_for(job.provider_adapter);
+    match poll_async_generation(
+        push_hub.as_ref(),
+        &store,
+        adapter.as_ref(),
+        &mut job,
+        &ctx,
+        &provider_task_id,
+        poll_request,
+        remaining_wall,
+        &mut cancel_rx,
+    )
+    .await
+    {
+        PollLoopOutcome::Ready { assets, cost_usd } => {
+            settle_job_terminal(
+                &runtime,
+                push_hub.as_ref(),
+                &store,
+                owner_user_id,
+                &mut job,
+                Some((&route, assets, Some(provider_task_id), cost_usd)),
+                Some(&ctx),
+                None,
+                false,
+            )
+            .await;
+        }
+        PollLoopOutcome::Failed { code, message } => {
+            settle_job_terminal(
+                &runtime,
+                push_hub.as_ref(),
+                &store,
+                owner_user_id,
+                &mut job,
+                None,
+                Some(&ctx),
+                Some((code, message)),
+                false,
+            )
+            .await;
+        }
+        PollLoopOutcome::Cancelled => {
+            settle_job_terminal(
+                &runtime,
+                push_hub.as_ref(),
+                &store,
+                owner_user_id,
+                &mut job,
+                None,
+                Some(&ctx),
+                None,
+                true,
+            )
+            .await;
+        }
+    }
+    runtime.unregister_cancel(&generation_id);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_generation_job(
     runtime: MediaGenerationRuntime,
@@ -1249,17 +2071,25 @@ async fn execute_generation_job(
 
     let mut settled = false;
     let mut last_error: Option<(String, String)> = None;
+    let mut active_ctx: Option<&AdapterContext> = None;
 
     for (idx, (candidate, ctx)) in resolved_candidates.iter().enumerate() {
         if *cancel_rx.borrow() {
             break;
         }
-        if ctx.api_key.is_empty()
-            && !is_loopback_base(&ctx.base_url)
-            && idx + 1 < resolved_candidates.len()
-        {
+        if context_missing_required_credentials(candidate, ctx) {
+            if last_error.is_none() {
+                last_error = Some((
+                    "missing_provider_credentials".to_owned(),
+                    format!(
+                        "Provider '{}' has no configured credentials for non-loopback endpoint",
+                        candidate.capability.provider_name
+                    ),
+                ));
+            }
             continue;
         }
+        active_ctx = Some(ctx);
 
         // Reflect active candidate (may have overflowed from primary to companion API credit).
         job.model_id = candidate.capability.model_id.clone();
@@ -1273,10 +2103,10 @@ async fn execute_generation_job(
         job.pricing_estimate = Some(candidate.capability.pricing_estimate.clone());
 
         let stage_msg = if idx == 0 {
-            format!("正在提交至 {} ({})...", job.provider_name, job.model_id)
+            format!("Submitting to {} ({})...", job.provider_name, job.model_id)
         } else {
             format!(
-                "主通道受限，已自动溢出至 {} ({})...",
+                "Primary route unavailable, switching to {} ({})...",
                 job.provider_name, job.model_id
             )
         };
@@ -1287,8 +2117,9 @@ async fn execute_generation_job(
             Some(stage_msg),
             now_millis(),
         );
-        persist_job(&store, &job).await;
-        publish_job_updated(push_hub.as_ref(), &job);
+        if !persist_non_terminal_and_publish(&store, push_hub.as_ref(), &mut job).await {
+            break;
+        }
 
         let submit_input = GenerationSubmitInput {
             modality: job.modality,
@@ -1329,82 +2160,18 @@ async fn execute_generation_job(
                 provider_task_id,
                 cost_usd,
             } => {
-                runtime.record_route_success(candidate);
-                if let Some(tid) = provider_task_id {
-                    job.provider_task_id = Some(tid);
-                }
-
-                let mut saved_assets = Vec::with_capacity(raw_assets.len());
-                let mut save_err: Option<String> = None;
-                for raw in raw_assets {
-                    if job.revised_prompt.is_none() {
-                        job.revised_prompt = raw.revised_prompt;
-                    }
-                    if job.response_text.is_none() {
-                        job.response_text = raw.response_text;
-                    }
-                    let store_clone = store.clone();
-                    let gen_id = job.generation_id.clone();
-                    let modality = job.modality;
-                    let bytes = raw.bytes;
-                    let mime_hint = raw.mime_hint;
-                    let duration_s = raw.duration_s;
-                    let ts = now_millis();
-                    match crate::spawn_blocking(move || {
-                        store_clone.save_asset(
-                            owner_user_id,
-                            &gen_id,
-                            modality,
-                            &bytes,
-                            mime_hint.as_deref(),
-                            duration_s,
-                            ts,
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(asset)) => saved_assets.push(asset),
-                        Ok(Err(e)) => {
-                            save_err = Some(format!("failed to save asset: {e}"));
-                            break;
-                        }
-                        Err(e) => {
-                            save_err = Some(format!("save asset task failed: {e}"));
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(err) = save_err {
-                    last_error = Some(("asset_persist_failed".to_owned(), err));
-                    break;
-                }
-
-                job.assets = saved_assets;
-                job.actual_cost_usd = estimate_settled_cost(&job, cost_usd);
-                job.currency = job
-                    .pricing_estimate
-                    .as_ref()
-                    .map(|p| p.currency.clone())
-                    .or_else(|| Some("USD".to_owned()));
-                let _ = transition_job(
+                settle_job_terminal(
+                    &runtime,
+                    push_hub.as_ref(),
+                    &store,
+                    owner_user_id,
                     &mut job,
-                    MediaGenerationStatus::Ready,
-                    Some(100),
-                    Some("生成完成".to_owned()),
-                    now_millis(),
-                );
-                persist_job(&store, &job).await;
-                if let Some(cost) = job.actual_cost_usd {
-                    let store_clone = store.clone();
-                    let job_clone = job.clone();
-                    let _ = crate::spawn_blocking(move || {
-                        store_clone.record_ledger_spend(&job_clone, cost)
-                    })
-                    .await;
-                }
-                publish_job_updated(push_hub.as_ref(), &job);
-                publish_job_settled(push_hub.as_ref(), &job);
+                    Some((candidate, raw_assets, provider_task_id, cost_usd)),
+                    Some(ctx),
+                    None,
+                    false,
+                )
+                .await;
                 settled = true;
                 break;
             }
@@ -1412,37 +2179,19 @@ async fn execute_generation_job(
     }
 
     if !settled {
-        let pct = job.progress_percent;
-        if *cancel_rx.borrow() {
-            let _ = transition_job(
-                &mut job,
-                MediaGenerationStatus::Cancelled,
-                pct,
-                Some("已取消".to_owned()),
-                now_millis(),
-            );
-            job.error = Some("Generation cancelled by user".to_owned());
-            job.error_code = Some("cancelled".to_owned());
-        } else {
-            let (code, msg) = last_error.unwrap_or_else(|| {
-                (
-                    "no_available_provider".to_owned(),
-                    "No configured multimodal provider succeeded".to_owned(),
-                )
-            });
-            let _ = transition_job(
-                &mut job,
-                MediaGenerationStatus::Failed,
-                pct,
-                Some(msg.clone()),
-                now_millis(),
-            );
-            job.error = Some(msg);
-            job.error_code = Some(code);
-        }
-        persist_job(&store, &job).await;
-        publish_job_updated(push_hub.as_ref(), &job);
-        publish_job_settled(push_hub.as_ref(), &job);
+        let cancelled = *cancel_rx.borrow() || job.status == MediaGenerationStatus::Cancelled;
+        settle_job_terminal(
+            &runtime,
+            push_hub.as_ref(),
+            &store,
+            owner_user_id,
+            &mut job,
+            None,
+            active_ctx,
+            last_error,
+            cancelled,
+        )
+        .await;
     }
 
     runtime.unregister_cancel(&generation_id);
@@ -1476,7 +2225,10 @@ pub(crate) async fn start_media_generation(
     }
 
     let store = GenerationStore::open(&routes.data_dir());
-    routes.media_generation_runtime().ensure_recovered(&store);
+    routes
+        .media_generation_runtime()
+        .ensure_recovered(routes, &store)
+        .await;
 
     let (_catalog, _compiled, doc) = compile_owner_capabilities(routes, owner_user_id, tenant_id)
         .await
@@ -1549,7 +2301,7 @@ pub(crate) async fn start_media_generation(
         modality: req.modality,
         status: MediaGenerationStatus::Queued,
         progress_percent: Some(0),
-        stage_message: Some("任务已入队...".to_owned()),
+        stage_message: Some("Queued".to_owned()),
         prompt,
         model_id: primary.capability.model_id.clone(),
         creator_id: primary.capability.creator_id.clone(),
@@ -1576,7 +2328,7 @@ pub(crate) async fn start_media_generation(
         finished_at_ms: None,
     };
 
-    persist_job(&store, &job).await;
+    let _ = commit_job_async(&store, &job).await;
     publish_job_updated(routes.push_hub(), &job);
 
     let wait_for_done = req.wait.unwrap_or(false);
@@ -1625,7 +2377,10 @@ pub(crate) async fn handle(
     };
     let tenant = tenant_id_str(principal);
     let store = GenerationStore::open(&routes.data_dir());
-    routes.media_generation_runtime().ensure_recovered(&store);
+    routes
+        .media_generation_runtime()
+        .ensure_recovered(routes, &store)
+        .await;
 
     match matched {
         MediaGenRoute::CapabilitiesGet => {
@@ -1753,12 +2508,9 @@ pub(crate) async fn handle(
             }
         }
         MediaGenRoute::GenerationCancel(generation_id) => {
-            let store_clone = store.clone();
-            let gen_id = generation_id.clone();
-            let found = crate::spawn_blocking(move || store_clone.get_job(owner_id, &gen_id)).await;
-            let mut job = match found {
-                Ok(Ok(Some(j))) => j,
-                Ok(Ok(None)) => {
+            let outcome = match cancel_job_if_non_terminal(&store, owner_id, &generation_id).await {
+                Ok(Some(o)) => o,
+                Ok(None) => {
                     return Some(v4_not_found(
                         method,
                         "Media generation not found",
@@ -1766,7 +2518,7 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
-                _ => {
+                Err(_) => {
                     return Some(v4_internal_error(
                         method,
                         "Failed to load media generation",
@@ -1775,23 +2527,51 @@ pub(crate) async fn handle(
                     ));
                 }
             };
-            routes
-                .media_generation_runtime()
-                .trigger_cancel(&generation_id);
-            if !job.status.is_terminal() {
-                let pct = job.progress_percent;
-                let _ = transition_job(
-                    &mut job,
-                    MediaGenerationStatus::Cancelled,
-                    pct,
-                    Some("已取消".to_owned()),
-                    now_millis(),
-                );
-                job.error = Some("Generation cancelled by user".to_owned());
-                job.error_code = Some("cancelled".to_owned());
-                persist_job(&store, &job).await;
+            let job = outcome.job;
+            let runtime = routes.media_generation_runtime();
+            let upstream_task_id = job
+                .provider_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let should_send_upstream = outcome.transitioned_to_terminal
+                && upstream_task_id.is_some()
+                && runtime.claim_upstream_cancel_for_terminal_transition(&generation_id);
+            runtime.trigger_cancel(&generation_id);
+            if outcome.transitioned_to_terminal {
                 publish_job_updated(routes.push_hub(), &job);
                 publish_job_settled(routes.push_hub(), &job);
+                if should_send_upstream {
+                    if let Some(task_id) = upstream_task_id {
+                        let job_tenant = if job.tenant_id.is_empty() {
+                            tenant.as_str()
+                        } else {
+                            job.tenant_id.as_str()
+                        };
+                        if let Ok((_, compiled, doc)) =
+                            compile_owner_capabilities(routes, owner_id, job_tenant).await
+                        {
+                            if let Some(route) = match_job_route(&compiled, &job) {
+                                let ctx = resolve_route_adapter_context(
+                                    routes, owner_id, job_tenant, principal, &doc, route,
+                                )
+                                .await;
+                                if !context_missing_required_credentials(route, &ctx) {
+                                    if let Some(req) = adapter_for(job.provider_adapter)
+                                        .prepare_cancel(&ctx, &task_id)
+                                    {
+                                        spawn_upstream_cancel(
+                                            job.generation_id.clone(),
+                                            job.provider_id.clone(),
+                                            req,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let payload = serde_json::to_value(&job).unwrap_or_else(|_| json!({}));
             Some(v4_json_response(
@@ -2732,7 +3512,7 @@ mod tests {
     use crate::routes::ApiStoragePort;
     use http_body_util::BodyExt;
     use std::collections::BTreeSet;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -3547,5 +4327,969 @@ mod tests {
         assert_eq!(receipt["ok"], true);
         assert_eq!(receipt["mime"], "video/mp4");
         assert_eq!(receipt["bytes"], mp4_bytes.len());
+    }
+
+    fn count_settled_frames(client: &PushClient, generation_id: &str) -> usize {
+        let mut count = 0;
+        while let Some(outgoing) = client.try_next() {
+            if let crate::push::client::Outgoing::Text(frame) = outgoing {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&frame) {
+                    if parsed["type"] == "media_generation.settled"
+                        && parsed["generationId"] == generation_id
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    fn make_persisted_job(
+        generation_id: &str,
+        owner_user_id: i64,
+        modality: MediaModality,
+        status: MediaGenerationStatus,
+        model_id: &str,
+        provider_id: &str,
+        credential_id: Option<&str>,
+        adapter: tofu_contracts::generated_media_generation::MediaProviderAdapter,
+        provider_task_id: Option<&str>,
+    ) -> MediaGenerationJob {
+        use tofu_contracts::generated_media_generation::{
+            MediaQuotaStatus, SubscriptionSource, SubscriptionSourceKind,
+        };
+        let now_ms = now_millis();
+        MediaGenerationJob {
+            generation_id: generation_id.to_owned(),
+            owner_user_id,
+            tenant_id: String::new(),
+            conversation_id: None,
+            modality,
+            status,
+            progress_percent: Some(25),
+            stage_message: Some("Rendering".to_owned()),
+            prompt: "Recovered prompt".to_owned(),
+            model_id: model_id.to_owned(),
+            creator_id: "google".to_owned(),
+            wire_model_id: model_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            provider_name: "Provider".to_owned(),
+            provider_adapter: adapter,
+            execution_protocol: MediaExecutionProtocol::AsyncPoll,
+            subscription_source: SubscriptionSource {
+                source_kind: SubscriptionSourceKind::Oauth,
+                provider_id: provider_id.to_owned(),
+                provider_name: "Provider".to_owned(),
+                subscription_id: None,
+                credential_id: credential_id.map(str::to_owned),
+                account_id: None,
+                account_alias: None,
+                channel_tier: 0,
+                quota_status: MediaQuotaStatus::Ok,
+                quota_remaining_percent: None,
+                overflow_available: false,
+                unlocked_modalities: vec![modality],
+            },
+            params: Map::new(),
+            input_refs: Vec::new(),
+            provider_task_id: provider_task_id.map(str::to_owned),
+            assets: Vec::new(),
+            revised_prompt: None,
+            response_text: None,
+            pricing_estimate: None,
+            actual_cost_usd: None,
+            currency: Some("USD".to_owned()),
+            error: None,
+            error_code: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            started_at_ms: Some(now_ms),
+            finished_at_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_recovered_resumes_rendering_job_and_fails_unsupported_poll() {
+        use tofu_contracts::generated_media_generation::MediaProviderAdapter;
+
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_for_srv = base_url.clone();
+        let mp4_for_srv = mp4_bytes.clone();
+        let poll_hits = Arc::new(AtomicUsize::new(0));
+        let poll_hits_srv = Arc::clone(&poll_hits);
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let base = base_for_srv.clone();
+                let mp4 = mp4_for_srv.clone();
+                let hits = Arc::clone(&poll_hits_srv);
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, ct, body) = if path.contains("operations/veo-rec-1") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            200,
+                            "application/json",
+                            serde_json::to_vec(&json!({
+                                "done": true,
+                                "response": {
+                                    "generateVideoResponse": {
+                                        "generatedSamples": [{
+                                            "video": {"uri": format!("{base}/files/rec.mp4")}
+                                        }]
+                                    }
+                                }
+                            }))
+                            .unwrap(),
+                        )
+                    } else if path.contains("operations/veo-rec-cancel") {
+                        (200, "application/json", br#"{"done":false}"#.to_vec())
+                    } else if path.contains("/files/rec.mp4") {
+                        (200, "video/mp4", mp4)
+                    } else {
+                        (404, "text/plain", b"missing".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_store = GenerationStore::open(tmp.path());
+        let resumable_job = make_persisted_job(
+            "mgen_rec_ok",
+            1,
+            MediaModality::Video,
+            MediaGenerationStatus::Rendering,
+            "veo-3.1-generate-preview",
+            "oauth_google_gemini",
+            Some("cred_gemini"),
+            MediaProviderAdapter::GoogleGemini,
+            Some("operations/veo-rec-1"),
+        );
+        gen_store.save_job(&resumable_job).unwrap();
+
+        let cancellable_job = make_persisted_job(
+            "mgen_rec_cancel",
+            1,
+            MediaModality::Video,
+            MediaGenerationStatus::Rendering,
+            "veo-3.1-generate-preview",
+            "oauth_google_gemini",
+            Some("cred_gemini"),
+            MediaProviderAdapter::GoogleGemini,
+            Some("operations/veo-rec-cancel"),
+        );
+        gen_store.save_job(&cancellable_job).unwrap();
+
+        // Sync-only modality (image on GoogleGemini) has no prepare_poll target -> recovery_unavailable.
+        let unsupported_job = make_persisted_job(
+            "mgen_rec_unsup",
+            1,
+            MediaModality::Image,
+            MediaGenerationStatus::Rendering,
+            "gemini-3.1-flash-image-preview",
+            "oauth_google_gemini",
+            Some("cred_gemini"),
+            MediaProviderAdapter::GoogleGemini,
+            Some("resp-sync-1"),
+        );
+        gen_store.save_job(&unsupported_job).unwrap();
+
+        // Fresh NativeRoutes simulates process restart with empty in-memory runtime.
+        let hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new("1".to_owned(), "req-rec".to_owned(), 64));
+        let sock_id = hub.register(Arc::clone(&client), hub.generation()).unwrap();
+        hub.subscribe(sock_id, "media_generation", "*");
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore {
+            doc: sample_v2_doc(&base_url, None),
+        }))
+        .with_data_dir(tmp.path())
+        .with_push_hub(Arc::clone(&hub));
+
+        routes
+            .media_generation_runtime()
+            .ensure_recovered(&routes, &gen_store)
+            .await;
+
+        // Unsupported job settles immediately to Failed(recovery_unavailable).
+        let unsup = gen_store.get_job(1, "mgen_rec_unsup").unwrap().unwrap();
+        assert_eq!(unsup.status, MediaGenerationStatus::Failed);
+        assert_eq!(unsup.error_code.as_deref(), Some("recovery_unavailable"));
+
+        // Resumed job is registered in active cancellation map and can be cancelled.
+        let owner1 = owner_ctx(1);
+        let cancel_resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/media/generations/mgen_rec_cancel/cancel",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner1),
+            "req-rec-cancel",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gen_store
+                .get_job(1, "mgen_rec_cancel")
+                .unwrap()
+                .unwrap()
+                .status,
+            MediaGenerationStatus::Cancelled
+        );
+
+        // Resumable job finishes polling and transitions to Ready.
+        let mut recovered_status = MediaGenerationStatus::Rendering;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let current = gen_store.get_job(1, "mgen_rec_ok").unwrap().unwrap();
+            recovered_status = current.status;
+            if recovered_status.is_terminal() {
+                assert_eq!(current.assets.len(), 1);
+                assert_eq!(current.assets[0].mime_type, "video/mp4");
+                break;
+            }
+        }
+        assert_eq!(recovered_status, MediaGenerationStatus::Ready);
+        assert_eq!(poll_hits.load(Ordering::SeqCst), 1);
+
+        // Wait briefly for cancelled resumed worker to exit and confirm single settled events.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        while let Some(outgoing) = client.try_next() {
+            if let crate::push::client::Outgoing::Text(frame) = outgoing {
+                let parsed: Value = serde_json::from_str(&frame).unwrap();
+                if parsed["type"] == "media_generation.settled" {
+                    if let Some(id) = parsed["generationId"].as_str() {
+                        *counts.entry(id.to_owned()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(counts.get("mgen_rec_ok").copied(), Some(1));
+        assert_eq!(counts.get("mgen_rec_cancel").copied(), Some(1));
+        assert_eq!(counts.get("mgen_rec_unsup").copied(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn poll_retries_transient_503_and_429_retry_after_and_fails_fast_on_404() {
+        use tofu_contracts::generated_media_generation::MediaProviderAdapter;
+
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+        let transient_hits = Arc::new(AtomicUsize::new(0));
+        let permanent_hits = Arc::new(AtomicUsize::new(0));
+        let retry_timestamps = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let base_srv = base_url.clone();
+        let t_hits_srv = Arc::clone(&transient_hits);
+        let p_hits_srv = Arc::clone(&permanent_hits);
+        let ts_srv = Arc::clone(&retry_timestamps);
+        let mp4_srv = mp4_bytes.clone();
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let base = base_srv.clone();
+                let t_hits = Arc::clone(&t_hits_srv);
+                let p_hits = Arc::clone(&p_hits_srv);
+                let ts = Arc::clone(&ts_srv);
+                let mp4 = mp4_srv.clone();
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let reply = if path.contains("operations/flaky") {
+                        let attempt = t_hits.fetch_add(1, Ordering::SeqCst);
+                        ts.lock().unwrap().push(std::time::Instant::now());
+                        match attempt {
+                            0 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".as_bytes().to_vec(),
+                            1 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".as_bytes().to_vec(),
+                            _ => {
+                                let body = serde_json::to_vec(&json!({
+                                    "done": true,
+                                    "response": {
+                                        "generateVideoResponse": {
+                                            "generatedSamples": [{
+                                                "video": {"uri": format!("{base}/ok.mp4")}
+                                            }]
+                                        }
+                                    }
+                                })).unwrap();
+                                let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                                out.extend_from_slice(&body);
+                                out
+                            }
+                        }
+                    } else if path.contains("operations/gone") {
+                        p_hits.fetch_add(1, Ordering::SeqCst);
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone".to_vec()
+                    } else {
+                        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", mp4.len()).into_bytes();
+                        out.extend_from_slice(&mp4);
+                        out
+                    };
+                    let _ = socket.write_all(&reply).await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = GenerationStore::open(tmp.path());
+        let adapter = adapter_for(MediaProviderAdapter::GoogleGemini);
+        let ctx = AdapterContext {
+            base_url: base_url.clone(),
+            wire_model_id: "veo-3.1-generate-preview".to_owned(),
+            provider_id: "oauth_google_gemini".to_owned(),
+            api_key: String::new(),
+            use_oauth_bearer: false,
+            extra_headers: Vec::new(),
+        };
+
+        let mut flaky_job = make_persisted_job(
+            "mgen_flaky",
+            1,
+            MediaModality::Video,
+            MediaGenerationStatus::Rendering,
+            "veo-3.1-generate-preview",
+            "oauth_google_gemini",
+            None,
+            MediaProviderAdapter::GoogleGemini,
+            Some("operations/flaky"),
+        );
+        store.save_job(&flaky_job).unwrap();
+        let poll_req = adapter
+            .prepare_poll(&ctx, MediaModality::Video, "operations/flaky")
+            .unwrap();
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let outcome = poll_async_generation(
+            None,
+            &store,
+            adapter.as_ref(),
+            &mut flaky_job,
+            &ctx,
+            "operations/flaky",
+            poll_req,
+            Duration::from_secs(10),
+            &mut cancel_rx,
+        )
+        .await;
+        match outcome {
+            PollLoopOutcome::Ready { assets, .. } => assert_eq!(assets[0].bytes, mp4_bytes),
+            other => panic!("expected Ready after transient 503/429 retries, got {other:?}"),
+        }
+        assert_eq!(transient_hits.load(Ordering::SeqCst), 3);
+        let times = retry_timestamps.lock().unwrap().clone();
+        assert_eq!(times.len(), 3);
+        assert!(
+            times[2].duration_since(times[1]) >= Duration::from_millis(850),
+            "expected Retry-After: 1 delay between attempt 2 and 3, got {:?}",
+            times[2].duration_since(times[1])
+        );
+
+        let mut gone_job = make_persisted_job(
+            "mgen_gone",
+            1,
+            MediaModality::Video,
+            MediaGenerationStatus::Rendering,
+            "veo-3.1-generate-preview",
+            "oauth_google_gemini",
+            None,
+            MediaProviderAdapter::GoogleGemini,
+            Some("operations/gone"),
+        );
+        store.save_job(&gone_job).unwrap();
+        let gone_req = adapter
+            .prepare_poll(&ctx, MediaModality::Video, "operations/gone")
+            .unwrap();
+        let gone_outcome = poll_async_generation(
+            None,
+            &store,
+            adapter.as_ref(),
+            &mut gone_job,
+            &ctx,
+            "operations/gone",
+            gone_req,
+            Duration::from_secs(10),
+            &mut cancel_rx,
+        )
+        .await;
+        assert!(matches!(gone_outcome, PollLoopOutcome::Failed { .. }));
+        assert_eq!(
+            permanent_hits.load(Ordering::SeqCst),
+            1,
+            "permanent 404 must fail immediately without retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_api_key_on_non_loopback_last_candidate_fails_without_http() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FakeRoutingStore {
+            doc: sample_v2_doc("http://198.51.100.1:9", None),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let owner1 = owner_ctx(1);
+        let create_body = serde_json::to_vec(&json!({
+            "modality": "image",
+            "prompt": "Should fail before sending HTTP",
+            "model_id": "gemini-3.1-flash-image-preview",
+            "wait": true
+        }))
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        let started = std::time::Instant::now();
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/media/generations",
+            None,
+            &hdrs,
+            &create_body,
+            Some(&owner1),
+            "req-no-cred",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = read_body_json(resp).await;
+        assert_eq!(body["data"]["status"], "failed");
+        assert_eq!(body["data"]["error_code"], "missing_provider_credentials");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "must fail immediately without attempting outbound connect to 198.51.100.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_invokes_upstream_prepare_cancel_and_publishes_settled_once() {
+        let cancel_hits = Arc::new(AtomicUsize::new(0));
+        let cancel_hits_srv = Arc::clone(&cancel_hits);
+        let saw_runway_version = Arc::new(Mutex::new(false));
+        let saw_ver_srv = Arc::clone(&saw_runway_version);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = Arc::clone(&cancel_hits_srv);
+                let saw_ver = Arc::clone(&saw_ver_srv);
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first = raw.lines().next().unwrap_or("GET / HTTP/1.1");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, ct, body) = if method == "POST" && path.contains("/text_to_video")
+                    {
+                        (200, "application/json", br#"{"id":"rw-task-99"}"#.to_vec())
+                    } else if method == "DELETE" && path == "/v1/tasks/rw-task-99" {
+                        if raw
+                            .to_ascii_lowercase()
+                            .contains("x-runway-version: 2024-11-06")
+                        {
+                            *saw_ver.lock().unwrap() = true;
+                        }
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        (204, "application/json", Vec::new())
+                    } else if method == "GET" && path == "/v1/tasks/rw-task-99" {
+                        (
+                            200,
+                            "application/json",
+                            br#"{"id":"rw-task-99","status":"RUNNING","progress":0.3}"#.to_vec(),
+                        )
+                    } else {
+                        (404, "text/plain", b"not found".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "providers": [{
+                "provider_id": "runway",
+                "display_name": "Runway",
+                "protocol": "openai",
+                "base_url": base_url
+            }],
+            "provider_accesses": [{
+                "provider_access_id": "acc_rw",
+                "provider_id": "runway",
+                "enabled": true
+            }],
+            "connections": [{
+                "connection_id": "conn_rw",
+                "provider_access_id": "acc_rw",
+                "provider_id": "runway",
+                "base_url": base_url,
+                "protocol": "openai",
+                "enabled": true
+            }],
+            "credentials": [{
+                "credential_id": "cred_rw",
+                "provider_access_id": "acc_rw",
+                "provider_id": "runway",
+                "kind": "api_key",
+                "enabled": true
+            }],
+            "offerings": [{
+                "offering_id": "off_gen4",
+                "provider_access_id": "acc_rw",
+                "connection_id": "conn_rw",
+                "credential_id": "cred_rw",
+                "model": {
+                    "creator_id": "runway",
+                    "model_id": "gen4_turbo"
+                },
+                "wire_model_id": "gen4_turbo",
+                "capabilities": ["video_gen"],
+                "enabled": true,
+                "priority": 1
+            }],
+            "deployments": [{
+                "deployment_id": "dep_gen4",
+                "offering_id": "off_gen4",
+                "connection_id": "conn_rw",
+                "credential_id": "cred_rw",
+                "wire_model_id": "gen4_turbo",
+                "enabled": true,
+                "priority": 1
+            }]
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = Arc::new(PushHub::new());
+        let client = Arc::new(PushClient::new(
+            "1".to_owned(),
+            "req-ws-cancel".to_owned(),
+            64,
+        ));
+        let sock_id = hub.register(Arc::clone(&client), hub.generation()).unwrap();
+        hub.subscribe(sock_id, "media_generation", "*");
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore { doc }))
+            .with_data_dir(tmp.path())
+            .with_push_hub(Arc::clone(&hub));
+        let owner1 = owner_ctx(1);
+
+        let create_body = serde_json::to_vec(&json!({
+            "modality": "video",
+            "prompt": "Slow pan across alpine lake",
+            "model_id": "gen4_turbo",
+            "wait": false
+        }))
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        let create_resp = handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/media/generations",
+            None,
+            &hdrs,
+            &create_body,
+            Some(&owner1),
+            "req-rw-create",
+        )
+        .await
+        .unwrap();
+        let gen_id = read_body_json(create_resp).await["data"]["generation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Wait until provider_task_id is persisted (Rendering).
+        let gen_store = GenerationStore::open(tmp.path());
+        for _ in 0..80 {
+            if let Some(j) = gen_store.get_job(1, &gen_id).unwrap() {
+                if j.provider_task_id.as_deref() == Some("rw-task-99") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Cancel twice; only 1 upstream DELETE and 1 media_generation.settled must fire.
+        for req_id in ["req-rw-cancel-1", "req-rw-cancel-2"] {
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                &format!("/api/v4/media/generations/{gen_id}/cancel"),
+                None,
+                &HeaderMap::new(),
+                &[],
+                Some(&owner1),
+                req_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(read_body_json(resp).await["data"]["status"], "cancelled");
+        }
+
+        for _ in 0..80 {
+            if cancel_hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+        assert!(*saw_runway_version.lock().unwrap());
+        assert_eq!(count_settled_frames(&client, &gen_id), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_input_refs_roundtrips_api_images_rejects_traversal_and_routes_av_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uploads = tmp.path().join("uploads");
+        let images_dir = uploads.join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01];
+        std::fs::write(images_dir.join("gen_42.png"), &png).unwrap();
+        std::fs::write(uploads.join("secret.txt"), b"top-secret").unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore { doc: json!({}) }))
+            .with_data_dir(tmp.path().join("data"))
+            .with_uploads_dir(&uploads);
+        let store = GenerationStore::open(&routes.data_dir());
+
+        let ok_ref = MediaInputRef {
+            role: MediaInputRole::ReferenceImage,
+            asset_id: None,
+            url: Some("/api/images/gen_42.png?v=1".to_owned()),
+            data_uri: None,
+            mime_type: None,
+            name: None,
+        };
+        let uri = resolve_single_input_ref(&routes, &store, 1, &ok_ref)
+            .await
+            .unwrap();
+        assert_eq!(
+            uri,
+            format!("data:image/png;base64,{}", STANDARD.encode(&png))
+        );
+
+        for bad in [
+            "/api/images/../secret.txt",
+            "/api/images/%2e%2e%2fsecret.txt",
+            "/api/images/%2e%2e%5csecret.txt",
+            "/api/images/sub/gen_42.png",
+            "/api/images/.",
+            "/api/images/..",
+        ] {
+            let bad_ref = MediaInputRef {
+                role: MediaInputRole::ReferenceImage,
+                asset_id: None,
+                url: Some(bad.to_owned()),
+                data_uri: None,
+                mime_type: None,
+                name: None,
+            };
+            assert!(
+                resolve_single_input_ref(&routes, &store, 1, &bad_ref)
+                    .await
+                    .is_err(),
+                "traversal ref {bad} must be rejected"
+            );
+        }
+
+        let refs = vec![
+            MediaInputRef {
+                role: MediaInputRole::ReferenceImage,
+                asset_id: None,
+                url: None,
+                data_uri: Some("data:image/png;base64,AA==".to_owned()),
+                mime_type: None,
+                name: None,
+            },
+            MediaInputRef {
+                role: MediaInputRole::SourceAudio,
+                asset_id: None,
+                url: None,
+                data_uri: Some("data:audio/mpeg;base64,BB==".to_owned()),
+                mime_type: None,
+                name: None,
+            },
+            MediaInputRef {
+                role: MediaInputRole::SourceVideo,
+                asset_id: None,
+                url: None,
+                data_uri: Some("data:video/mp4;base64,CC==".to_owned()),
+                mime_type: None,
+                name: None,
+            },
+        ];
+        let resolved = resolve_media_inputs(&routes, &store, 1, &refs)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.reference_image_uris,
+            vec!["data:image/png;base64,AA=="]
+        );
+        assert_eq!(
+            resolved.source_audio_uris,
+            vec!["data:audio/mpeg;base64,BB=="]
+        );
+        assert_eq!(
+            resolved.source_video_uris,
+            vec!["data:video/mp4;base64,CC=="]
+        );
+    }
+
+    #[tokio::test]
+    async fn download_remote_assets_blocks_redirect_to_loopback() {
+        let secret_hits = Arc::new(AtomicUsize::new(0));
+        let secret_hits_srv = Arc::clone(&secret_hits);
+        let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = secret_listener.accept().await {
+                secret_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        crate::spawn_task(async move {
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{secret_addr}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+
+        let provider_base = format!("http://{redirect_addr}");
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let err = download_remote_assets(
+            &[RemoteAssetRef {
+                url: format!("{provider_base}/asset.png"),
+                headers: vec![("Authorization".to_owned(), "Bearer secret".to_owned())],
+                mime_hint: Some("image/png".to_owned()),
+                duration_s: None,
+                revised_prompt: None,
+            }],
+            &provider_base,
+            &mut cancel_rx,
+        )
+        .await
+        .expect_err("302 redirect to 127.0.0.1 must be blocked");
+        assert!(
+            err.contains("Blocked redirect target"),
+            "unexpected redirect error: {err}"
+        );
+        assert_eq!(secret_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resolve_route_adapter_context_resolves_oauth_bearers_without_principal() {
+        use crate::routes::fernet::seal_bound_secret;
+        use tofu_contracts::generated_media_generation::{
+            MediaExecutionProtocol, MediaModelCapability, MediaProviderAdapter, MediaQuotaStatus,
+            PricingEstimate, SubscriptionSource, SubscriptionSourceKind,
+        };
+
+        struct SecretStore {
+            secrets: Mutex<HashMap<(i64, String, String), String>>,
+        }
+        impl ApiStoragePort for SecretStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "model_routing.secret.get" {
+                    let key = (
+                        payload["owner_user_id"].as_i64().unwrap_or(0),
+                        payload["tenant_id"].as_str().unwrap_or("").to_owned(),
+                        payload["secret_reference"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    if let Some(ct) = self.secrets.lock().unwrap().get(&key).cloned() {
+                        return Ok(json!({"ciphertext": ct}));
+                    }
+                }
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({}))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SecretStore {
+            secrets: Mutex::new(HashMap::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        let future_exp = now_seconds() + 3600.0;
+        for (reference, payload) in [
+            (
+                "oauth_token:codex",
+                json!({
+                    "credential_source": "tofu",
+                    "access_token": "codex-tool-bearer",
+                    "account_id": "acct-tool-1",
+                    "expire": future_exp,
+                }),
+            ),
+            (
+                "oauth_token:claude",
+                json!({
+                    "credential_source": "tofu",
+                    "access_token": "claude-tool-bearer",
+                    "expire": future_exp,
+                }),
+            ),
+        ] {
+            let ct = seal_bound_secret(
+                &routes.config_dir(),
+                &payload.to_string(),
+                super::super::providers::MODEL_ROUTING_SECRET_PURPOSE,
+                9,
+                reference,
+            )
+            .unwrap();
+            store
+                .secrets
+                .lock()
+                .unwrap()
+                .insert((9, "tenant-x".to_owned(), reference.to_owned()), ct);
+        }
+
+        let make_route = |sub_id: &str| CompiledMediaRoute {
+            capability: MediaModelCapability {
+                creator_id: sub_id.to_owned(),
+                model_id: "m1".to_owned(),
+                wire_model_id: "m1".to_owned(),
+                display_name: "M1".to_owned(),
+                provider_id: format!("oauth_{sub_id}"),
+                provider_name: sub_id.to_owned(),
+                offering_id: "off-1".to_owned(),
+                deployment_id: "dep-1".to_owned(),
+                modality: MediaModality::Image,
+                capability: "image_gen".to_owned(),
+                input_modalities: Vec::new(),
+                output_modalities: Vec::new(),
+                execution_protocol: MediaExecutionProtocol::Sync,
+                provider_adapter: MediaProviderAdapter::Openai,
+                supports_edit: false,
+                supports_first_last_frame: false,
+                supports_lyrics: false,
+                supports_instrumental: false,
+                supports_native_audio: false,
+                parameters: Vec::new(),
+                media_profile: None,
+                media_pricing: None,
+                subscription_source: SubscriptionSource {
+                    source_kind: SubscriptionSourceKind::Oauth,
+                    provider_id: format!("oauth_{sub_id}"),
+                    provider_name: sub_id.to_owned(),
+                    subscription_id: Some(sub_id.to_owned()),
+                    credential_id: None,
+                    account_id: None,
+                    account_alias: None,
+                    channel_tier: 0,
+                    quota_status: MediaQuotaStatus::Ok,
+                    quota_remaining_percent: None,
+                    overflow_available: false,
+                    unlocked_modalities: vec![MediaModality::Image],
+                },
+                pricing_estimate: PricingEstimate {
+                    currency: "USD".to_owned(),
+                    unit: "per_image".to_owned(),
+                    unit_price: None,
+                    estimated_cost: None,
+                    tier: None,
+                    estimated: false,
+                    pricing_known: false,
+                    included_in_subscription: true,
+                },
+                priority: 1,
+            },
+            base_url: "https://api.example.invalid/v1".to_owned(),
+            protocol: "openai".to_owned(),
+            connection_id: "c1".to_owned(),
+            provider_access_id: "a1".to_owned(),
+            credential_id: "cr1".to_owned(),
+            credential_kind: "oauth".to_owned(),
+            secret_reference: String::new(),
+            account_secret_reference: None,
+            account_id: None,
+            extra_headers: Vec::new(),
+        };
+
+        let empty_doc = Map::new();
+        let codex_ctx = resolve_route_adapter_context(
+            &routes,
+            9,
+            "tenant-x",
+            None,
+            &empty_doc,
+            &make_route("codex"),
+        )
+        .await;
+        assert_eq!(codex_ctx.api_key, "codex-tool-bearer");
+        assert!(codex_ctx
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "chatgpt-account-id" && v == "acct-tool-1"));
+
+        let claude_ctx = resolve_route_adapter_context(
+            &routes,
+            9,
+            "tenant-x",
+            None,
+            &empty_doc,
+            &make_route("claude"),
+        )
+        .await;
+        assert_eq!(claude_ctx.api_key, "claude-tool-bearer");
     }
 }

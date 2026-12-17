@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use tofu_contracts::generated_media_generation::{
     MediaAsset, MediaGenerationJob, MediaGenerationStatus, MediaModality,
@@ -240,6 +241,15 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Outcome of a lock-fenced job write on [`GenerationStore`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobCommitOutcome {
+    pub job: MediaGenerationJob,
+    /// `true` strictly for the single caller that transitioned the persisted
+    /// job from non-terminal (or absent) into a terminal state.
+    pub transitioned_to_terminal: bool,
+}
+
 /// Crash-consistent owner-scoped durable store for multimodal generation jobs,
 /// binary media assets, and spend ledger entries.
 #[derive(Clone, Debug)]
@@ -266,6 +276,31 @@ impl GenerationStore {
         self.owner_dir(owner_user_id).join("assets")
     }
 
+    fn lock_owner_jobs(&self, owner_user_id: i64) -> io::Result<fs::File> {
+        let dir = self.jobs_dir(owner_user_id);
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(".jobs.lock");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid media generation jobs lock file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }
+
     pub fn save_job(&self, job: &MediaGenerationJob) -> io::Result<()> {
         if !is_safe_id(&job.generation_id) {
             return Err(io::Error::new(
@@ -279,6 +314,64 @@ impl GenerationStore {
         let bytes = serde_json::to_vec_pretty(job)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         atomic_write_bytes(&path, &bytes)
+    }
+
+    /// Persist `job` under the owner's exclusive job lock unless the on-disk
+    /// record is already terminal (in which case the terminal record wins and
+    /// `transitioned_to_terminal` is `false`).
+    pub fn commit_job(&self, job: &MediaGenerationJob) -> io::Result<JobCommitOutcome> {
+        if !is_safe_id(&job.generation_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid generation_id",
+            ));
+        }
+        let _lock = self.lock_owner_jobs(job.owner_user_id)?;
+        if let Some(existing) = self.get_job(job.owner_user_id, &job.generation_id)? {
+            if existing.status.is_terminal() {
+                return Ok(JobCommitOutcome {
+                    job: existing,
+                    transitioned_to_terminal: false,
+                });
+            }
+        }
+        self.save_job(job)?;
+        Ok(JobCommitOutcome {
+            job: job.clone(),
+            transitioned_to_terminal: job.status.is_terminal(),
+        })
+    }
+
+    /// Atomically load, mutate, and persist an existing job under the owner's
+    /// exclusive job lock only when the persisted job is still non-terminal.
+    pub fn update_job_if_non_terminal<F>(
+        &self,
+        owner_user_id: i64,
+        generation_id: &str,
+        mutate: F,
+    ) -> io::Result<Option<JobCommitOutcome>>
+    where
+        F: FnOnce(&mut MediaGenerationJob),
+    {
+        if !is_safe_id(generation_id) {
+            return Ok(None);
+        }
+        let _lock = self.lock_owner_jobs(owner_user_id)?;
+        let Some(mut existing) = self.get_job(owner_user_id, generation_id)? else {
+            return Ok(None);
+        };
+        if existing.status.is_terminal() {
+            return Ok(Some(JobCommitOutcome {
+                job: existing,
+                transitioned_to_terminal: false,
+            }));
+        }
+        mutate(&mut existing);
+        self.save_job(&existing)?;
+        Ok(Some(JobCommitOutcome {
+            transitioned_to_terminal: existing.status.is_terminal(),
+            job: existing,
+        }))
     }
 
     pub fn get_job(
@@ -506,7 +599,7 @@ impl GenerationStore {
                         Some("Interrupted before submission".to_owned()),
                         now_ms,
                     );
-                    let _ = self.save_job(&job);
+                    let _ = self.commit_job(&job);
                 }
             }
         }
@@ -688,6 +781,64 @@ mod tests {
             orphan.error_code.as_deref(),
             Some("interrupted_before_submit")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn commit_job_fences_terminal_transition_to_single_winner() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tofu_media_gen_fence_test_{}_{}",
+            std::process::id(),
+            next_generation_id(1)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = GenerationStore::open(&tmp);
+
+        let mut job = sample_job(11, "mgen_fence_1", MediaModality::Video);
+        transition_job(
+            &mut job,
+            MediaGenerationStatus::Submitting,
+            Some(10),
+            None,
+            1000,
+        )
+        .unwrap();
+        let non_term = store.commit_job(&job).unwrap();
+        assert!(!non_term.transitioned_to_terminal);
+
+        let first = store
+            .update_job_if_non_terminal(11, "mgen_fence_1", |j| {
+                let _ = transition_job(j, MediaGenerationStatus::Cancelled, Some(10), None, 1100);
+            })
+            .unwrap()
+            .unwrap();
+        assert!(first.transitioned_to_terminal);
+        assert_eq!(first.job.status, MediaGenerationStatus::Cancelled);
+
+        // Concurrent/late Ready commit cannot overwrite Cancelled or win settlement twice.
+        let mut stale_ready = job.clone();
+        transition_job(
+            &mut stale_ready,
+            MediaGenerationStatus::Ready,
+            None,
+            None,
+            1200,
+        )
+        .unwrap();
+        let second = store.commit_job(&stale_ready).unwrap();
+        assert!(!second.transitioned_to_terminal);
+        assert_eq!(second.job.status, MediaGenerationStatus::Cancelled);
+
+        // Second cancel also reports transitioned_to_terminal = false.
+        let third = store
+            .update_job_if_non_terminal(11, "mgen_fence_1", |j| {
+                let _ = transition_job(j, MediaGenerationStatus::Cancelled, Some(10), None, 1300);
+            })
+            .unwrap()
+            .unwrap();
+        assert!(!third.transitioned_to_terminal);
+        assert_eq!(third.job.status, MediaGenerationStatus::Cancelled);
 
         let _ = fs::remove_dir_all(&tmp);
     }

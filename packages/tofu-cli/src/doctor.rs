@@ -13,7 +13,7 @@ use crate::dispatch;
 use crate::http_client::{self, percent_encode};
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
@@ -96,155 +96,31 @@ pub fn lookup_setting(ambient: &Env, dotenv: &Env, key: &str) -> Option<String> 
     None
 }
 
-/// Extract repeated single-value options from a forwarded argument list.
-pub fn forwarded_option_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let item = args[index].as_str();
-        if item == name {
-            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
-                return Err(format!("{name} requires a value"));
-            }
-            values.push(args[index + 1].clone());
-            index += 2;
-            continue;
-        }
-        if let Some(rest) = item.strip_prefix(&format!("{name}=")) {
-            if rest.is_empty() {
-                return Err(format!("{name} requires a value"));
-            }
-            values.push(rest.to_owned());
-        }
-        index += 1;
-    }
-    if values.len() > 1 {
-        return Err(format!("{name} may be supplied only once"));
-    }
-    Ok(values)
-}
-
-/// Exact port of `tofu ctl::_forwarded_server_options_error`.
+/// Validate lifecycle options with the manager's native worker parser.
 pub fn validate_forwarded_server_options(
     project: &Path,
     args: &[String],
     server_env: &Env,
 ) -> Option<String> {
-    const VALUE_OPTIONS: &[&str] = &["--host", "--port", "--certfile", "--keyfile", "--workers"];
-    let mut seen_flags: BTreeSet<&str> = BTreeSet::new();
-    let mut index = 0;
-    while index < args.len() {
-        let item = args[index].as_str();
-        if item == "--no-tls" {
-            if !seen_flags.insert("--no-tls") {
-                return Some("--no-tls may be supplied only once".into());
-            }
-            index += 1;
-            continue;
-        }
-        if VALUE_OPTIONS.contains(&item) {
-            if index + 1 >= args.len() || args[index + 1].starts_with("--") {
-                return Some(format!("{item} requires a value"));
-            }
-            index += 2;
-            continue;
-        }
-        if let Some((opt, val)) = item.split_once('=') {
-            if VALUE_OPTIONS.contains(&opt) {
-                if val.is_empty() {
-                    return Some(format!("{opt} requires a value"));
-                }
-                index += 1;
-                continue;
-            }
-        }
-        if item.starts_with('-') {
-            return Some("unsupported server option. Run `tofu ctl --help`".into());
-        }
-        return Some("positional server arguments are not supported".into());
+    let mut environment = resource_policy::read_project_dotenv(project);
+    environment.extend(
+        server_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let port = envpolicy::server_port(args, &environment);
+    if let Err(error) = tofu_manager::server_binary::worker_argv(&environment, port, args) {
+        return Some(error);
     }
-
-    let ports = match forwarded_option_values(args, "--port") {
-        Ok(v) => v,
-        Err(err) => return Some(err),
-    };
-    let raw_port = ports
-        .first()
-        .map(String::as_str)
-        .or_else(|| server_env.get("PORT").map(String::as_str));
-    if let Some(raw) = raw_port {
-        if envpolicy::valid_port(raw).is_none() {
-            let source = if !ports.is_empty() { "--port" } else { "PORT" };
-            return Some(format!(
-                "{source} must be an integer from 1 to 65535 (got {raw:?})"
-            ));
-        }
-    }
-
-    let workers = match forwarded_option_values(args, "--workers") {
-        Ok(v) => v,
-        Err(err) => return Some(err),
-    };
-    if let Some(raw_workers) = workers.first() {
-        let count = raw_workers.trim().parse::<i64>().unwrap_or(0);
-        if count != 1 {
-            return Some("--workers must be 1; scale with separate replicas".into());
-        }
-    }
-
-    let mut certs = Vec::new();
-    let mut keys = Vec::new();
-    for opt in ["--host", "--certfile", "--keyfile"] {
-        match forwarded_option_values(args, opt) {
-            Ok(vals) => {
-                if opt == "--certfile" {
-                    certs = vals;
-                } else if opt == "--keyfile" {
-                    keys = vals;
-                }
-            }
-            Err(err) => return Some(err),
-        }
-    }
-    let cert_configured = !certs.is_empty()
-        || server_env
-            .get("TLS_CERTFILE")
-            .is_some_and(|v| !v.is_empty());
-    let key_configured =
-        !keys.is_empty() || server_env.get("TLS_KEYFILE").is_some_and(|v| !v.is_empty());
-    if cert_configured != key_configured {
-        return Some("--certfile and --keyfile must be configured together".into());
-    }
-    if cert_configured && key_configured {
-        let cert_val = certs
-            .first()
-            .cloned()
-            .or_else(|| server_env.get("TLS_CERTFILE").cloned())
-            .unwrap_or_default();
-        let key_val = keys
-            .first()
-            .cloned()
-            .or_else(|| server_env.get("TLS_KEYFILE").cloned())
-            .unwrap_or_default();
-        for (label, raw_path) in [
-            ("--certfile/TLS_CERTFILE", cert_val),
-            ("--keyfile/TLS_KEYFILE", key_val),
-        ] {
-            let mut p = PathBuf::from(&raw_path);
-            if !p.is_absolute() {
-                p = project.join(p);
-            }
-            if !p.is_file() {
-                return Some(format!("{label} file does not exist: {}", p.display()));
-            }
-        }
-    }
-
-    let raw_tls = server_env.get("TOFU_TLS").map(|s| s.trim()).unwrap_or("");
+    // Preserve the CLI refusal for an unrecognized TLS setting. The native
+    // parser has already refused all recognized requests for HTTPS.
+    let raw_tls = environment
+        .get("TOFU_TLS")
+        .map(|value| value.trim())
+        .unwrap_or("");
     if !raw_tls.is_empty()
         && parse_env_boolean(raw_tls).is_none()
-        && !seen_flags.contains("--no-tls")
-        && !(cert_configured && key_configured)
+        && !args.iter().any(|arg| arg == "--no-tls")
     {
         return Some(format!(
             "unsupported TOFU_TLS={raw_tls:?}; expected 0/1, false/true, no/yes, off/on, or disabled/enabled"
@@ -254,12 +130,11 @@ pub fn validate_forwarded_server_options(
 }
 
 pub fn requested_server_port(args: &[String], server_env: &Env) -> Option<u16> {
-    let ports = forwarded_option_values(args, "--port").ok()?;
-    let raw = ports
-        .first()
-        .map(String::as_str)
-        .or_else(|| server_env.get("PORT").map(String::as_str))?;
-    envpolicy::valid_port(raw)
+    envpolicy::explicit_server_port(args).or_else(|| {
+        server_env
+            .get("PORT")
+            .and_then(|port| envpolicy::valid_port(port))
+    })
 }
 
 /// Resolve `PORT` for offline diagnostics and retain invalid-config evidence.
@@ -991,7 +866,7 @@ pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value
     })
 }
 
-/// Detect whether the manager's configured port disagrees with a live worker's `--port`.
+/// Detect whether the manager's configured port disagrees with a live worker's listener.
 pub fn worker_port_drift(
     manager_status: Option<&Value>,
     lock: &Map<String, Value>,
@@ -1004,9 +879,7 @@ pub fn worker_port_drift(
         return None;
     }
     let args: Vec<String> = cmdline.split_whitespace().map(str::to_owned).collect();
-    let declared_port = forwarded_option_values(&args, "--port")
-        .ok()
-        .and_then(|vals| vals.first().and_then(|v| envpolicy::valid_port(v)))?;
+    let declared_port = envpolicy::explicit_server_port(&args)?;
     let manager_port = manager_status
         .and_then(|s| s.get("port"))
         .and_then(Value::as_u64)
@@ -2685,6 +2558,17 @@ mod tests {
         );
         assert!(validate_forwarded_server_options(root, &["--unknown".into()], &empty).is_some());
         assert!(validate_forwarded_server_options(root, &["positional".into()], &empty).is_some());
+        let unknown_tls = Env::from([("TOFU_TLS".into(), "unrecognized".into())]);
+        assert!(validate_forwarded_server_options(root, &[], &unknown_tls)
+            .is_some_and(|error| error.starts_with("unsupported TOFU_TLS")));
+        assert!(
+            validate_forwarded_server_options(root, &["--no-tls".into()], &unknown_tls).is_none()
+        );
+        let https = Env::from([("TOFU_TLS".into(), "https".into())]);
+        assert!(
+            validate_forwarded_server_options(root, &["--no-tls".into()], &https)
+                .is_some_and(|error| error.contains("requests HTTPS"))
+        );
         assert!(validate_forwarded_server_options(
             root,
             &["--port".into(), "15000".into(), "--no-tls".into()],

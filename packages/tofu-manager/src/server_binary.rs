@@ -248,13 +248,16 @@ pub fn listen(env_host: Option<&str>, port: u16, legacy_args: &[String]) -> Stri
             }
             index += 1;
         } else if argument == "--port" {
-            if let Some(value) = legacy_args.get(index + 1).and_then(|v| v.parse().ok()) {
+            if let Some(value) = legacy_args
+                .get(index + 1)
+                .and_then(|v| v.trim().parse().ok())
+            {
                 port = value;
             }
             index += 2;
         } else if let Some(value) = argument
             .strip_prefix("--port=")
-            .and_then(|value| value.parse().ok())
+            .and_then(|value| value.trim().parse().ok())
         {
             port = value;
             index += 1;
@@ -282,9 +285,25 @@ pub fn serve_argv(listen: &str, legacy_args: &[String]) -> Result<Vec<String>, S
                 index += 2;
             }
             "--no-tls" => index += 1,
-            // The manager already resolved host/port into `listen`.
-            "--host" | "--port" => index += 2,
-            value if value.starts_with("--host=") || value.starts_with("--port=") => index += 1,
+            // The manager resolves host and port into the native listener.
+            // A legacy single-worker setting already matches the native host.
+            "--host" | "--port" | "--workers" => {
+                let value = legacy_args
+                    .get(index + 1)
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or_else(|| format!("{argument} requires a value"))?;
+                validate_legacy_option(argument, value)?;
+                index += 2;
+            }
+            value
+                if value.starts_with("--host=")
+                    || value.starts_with("--port=")
+                    || value.starts_with("--workers=") =>
+            {
+                let (option, value) = value.split_once('=').expect("matched option with equals");
+                validate_legacy_option(option, value)?;
+                index += 1;
+            }
             // A TLS or protocol option has no native listener; refuse instead
             // of starting a plaintext server that was asked to be HTTPS.
             "--certfile" | "--keyfile" => {
@@ -299,6 +318,21 @@ pub fn serve_argv(listen: &str, legacy_args: &[String]) -> Result<Vec<String>, S
         }
     }
     Ok(argv)
+}
+
+fn validate_legacy_option(option: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{option} requires a value"));
+    }
+    match option {
+        "--port" if value.trim().parse::<u16>().is_err() => {
+            Err("--port requires a TCP port from 0 to 65535".into())
+        }
+        "--workers" if value.trim().parse::<i64>().ok() != Some(1) => {
+            Err("--workers must be 1; scale with separate replicas".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// tofu-server loads ServerConfig::from_env before applying --listen. A valid
@@ -334,8 +368,8 @@ fn validate_front_environment(env: &Env) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the managed worker command for both restart admission and spawn.
-pub(crate) fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<String>, String> {
+/// Build and validate the native worker command for lifecycle clients and the manager.
+pub fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<String>, String> {
     validate_front_environment(env)?;
     let address = listen(env.get("BIND_HOST").map(String::as_str), port, args);
     let argv = serve_argv(&address, args)?;
@@ -611,6 +645,34 @@ chmod 700 "$2/release/tofu-sql-authority"
                 ("PORT".into(), "0".into()),
             ]);
             assert_eq!(worker_argv(&env, 18765, &args).unwrap()[2], args[1]);
+        }
+    }
+
+    #[test]
+    fn worker_argv_validates_legacy_options_for_the_native_process() {
+        let env = Env::new();
+        for args in [
+            vec![
+                "--workers".into(),
+                "1".into(),
+                "--port".into(),
+                " 18765 ".into(),
+            ],
+            vec!["--workers=1".into(), "--port=18765".into()],
+        ] {
+            let argv = worker_argv(&env, envpolicy::server_port(&args, &env), &args).unwrap();
+            assert_eq!(argv, ["serve", "--listen", "0.0.0.0:18765"]);
+        }
+        for (args, expected) in [
+            (vec!["--workers=2".into()], "--workers must be 1"),
+            (
+                vec!["--host".into(), "--listen".into(), "127.0.0.1:18765".into()],
+                "--host requires a value",
+            ),
+            (vec!["--port=65536".into()], "--port requires a TCP port"),
+        ] {
+            let result = worker_argv(&env, 18765, &args).unwrap_err();
+            assert!(result.contains(expected), "{result}");
         }
     }
 

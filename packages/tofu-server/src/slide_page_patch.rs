@@ -4,7 +4,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fs2::FileExt;
 #[cfg(target_os = "linux")]
-use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags, CWD};
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -37,27 +37,7 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
     if workdir != request.workdir.canonicalize()? || deck.file_name() != Some("deck".as_ref()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    #[cfg(target_os = "linux")]
-    let lock = File::from(open(
-        workdir.join(".deck-edit.lock"),
-        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    #[cfg(not(target_os = "linux"))]
-    let lock = {
-        let lock_path = workdir.join(".deck-edit.lock");
-        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-        }
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?
-    };
+    let lock = crate::instance_lock::open_lockfile_nofollow(&workdir.join(".deck-edit.lock"))?;
     FileExt::lock_exclusive(&lock)?;
 
     let job_path = workdir.join("job.json");
@@ -875,5 +855,77 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700, "transaction dir must be 0o700");
+    }
+
+    #[test]
+    fn apply_rejects_symlink_and_fifo_deck_edit_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for existing in [true, false] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let isolated_project = root.path().join("no-browser");
+            fs::create_dir_all(&isolated_project).unwrap();
+            let workdir = build_valid_deck(root.path(), 7, "succeeded");
+            let victim = root.path().join("victim");
+            if existing {
+                fs::write(&victim, b"keep").unwrap();
+            }
+            symlink(&victim, workdir.join(".deck-edit.lock")).unwrap();
+            let err = apply(patch_request(workdir, isolated_project, 7, 9, json!([])))
+                .expect_err("symlink deck edit lock must be rejected");
+            assert_ne!(err.kind(), io::ErrorKind::NotFound);
+            if existing {
+                assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            } else {
+                assert!(
+                    !victim.exists(),
+                    "dangling symlink target must not be created"
+                );
+            }
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let isolated_project = root.path().join("no-browser");
+        fs::create_dir_all(&isolated_project).unwrap();
+        let workdir = build_valid_deck(root.path(), 7, "succeeded");
+        let fifo = workdir.join(".deck-edit.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let workdir_thread = workdir.clone();
+        let project_thread = isolated_project.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = apply(patch_request(
+                workdir_thread,
+                project_thread,
+                7,
+                9,
+                json!([]),
+            ))
+            .map(|_| ());
+            let _ = tx.send(res);
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("slide_page_patch::apply blocked on FIFO lock");
+            }
+        };
+        assert_eq!(
+            res.expect_err("FIFO deck edit lock must be rejected")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

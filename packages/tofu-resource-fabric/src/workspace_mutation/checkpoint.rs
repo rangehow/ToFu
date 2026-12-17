@@ -7,7 +7,7 @@ use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::Path,
 };
@@ -69,11 +69,26 @@ fn update(
     ) {
         Ok(fd) => {
             let file = File::from(fd);
-            if !file.metadata()?.is_file() {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let old: Checkpoint =
-                serde_json::from_reader(BufReader::new(file)).map_err(io::Error::other)?;
+            let limit = crate::network::public_page::MAX_REPLY_BYTES as u64;
+            if metadata.len() > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint receipt exceeds byte limit",
+                ));
+            }
+            let mut buf = Vec::new();
+            file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+            if buf.len() as u64 > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "checkpoint receipt exceeds byte limit",
+                ));
+            }
+            let old: Checkpoint = serde_json::from_slice(&buf).map_err(io::Error::other)?;
             let mut receipt = old.receipt;
             if let MutationReceipt::CommandRunning { boot } = &receipt {
                 if machine_boot().is_ok_and(|current| current != *boot) {
@@ -375,5 +390,41 @@ mod tests {
                 .receipt
                 .may_still_change_files()
         );
+    }
+
+    #[test]
+    fn oversize_checkpoint_json_is_rejected_while_exact_limit_succeeds() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("receipts");
+        let ticket = MutationTicket {
+            stream: "3".repeat(32),
+            sequence: 1,
+        };
+        assert_eq!(
+            seal_remote_mutation(&directory, &ticket).unwrap(),
+            MutationReceipt::NotStarted
+        );
+        let path = directory.join(format!("{}.json", ticket.stream));
+        let base = serde_json::to_vec(&Checkpoint {
+            sequence: 1,
+            receipt: MutationReceipt::NotStarted,
+        })
+        .unwrap();
+
+        let limit = crate::network::public_page::MAX_REPLY_BYTES;
+        let mut exact = base.clone();
+        exact.resize(limit, b' ');
+        fs::write(&path, &exact).unwrap();
+        assert_eq!(
+            seal_remote_mutation(&directory, &ticket).unwrap(),
+            MutationReceipt::NotStarted
+        );
+
+        let mut oversize = base;
+        oversize.resize(limit + 1, b' ');
+        fs::write(&path, &oversize).unwrap();
+        let err = seal_remote_mutation(&directory, &ticket)
+            .expect_err("oversize checkpoint must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

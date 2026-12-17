@@ -986,7 +986,50 @@ pub fn probe_image_size(data: &[u8]) -> Option<(u32, u32)> {
 
 // ── Atomic file write helper ──────────────────────────────
 
+fn open_atomic_temp(tmp: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        open(
+            tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map(std::fs::File::from)
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)
+    }
+}
+
+fn atomic_write_via_temp(tmp: &Path, path: &Path, data: &[u8]) -> Result<(), String> {
+    let mut fh = open_atomic_temp(tmp).map_err(|e| e.to_string())?;
+    let write_res = (|| -> Result<(), String> {
+        fh.write_all(data).map_err(|e| e.to_string())?;
+        fh.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    drop(fh);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1002,22 +1045,9 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(".{fname}.{pid}.{nanos}.tmp"));
-    let write_res = (|| -> Result<(), String> {
-        let mut fh = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        fh.write_all(data).map_err(|e| e.to_string())?;
-        fh.sync_all().map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.to_string());
-    }
-    Ok(())
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.{pid}.{nanos}.{seq}.tmp"));
+    atomic_write_via_temp(&tmp, path, data)
 }
 
 pub fn atomic_write_text(path: &Path, text: &str) -> Result<(), String> {
@@ -1211,5 +1241,107 @@ mod tests {
         atomic_write_text(&target, "hello atomic").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello atomic");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_bytes_uses_0600_avoids_symlinks_and_preserves_existing_temp_on_error() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Arc;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = temp_dir("atomic-sec");
+        let _guard = Cleanup(dir.clone());
+
+        // New file is created with mode 0o600.
+        let target = dir.join("out.bin");
+        atomic_write_bytes(&target, b"orig").expect("initial atomic write");
+        let mode = std::fs::symlink_metadata(&target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "atomic_write_bytes must create 0o600 file");
+
+        // Pre-existing temp file is neither overwritten nor deleted, and target is untouched.
+        let existing_tmp = dir.join("existing.tmp");
+        std::fs::write(&existing_tmp, b"keep-tmp").unwrap();
+        assert!(
+            atomic_write_via_temp(&existing_tmp, &target, b"replaced").is_err(),
+            "existing temp path must fail exclusively"
+        );
+        assert_eq!(std::fs::read(&existing_tmp).unwrap(), b"keep-tmp");
+        assert_eq!(std::fs::read(&target).unwrap(), b"orig");
+
+        // Symlinked temp path (existing and dangling) is neither followed nor removed.
+        for existing in [true, false] {
+            let victim = dir.join(format!("victim-{existing}"));
+            if existing {
+                std::fs::write(&victim, b"keep-victim").unwrap();
+            }
+            let link_tmp = dir.join(format!("link-{existing}.tmp"));
+            symlink(&victim, &link_tmp).unwrap();
+            assert!(
+                atomic_write_via_temp(&link_tmp, &target, b"pwn").is_err(),
+                "symlink temp path must fail (existing={existing})"
+            );
+            assert!(std::fs::symlink_metadata(&link_tmp)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            if existing {
+                assert_eq!(std::fs::read(&victim).unwrap(), b"keep-victim");
+            } else {
+                assert!(
+                    !victim.exists(),
+                    "dangling symlink target must not be created"
+                );
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), b"orig");
+        }
+
+        // Rename error (target is a directory) cleans up the created temp file.
+        let dir_target = dir.join("is-a-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(atomic_write_bytes(&dir_target, b"data").is_err());
+        assert!(dir_target.is_dir());
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".is-a-dir."))
+            })
+            .collect();
+        assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+
+        // Concurrent atomic writes do not collide on temp file names.
+        let shared = Arc::new(dir.join("concurrent.bin"));
+        let mut handles = Vec::new();
+        for worker in 0..8usize {
+            let path = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..16usize {
+                    let payload = format!("w{worker}-i{iter}");
+                    atomic_write_bytes(&path, payload.as_bytes()).expect("concurrent atomic write");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&*shared).unwrap();
+        assert!(
+            final_text.starts_with('w'),
+            "unexpected final content: {final_text}"
+        );
     }
 }

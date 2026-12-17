@@ -118,3 +118,136 @@ describe('openColab graphical setup & zero-approval direct allocation', () => {
     }
   });
 });
+
+describe('Colab OAuth', () => {
+  it('uses builtin by default, keeps BYO folded and previews installed credentials without exposing the secret', async () => {
+    const client = { colabInventory: async () => ({
+      configured: true, connected: false, builtin_available: true, mode: 'builtin',
+      suggested_redirect_uri: 'http://localhost:15000/api/v4/resources/colab/oauth/callback',
+    }) };
+    const close = openColab(client as unknown as DevicesClient, false, vi.fn());
+    try {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.builtinConnect')));
+      expect(document.querySelector('textarea')).toBeNull();
+      document.querySelector<HTMLButtonElement>('.rh-colab__advanced')!.click();
+      const textarea = document.querySelector('textarea')!;
+      textarea.value = JSON.stringify({ installed: { client_id: '1234567890-long-name.apps.googleusercontent.com',
+        client_secret: 'GOCSPX-do-not-render', project_id: 'my-project', redirect_uris: ['http://localhost'] } });
+      textarea.dispatchEvent(new Event('input'));
+      expect(document.body.textContent).toContain('my-project');
+      expect(document.body.textContent).not.toContain('do-not-render');
+      expect(document.body.textContent).toContain(t('devicesPage.colab.uriWarning'));
+      textarea.value = '{"web":{"client_id":"id"}}';
+      textarea.dispatchEvent(new Event('input'));
+      expect(document.body.textContent).toContain(t('devicesPage.colab.missingSecret'));
+    } finally { close(); }
+  });
+
+  it('uses status only for the correlated callback and reloads inventory once', async () => {
+    const popup = { location: { replace: vi.fn() }, close: vi.fn(), opener: window };
+    vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window);
+    const flow_id = 'a'.repeat(64);
+    const colabInventory = vi.fn().mockResolvedValueOnce({ configured: true, connected: false, builtin_available: true })
+      .mockResolvedValue({ connected: true, configured: true });
+    const authorizeColab = vi.fn(async () => ({ authorization_url: 'https://accounts.google.com/o/oauth2/v2/auth', flow_id }));
+    const colabStatus = vi.fn(async () => ({ flow_id, pending: false, connected: true }));
+    const close = openColab({ colabInventory, authorizeColab, colabStatus } as unknown as DevicesClient, false, vi.fn());
+    try {
+      await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.colab.builtinConnect')));
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent === t('devicesPage.colab.builtinConnect'))!.click();
+      await vi.waitFor(() => expect(popup.location.replace).toHaveBeenCalledOnce());
+      expect(authorizeColab).toHaveBeenCalledWith('builtin', true);
+      window.dispatchEvent(new Event('focus'));
+      await vi.waitFor(() => expect(document.querySelector('.rh-colab__connected-banner')).not.toBeNull());
+      expect(colabInventory).toHaveBeenCalledTimes(2);
+      window.dispatchEvent(new Event('focus'));
+      expect(colabStatus).toHaveBeenCalledOnce();
+    } finally { close(); }
+  });
+
+  it('offers project-specific recovery and retries inventory without reauthorizing', async () => {
+    const action_url = 'https://console.cloud.google.com/apis/library/colaboratory.googleapis.com?project=demo-id';
+    const colabInventory = vi.fn().mockRejectedValueOnce({ code: 'COLAB_API_DISABLED', action_url })
+      .mockResolvedValue({ connected: true, configured: true });
+    const close = openColab({ colabInventory } as unknown as DevicesClient, false, vi.fn());
+    try {
+      await vi.waitFor(() => expect(document.querySelector('dialog a')?.getAttribute('href')).toBe(action_url));
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent === t('devicesPage.colab.enabledRetry'))!.click();
+      await vi.waitFor(() => expect(document.querySelector('.rh-colab__connected-banner')).not.toBeNull());
+    } finally { close(); }
+  });
+});
+
+describe('Colab consent and file recovery', () => {
+  it('gives the test-user and consent steps after a denied same-tab callback', async () => {
+    const client = { colabInventory: async () => ({ connected: false, configured: true,
+      mode: 'custom_byo', oauth_error: { code: 'ACCESS_DENIED_TEST_USER' } }) };
+    const close = openColab(client as unknown as DevicesClient, true, vi.fn());
+    try {
+      await vi.waitFor(() => expect(document.querySelectorAll('dialog ol li')).toHaveLength(2));
+      expect(document.body.textContent).toContain(t('devicesPage.colab.testUser'));
+      expect(document.body.textContent).toContain(t('devicesPage.colab.continueConsent'));
+    } finally { close(); }
+  });
+  it('accepts a renamed JSON drop, previews the project and saves the full callback', async () => {
+    const uri = 'http://localhost:15000/api/v4/resources/colab/oauth/callback';
+    const client = { colabInventory: async () => ({ configured: false, connected: false, suggested_redirect_uri: uri }),
+      configureColab: vi.fn() };
+    const close = openColab(client as unknown as DevicesClient, false, vi.fn());
+    try {
+      await vi.waitFor(() => expect(document.querySelector('textarea')).not.toBeNull());
+      const raw = JSON.stringify({ web: { client_id: 'id', client_secret: 'secret', project_id: 'demo-web', redirect_uris: [uri] } });
+      const event = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'dataTransfer', { value: { files: [{ name: 'download (2).json', text: async () => raw }] } });
+      document.querySelector('textarea')!.dispatchEvent(event);
+      await vi.waitFor(() => expect(document.body.textContent).toContain('demo-web'));
+      expect(event.defaultPrevented).toBe(true);
+      expect(document.body.textContent).not.toContain(t('devicesPage.colab.uriWarning'));
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent === t('devicesPage.colab.saveConfig'))!.click();
+      expect(client.configureColab).toHaveBeenCalledWith({ google_json: raw, redirect_uri: uri });
+    } finally { close(); }
+  });
+});
+
+describe('Colab callback notification', () => {
+  it('treats BroadcastChannel as a wake-up only and discards a superseded flow', async () => {
+    const { waitForColab } = await import('./colab-oauth');
+    let receiver: { onmessage?: () => void; close: () => void } | undefined;
+    const close = vi.fn();
+    vi.stubGlobal('BroadcastChannel', class {
+      close = close;
+      constructor(name: string) {
+        expect(name).toBe('tofu.colab.active');
+        receiver = this;
+      }
+    });
+    const controller = new AbortController();
+    try {
+      const colabStatus = vi.fn().mockResolvedValueOnce({ flow_id: 'active', pending: true })
+        .mockResolvedValueOnce({ flow_id: 'other', pending: false, connected: true });
+      const result = waitForColab({ colabStatus } as unknown as DevicesClient, 'active', controller.signal);
+      receiver!.onmessage!();
+      await Promise.resolve();
+      expect(close).not.toHaveBeenCalled();
+      receiver!.onmessage!();
+      await expect(result).rejects.toMatchObject({ code: 'invalid_oauth_state' });
+      expect(close).toHaveBeenCalledOnce();
+    } finally { controller.abort(); vi.unstubAllGlobals(); }
+  });
+
+  it('stops fallback polling when the dialog closes', async () => {
+    const { waitForColab } = await import('./colab-oauth');
+    const controller = new AbortController();
+    const colabStatus = vi.fn(async () => ({ flow_id: 'pending', pending: true }));
+    vi.useFakeTimers();
+    vi.stubGlobal('BroadcastChannel', undefined);
+    try {
+      const result = waitForColab({ colabStatus } as unknown as DevicesClient, 'pending', controller.signal);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(colabStatus).toHaveBeenCalledOnce();
+      controller.abort();
+      await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); vi.unstubAllGlobals(); }
+  });
+});

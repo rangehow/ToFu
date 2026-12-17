@@ -1503,13 +1503,56 @@ the owner refreshes it. The projection contains runtime identities and specs.
 Google's runtime proxy tokens and connection URLs stay within the provider
 response.
 
-Enable the Colab API for a Google web OAuth client. Register the exact browser
-callback `https://<tofu-host>/api/v4/resources/colab/oauth/callback` with
-Google, including any public reverse-proxy path prefix. Put `client_id`, `client_secret`, and `redirect_uri` in
-`data/config/colab-oauth.json` on the server and restrict that file to the
-service account. Local HTTP redirects work on loopback for development.
-Google's consent grants the Colab scope to the Tofu owner who initiated the
-flow.
+**Problem.** Requiring a Cloud project for every owner complicated onboarding.
+A disabled API, an empty account and a denied grant require different recovery.
+
+**Decision.** The server and execution engine resolve the same credential source.
+Configure the official client in the service environment for both processes.
+For a Web application, enable the [Colab API](https://console.cloud.google.com/apis/library/colaboratory.googleapis.com)
+in the hosting project, set the Google Auth Platform audience and consent
+screen, add test users during testing, and create the client under Clients.
+Register the exact external URL ending in
+`/api/v4/resources/colab/oauth/callback` under **Authorized redirect URIs**.
+Include the public path prefix if applicable. Use HTTPS or local loopback
+HTTP. Complete Google's publishing and verification requirements before
+opening the app to the intended audience.
+
+| Variable | Meaning |
+| --- | --- |
+| `TOFU_COLAB_OAUTH_CLIENT_ID` | Official client ID. Absent or unusable configuration leaves BYO available. |
+| `TOFU_COLAB_OAUTH_CLIENT_SECRET` | Web client secret. Optional for a public desktop client. Keep server-side. |
+| `TOFU_COLAB_OAUTH_CLIENT_TYPE` | `web` or `installed`. Defaults to Web with a secret and desktop otherwise. Desktop requires loopback. |
+| `TOFU_COLAB_OAUTH_REDIRECT_URI` | Optional exact external callback for a reverse proxy. The default is derived from the request. |
+
+The official client requests only
+[`auth/colaboratory`](https://developers.google.com/colab/api/reference/rest/v1beta/runtimes/list).
+The advanced panel imports a Google `web` or `installed` download or manual
+credentials into the existing private `data/config/colab-oauth.json`. Legacy
+grants and files are BYO. The active grant must match the source, client ID
+and project. Adding an official client preserves a matching BYO connection.
+Disconnect before switching accounts. Drive reuse reads only the BYO file.
+The SQL Sidecar permits only an exact owner-key read or versioned write of
+the Colab authorization record. Disconnect clears both slots under the same
+revision check. Inventory reads allocation records under the owner's prefix.
+
+Only BYO with a project ID adds `auth/service.management` to consent.
+On a Colab-specific disabled-service signal the interactive inventory route
+makes one [enable request](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/enable)
+and [polls its operation](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/operations/get)
+within a shared 20-second deadline, then retries discovery once. The account
+needs `serviceusage.services.enable` on that project. Failure or missing project
+returns `COLAB_API_DISABLED` with a Google Cloud Console link. A normal empty
+inventory and unrelated access denials never trigger management calls.
+
+**Alternatives considered.** Eager enablement would mutate projects without
+evidence of a disabled API. Automating the Cloud Console would depend on page
+structure and require the extension. Instead the callback sends a same-origin
+BroadcastChannel wake-up via a clean fragment. The original dialog also checks
+`GET /api/v4/resources/colab/config` on focus and while awaiting the matching
+flow digest. Only this authenticated local status determines the result.
+The browser uses same-tab authorization if popups are blocked. Google can
+reject an unregistered redirect before invoking the callback, so the waiting
+dialog also displays the exact requested URI.
 
 The state and S256 verifier are owner-bound and expire after ten minutes. The
 storage authority consumes the verifier by compare-and-swap before the server

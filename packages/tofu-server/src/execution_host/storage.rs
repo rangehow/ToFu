@@ -1184,12 +1184,7 @@ impl NativeEnginePortsFactory {
                 .context
                 .as_object()
                 .is_none_or(ProductionToolPort::permits_resource_execution)
-            && self
-                .config
-                .data_root
-                .join("config")
-                .join("colab-oauth.json")
-                .is_file();
+            && tofu_front_host::routes::colab::has_client(&self.config.data_root.join("config"));
         resources_enabled
             .then(|| self.web_search_host(task.identity.owner_user_id))
             .flatten()

@@ -421,6 +421,50 @@ fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
 }
 
 #[test]
+fn colab_sql_authorization_requires_owner_key_and_versioned_writes() {
+    use super::desktop_and_knowledge::resource_record_kind;
+
+    let scope =
+        |op: &str, request: &Value| resource_record_kind(7, op, request.as_object().unwrap());
+    let mut auth =
+        json!({"namespace":"resource_fabric.colab.authorization.v1","user_id":7,"key":"7"});
+    assert_eq!(scope("record.get", &auth), Some("query"));
+    assert_eq!(scope("record.list", &auth), None);
+    assert_eq!(scope("record.delete", &auth), None);
+    auth["value"] = json!({"pending":null,"grant":null});
+    assert_eq!(scope("record.put", &auth), None);
+    auth["expected_version"] = json!(0);
+    assert_eq!(scope("record.put", &auth), Some("command"));
+    for (field, value) in [
+        ("user_id", json!(8)),
+        ("key", json!("8")),
+        ("key", json!("7:other")),
+        ("tenant_id", json!("t")),
+    ] {
+        let mut other = auth.clone();
+        other[field] = value;
+        assert_eq!(scope("record.get", &other), None);
+        assert_eq!(scope("record.put", &other), None);
+    }
+    for (field, value) in [
+        ("expected_version", json!(-1)),
+        ("value", json!({"access_token":"secret"})),
+    ] {
+        let mut invalid = auth.clone();
+        invalid[field] = value;
+        assert_eq!(scope("record.put", &invalid), None);
+    }
+    let mut allocations =
+        json!({"namespace":"resource_fabric.change.v1","user_id":7,"prefix":"7:","after_key":""});
+    assert_eq!(scope("record.list", &allocations), Some("query"));
+    assert_eq!(scope("record.put", &allocations), None);
+    allocations["after_key"] = json!("8:other");
+    assert_eq!(scope("record.list", &allocations), None);
+    allocations["prefix"] = json!("8:");
+    assert_eq!(scope("record.list", &allocations), None);
+}
+
+#[test]
 fn remote_access_config_is_read_only_for_the_exact_sql_sidecar_owner() {
     use super::desktop_and_knowledge::resource_record_kind;
 

@@ -299,6 +299,9 @@ fn source_install_preserves_an_initialized_empty_native_authority() {
     let project = temp.path();
     write_source_install_checkout(project);
     let binary = project.join("tofu-db");
+    let caller = project.join("other-directory");
+    fs::create_dir(&caller).unwrap();
+    write_executable_fixture(&caller.join("tofu-db"), "#!/bin/sh\nexit 7\n", 0o700);
     write_executable_fixture(
         &binary,
         r#"#!/bin/sh
@@ -316,10 +319,11 @@ printf 'native' > "$3/store-format.v1"
         Command::new(tofu_bin())
             .args(["install", "source", "--no-launch", "--project"])
             .arg(project)
+            .current_dir(&caller)
             .env_clear()
             .env("TOFU_DATA_LAYOUT", "intree")
             .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
-            .env("TOFUDB_BIN", &binary)
+            .env("TOFUDB_BIN", "tofu-db")
             .output()
             .unwrap()
     };
@@ -2905,6 +2909,58 @@ fn status_page_cli_enforces_security_and_writes_private_dotenv() {
     }
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn packaged_storage_preflight_checks_features_of_the_selected_data_root() {
+    let dir = TempDir::new("packaged-storage-features");
+    let project = dir.path();
+    fs::create_dir(project.join("data")).unwrap();
+    fs::create_dir(project.join("bin")).unwrap();
+    let data_dir = project.join("custom-runtime/data");
+    let marker = data_dir.join("tofudb-authority/blocks-overflow");
+    fs::create_dir_all(&marker).unwrap();
+    let source = "a".repeat(64);
+    let engine = project.join("bin/tofu-db");
+    write_executable_fixture(
+        &engine,
+        &format!(
+            "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+        ),
+        0o700,
+    );
+
+    let prepare = || {
+        Command::new(tofu_bin())
+            .args([
+                "ctl",
+                "prepare-frontend",
+                "--parts",
+                "storage-engine",
+                "--project",
+            ])
+            .arg(project)
+            .env_clear()
+            .env("TOFU_DATA_DIR", &data_dir)
+            .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
+            .output()
+            .unwrap()
+    };
+    let result = prepare();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("loose-overflow-v1"), "{error}");
+    assert!(error.contains(marker.to_str().unwrap()), "{error}");
+    write_executable_fixture(
+        &engine,
+        &format!(
+            "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n"
+        ),
+        0o700,
+    );
+    let compatible = prepare();
+    assert!(compatible.status.success(), "{compatible:?}");
+    assert!(String::from_utf8_lossy(&compatible.stdout).contains(r#""decision":"current""#));
 }
 
 #[test]

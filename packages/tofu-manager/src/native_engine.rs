@@ -1014,14 +1014,6 @@ fn declared_store_features() -> (String, BTreeMap<String, String>) {
     (key, markers)
 }
 
-fn store_features_data_dir(project: &Path) -> PathBuf {
-    let in_tree = project.join("data");
-    if in_tree.is_dir() {
-        return in_tree;
-    }
-    datapaths::runtime_base(project, &process_environment()).join("data")
-}
-
 fn build_identity_json(binary: &Path) -> Result<Object, String> {
     let env = process_environment();
     let output = child::run(Spec {
@@ -1076,17 +1068,17 @@ fn append_audit_event(project: &Path, event: &str, details: Value) {
     }
 }
 
-/// Exact port of `packages/tofu-manager/src`.
-pub fn store_features_require_readable(
+/// Check feature markers on the selected authority and report if a probe ran.
+pub(crate) fn store_features_require_readable(
     project: &Path,
+    data_dir: &Path,
     binary: &Path,
     door: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (build_info_key, declared) = declared_store_features();
     if declared.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    let data_dir = store_features_data_dir(project);
     let mut used: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (feature, marker) in &declared {
         for store in BLOCK_STORE_ROOTS {
@@ -1099,7 +1091,7 @@ pub fn store_features_require_readable(
         }
     }
     if used.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let info = build_identity_json(binary)?;
     let listed: BTreeSet<String> = match info.get(&build_info_key) {
@@ -1130,7 +1122,7 @@ pub fn store_features_require_readable(
         .cloned()
         .collect();
     if missing.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let markers: Vec<String> = missing
         .iter()
@@ -1166,9 +1158,22 @@ pub fn store_features_require_readable(
     Err(message)
 }
 
+/// Both current and older TofuDB plans record where the worker opens the store.
+pub(crate) fn storage_plan_data_root(project: &Path, plan: &Value) -> Option<PathBuf> {
+    if let Some(path) = plan["dataRoot"].as_str().filter(|path| !path.is_empty()) {
+        return Some(project.join(path));
+    }
+    let authority = Path::new(plan["dataDirectory"].as_str()?);
+    if authority.file_name()? != "tofudb-authority" {
+        return None;
+    }
+    authority.parent().map(|path| project.join(path))
+}
+
 /// Publish only the engine bytes approved by preparation or rollback.
 fn deploy_engine(
     project: &Path,
+    data_dir: &Path,
     copy: &Path,
     dest_input: &Path,
     digest: &str,
@@ -1187,7 +1192,7 @@ fn deploy_engine(
     };
     let dest = realpath_non_strict(&dest_raw);
 
-    store_features_require_readable(project, &candidate, "engine publication")?;
+    store_features_require_readable(project, data_dir, &candidate, "engine publication")?;
 
     if !candidate.is_file() {
         return Err(format!("candidate {} is not a file", candidate.display()));
@@ -1329,8 +1334,12 @@ pub fn restore_known_good(
     project: &Path,
     storage_record: &Object,
     known_good: &Object,
+    fallback_data_dir: &Path,
 ) -> Result<String, String> {
     let current = storage_record.obj_of("plan");
+    if !matches!(current.str_of("backend"), "" | "tofudb") {
+        return Ok(String::new());
+    }
     let digest = known_good.str_of("binarySha256");
     let current_sha = current.str_of("binarySha256");
     if digest.is_empty() || current_sha.is_empty() || current_sha == digest {
@@ -1362,7 +1371,18 @@ pub fn restore_known_good(
     let short_failed: String = failed.chars().take(12).collect();
     let short_digest: String = digest.chars().take(12).collect();
     let note = format!("automatic rollback from {short_failed}, whose first start never served");
-    deploy_engine(project, copy, Path::new(dest_str), digest, &contract, &note)?;
+    let data_dir = storage_record
+        .get("plan")
+        .and_then(|plan| storage_plan_data_root(project, plan));
+    deploy_engine(
+        project,
+        data_dir.as_deref().unwrap_or(fallback_data_dir),
+        copy,
+        Path::new(dest_str),
+        digest,
+        &contract,
+        &note,
+    )?;
     Ok(format!(
         "storage engine rolled back from {short_failed} to the last known-good {short_digest}"
     ))
@@ -1385,13 +1405,14 @@ pub fn engine_source_root(project: &Path, environment: &Env) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Resolve an explicit relative override against its deployment checkout.
 pub fn managed_engine_destination(root: &Path, environment: &Env) -> PathBuf {
     let raw = environment
         .get("TOFUDB_BIN")
         .filter(|v| !v.is_empty())
         .map(String::as_str);
     let path = match raw {
-        Some(custom) => expanduser(custom),
+        Some(custom) => root.join(expanduser(custom)),
         None => {
             let bin = crate::win32::exe_name("tofu-db");
             let slotted = root.join("current/bin").join(&bin);
@@ -1556,17 +1577,18 @@ pub fn prepare_managed_engine(
     let project = &fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     let source_root = &fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
     let binary = managed_engine_destination(project, environment);
+    let data_dir = datapaths::runtime_base(project, environment).join("data");
     let Some(source) = source_fingerprint(source_root)? else {
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
         let digest = if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
             let (_, digest) = installed_engine_identity(&binary, environment)?;
-            store_features_require_readable(project, &binary, "restart preparation")?;
             digest
         } else {
             pinned_engine_digest(&binary, environment)?
         };
+        store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
         return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
     let contract = storage_contract_sha256(source_root)?;
@@ -1601,7 +1623,7 @@ pub fn prepare_managed_engine(
         let receipt = deployment_receipt(&binary);
         let binding = receipt.str_of("storage_contract_sha256");
         if actual == &source && (binding.is_empty() || binding == contract) {
-            store_features_require_readable(project, &binary, "restart preparation")?;
+            store_features_require_readable(project, &data_dir, &binary, "restart preparation")?;
             let certified = certification::passing_record(project, &source, &contract)
                 .is_ok_and(|record| &record.binary_sha256 == digest);
             return Ok(json!({
@@ -1626,6 +1648,7 @@ pub fn prepare_managed_engine(
             require_unchanged_inputs()?;
             deploy_engine(
                 project,
+                &data_dir,
                 &record.binary,
                 &binary,
                 &record.binary_sha256,
@@ -1664,7 +1687,9 @@ pub fn prepare_managed_engine(
             let decision = approval["decisionId"].as_str().unwrap_or_default();
             let operator = approval["operator"].as_str().unwrap_or_default();
             let note = format!("uncertified engine authorized by {operator} ({decision})");
-            deploy_engine(project, &candidate, &binary, &digest, &contract, &note)?;
+            deploy_engine(
+                project, &data_dir, &candidate, &binary, &digest, &contract, &note,
+            )?;
             append_audit_event(
                 project,
                 "storage_engine.uncertified_deployed",
@@ -1685,7 +1710,12 @@ pub fn prepare_managed_engine(
         Ok((_, digest)) => {
             let refusal = storage_contract_refusal(project, &binary, digest, &contract);
             if refusal.is_empty() {
-                store_features_require_readable(project, &binary, "restart preparation")?;
+                store_features_require_readable(
+                    project,
+                    &data_dir,
+                    &binary,
+                    "restart preparation",
+                )?;
                 return Ok(json!({
                     "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
                     "deployedBinarySha256": digest,
@@ -1722,6 +1752,7 @@ mod tests {
         fs::create_dir_all(root.join("packages/tofu-db/src")).unwrap();
         fs::create_dir_all(root.join("contracts")).unwrap();
         fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data/.keep"), "").unwrap();
         fs::write(
             root.join("packages/tofu-db/Cargo.toml"),
             "[package]\nname = \"tofu-db\"\nversion = \"0.1.0\"\n\n[package.metadata.tofu]\nexternal-inputs = [\"contracts/storage_v2.json\"]\n",
@@ -2083,10 +2114,16 @@ esac
         let failed = crate::runtime_binaries::stage_storage_binary(&root, &engine, &bad).unwrap();
         let failed_record = serde_json::from_value::<Object>(json!({
             "state": "failed",
-            "plan": {"binary": failed, "deploymentBinary": engine, "binarySha256": bad},
+            "plan": {
+                "binary": failed,
+                "deploymentBinary": engine,
+                "binarySha256": bad,
+                "dataRoot": root.join("data"),
+            },
         }))
         .unwrap();
-        let action = restore_known_good(&root, &failed_record, &retained).unwrap();
+        let action =
+            restore_known_good(&root, &failed_record, &retained, &root.join("data")).unwrap();
         assert!(
             action.contains(&format!("rolled back from {}", &bad[..12])),
             "{action}"
@@ -2112,17 +2149,130 @@ esac
     }
 
     #[test]
+    fn configured_relative_engine_path_is_resolved_from_the_project() {
+        let root = temp("relative-engine-path");
+        let engine = make_mini_project(&root);
+        let env = Env::from([("TOFUDB_BIN".into(), "target/release/tofu-db".into())]);
+        assert_eq!(managed_engine_destination(&root, &env), engine);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_preflight_checks_the_selected_authority_even_when_checkout_data_exists() {
+        let root = temp("feature-data-root");
+        let engine = make_mini_project(&root);
+        let source = source_fingerprint(&root).unwrap().unwrap();
+        fs::write(
+            &engine,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        fs::remove_file(engine.with_file_name("build.json")).unwrap();
+        let data_dir = root.join("selected-runtime/data");
+        let marker = data_dir.join("tofudb-authority/blocks-overflow");
+        fs::create_dir_all(&marker).unwrap();
+        let env = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            data_dir.to_string_lossy().into_owned(),
+        )]);
+        let prepare = || {
+            prepare_managed_engine(&root, &root, &env, None, || {
+                Err("the installed engine must be checked before attempting a build".into())
+            })
+        };
+        let error = prepare().unwrap_err();
+        assert!(error.contains("loose-overflow-v1"), "{error}");
+        assert!(error.contains(marker.to_str().unwrap()), "{error}");
+
+        fs::remove_dir(&marker).unwrap();
+        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+        assert_eq!(prepare().unwrap()["decision"], "current");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_checks_features_at_the_failed_resident_plan_data_root() {
+        let root = temp("rollback-data-root");
+        let deployed = make_mini_project(&root);
+        let deployed_digest = sha256_file(&deployed).unwrap();
+        let contract = storage_contract_sha256(&root).unwrap();
+        let cached = root.join("known-good");
+        let source = "a".repeat(64);
+        fs::write(
+            &cached,
+            format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cached, fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = root.join("failed-runtime/data");
+        let marker = data_dir.join("tofudb-authority/blocks-overflow");
+        fs::create_dir_all(&marker).unwrap();
+        let mut record = json!({
+            "plan": {
+                "binary": deployed,
+                "binarySha256": deployed_digest,
+                "dataRoot": data_dir,
+                "dataDirectory": data_dir.join("tofudb-authority"),
+            }
+        });
+        let known_good = json!({
+            "copy": cached,
+            "binarySha256": sha256_file(&cached).unwrap(),
+            "storageContractSha256": contract,
+        });
+        let outcome = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        );
+        assert_eq!(sha256_file(&deployed).unwrap(), deployed_digest);
+        let error = outcome.unwrap_err();
+        assert!(error.contains(marker.to_str().unwrap()), "{error}");
+        record["plan"].as_object_mut().unwrap().remove("dataRoot");
+        let older_record = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        )
+        .unwrap_err();
+        assert!(
+            older_record.contains(marker.to_str().unwrap()),
+            "{older_record}"
+        );
+
+        fs::remove_dir(marker).unwrap();
+        record["plan"]["backend"] = json!("sqlite");
+        let sqlite_record = restore_known_good(
+            &root,
+            record.as_object().unwrap(),
+            known_good.as_object().unwrap(),
+            &root.join("data"),
+        )
+        .unwrap();
+        assert!(sqlite_record.is_empty());
+        assert_eq!(sha256_file(&deployed).unwrap(), deployed_digest);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn store_features_refuses_engine_missing_marker_feature() {
         let root = temp("store-features");
         let engine = make_mini_project(&root);
-        fs::create_dir_all(root.join("data/tofudb-authority/blocks-overflow")).unwrap();
+        let data_dir = root.join("data");
+        fs::create_dir_all(data_dir.join("tofudb-authority/blocks-overflow")).unwrap();
         let source = "a".repeat(64);
         fs::write(
             &engine,
             format!("#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"),
         )
         .unwrap();
-        let err = store_features_require_readable(&root, &engine, "engine publication")
+        let err = store_features_require_readable(&root, &data_dir, &engine, "engine publication")
             .err()
             .unwrap();
         assert!(err.contains("loose-overflow-v1"), "{err}");
@@ -2134,7 +2284,10 @@ esac
             format!("#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\",\"store_features\":[\"loose-overflow-v1\"]}}'\n"),
         )
         .unwrap();
-        assert!(store_features_require_readable(&root, &engine, "engine publication").is_ok());
+        assert!(
+            store_features_require_readable(&root, &data_dir, &engine, "engine publication")
+                .is_ok()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -188,9 +188,15 @@ pub struct RestartDrainReport {
     pub force_settled: usize,
     /// Every force-settled attempt had already checkpointed its committed work, so
     /// the successor resumes it instead of losing it.
+    /// Attempts still registered when the record was written, sorted by attempt id.
+    pub still_running_attempts: Vec<String>,
     /// Attempts still registered when the record was written. Non-zero means the
     /// process is about to exit with work whose fate it could not observe.
     pub still_running: usize,
+    /// Wall clock spent in the cooperative wait phase (a measurement, never a bound).
+    pub cooperative_ms: u64,
+    /// Wall clock spent in the post-escalation unwind wait phase (a measurement, never a bound).
+    pub unwind_ms: u64,
     /// Wall clock the drain itself took (a measurement, never a bound).
     pub waited_ms: u64,
 }
@@ -245,7 +251,10 @@ impl RestartDrainReport {
             "resumableAtBoundary": self.resumable,
             "forceSettledAttempts": self.force_settled_attempts,
             "forceSettled": self.force_settled,
+            "stillRunningAttempts": self.still_running_attempts,
             "stillRunning": self.still_running,
+            "cooperativeMs": self.cooperative_ms,
+            "unwindMs": self.unwind_ms,
             "waitedMs": self.waited_ms,
         })
     }
@@ -316,6 +325,29 @@ pub fn drain_for_stop_with_grace(
     cooperative_wait: Duration,
     unwind_wait: Duration,
 ) -> RestartDrainReport {
+    drain_for_stop_with_grace_and_hook(
+        registry,
+        stop,
+        restart,
+        cooperative_wait,
+        unwind_wait,
+        || {},
+    )
+}
+
+/// Like [`drain_for_stop_with_grace`], invoking `on_escalate` once immediately
+/// after escalating unmarked attempts (so auxiliary subsystems such as swarms,
+/// channels, and browser handles are cancelled before `unwind_wait` begins).
+/// `on_escalate` is not called when all attempts settle cooperatively or already
+/// sit at resumable boundaries.
+pub fn drain_for_stop_with_grace_and_hook(
+    registry: &Arc<ActiveTurnRegistry>,
+    stop: StopKind,
+    restart: RestartLookup,
+    cooperative_wait: Duration,
+    unwind_wait: Duration,
+    on_escalate: impl FnOnce(),
+) -> RestartDrainReport {
     let started = Instant::now();
     registry.begin_quiesce();
     let quiesced = registry.is_quiescing();
@@ -327,20 +359,35 @@ pub fn drain_for_stop_with_grace(
         registry.record_stop_attribution(&attribution);
     }
 
-    if stop == StopKind::PlannedRestart && !cooperative_wait.is_zero() {
+    let cooperative_ms = if stop == StopKind::PlannedRestart && !cooperative_wait.is_zero() {
+        let cooperative_started = Instant::now();
         let _ = registry.wait_until_drained_for(cooperative_wait);
-    }
+        u64::try_from(cooperative_started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
 
     let (_, initial_unmarked) = classify_live(registry.live_attempts());
     let settled_by_stop = if !initial_unmarked.is_empty() {
-        match StopAttribution::new(stop.reason(), restart.clone(), true) {
+        let cancelled = match StopAttribution::new(stop.reason(), restart.clone(), true) {
             Some(attribution) => registry.cancel_unmarked_for_stop(&attribution),
             None => Vec::new(),
+        };
+        if !cancelled.is_empty() {
+            on_escalate();
         }
+        cancelled
     } else {
         Vec::new()
     };
+    let unwind_started = Instant::now();
     let still_live = registry.wait_until_drained_for(unwind_wait);
+    let unwind_ms = u64::try_from(unwind_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut still_running_attempts: Vec<String> = still_live
+        .iter()
+        .map(|attempt| attempt.attempt_id.clone())
+        .collect();
+    still_running_attempts.sort();
     let still_running = still_live.len();
 
     let forced_set: BTreeSet<&str> = settled_by_stop.iter().map(String::as_str).collect();
@@ -371,7 +418,10 @@ pub fn drain_for_stop_with_grace(
         resumable,
         force_settled: settled_by_stop.len(),
         force_settled_attempts: settled_by_stop,
+        still_running_attempts,
         still_running,
+        cooperative_ms,
+        unwind_ms,
         waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
     registry.record_drain_report(report.to_json());

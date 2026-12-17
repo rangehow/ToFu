@@ -2985,7 +2985,7 @@ impl Loop<'_> {
                 EffectScope::Attempt,
                 op_id,
             );
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.is_quiescing() {
                 settled[index] = Some((planned.effect, ToolRun::Cancelled { entered: false }));
                 continue;
             }
@@ -3207,7 +3207,7 @@ impl Loop<'_> {
             // 3. Stop may have arrived during hooks or the event flush. Check
             // before writing an entered intent and again after its ACK.
             self.flush_events();
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.is_quiescing() {
                 settled[index] = Some((planned.effect, ToolRun::Cancelled { entered: false }));
                 continue;
             }
@@ -3314,9 +3314,10 @@ impl Loop<'_> {
         let tool_round_nums_ref = &tool_round_nums;
         let parsed_args_ref = &parsed_args_cache;
         let waves = partition_causal_waves(admitted, &effective_calls, tools);
+        let is_quiescing = self.runtime.is_quiescing;
         let mut runs: Vec<(usize, ExecutionEffect, ToolRun)> = Vec::new();
         for wave in waves {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.is_quiescing() {
                 for (index, effect, _guidance) in wave {
                     runs.push((index, effect, ToolRun::Cancelled { entered: false }));
                 }
@@ -3332,7 +3333,7 @@ impl Loop<'_> {
                         let tool_round_num = tool_round_nums_ref[index];
                         let events = events.clone();
                         scope.spawn(move || {
-                            if cancel.is_cancelled() {
+                            if cancel.is_cancelled() || is_quiescing.is_some_and(|check| check()) {
                                 return (index, effect, ToolRun::Cancelled { entered: false });
                             }
                             let run =
@@ -3596,7 +3597,13 @@ impl Loop<'_> {
             ToolRun::Finished { output, is_error } => (output.clone(), *is_error),
             ToolRun::RefusedBeforeEntry { reason } => (reason.clone(), true),
             ToolRun::Cancelled { .. } => {
-                let reason = self.cancel.reason().unwrap_or_default();
+                let reason = self.cancel.reason().unwrap_or_else(|| {
+                    if self.is_quiescing() {
+                        super::abort::PLANNED_RESTART.to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
                 let paused = super::abort::is_pause(&reason)
                     .then(|| super::abort::system_abort_label(&reason));
                 let projected = project_failure(
@@ -4430,7 +4437,11 @@ impl Loop<'_> {
                     }
                     return;
                 }
-                Err(super::settlement::CommitError::Store(error)) if error.transient => continue,
+                Err(super::settlement::CommitError::Store(error))
+                    if error.transient && !self.cancel.is_cancelled() && !self.is_quiescing() =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     self.trace.kind = kind;
                     self.trace.pending_terminal = Some(retained_candidate);
@@ -8796,5 +8807,423 @@ mod smart_429_failover_tests {
             "Stop hook must not re-fire after single follow-up"
         );
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn commit_terminal_exits_on_transient_store_error_when_cancelled_or_quiescing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct TransientTerminalStore {
+            calls: AtomicUsize,
+            succeed_on_call: usize,
+            safety_non_transient_at: usize,
+        }
+        impl DurableStore for TransientTerminalStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.succeed_on_call > 0 && n >= self.succeed_on_call {
+                    return Ok(());
+                }
+                Err(StoreError {
+                    code: "storage_busy".into(),
+                    message: "transient storage blip".into(),
+                    transient: n < self.safety_non_transient_at,
+                    not_dispatched: false,
+                })
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        struct CancellingProvider;
+        impl ProviderPort for CancellingProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                cancel.cancel(super::super::abort::PLANNED_RESTART);
+                ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                }
+            }
+        }
+
+        struct QuiescingDoneProvider<'a>(&'a AtomicBool);
+        impl ProviderPort for QuiescingDoneProvider<'_> {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                self.0.store(true, Ordering::SeqCst);
+                ProviderOutcome::Completed {
+                    text: "done".into(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-ct".into(),
+            attempt_id: "a-ct".into(),
+            turn_id: "turn-ct".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+
+        // 1. Cancelled turn must not spin retrying transient settle_terminal errors.
+        let store = TransientTerminalStore {
+            calls: AtomicUsize::new(0),
+            succeed_on_call: 0,
+            safety_non_transient_at: 4,
+        };
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &CancellingProvider,
+                tools: &NoopTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            store.calls.load(Ordering::SeqCst),
+            1,
+            "cancelled commit_terminal must exit after a single failed transient attempt"
+        );
+        assert!(!out.terminal_committed);
+        assert!(out.pending_terminal.is_some());
+        assert!(out
+            .settlement_error
+            .as_ref()
+            .is_some_and(|e| e.transient && e.code == "storage_busy"));
+
+        // 2. Quiescing turn (even before cancel fires) exits without spinning on transient error.
+        let quiescing = AtomicBool::new(false);
+        let is_q = || quiescing.load(Ordering::SeqCst);
+        let q_store = TransientTerminalStore {
+            calls: AtomicUsize::new(0),
+            succeed_on_call: 0,
+            safety_non_transient_at: 4,
+        };
+        let q_out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &QuiescingDoneProvider(&quiescing),
+                tools: &NoopTools,
+                store: &q_store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions {
+                is_quiescing: Some(&is_q),
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            q_store.calls.load(Ordering::SeqCst),
+            1,
+            "quiescing commit_terminal must exit after a single failed transient attempt"
+        );
+        assert!(!q_out.terminal_committed);
+        assert!(q_out.pending_terminal.is_some());
+        assert!(q_out.settlement_error.as_ref().is_some_and(|e| e.transient));
+
+        // 3. Normal (non-cancelled, non-quiescing) turn still retries transient error to success.
+        let ok_quiescing = AtomicBool::new(false);
+        let ok_store = TransientTerminalStore {
+            calls: AtomicUsize::new(0),
+            succeed_on_call: 2,
+            safety_non_transient_at: 4,
+        };
+        let ok_out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &QuiescingDoneProvider(&ok_quiescing),
+                tools: &NoopTools,
+                store: &ok_store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions::default(),
+            &CancelToken::new(),
+        );
+        assert_eq!(ok_store.calls.load(Ordering::SeqCst), 2);
+        assert!(ok_out.terminal_committed);
+        assert!(ok_out.pending_terminal.is_none());
+        assert!(ok_out.settlement_error.is_none());
+    }
+
+    #[test]
+    fn run_tools_skips_subsequent_tools_when_quiescing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RecordingStore {
+            intents: Mutex<Vec<String>>,
+            settlements: Mutex<Vec<Value>>,
+            checkpoints: Mutex<Vec<Value>>,
+        }
+        impl DurableStore for RecordingStore {
+            fn commit_tool_intent(&self, intent: &Value) -> Result<(), StoreError> {
+                self.intents
+                    .lock()
+                    .unwrap()
+                    .push(intent["toolCallId"].as_str().unwrap_or("").to_owned());
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
+                self.settlements.lock().unwrap().push(settlement.clone());
+                Ok(())
+            }
+            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+                self.checkpoints.lock().unwrap().push(checkpoint.clone());
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        struct TwoCallProvider<'a> {
+            flip_before_return: Option<&'a AtomicBool>,
+        }
+        impl ProviderPort for TwoCallProvider<'_> {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                if let Some(flag) = self.flip_before_return {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                ProviderOutcome::Completed {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "m1".into(),
+                            name: "opaque_mut".into(),
+                            arguments: r#"{"step":1}"#.into(),
+                        },
+                        ToolCall {
+                            id: "m2".into(),
+                            name: "opaque_mut".into(),
+                            arguments: r#"{"step":2}"#.into(),
+                        },
+                    ],
+                    finish_reason: "tool_calls".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+
+        struct FlipOnFirstMutTool<'a> {
+            quiescing: &'a AtomicBool,
+            entered: Mutex<Vec<String>>,
+        }
+        impl ToolPort for FlipOnFirstMutTool<'_> {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::Mutating
+            }
+            fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+                self.entered.lock().unwrap().push(call.id.clone());
+                self.quiescing.store(true, Ordering::SeqCst);
+                ToolRun::Finished {
+                    output: format!("ran-{}", call.id),
+                    is_error: false,
+                }
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t-rtq".into(),
+            attempt_id: "a-rtq".into(),
+            turn_id: "turn-rtq".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+
+        // 1. Quiesce already active when `run_tools` begins: no intents committed, no tools entered.
+        {
+            let quiescing = AtomicBool::new(false);
+            let marked = AtomicBool::new(false);
+            let is_q = || quiescing.load(Ordering::SeqCst);
+            let on_mark = || marked.store(true, Ordering::SeqCst);
+            let store = RecordingStore {
+                intents: Mutex::new(Vec::new()),
+                settlements: Mutex::new(Vec::new()),
+                checkpoints: Mutex::new(Vec::new()),
+            };
+            let tools = FlipOnFirstMutTool {
+                quiescing: &quiescing,
+                entered: Mutex::new(Vec::new()),
+            };
+            let cancel = CancelToken::new();
+            let out = run_with_runtime(
+                &cfg,
+                vec![Message::text(Role::User, "run two")],
+                String::new(),
+                &Ports {
+                    provider: &TwoCallProvider {
+                        flip_before_return: Some(&quiescing),
+                    },
+                    tools: &tools,
+                    store: &store,
+                    sink: &sink,
+                    redactor: &redactor,
+                    pause: &|_| {},
+                },
+                &RuntimeOptions {
+                    is_quiescing: Some(&is_q),
+                    on_resumable_boundary: Some(&on_mark),
+                    ..Default::default()
+                },
+                &cancel,
+            );
+            assert!(
+                tools.entered.lock().unwrap().is_empty(),
+                "must not enter any tool when already quiescing: {:?}",
+                tools.entered.lock().unwrap()
+            );
+            assert!(
+                store.intents.lock().unwrap().is_empty(),
+                "must not commit tool intents when already quiescing: {:?}",
+                store.intents.lock().unwrap()
+            );
+            assert!(marked.load(Ordering::SeqCst));
+            assert_eq!(out.finish_reason.as_deref(), Some("aborted"));
+            assert_eq!(
+                cancel.reason().as_deref(),
+                Some(super::super::abort::PLANNED_RESTART)
+            );
+        }
+
+        // 2. Quiesce flips during wave 1 (`m1`): wave 2 (`m2`) must not launch and settles as not_started.
+        {
+            let quiescing = AtomicBool::new(false);
+            let marked = AtomicBool::new(false);
+            let is_q = || quiescing.load(Ordering::SeqCst);
+            let on_mark = || marked.store(true, Ordering::SeqCst);
+            let store = RecordingStore {
+                intents: Mutex::new(Vec::new()),
+                settlements: Mutex::new(Vec::new()),
+                checkpoints: Mutex::new(Vec::new()),
+            };
+            let tools = FlipOnFirstMutTool {
+                quiescing: &quiescing,
+                entered: Mutex::new(Vec::new()),
+            };
+            let cancel = CancelToken::new();
+            let out = run_with_runtime(
+                &cfg,
+                vec![Message::text(Role::User, "run two")],
+                String::new(),
+                &Ports {
+                    provider: &TwoCallProvider {
+                        flip_before_return: None,
+                    },
+                    tools: &tools,
+                    store: &store,
+                    sink: &sink,
+                    redactor: &redactor,
+                    pause: &|_| {},
+                },
+                &RuntimeOptions {
+                    is_quiescing: Some(&is_q),
+                    on_resumable_boundary: Some(&on_mark),
+                    ..Default::default()
+                },
+                &cancel,
+            );
+            assert_eq!(
+                *tools.entered.lock().unwrap(),
+                vec!["m1".to_owned()],
+                "must not launch second wave tool m2 after quiesce flips during m1"
+            );
+            let settlements = store.settlements.lock().unwrap();
+            let m2_settlement = settlements
+                .iter()
+                .find(|s| s["toolCallId"] == "m2")
+                .expect("m2 must have a durable settlement");
+            assert_eq!(
+                m2_settlement["executionEffect"]["state"],
+                json!("not_started"),
+                "{m2_settlement}"
+            );
+            let m2_content = m2_settlement["toolContent"].as_str().unwrap_or("");
+            assert!(
+                m2_content.to_ascii_lowercase().contains("restart")
+                    || m2_content.to_ascii_lowercase().contains("paused"),
+                "quiesce-skipped tool must record restart pause, not person cancel: {m2_content}"
+            );
+            assert_eq!(store.checkpoints.lock().unwrap().len(), 1);
+            assert!(marked.load(Ordering::SeqCst));
+            assert_eq!(out.finish_reason.as_deref(), Some("aborted"));
+            assert_eq!(
+                cancel.reason().as_deref(),
+                Some(super::super::abort::PLANNED_RESTART)
+            );
+        }
     }
 }

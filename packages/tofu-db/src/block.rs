@@ -761,6 +761,7 @@ impl<'a> PreparedBlockSource<'a> {
 /// Content identity is bound to this immutable allocation. Shared readers
 /// can clone the Arc; mutation of a clone creates a different allocation.
 /// Only PreparedBlockSource capture methods mint a payload for publication.
+#[derive(Clone)]
 pub(crate) struct PreparedBlockPayload {
     id: BlockId,
     bytes: Arc<Vec<u8>>,
@@ -2860,26 +2861,17 @@ impl BlockStore {
     /// a segment. Register the entire set before any worker can rename a file.
     /// On failure all pending copies stay available. A retry verifies any
     /// surviving names and repeats their directory barriers.
-    pub(crate) fn put_loose_batch(&self, inputs: &[(BlockId, Arc<Vec<u8>>)]) -> io::Result<()> {
+    pub(crate) fn put_loose_batch(&self, inputs: &[PreparedBlockPayload]) -> io::Result<()> {
         if inputs.is_empty() {
             return Ok(());
         }
+        // Capture binds length and hash to the same immutable allocation
+        // used by all shard workers. Existing files still need verification.
         let mut unique = BTreeMap::new();
-        for (id, payload) in inputs {
-            if payload.len() > MAX_BLOCK_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "block exceeds 4 MiB",
-                ));
-            }
-            if BlockId::for_payload(payload) != *id {
-                return Err(invalid_data(
-                    "loose batch payload does not match its block ID",
-                ));
-            }
+        for input in inputs {
             if unique
-                .insert(*id, payload)
-                .is_some_and(|prior| prior != payload)
+                .insert(input.id, &input.bytes)
+                .is_some_and(|prior| prior != &input.bytes)
             {
                 return Err(invalid_data("content-addressed block collision"));
             }
@@ -2911,7 +2903,14 @@ impl BlockStore {
         payload: &[u8],
         notify_gc: bool,
     ) -> io::Result<BlockId> {
-        let id = BlockId::for_payload(payload);
+        self.publish_loose(BlockId::for_payload(payload), payload, notify_gc)
+    }
+
+    pub(crate) fn put_prepared_loose(&self, payload: &PreparedBlockPayload) -> io::Result<BlockId> {
+        self.publish_loose(payload.id, &payload.bytes, true)
+    }
+
+    fn publish_loose(&self, id: BlockId, payload: &[u8], notify_gc: bool) -> io::Result<BlockId> {
         // Before the file can appear, so no scan lists an unregistered one.
         self.note_publication_window_writes(std::iter::once(id));
         match self.loose_metadata(id)? {

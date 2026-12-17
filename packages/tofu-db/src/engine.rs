@@ -5747,25 +5747,18 @@ fn encode_rotation_segments_with(
     }
     let remaining = &snapshot.covered[snapshot.staged_history_transactions..];
     if !remaining.is_empty() {
-        visit_segments(remaining, snapshot.parent_hash, |segment| {
-            let block_id = BlockId::for_payload(&segment.encoded);
-            let reference = HistorySegmentReference {
-                block_id,
-                payload_index_block_id: None,
-                first_sequence: segment.first_sequence,
-                last_sequence: segment.last_sequence,
-                parent_hash: segment.parent_hash,
-                terminal_hash: segment.terminal_hash,
-            };
-            let (reference, index) =
-                writes.persist_segment(&snapshot.blocks, segment.encoded, reference)?;
-            locations.extend(index.locations());
-            indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
-            indexed_payload_ids.insert(reference.block_id);
-            indexed_payload_ids.extend(reference.payload_index_block_id);
-            new_references.push(reference);
-            Ok(())
-        })?;
+        writes.visit_fresh(
+            &snapshot.blocks,
+            remaining,
+            snapshot.parent_hash,
+            |reference, index| {
+                locations.extend(index.locations());
+                indexed_payload_ids.extend(index.entries.iter().map(|entry| entry.0));
+                indexed_payload_ids.insert(reference.block_id);
+                indexed_payload_ids.extend(reference.payload_index_block_id);
+                new_references.push(reference);
+            },
+        )?;
     }
     let previous = snapshot
         .history_payload_index_root_id
@@ -5853,31 +5846,22 @@ fn append_rotation_suffix(
         .last()
         .map_or(parent_fallback, |reference| reference.terminal_hash);
     let mut locations = BTreeMap::new();
-    visit_segments(window, parent, |segment| {
-        let reference = HistorySegmentReference {
-            block_id: BlockId::for_payload(&segment.encoded),
-            payload_index_block_id: None,
-            first_sequence: segment.first_sequence,
-            last_sequence: segment.last_sequence,
-            parent_hash: segment.parent_hash,
-            terminal_hash: segment.terminal_hash,
-        };
-        let (reference, index) = crate::history_payload::HistoryWrites::default().persist_segment(
-            blocks,
-            segment.encoded,
-            reference,
-        )?;
-        locations.extend(index.locations());
-        outcome
-            .indexed_payload_ids
-            .extend(index.entries.iter().map(|entry| entry.0));
-        outcome.indexed_payload_ids.insert(reference.block_id);
-        outcome
-            .indexed_payload_ids
-            .extend(reference.payload_index_block_id);
-        outcome.new_references.push(reference);
-        Ok(())
-    })?;
+    crate::history_payload::HistoryWrites::default().visit_fresh(
+        blocks,
+        window,
+        parent,
+        |reference, index| {
+            locations.extend(index.locations());
+            outcome
+                .indexed_payload_ids
+                .extend(index.entries.iter().map(|entry| entry.0));
+            outcome.indexed_payload_ids.insert(reference.block_id);
+            outcome
+                .indexed_payload_ids
+                .extend(reference.payload_index_block_id);
+            outcome.new_references.push(reference);
+        },
+    )?;
     if !locations.is_empty() {
         let retained: BTreeSet<BlockId> = retained_history
             .iter()

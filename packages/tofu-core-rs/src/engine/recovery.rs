@@ -455,8 +455,10 @@ pub struct SourceLogSummary {
     pub committed_content: String,
     pub committed_thinking: String,
     pub saw_deltas: bool,
-    /// Folded `(content, thinking)` snapshot at each settled tool-round count boundary.
-    pub presentation_at_tool_round: HashMap<usize, (String, String)>,
+    /// All folded `(content, thinking)` snapshots observed at each committed
+    /// `round_end` for a given settled tool-round count, so a later aborted or
+    /// vetoed `round_end` never overwrites an earlier clean round boundary.
+    pub presentation_at_tool_round: HashMap<usize, BTreeSet<(String, String)>>,
     empty_checkpoint_boundaries: BTreeSet<usize>,
 }
 
@@ -1010,8 +1012,11 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
     let mut content = String::new();
     let mut thinking = String::new();
     let mut saw_deltas = false;
-    let mut presentation_at_tool_round: HashMap<usize, (String, String)> = HashMap::new();
-    presentation_at_tool_round.insert(0, (String::new(), String::new()));
+    let mut presentation_at_tool_round: HashMap<usize, BTreeSet<(String, String)>> = HashMap::new();
+    presentation_at_tool_round
+        .entry(0)
+        .or_default()
+        .insert((String::new(), String::new()));
     let mut empty_checkpoint_boundaries = BTreeSet::new();
 
     for row in task_events {
@@ -1165,7 +1170,9 @@ pub fn summarize_source_task_log(task_events: &[Value]) -> Result<SourceLogSumma
                     empty_checkpoint_boundaries.insert(settled_tools.len());
                 }
                 presentation_at_tool_round
-                    .insert(settled_tools.len(), (content.clone(), thinking.clone()));
+                    .entry(settled_tools.len())
+                    .or_default()
+                    .insert((content.clone(), thinking.clone()));
             }
             _ => {}
         }
@@ -1521,11 +1528,15 @@ fn validate_checkpoint_view_for_recovery(
         && source_summary
             .presentation_at_tool_round
             .get(&attempt_tool_rounds)
-            .is_some_and(|(boundary_content, boundary_thinking)| {
-                resume_execution_digest(
-                    &format!("{inherited_content}{boundary_content}"),
-                    &format!("{inherited_thinking}{boundary_thinking}"),
-                ) == execution_digest
+            .is_some_and(|snapshots| {
+                snapshots
+                    .iter()
+                    .any(|(boundary_content, boundary_thinking)| {
+                        resume_execution_digest(
+                            &format!("{inherited_content}{boundary_content}"),
+                            &format!("{inherited_thinking}{boundary_thinking}"),
+                        ) == execution_digest
+                    })
             });
     let matches_rewind_boundary = rewound
         && execution_digest == resume_execution_digest("", "")
@@ -3143,5 +3154,76 @@ mod tests {
             "{:?}",
             err.detail
         );
+    }
+
+    #[test]
+    fn aborted_round_end_does_not_overwrite_earlier_clean_boundary_presentation() {
+        let lineage = AcceptedRecoveryLineage {
+            owner_user_id: 7,
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            successor_attempt_id: "att-2".into(),
+            successor_task_id: "task-2".into(),
+            successor_operation: "continue".into(),
+            source_attempt_id: "att-1".into(),
+            source_task_id: "task-1".into(),
+            source_status: "interrupted".into(),
+            source_cause: "server_restart".into(),
+            source_inherits_working_view: false,
+        };
+        let events = vec![
+            json!({"type": "round_start", "roundNum": 1}),
+            json!({"type": "delta", "content": "checking", "thinking": "plan"}),
+            json!({"type": "tool_start", "toolCallId": "c1", "toolName": "read_file", "roundNum": 1}),
+            json!({"type": "delta_reset", "roundNum": 1, "discard": false}),
+            json!({"type": "tool_complete", "toolCallId": "c1", "toolName": "read_file", "toolContent": "ok", "isError": false}),
+            json!({"type": "round_end", "roundNum": 1, "reason": "tool_calls"}),
+            // Round 2 streams partial text/thinking then aborts with no new settled tools.
+            json!({"type": "round_start", "roundNum": 2}),
+            json!({"type": "delta", "content": "partial draft", "thinking": "half thought"}),
+            json!({"type": "round_end", "roundNum": 2, "reason": "aborted"}),
+        ];
+        let summary = summarize_source_task_log(&events).unwrap();
+        let boundary_set = summary.presentation_at_tool_round.get(&1).unwrap();
+        assert!(boundary_set.contains(&(String::new(), String::new())));
+        assert!(boundary_set.contains(&("partial draft".to_owned(), "half thought".to_owned())));
+
+        let archive = json!({
+            "archive": {
+                "convId": "conv-1",
+                "resultStatus": "completed",
+                "receipt": {
+                    "status": "completed",
+                    "implementation": CHECKPOINT_IMPLEMENTATION,
+                    "trigger": "checkpoint",
+                    "turnId": "turn-1",
+                    "attemptId": "att-1",
+                    "resumeWitness": {
+                        "version": 1,
+                        "turnId": "turn-1",
+                        "toolRoundCount": 1,
+                        "executionDigest": resume_execution_digest("", ""),
+                    },
+                },
+            },
+            "postMessages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "checking", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            ],
+        });
+        let proj = json!({"content": "partial draft", "thinking": "half thought"});
+        let validated = validate_checkpoint_view(
+            &lineage,
+            "ckpt-att-1",
+            &archive,
+            &summary,
+            proj.as_object(),
+            &CheckpointPolicyExpectations::default(),
+        )
+        .expect("earlier clean boundary checkpoint at toolRoundCount=1 must still validate");
+        assert_eq!(validated.tool_round_count, 1);
     }
 }

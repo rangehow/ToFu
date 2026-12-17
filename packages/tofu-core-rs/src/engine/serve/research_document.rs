@@ -37,7 +37,7 @@ const BLIND_MAX_OUTPUT: u64 = 6_144;
 const BLIND_PAIR_SYSTEM_PROMPT: &str = "You are a strict reviewer comparing two drafts of the same paper. Return JSON only: {\"winner\":\"A\"|\"B\"} deciding which draft is stronger overall (soundness, novelty clarity, evidence discipline).";
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),

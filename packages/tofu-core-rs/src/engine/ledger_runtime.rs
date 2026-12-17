@@ -603,6 +603,7 @@ pub struct ProviderCompactionSummarizer {
     provider: Arc<dyn ProviderPort>,
     model: String,
     usage_hook: Option<CompactionUsageHook>,
+    cancel: CancelToken,
 }
 
 impl ProviderCompactionSummarizer {
@@ -611,11 +612,17 @@ impl ProviderCompactionSummarizer {
             provider,
             model: model.into(),
             usage_hook: None,
+            cancel: CancelToken::new(),
         }
     }
 
     pub fn with_usage_hook(mut self, hook: CompactionUsageHook) -> Self {
         self.usage_hook = Some(hook);
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
         self
     }
 
@@ -626,6 +633,9 @@ impl ProviderCompactionSummarizer {
         covered: (u64, u64),
         era: bool,
     ) -> Option<Value> {
+        if self.cancel.is_cancelled() {
+            return None;
+        }
         let request = ProviderRequest::new(
             self.model.clone(),
             vec![
@@ -643,7 +653,7 @@ impl ProviderCompactionSummarizer {
                     streamed.push_str(&text);
                 }
             },
-            &CancelToken::new(),
+            &self.cancel,
         );
         let ProviderOutcome::Completed { text, usage, .. } = outcome else {
             return None;
@@ -734,7 +744,8 @@ pub struct ResidentCompactionWorker {
     sender: Arc<Mutex<Option<SyncSender<CompactionJob>>>>,
     in_flight: Arc<Mutex<HashSet<FlightKey>>>,
     closed: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    cancel: CancelToken,
+    threads: Mutex<Vec<JoinHandle<()>>>,
     last_error: Arc<Mutex<Option<String>>>,
     default_summarizer: Arc<dyn CompactionSummarizer>,
     default_events: Option<CompactionEventHook>,
@@ -795,11 +806,21 @@ impl ResidentCompactionWorker {
     /// Construct a shared process-wide worker pool. Tasks obtain per-task
     /// handles via [`Self::scoped_handle`].
     pub fn new_shared(storage: Arc<dyn CompactionStorage>) -> Arc<Self> {
-        Arc::new(Self::new(
+        Self::new_shared_with_cancel(storage, CancelToken::new())
+    }
+
+    /// Construct a shared process-wide worker pool linked to `cancel` so host
+    /// shutdown immediately stops queued and in-flight archival jobs.
+    pub fn new_shared_with_cancel(
+        storage: Arc<dyn CompactionStorage>,
+        cancel: CancelToken,
+    ) -> Arc<Self> {
+        Arc::new(Self::new_with_cancel(
             storage,
             Arc::new(NoModelSummarizer),
             None,
             LedgerStorageConfig::default(),
+            cancel,
         ))
     }
 
@@ -825,6 +846,16 @@ impl ResidentCompactionWorker {
         events: Option<CompactionEventHook>,
         config: LedgerStorageConfig,
     ) -> Self {
+        Self::new_with_cancel(storage, summarizer, events, config, CancelToken::new())
+    }
+
+    pub fn new_with_cancel(
+        storage: Arc<dyn CompactionStorage>,
+        summarizer: Arc<dyn CompactionSummarizer>,
+        events: Option<CompactionEventHook>,
+        config: LedgerStorageConfig,
+        cancel: CancelToken,
+    ) -> Self {
         let (sender, receiver) = sync_channel::<CompactionJob>(COMPACTION_QUEUE_DEPTH);
         let shared_sender = Arc::new(Mutex::new(Some(sender)));
         let receiver = Arc::new(Mutex::new(receiver));
@@ -837,92 +868,107 @@ impl ResidentCompactionWorker {
             let receiver = Arc::clone(&receiver);
             let in_flight = Arc::clone(&in_flight);
             let closed = Arc::clone(&closed);
+            let worker_cancel = cancel.clone();
             let last_error = Arc::clone(&last_error);
             let chain_sender = Arc::clone(&shared_sender);
-            threads.push(
-                std::thread::Builder::new()
-                    .name(format!("tofu-compaction-{index}"))
-                    .spawn(move || loop {
-                        let job = {
-                            let receiver = receiver.lock().unwrap_or_else(|p| p.into_inner());
-                            receiver.recv()
-                        };
-                        let Ok(job) = job else {
-                            break;
-                        };
-                        if closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let key = (
-                            job.frame.owner_user_id,
-                            job.frame.conversation_id.clone(),
-                            job.frame.frame_id,
-                            job.is_era,
-                        );
-                        let result = run_job(
-                            storage.as_ref(),
-                            job.summarizer.as_ref(),
-                            job.events.as_deref(),
-                            &job,
-                        );
-                        // Clear single-flight BEFORE chaining follow-up tickets
-                        // so a newly issued next-slice episode or 16th-episode
-                        // era rollup can enqueue immediately.
-                        in_flight
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&key);
-                        match result {
-                            Ok(follow_up) => {
-                                if !closed.load(Ordering::Acquire) {
-                                    if let Some(next_ep) = follow_up.soft_seal {
-                                        try_enqueue_on(
-                                            &chain_sender,
-                                            &in_flight,
-                                            &closed,
-                                            CompactionJob {
-                                                frame: job.frame.clone(),
-                                                ticket: next_ep,
-                                                is_era: false,
-                                                config: job.config.clone(),
-                                                summarizer: Arc::clone(&job.summarizer),
-                                                events: job.events.clone(),
-                                                project_memory: job.project_memory.clone(),
-                                            },
-                                        );
-                                    }
-                                    if let Some(next_era) = follow_up.era_rollup {
-                                        try_enqueue_on(
-                                            &chain_sender,
-                                            &in_flight,
-                                            &closed,
-                                            CompactionJob {
-                                                frame: job.frame.clone(),
-                                                ticket: next_era,
-                                                is_era: true,
-                                                config: job.config.clone(),
-                                                summarizer: Arc::clone(&job.summarizer),
-                                                events: job.events.clone(),
-                                                project_memory: job.project_memory.clone(),
-                                            },
-                                        );
-                                    }
+            match std::thread::Builder::new()
+                .name(format!("tofu-compaction-{index}"))
+                .spawn(move || loop {
+                    let job = {
+                        let receiver = receiver.lock().unwrap_or_else(|p| p.into_inner());
+                        receiver.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    if closed.load(Ordering::Acquire) || worker_cancel.is_cancelled() {
+                        break;
+                    }
+                    let key = (
+                        job.frame.owner_user_id,
+                        job.frame.conversation_id.clone(),
+                        job.frame.frame_id,
+                        job.is_era,
+                    );
+                    let result = run_job(
+                        storage.as_ref(),
+                        job.summarizer.as_ref(),
+                        job.events.as_deref(),
+                        &job,
+                        &closed,
+                        &worker_cancel,
+                    );
+                    // Clear single-flight BEFORE chaining follow-up tickets
+                    // so a newly issued next-slice episode or 16th-episode
+                    // era rollup can enqueue immediately.
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key);
+                    match result {
+                        Ok(follow_up) => {
+                            if !closed.load(Ordering::Acquire) && !worker_cancel.is_cancelled() {
+                                if let Some(next_ep) = follow_up.soft_seal {
+                                    try_enqueue_on(
+                                        &chain_sender,
+                                        &in_flight,
+                                        &closed,
+                                        CompactionJob {
+                                            frame: job.frame.clone(),
+                                            ticket: next_ep,
+                                            is_era: false,
+                                            config: job.config.clone(),
+                                            summarizer: Arc::clone(&job.summarizer),
+                                            events: job.events.clone(),
+                                            project_memory: job.project_memory.clone(),
+                                        },
+                                    );
+                                }
+                                if let Some(next_era) = follow_up.era_rollup {
+                                    try_enqueue_on(
+                                        &chain_sender,
+                                        &in_flight,
+                                        &closed,
+                                        CompactionJob {
+                                            frame: job.frame.clone(),
+                                            ticket: next_era,
+                                            is_era: true,
+                                            config: job.config.clone(),
+                                            summarizer: Arc::clone(&job.summarizer),
+                                            events: job.events.clone(),
+                                            project_memory: job.project_memory.clone(),
+                                        },
+                                    );
                                 }
                             }
-                            Err(error) => {
-                                *last_error.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(format!("{}: {}", error.code, error.message));
-                            }
                         }
-                    })
-                    .expect("spawning the compaction worker thread cannot fail"),
-            );
+                        Err(error) => {
+                            *last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(format!("{}: {}", error.code, error.message));
+                        }
+                    }
+                }) {
+                Ok(handle) => threads.push(handle),
+                Err(error) => {
+                    eprintln!(
+                        "tofu-core-rs ledger_runtime: failed spawning compaction worker {index}: {error}"
+                    );
+                }
+            }
+        }
+        if threads.is_empty() {
+            closed.store(true, Ordering::Release);
+            shared_sender
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
         }
         Self {
             sender: shared_sender,
             in_flight,
             closed,
-            threads,
+            cancel,
+            threads: Mutex::new(threads),
             last_error,
             default_summarizer: summarizer,
             default_events: events,
@@ -949,6 +995,9 @@ impl ResidentCompactionWorker {
         events: Option<CompactionEventHook>,
         project_memory: Option<ProjectMemoryCompactionTarget>,
     ) -> bool {
+        if !self.enqueue_allowed() {
+            return false;
+        }
         try_enqueue_on(
             &self.sender,
             &self.in_flight,
@@ -965,10 +1014,19 @@ impl ResidentCompactionWorker {
         )
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn enqueue_allowed(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+    }
+
+    pub fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
+        self.cancel.cancel("server_shutdown");
         self.sender.lock().unwrap_or_else(|p| p.into_inner()).take();
-        for handle in self.threads.drain(..) {
+        let handles = {
+            let mut guard = self.threads.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -1052,11 +1110,16 @@ fn run_job(
     summarizer: &dyn CompactionSummarizer,
     events: Option<&CompactionEventObserver>,
     job: &CompactionJob,
+    closed: &AtomicBool,
+    cancel: &CancelToken,
 ) -> Result<FollowUpTickets, StorageError> {
+    if closed.load(Ordering::Acquire) || cancel.is_cancelled() {
+        return Ok(FollowUpTickets::default());
+    }
     if job.is_era {
-        run_era_job(storage, summarizer, events, job)
+        run_era_job(storage, summarizer, events, job, closed, cancel)
     } else {
-        run_episode_job(storage, summarizer, events, job)
+        run_episode_job(storage, summarizer, events, job, closed, cancel)
     }
 }
 
@@ -1065,6 +1128,8 @@ fn run_episode_job(
     summarizer: &dyn CompactionSummarizer,
     events: Option<&CompactionEventObserver>,
     job: &CompactionJob,
+    closed: &AtomicBool,
+    cancel: &CancelToken,
 ) -> Result<FollowUpTickets, StorageError> {
     let Some(seq_start) = job
         .ticket
@@ -1159,6 +1224,9 @@ fn run_episode_job(
     let prompt = format_episode_seal_prompt(covered, &spans);
     let mut payload = None;
     for _ in 0..SUMMARIZER_ATTEMPTS {
+        if closed.load(Ordering::Acquire) || cancel.is_cancelled() {
+            return Ok(FollowUpTickets::default());
+        }
         let Some(candidate) = summarizer.summarize_episode(&prompt, covered) else {
             continue;
         };
@@ -1169,6 +1237,9 @@ fn run_episode_job(
             payload = Some(validated.to_json_value());
             break;
         }
+    }
+    if closed.load(Ordering::Acquire) || cancel.is_cancelled() {
+        return Ok(FollowUpTickets::default());
     }
 
     let mut seal = base_payload(&job.frame, &job.config);
@@ -1257,6 +1328,8 @@ fn run_era_job(
     summarizer: &dyn CompactionSummarizer,
     events: Option<&CompactionEventObserver>,
     job: &CompactionJob,
+    closed: &AtomicBool,
+    cancel: &CancelToken,
 ) -> Result<FollowUpTickets, StorageError> {
     let Some(range) = job.ticket.get("episode_range").and_then(Value::as_array) else {
         return Ok(FollowUpTickets::default());
@@ -1320,6 +1393,9 @@ fn run_era_job(
     let prompt = format_era_rollup_prompt(covered, &episodes);
     let mut payload = None;
     for _ in 0..SUMMARIZER_ATTEMPTS {
+        if closed.load(Ordering::Acquire) || cancel.is_cancelled() {
+            return Ok(FollowUpTickets::default());
+        }
         let Some(candidate) = summarizer.summarize_era(&prompt, covered) else {
             continue;
         };
@@ -1330,6 +1406,9 @@ fn run_era_job(
             payload = Some(validated.to_json_value());
             break;
         }
+    }
+    if closed.load(Ordering::Acquire) || cancel.is_cancelled() {
+        return Ok(FollowUpTickets::default());
     }
     let mut seal = base_payload(&job.frame, &job.config);
     seal.insert(
@@ -2172,7 +2251,7 @@ mod tests {
             "err:database_conflict"
         );
         // Wait until worker finishes error handling by testing a real error right after.
-        let mut pool_owned = ResidentCompactionWorker::new(
+        let pool_owned = ResidentCompactionWorker::new(
             Arc::clone(&storage) as Arc<dyn CompactionStorage>,
             Arc::new(NoModelSummarizer),
             None,
@@ -2334,5 +2413,120 @@ mod tests {
         let degraded = sync_project_memory_from_ledger(&dead_client, 7, conv_id, 0, &db.workspace)
             .expect("sync_project_memory_from_ledger must degrade gracefully when storage is down");
         assert!(degraded.created_ids.is_empty());
+    }
+
+    #[test]
+    fn compaction_worker_and_provider_summarizer_cancel_promptly_on_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        struct BlockingStorage {
+            seal_calls: AtomicUsize,
+        }
+        impl CompactionStorage for BlockingStorage {
+            fn load_slice(&self, _payload: &Map<String, Value>) -> Result<Value, StorageError> {
+                Ok(json!({
+                    "truncated": false,
+                    "actual_seq_end": 2,
+                    "items": [
+                        {"seq_no": 1, "role_tag": "user", "l1_stub_text": "hello"},
+                        {"seq_no": 2, "role_tag": "assistant", "l1_stub_text": "world"},
+                    ],
+                }))
+            }
+            fn seal_episode(
+                &self,
+                _payload: &Map<String, Value>,
+                _command_id: &str,
+            ) -> Result<Value, StorageError> {
+                self.seal_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"episode_id": 1}))
+            }
+            fn seal_era(
+                &self,
+                _payload: &Map<String, Value>,
+                _command_id: &str,
+            ) -> Result<Value, StorageError> {
+                Ok(json!({"era_id": 1}))
+            }
+        }
+
+        struct BlockingProvider {
+            started_tx: Mutex<Option<mpsc::Sender<()>>>,
+            saw_cancel: AtomicBool,
+        }
+        impl ProviderPort for BlockingProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(StreamItem),
+                cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if let Some(tx) = self.started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (tx, rx) = mpsc::channel();
+                let _guard = cancel.on_cancel(move || {
+                    let _ = tx.send(());
+                });
+                let cancelled = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+                self.saw_cancel.store(cancelled, Ordering::SeqCst);
+                ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                }
+            }
+        }
+
+        let shutdown_cancel = CancelToken::new();
+        let storage = Arc::new(BlockingStorage {
+            seal_calls: AtomicUsize::new(0),
+        });
+        let (started_tx, started_rx) = mpsc::channel();
+        let provider = Arc::new(BlockingProvider {
+            started_tx: Mutex::new(Some(started_tx)),
+            saw_cancel: AtomicBool::new(false),
+        });
+        let summarizer = Arc::new(
+            ProviderCompactionSummarizer::new(provider.clone(), "cheap-model")
+                .with_cancel(shutdown_cancel.clone()),
+        );
+        let worker = Arc::new(ResidentCompactionWorker::new_with_cancel(
+            storage.clone(),
+            summarizer,
+            None,
+            LedgerStorageConfig::default(),
+            shutdown_cancel.clone(),
+        ));
+        let frame = LedgerFrame {
+            owner_user_id: 1,
+            conversation_id: "conv-compact".into(),
+            frame_id: 1,
+        };
+        assert!(worker.enqueue_soft_episode(
+            &frame,
+            &json!({"seal_seq_range": [1, 2], "expected_prev_sealed_seq": 0}),
+        ));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("compaction summarizer should begin streaming");
+
+        let started = std::time::Instant::now();
+        worker.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown must cancel in-flight compaction summarizer promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(shutdown_cancel.is_cancelled());
+        assert!(provider.saw_cancel.load(Ordering::SeqCst));
+        assert_eq!(
+            storage.seal_calls.load(Ordering::SeqCst),
+            0,
+            "cancelled compaction job must not write fallback seal during shutdown"
+        );
+        assert!(!worker.enqueue_soft_episode(
+            &frame,
+            &json!({"seal_seq_range": [3, 4], "expected_prev_sealed_seq": 2}),
+        ));
     }
 }

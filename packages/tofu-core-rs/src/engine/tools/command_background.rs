@@ -81,6 +81,22 @@ pub(in crate::engine) fn permits_poll(context: &Map<String, Value>) -> bool {
             })
 }
 
+/// Returns `true` when `cancel` must abort a polling tool immediately instead
+/// of returning a clean snapshot with `interrupted_by_quiesce`.
+///
+/// While the host registry is quiescing for a planned restart, pause-class
+/// cancellations (`planned_restart`, `server_shutdown`, etc.) yield a normal
+/// snapshot so the owning session settles the tool and checkpoints cleanly;
+/// user aborts and all non-restart cancellations always report `Cancelled`.
+fn cancel_precedes_quiesce(cancel: &CancelToken, quiescing: bool) -> bool {
+    cancel.is_cancelled()
+        && (!quiescing
+            || !cancel
+                .reason()
+                .as_deref()
+                .is_some_and(super::super::abort::is_pause))
+}
+
 pub(super) fn poll(
     port: &ProductionToolPort,
     name: &str,
@@ -197,7 +213,11 @@ pub(super) fn poll(
                 .as_ref()
                 .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
             loop {
-                if cancel.is_cancelled() {
+                let quiescing = port
+                    .registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.is_quiescing());
+                if cancel_precedes_quiesce(cancel, quiescing) {
                     return ToolRun::Cancelled { entered: true };
                 }
                 let (mut snapshot, done, is_error) = if !review_loop_ids.is_empty() {
@@ -320,7 +340,7 @@ pub(super) fn poll(
                     .registry
                     .as_ref()
                     .is_some_and(|registry| registry.is_quiescing());
-                if cancel.is_cancelled() {
+                if cancel_precedes_quiesce(cancel, quiescing) {
                     return ToolRun::Cancelled { entered: true };
                 }
                 if done || steer_waiting || quiescing || Instant::now() >= deadline {
@@ -447,8 +467,12 @@ fn poll_swarm_only(
     let mut bound_keys: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
 
-    let (snapshots, pending_input, owner_missing, swarm_error) = loop {
-        if cancel.is_cancelled() {
+    let (snapshots, pending_input, owner_missing, quiesced, swarm_error) = loop {
+        let quiescing = port
+            .registry
+            .as_ref()
+            .is_some_and(|registry| registry.is_quiescing());
+        if cancel_precedes_quiesce(cancel, quiescing) {
             return ToolRun::Cancelled { entered: true };
         }
         let ctx = sctx();
@@ -500,7 +524,7 @@ fn poll_swarm_only(
             || finished == requested_ids.len()
             || (!wait_all && finished > 0)
         {
-            break (snapshots, false, false, swarm_error);
+            break (snapshots, false, false, false, swarm_error);
         }
 
         // Check active local ownership for pending members and bind event wakeups.
@@ -539,16 +563,19 @@ fn poll_swarm_only(
                 rechecked_after_owner_exit = true;
                 continue;
             }
-            break (snapshots, false, true, swarm_error);
+            break (snapshots, false, true, false, swarm_error);
         }
         #[cfg(target_os = "linux")]
         if newly_bound {
             continue;
         }
+        if port.registry.as_ref().is_some_and(|reg| reg.is_quiescing()) {
+            break (snapshots, false, false, true, swarm_error);
+        }
         if port.registry.as_ref().is_some_and(|reg| {
             reg.has_pending_steer(port.owner_user_id, &port.task_id, conversation)
         }) {
-            break (snapshots, true, false, swarm_error);
+            break (snapshots, true, false, false, swarm_error);
         }
         let wait_dur = deadline.saturating_duration_since(Instant::now());
         #[cfg(target_os = "linux")]
@@ -560,7 +587,10 @@ fn poll_swarm_only(
         #[cfg(not(target_os = "linux"))]
         thread::sleep(wait_dur.min(Duration::from_millis(100)));
     };
-    if cancel.is_cancelled() {
+    if cancel_precedes_quiesce(
+        cancel,
+        quiesced || port.registry.as_ref().is_some_and(|reg| reg.is_quiescing()),
+    ) {
         return ToolRun::Cancelled { entered: true };
     }
     let mut sections = Vec::new();
@@ -583,6 +613,8 @@ fn poll_swarm_only(
         ));
     } else if owner_missing {
         sections.push("No completion watch is available for the pending Swarm members. Their current snapshots are shown above.".into());
+    } else if quiesced {
+        sections.push("The wait ended because the host is quiescing for a planned restart (interrupted_by_quiesce). Pending work continues.".into());
     } else if pending_input {
         sections.push("The wait ended because new input is ready for this conversation.".into());
     } else if wait_s > 0.0
@@ -718,8 +750,8 @@ fn poll_owned(
     let _cancel_wake = subscription
         .as_ref()
         .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
-    let (snapshots, pending_input, swarm_owner_missing, swarm_error) = loop {
-        if cancel.is_cancelled() {
+    let (snapshots, pending_input, swarm_owner_missing, quiesced, swarm_error) = loop {
+        if cancel_precedes_quiesce(cancel, registry.is_quiescing()) {
             return ToolRun::Cancelled { entered: true };
         }
         let active =
@@ -795,7 +827,7 @@ fn poll_owned(
             .filter(|error| error.code != "database_unsupported")
             .map(|error| error.code.clone());
         let Some(waiter) = &subscription else {
-            break (snapshots, false, false, swarm_error);
+            break (snapshots, false, false, false, swarm_error);
         };
 
         let finished = snapshots
@@ -809,7 +841,7 @@ fn poll_owned(
             || finished == ids.len()
             || (!wait_all && finished > 0)
         {
-            break (snapshots, false, false, swarm_error);
+            break (snapshots, false, false, false, swarm_error);
         }
         let mut pending_by_swarm: std::collections::HashMap<(String, String), Vec<&str>> =
             std::collections::HashMap::new();
@@ -874,11 +906,14 @@ fn poll_owned(
                 }
             }
             if owner_missing {
-                break (snapshots, false, true, swarm_error);
+                break (snapshots, false, true, false, swarm_error);
             }
             if newly_bound {
                 continue;
             }
+        }
+        if registry.is_quiescing() {
+            break (snapshots, false, false, true, swarm_error);
         }
         let foreign_result_ids = waiter
             .take_changed()
@@ -895,11 +930,14 @@ fn poll_owned(
         if other_receipt
             || registry.has_pending_steer(port.owner_user_id, &port.task_id, conversation)
         {
-            break (snapshots, true, false, swarm_error);
+            break (snapshots, true, false, false, swarm_error);
         }
         waiter.wait(deadline.saturating_duration_since(Instant::now()));
     };
-    if cancel.is_cancelled() {
+    if cancel_precedes_quiesce(
+        cancel,
+        quiesced || port.registry.as_ref().is_some_and(|reg| reg.is_quiescing()),
+    ) {
         return ToolRun::Cancelled { entered: true };
     }
 
@@ -939,6 +977,8 @@ fn poll_owned(
         ));
     } else if swarm_owner_missing {
         sections.push("No completion watch is available for the pending Swarm members. Their current snapshots are shown above.".into());
+    } else if quiesced {
+        sections.push("The wait ended because the host is quiescing for a planned restart (interrupted_by_quiesce). Pending work continues.".into());
     } else if pending_input {
         sections.push("The wait ended because new input is ready for this conversation.".into());
     } else if wait_s > 0.0
@@ -2219,5 +2259,27 @@ mod tests {
         );
 
         registry.shutdown_background_commands();
+    }
+
+    #[test]
+    fn cancel_precedes_quiesce_distinguishes_restart_from_user_abort() {
+        let active = CancelToken::new();
+        assert!(!cancel_precedes_quiesce(&active, false));
+        assert!(!cancel_precedes_quiesce(&active, true));
+
+        let planned = CancelToken::new();
+        planned.cancel(crate::engine::abort::PLANNED_RESTART);
+        assert!(cancel_precedes_quiesce(&planned, false));
+        assert!(!cancel_precedes_quiesce(&planned, true));
+
+        let shutdown = CancelToken::new();
+        shutdown.cancel("server_shutdown");
+        assert!(cancel_precedes_quiesce(&shutdown, false));
+        assert!(!cancel_precedes_quiesce(&shutdown, true));
+
+        let user = CancelToken::new();
+        user.cancel("user_abort");
+        assert!(cancel_precedes_quiesce(&user, false));
+        assert!(cancel_precedes_quiesce(&user, true));
     }
 }

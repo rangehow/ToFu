@@ -70,6 +70,9 @@ novelty diagnosis needs a named comparison. It can remain unassessed.
 The existing simulated PC loop uses a different scale. Keep its judgments
 separate from ARR and disclose self-review when using a single model.
 
+The Fast-Read Guide shows each available score with its supporting
+reason in the shared expandable details control.
+
 **Alternatives considered.** Averaging the axes would replace the venue's
 overall judgment. Forcing a figure onto page one would penalize proofs
 and introductions that work better with a short example. Both decisions

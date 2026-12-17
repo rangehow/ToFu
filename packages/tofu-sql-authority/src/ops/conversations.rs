@@ -359,6 +359,9 @@ fn backfill_turn_message_counts(session: &Session<'_>, rows: &mut [Row]) -> OpRe
 }
 
 fn conversation_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key("include_messages") {
+        return protocol("conversation.get: does not accept include_messages; use derive_messages");
+    }
     let (conv_id, user_id) = conversation_identity(payload)?;
     let include_messages = payload.get("derive_messages").map(truthy).unwrap_or(true);
     let message_window = match payload.get("message_window") {
@@ -1623,5 +1626,61 @@ mod tests {
             }
             _ => panic!("expected a classified storage failure"),
         }
+    }
+
+    #[test]
+    fn conversation_get_rejects_include_messages_key_and_names_derive_messages() {
+        use std::time::{Duration, Instant};
+
+        use crate::backend::{Backend, Config};
+        use crate::ops::registry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Backend::start(Config::for_data_dir(dir.path().to_path_buf())).unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(10);
+        let create = json!({"conv_id": "c1", "user_id": 11, "title": "t"});
+        let create_spec = &registry()["conversation.create"];
+        let digest = "a".repeat(64);
+        backend
+            .command(
+                "conversation.create",
+                &digest,
+                Some("create-c1"),
+                &|session| (create_spec.handler)(session, create.as_object().unwrap()),
+                deadline(),
+                create_spec.receipt_required,
+                create_spec.transaction_timeout_s,
+            )
+            .unwrap();
+
+        let get_spec = &registry()["conversation.get"];
+        for bad in [
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": true}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": null}),
+            json!({"conv_id": "c1", "user_id": 11, "include_messages": false, "derive_messages": false}),
+        ] {
+            let err =
+                backend.query(|session| (get_spec.handler)(session, bad.as_object().unwrap()), deadline()).unwrap_err();
+            assert_eq!(err.code, "database_protocol_error", "payload={bad}");
+            assert!(
+                err.message.contains("include_messages") && err.message.contains("derive_messages"),
+                "unexpected message for {bad}: {}",
+                err.message
+            );
+        }
+
+        let ok_payload = json!({"conv_id": "c1", "user_id": 11, "derive_messages": false});
+        let doc =
+            backend.query(|session| (get_spec.handler)(session, ok_payload.as_object().unwrap()), deadline()).unwrap();
+        assert_eq!(doc["metadata"]["id"], "c1");
+        assert_eq!(doc["messages"], json!([]));
+
+        let list_spec = &registry()["conversation.list"];
+        let list_payload = json!({"user_id": 11, "include_messages": false, "limit": 10});
+        let listed = backend
+            .query(|session| (list_spec.handler)(session, list_payload.as_object().unwrap()), deadline())
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
     }
 }

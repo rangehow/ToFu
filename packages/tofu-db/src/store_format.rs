@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::block::UnsupportedBlockFormat;
-use crate::vfs::{sync_all_barrier, sync_directory_barrier, OpenRequest, Vfs};
+use crate::vfs::{sync_all_barrier, sync_directory_barrier, FileKind, OpenRequest, Vfs, VfsFile};
 use crate::FORMAT_VERSION;
 
 pub(crate) const STORE_FORMAT_FILE: &str = "store-format.v1";
@@ -87,6 +87,39 @@ impl StoreFormatManifest {
             max_segment_version: FORMAT_VERSION,
             witness_block_path: String::new(),
             witness_segment_path: String::new(),
+        }
+    }
+
+    /// The marker describes the whole store, even when a caller opens just
+    /// the segment store. Collect both maxima before exposing either one.
+    fn scan_legacy(data_dir: &Path, vfs: &dyn Vfs) -> io::Result<Self> {
+        let present = |name: &str| match vfs.metadata(&data_dir.join(name)) {
+            Ok(FileKind::Directory) => Ok(true),
+            Ok(FileKind::File) => Err(invalid_data(format!("{name} root is a file"))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        let mut scanned = Self::initial();
+        if present("blocks")? {
+            crate::block::scan_legacy_loose_headers(data_dir, vfs, &mut scanned)?;
+        }
+        if present("payload-segments")? {
+            crate::payload_segment::scan_legacy_segment_headers(data_dir, vfs, &mut scanned)?;
+        }
+        Ok(scanned)
+    }
+
+    pub(crate) fn observe_loose(&mut self, data_dir: &Path, path: &Path, version: u32) {
+        if version > self.max_loose_block_version {
+            self.max_loose_block_version = version;
+            self.witness_block_path = relative_witness_path(data_dir, path);
+        }
+    }
+
+    pub(crate) fn observe_segment(&mut self, data_dir: &Path, path: &Path, version: u32) {
+        if version > self.max_segment_version {
+            self.max_segment_version = version;
+            self.witness_segment_path = relative_witness_path(data_dir, path);
         }
     }
 
@@ -320,6 +353,13 @@ fn decode_slot(
 struct PersistedFormatState {
     manifest: StoreFormatManifest,
     file_exists: bool,
+    confirmed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum FormatFile {
+    LooseBlock,
+    Segment,
 }
 
 /// Thread-safe monotonic format-version watermark shared between `BlockStore`
@@ -338,32 +378,47 @@ impl StoreFormatTracker {
     /// initialized alongside an already-initialized `BlockStore`).
     pub(crate) fn initialize(data_dir: &Path, vfs: Arc<dyn Vfs>) -> io::Result<Arc<Self>> {
         if let Some(existing) = StoreFormatManifest::load(data_dir, vfs.as_ref())? {
-            return Ok(Self::from_loaded(data_dir, vfs, Some(existing)));
+            return Self::from_loaded(data_dir, vfs, Some(existing));
         }
         let manifest = StoreFormatManifest::initial();
         write_initial_manifest(data_dir, vfs.as_ref(), &manifest)?;
-        Ok(Self::from_loaded(data_dir, vfs, Some(manifest)))
+        Self::new(data_dir, vfs, Some(manifest), true)
     }
 
     pub(crate) fn from_loaded(
         data_dir: &Path,
         vfs: Arc<dyn Vfs>,
         loaded: Option<StoreFormatManifest>,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
+        Self::new(data_dir, vfs, loaded, false)
+    }
+
+    fn new(
+        data_dir: &Path,
+        vfs: Arc<dyn Vfs>,
+        loaded: Option<StoreFormatManifest>,
+        confirmed: bool,
+    ) -> io::Result<Arc<Self>> {
         let (manifest, file_exists) = match loaded {
             Some(manifest) => (manifest, true),
-            None => (StoreFormatManifest::initial(), false),
+            None => (
+                StoreFormatManifest::scan_legacy(data_dir, vfs.as_ref())?,
+                false,
+            ),
         };
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             vfs,
-            max_loose_block_version: AtomicU32::new(manifest.max_loose_block_version),
-            max_segment_version: AtomicU32::new(manifest.max_segment_version),
+            // The read-side manifest may reflect a visible but unsynced slot.
+            // Only baseline formats can publish before the first confirmation.
+            max_loose_block_version: AtomicU32::new(FORMAT_VERSION),
+            max_segment_version: AtomicU32::new(FORMAT_VERSION),
             state: Mutex::new(PersistedFormatState {
                 manifest,
                 file_exists,
+                confirmed,
             }),
-        })
+        }))
     }
 
     /// Persists the initial watermark when the file is absent. Open paths
@@ -384,6 +439,8 @@ impl StoreFormatTracker {
         match write_initial_manifest(&self.data_dir, self.vfs.as_ref(), &manifest) {
             Ok(()) => {
                 guard.file_exists = true;
+                guard.confirmed = true;
+                self.publish_confirmed(&guard.manifest);
             }
             Err(error) => crate::engine_log::warn(
                 "store_format",
@@ -392,71 +449,127 @@ impl StoreFormatTracker {
         }
     }
 
-    /// Ensures `store-format.v1` durably records at least `version` for loose
-    /// blocks before a block of that version is renamed into place.
-    pub(crate) fn record_loose_block_version(
+    pub(crate) fn sync_loose_block(
         &self,
+        file: &mut dyn VfsFile,
         version: u32,
-        block_path: &Path,
+        path: &Path,
     ) -> io::Result<()> {
-        if version <= self.max_loose_block_version.load(Ordering::Acquire) {
-            return Ok(());
+        self.sync_before_rename(file, FormatFile::LooseBlock, version, path)
+    }
+
+    pub(crate) fn sync_segment(
+        &self,
+        file: &mut dyn VfsFile,
+        version: u32,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.sync_before_rename(file, FormatFile::Segment, version, path)
+    }
+
+    /// The data file and watermark can sync independently, but both must
+    /// succeed before rename. Only the thread owning the pending upgrade
+    /// starts a worker. Its peers sync their own files before waiting.
+    fn sync_before_rename(
+        &self,
+        file: &mut dyn VfsFile,
+        kind: FormatFile,
+        version: u32,
+        path: &Path,
+    ) -> io::Result<()> {
+        let confirmed = match kind {
+            FormatFile::LooseBlock => &self.max_loose_block_version,
+            FormatFile::Segment => &self.max_segment_version,
+        };
+        if version <= confirmed.load(Ordering::Acquire) {
+            return sync_all_barrier(file);
         }
+        if self.vfs.supports_concurrent_file_publication() {
+            if let Ok(mut guard) = self.state.try_lock() {
+                if version <= confirmed.load(Ordering::Acquire) {
+                    drop(guard);
+                    return sync_all_barrier(file);
+                }
+                let component = crate::fsync_stats::current_component();
+                let result = std::thread::scope(|scope| {
+                    let worker = std::thread::Builder::new()
+                        .name("tofu-db-format".to_owned())
+                        .spawn_scoped(scope, || {
+                            crate::fsync_stats::set_current_component(component);
+                            sync_all_barrier(file)
+                        })
+                        .ok()?;
+                    let watermark = self.record_version(&mut guard, kind, version, path);
+                    drop(guard);
+                    let synced = worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    Some(synced.and(watermark))
+                });
+                if let Some(result) = result {
+                    return result;
+                }
+            }
+        }
+        sync_all_barrier(file)?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| io::Error::other("store format tracker lock poisoned"))?;
-        if version <= guard.manifest.max_loose_block_version {
-            self.max_loose_block_version
-                .store(guard.manifest.max_loose_block_version, Ordering::Release);
-            return Ok(());
+        self.record_version(&mut guard, kind, version, path)
+    }
+
+    fn record_version(
+        &self,
+        guard: &mut PersistedFormatState,
+        kind: FormatFile,
+        version: u32,
+        path: &Path,
+    ) -> io::Result<()> {
+        let current = match kind {
+            FormatFile::LooseBlock => guard.manifest.max_loose_block_version,
+            FormatFile::Segment => guard.manifest.max_segment_version,
+        };
+        if version > current || !guard.file_exists {
+            let mut next = guard.manifest.clone();
+            match kind {
+                FormatFile::LooseBlock => next.observe_loose(&self.data_dir, path, version),
+                FormatFile::Segment => next.observe_segment(&self.data_dir, path, version),
+            }
+            persist_update(&self.data_dir, self.vfs.as_ref(), guard, next)?;
+        } else if !guard.confirmed {
+            confirm_inherited(&self.data_dir, self.vfs.as_ref(), guard)?;
         }
-        let relative = relative_witness_path(&self.data_dir, block_path);
-        let mut next = guard.manifest.clone();
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid_data("store format manifest generation overflow"))?;
-        next.max_loose_block_version = version;
-        next.witness_block_path = relative;
-        persist_update(&self.data_dir, self.vfs.as_ref(), &mut guard, next)?;
-        self.max_loose_block_version
-            .store(guard.manifest.max_loose_block_version, Ordering::Release);
+        self.publish_confirmed(&guard.manifest);
         Ok(())
     }
 
-    /// Ensures `store-format.v1` durably records at least `version` for payload
-    /// segments before a segment of that version is renamed into place.
-    pub(crate) fn record_segment_version(
-        &self,
-        version: u32,
-        segment_path: &Path,
-    ) -> io::Result<()> {
-        if version <= self.max_segment_version.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| io::Error::other("store format tracker lock poisoned"))?;
-        if version <= guard.manifest.max_segment_version {
-            self.max_segment_version
-                .store(guard.manifest.max_segment_version, Ordering::Release);
-            return Ok(());
-        }
-        let relative = relative_witness_path(&self.data_dir, segment_path);
-        let mut next = guard.manifest.clone();
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| invalid_data("store format manifest generation overflow"))?;
-        next.max_segment_version = version;
-        next.witness_segment_path = relative;
-        persist_update(&self.data_dir, self.vfs.as_ref(), &mut guard, next)?;
+    fn publish_confirmed(&self, manifest: &StoreFormatManifest) {
+        self.max_loose_block_version
+            .store(manifest.max_loose_block_version, Ordering::Release);
         self.max_segment_version
-            .store(guard.manifest.max_segment_version, Ordering::Release);
-        Ok(())
+            .store(manifest.max_segment_version, Ordering::Release);
     }
+}
+
+/// An earlier process may have failed either the slot sync or the initial
+/// directory barrier. A successful confirmation covers both file kinds.
+fn confirm_inherited(
+    data_dir: &Path,
+    vfs: &dyn Vfs,
+    guard: &mut PersistedFormatState,
+) -> io::Result<()> {
+    let mut file = vfs.open(
+        &data_dir.join(STORE_FORMAT_FILE),
+        OpenRequest {
+            write: true,
+            ..OpenRequest::default()
+        },
+    )?;
+    sync_all_barrier(file.as_mut())?;
+    sync_directory_barrier(vfs, data_dir)?;
+    guard.confirmed = true;
+    Ok(())
 }
 
 fn relative_witness_path(data_dir: &Path, path: &Path) -> String {
@@ -490,7 +603,13 @@ fn write_initial_manifest(
             ..OpenRequest::default()
         },
     )?;
-    file.write_all_at(0, &bytes)?;
+    if let Err(error) = file.write_all_at(0, &bytes) {
+        // We created the name exclusively. An incomplete marker must not
+        // make the next scan or publication fail on a truncated header.
+        drop(file);
+        let _ = vfs.remove_file(&path);
+        return Err(error);
+    }
     sync_all_barrier(file.as_mut())?;
     sync_directory_barrier(vfs, data_dir)
 }
@@ -511,6 +630,7 @@ fn persist_update(
             Ok(()) => {
                 guard.manifest = initial;
                 guard.file_exists = true;
+                guard.confirmed = true;
                 return Ok(());
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -523,6 +643,12 @@ fn persist_update(
             }
             Err(error) => return Err(error),
         }
+    }
+    // A newer visible slot may still be volatile. Confirm it before
+    // overwriting its durable predecessor. With only the baseline slot
+    // present, the update itself can cover the initial file sync.
+    if !guard.confirmed && guard.manifest.generation > 1 {
+        confirm_inherited(data_dir, vfs, guard)?;
     }
     // Always write into the alternating inactive slot so a torn write never
     // damages the previously durable watermark.
@@ -558,6 +684,10 @@ fn persist_update(
     )?;
     file.write_all_at(offset, &slot)?;
     sync_all_barrier(file.as_mut())?;
+    if !guard.confirmed {
+        sync_directory_barrier(vfs, data_dir)?;
+        guard.confirmed = true;
+    }
     guard.manifest = updated;
     Ok(())
 }
@@ -590,7 +720,239 @@ pub(crate) fn write_manifest_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::RealVfs;
+    use crate::block::{BlockId, BlockStore};
+    use crate::vfs::{DeterministicVfs, FaultAction, Operation, RealVfs};
+
+    fn simulated_store() -> (Arc<DeterministicVfs>, BlockStore) {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(Path::new("/data")).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let store = BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        (vfs, store)
+    }
+
+    #[test]
+    fn a_visible_unsynced_loose_bump_cannot_authorize_a_durable_v2_file() {
+        assert_bump_survives_retry(false);
+    }
+
+    #[test]
+    fn a_visible_unsynced_segment_bump_cannot_authorize_a_durable_v2_file() {
+        assert_bump_survives_retry(true);
+    }
+
+    fn assert_bump_survives_retry(segment: bool) {
+        let (vfs, store) = simulated_store();
+        let root = Path::new("/data");
+        let payload = vec![b'a'; 128 * 1024];
+        let id = BlockId::for_payload(&payload);
+        let write = |blocks: &BlockStore| -> io::Result<()> {
+            if segment {
+                blocks
+                    .payload_segment_store()?
+                    .create(uuid::Uuid::new_v4(), vec![id], |_| Ok(payload.clone()))?;
+            } else {
+                blocks.put_loose(&payload)?;
+            }
+            Ok(())
+        };
+        let version = || {
+            let watermark = StoreFormatManifest::load(root, vfs.as_ref())
+                .unwrap()
+                .unwrap();
+            if segment {
+                watermark.max_segment_version
+            } else {
+                watermark.max_loose_block_version
+            }
+        };
+        // Two temporary-file syncs precede the first watermark sync.
+        vfs.arm_operation_fault(
+            Operation::SyncAll,
+            3,
+            FaultAction::ErrorBefore(io::ErrorKind::Other),
+        )
+        .unwrap();
+        assert_eq!(write(&store).unwrap_err().kind(), io::ErrorKind::Other);
+        assert!(vfs.operation_fault_fired().unwrap());
+        assert_eq!(version(), 2);
+        drop(store);
+        vfs.arm_fault(None).unwrap();
+        let reopened = BlockStore::open_with_vfs(root, vfs.clone()).unwrap();
+        assert!(!vfs.trace().unwrap().contains(&Operation::SyncAll));
+        write(&reopened).unwrap();
+        drop(reopened);
+        vfs.crash().unwrap();
+        assert_eq!(version(), 2);
+    }
+
+    #[test]
+    fn inherited_bumps_retry_both_barriers_once_then_take_the_atomic_fast_path() {
+        for fault in [Operation::SyncAll, Operation::SyncDirectory] {
+            let (vfs, store) = simulated_store();
+            store.put_loose(&vec![1; 128 * 1024]).unwrap();
+            drop(store);
+            let store = BlockStore::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+            let payload = vec![2; 128 * 1024];
+            // Skip the temporary file or shard root's double barrier.
+            vfs.arm_operation_fault(fault, 3, FaultAction::ErrorBefore(io::ErrorKind::Other))
+                .unwrap();
+            assert!(store.put_loose(&payload).is_err());
+            assert!(vfs.operation_fault_fired().unwrap());
+            assert!(!vfs.trace().unwrap().contains(&Operation::Rename));
+            let syncs = || {
+                vfs.trace()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|op| *op == Operation::SyncAll)
+                    .count()
+            };
+            vfs.arm_fault(None).unwrap();
+            store.put_loose(&payload).unwrap();
+            assert_eq!(syncs(), 4);
+            vfs.arm_fault(None).unwrap();
+            store.put_loose(&vec![3; 128 * 1024]).unwrap();
+            assert_eq!(syncs(), 2);
+        }
+    }
+
+    #[test]
+    fn concurrent_format_and_file_sync_failures_never_publish_a_name() {
+        for occurrence in 1..=4 {
+            let (vfs, store) = simulated_store();
+            vfs.allow_concurrent_file_publication().unwrap();
+            let payload = vec![42; 128 * 1024];
+            vfs.arm_operation_fault(
+                Operation::SyncAll,
+                occurrence,
+                FaultAction::ErrorBefore(io::ErrorKind::Other),
+            )
+            .unwrap();
+            assert!(store.put_loose(&payload).is_err());
+            assert!(vfs.operation_fault_fired().unwrap());
+            assert!(!vfs.trace().unwrap().contains(&Operation::Rename));
+            vfs.arm_fault(None).unwrap();
+            let id = store.put_loose(&payload).unwrap();
+            drop(store);
+            vfs.crash().unwrap();
+            let manifest = StoreFormatManifest::load(Path::new("/data"), vfs.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(manifest.max_loose_block_version, 2);
+            let reopened = BlockStore::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+            assert_eq!(reopened.get(id).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn a_failed_initial_directory_barrier_is_confirmed_before_the_first_bump() {
+        let root = Path::new("/data");
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        vfs.create_dir(root).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let tracker = StoreFormatTracker::from_loaded(root, vfs.clone(), None).unwrap();
+        vfs.arm_operation_fault(
+            Operation::SyncDirectory,
+            1,
+            FaultAction::ErrorBefore(io::ErrorKind::Other),
+        )
+        .unwrap();
+        tracker.persist_initial_if_absent();
+        assert!(vfs.operation_fault_fired().unwrap());
+        vfs.arm_fault(None).unwrap();
+        tracker
+            .record_version(
+                &mut tracker.state.lock().unwrap(),
+                FormatFile::LooseBlock,
+                2,
+                &root.join("blocks/a.blk"),
+            )
+            .unwrap();
+        drop(tracker);
+        vfs.crash().unwrap();
+        let loaded = StoreFormatManifest::load(root, vfs.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.max_loose_block_version, 2);
+    }
+
+    #[test]
+    fn legacy_v2_scan_persists_both_actual_versions_and_their_witnesses() {
+        for standalone_segment_open in [false, true] {
+            let (vfs, store) = simulated_store();
+            let root = Path::new("/data");
+            let payload = vec![7; 128 * 1024];
+            let id = store.put_loose(&payload).unwrap();
+            store
+                .payload_segment_store()
+                .unwrap()
+                .create(uuid::Uuid::new_v4(), vec![id], |_| Ok(payload.clone()))
+                .unwrap();
+            drop(store);
+            let expected = StoreFormatManifest::load(root, vfs.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (
+                    expected.max_loose_block_version,
+                    expected.max_segment_version
+                ),
+                (2, 2)
+            );
+            vfs.remove_file(&root.join(STORE_FORMAT_FILE)).unwrap();
+            vfs.sync_directory(root).unwrap();
+            if standalone_segment_open {
+                crate::payload_segment::PayloadSegmentStore::open_with_vfs(root, vfs.clone())
+                    .unwrap();
+            } else {
+                BlockStore::open_with_vfs(root, vfs.clone()).unwrap();
+            }
+            vfs.crash().unwrap();
+            let scanned = StoreFormatManifest::load(root, vfs.as_ref())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                scanned,
+                StoreFormatManifest {
+                    generation: 1,
+                    ..expected
+                }
+            );
+            let refusal = crate::block::with_supported_block_version_for_test(1, || {
+                BlockStore::open_with_vfs(root, vfs.clone())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(
+                crate::block::unsupported_block_format(&refusal)
+                    .unwrap()
+                    .found_version(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v2_scan_can_retry_an_interrupted_initial_watermark_write() {
+        let (vfs, store) = simulated_store();
+        let root = Path::new("/data");
+        store.put_loose(&vec![8; 128 * 1024]).unwrap();
+        drop(store);
+        vfs.remove_file(&root.join(STORE_FORMAT_FILE)).unwrap();
+        vfs.sync_directory(root).unwrap();
+        vfs.arm_operation_fault(Operation::Write, 1, FaultAction::ShortWrite(17))
+            .unwrap();
+        let reopened = BlockStore::open_with_vfs(root, vfs.clone()).unwrap();
+        assert!(vfs.operation_fault_fired().unwrap());
+        vfs.arm_fault(None).unwrap();
+        reopened.put_loose(&vec![9; 128 * 1024]).unwrap();
+        drop(reopened);
+        vfs.crash().unwrap();
+        let scanned = StoreFormatManifest::load(root, vfs.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(scanned.max_loose_block_version, 2);
+    }
 
     #[test]
     fn scanned_legacy_store_persists_its_watermark_once() {
@@ -599,7 +961,8 @@ mod tests {
         assert!(StoreFormatManifest::load(directory.path(), vfs.as_ref())
             .unwrap()
             .is_none());
-        let tracker = StoreFormatTracker::from_loaded(directory.path(), Arc::clone(&vfs), None);
+        let tracker =
+            StoreFormatTracker::from_loaded(directory.path(), Arc::clone(&vfs), None).unwrap();
         tracker.persist_initial_if_absent();
         let loaded = StoreFormatManifest::load(directory.path(), vfs.as_ref())
             .unwrap()

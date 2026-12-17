@@ -1209,7 +1209,13 @@ impl Engine {
             .control
             .lock()
             .map_err(|_| io::Error::other("tofu-db CONTROL lock is poisoned"))
-            .and_then(|mut control| control.publish(next));
+            .and_then(|mut control| {
+                if next.checkpoint_sequence > self.state.checkpoint_sequence {
+                    control.publish_checkpoint(next, &self.state)
+                } else {
+                    control.publish(next)
+                }
+            });
         if let Err(error) = publish_result {
             // A failed CONTROL write or fsync can have reached stable storage even
             // when the caller observes an error. The in-memory generation must not
@@ -1379,10 +1385,9 @@ impl Engine {
     }
 
     /// Deferred commits advance the in-memory durable point without a CONTROL
-    /// publication. Structural transitions (WAL rotation, manifest changes)
-    /// must first catch the published durable point up in a standalone
-    /// ordinary publication so every CONTROL transition stays explicable
-    /// under the slot state-machine rules.
+    /// publication. Catalog maintenance first catches up in a standalone
+    /// ordinary publication. A checkpoint has an exact, WAL-synchronized
+    /// predecessor and folds that logical advancement into its final slot.
     fn flush_dirty_control(&mut self, staging: ControlStaging) -> io::Result<()> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_FLUSH_DIRTY);
         if !self.control_dirty {
@@ -4056,7 +4061,6 @@ impl Engine {
             let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_CK_DRAIN);
             self.materialize_deferred_blocks()?;
         }
-        self.flush_dirty_control(ControlStaging::Staged)?;
         crate::fsync_stats::note_checkpoint();
         crate::fsync_stats::note_checkpoint_history_tail(self.unstaged_history_bytes as u64);
         let _segments_timer =
@@ -4463,6 +4467,14 @@ impl Engine {
                 sealed_log: self.state.sealed_log.clone(),
                 next_active_log_generation,
                 sealed_predecessor_wal,
+                checkpoint_batch_bytes: self.checkpoint_materialize_batch_bytes,
+                // Only the sealed path builds the manifest off-authority.
+                // The unsealed path takes its skip set at installation.
+                present_manifest_pages: if self.state.sealed_log.is_some() {
+                    self.present_history_pages()
+                } else {
+                    BTreeSet::new()
+                },
             },
         )))
     }
@@ -4564,12 +4576,6 @@ impl Engine {
             ..
         } = *snapshot;
         debug_assert!(staged_history_transactions <= covered.len());
-        {
-            let _stage = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_DIRTY_CONTROL,
-            );
-            self.flush_dirty_control(ControlStaging::Staged)?;
-        }
         crate::fsync_stats::note_checkpoint();
         crate::fsync_stats::note_checkpoint_history_tail(self.unstaged_history_bytes as u64);
         // Final small segment covering the window commits (usually tiny).
@@ -4601,7 +4607,7 @@ impl Engine {
             payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
-            preencoded_manifest: _,
+            sealed_manifest: _,
         } = outcome;
         let mut segments = history_manifest_segments;
         segments.extend(new_references);
@@ -4724,33 +4730,17 @@ impl Engine {
                 "checkpoint lost its sealed WAL ownership",
             ));
         }
-        self.flush_dirty_control(ControlStaging::Staged)?;
         crate::fsync_stats::note_checkpoint();
         // Zero residual encoding under authority: all successor bytes remain
         // WAL-owned. This metric remains comparable to the legacy install.
         crate::fsync_stats::note_checkpoint_history_tail(0);
         let RotationSegmentOutcome {
-            new_references,
-            payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
-            preencoded_manifest: _,
+            sealed_manifest,
+            ..
         } = outcome;
-        let mut segments = snapshot.history_manifest_segments;
-        segments.extend(new_references);
-        let mut manifest = HistoryManifest {
-            manifest_page_ids: Vec::new(),
-            checkpoint_sequence: sealed.terminal_sequence,
-            checkpoint_hash: sealed.terminal_hash,
-            payload_index_root_id,
-            segments,
-        };
-        let manifest_block_id = {
-            let _timer = crate::fsync_stats::StageTimer::diagnostic(
-                crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
-            );
-            manifest.store_skipping_present(&self.blocks, &self.present_history_pages())?
-        };
+        let (manifest, manifest_block_id) = *sealed_manifest.ok_or_else(missing_sealed_manifest)?;
         let next =
             ControlState {
                 generation: self.state.generation.checked_add(1).ok_or_else(|| {
@@ -5444,6 +5434,8 @@ pub(crate) struct PreparedRotationCheckpoint {
     /// Sealed predecessor WAL detached under `rotation.prepare` so its
     /// preallocated zero-tail is trimmed off-mutex before segment encoding.
     sealed_predecessor_wal: Option<ActiveLog>,
+    checkpoint_batch_bytes: u64,
+    present_manifest_pages: BTreeSet<BlockId>,
 }
 
 impl PreparedRotationCheckpoint {
@@ -5693,10 +5685,16 @@ pub(crate) struct RotationSegmentOutcome {
     payload_index_root_id: Option<BlockId>,
     payload_routing: Option<crate::history_payload::RoutingRoot>,
     indexed_payload_ids: BTreeSet<BlockId>,
-    /// Pre-encoded `HistoryManifest`, its encoded pages, and root `BlockId`
-    /// computed off-mutex in Phase 2 so `prepare_rotation_publication` skips
-    /// manifest segment cloning and BLAKE3 page encoding under the lock.
-    preencoded_manifest: Option<Box<(HistoryManifest, Vec<Vec<u8>>, BlockId)>>,
+    /// A sealed prefix already owns an immutable manifest. As with all
+    /// phase-two writes, CONTROL is the only publication point.
+    sealed_manifest: Option<Box<(HistoryManifest, BlockId)>>,
+}
+
+fn missing_sealed_manifest() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "sealed checkpoint missing durable manifest",
+    )
 }
 
 /// Phase 2 of the mutex-free rotation checkpoint: encode the covered prefix
@@ -5705,10 +5703,11 @@ pub(crate) struct RotationSegmentOutcome {
 pub(crate) fn encode_rotation_segments(
     snapshot: &PreparedRotationCheckpoint,
 ) -> io::Result<RotationSegmentOutcome> {
-    encode_rotation_segments_with(
-        snapshot,
-        &mut crate::history_payload::HistoryWrites::default(),
-    )
+    let mut writes =
+        crate::history_payload::HistoryWrites::batched(snapshot.checkpoint_batch_bytes);
+    let outcome = encode_rotation_segments_with(snapshot, &mut writes)?;
+    writes.flush(&snapshot.blocks)?;
+    Ok(outcome)
 }
 
 fn encode_rotation_segments_with(
@@ -5785,7 +5784,7 @@ fn encode_rotation_segments_with(
             .map(|root| writes.put(&snapshot.blocks, root.encode()?))
             .transpose()?
     };
-    let preencoded_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
+    let sealed_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
         let mut segments =
             Vec::with_capacity(snapshot.history_manifest_segments.len() + new_references.len());
         segments.extend_from_slice(&snapshot.history_manifest_segments);
@@ -5797,15 +5796,18 @@ fn encode_rotation_segments_with(
             payload_index_root_id,
             segments,
         };
-        let manifest_pages = manifest.encode_pages()?;
-        let last_page = manifest_pages.last().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "encoded history manifest produced no pages",
-            )
-        })?;
-        let manifest_id = BlockId::for_payload(last_page);
-        Some(Box::new((manifest, manifest_pages, manifest_id)))
+        // A sealed predecessor's tip cannot move. The manifest belongs to
+        // that prefix alone, so it can join the last immutable batch before
+        // reserving the CONTROL lane or capturing a successor WAL cover.
+        let _timer = crate::fsync_stats::StageTimer::diagnostic(
+            crate::fsync_stats::STAGE_ROTATION_INSTALL_MANIFEST,
+        );
+        let manifest_id = std::mem::take(writes).publish_manifest(
+            &snapshot.blocks,
+            &mut manifest,
+            &snapshot.present_manifest_pages,
+        )?;
+        Some(Box::new((manifest, manifest_id)))
     } else {
         None
     };
@@ -5814,7 +5816,7 @@ fn encode_rotation_segments_with(
         payload_index_root_id,
         payload_routing,
         indexed_payload_ids,
-        preencoded_manifest,
+        sealed_manifest,
     })
 }
 

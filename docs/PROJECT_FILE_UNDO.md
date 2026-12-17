@@ -8,8 +8,8 @@ The persisted `postImage` field follows
 
 ## Native HTTP status
 
-The authenticated Turn undo route can restore a single recorded replacement
-of an existing regular file in a managed local conversation workspace. The
+The authenticated Turn undo route can restore a recorded replacement or
+remove a recorded creation in a managed local conversation workspace. The
 completed Attempt, the owner-scoped task events and the project journal all
 need to identify the exact same file change. The owner's workspace binding
 and the recorded root device and inode determine the descriptor used for
@@ -17,6 +17,8 @@ the restore. The current file must still match the recorded write, and a
 newer journaled change on the same path blocks the undo. A completed Turn
 advertises Undo when it recorded one eligible write and no other mutating
 tool effect. The route rechecks the journal and current file on each new undo.
+Turns projected before creation undo was available can use the task-scoped
+Project command with the same journal proof.
 
 A managed local conversation records a successful `write_file` replacement
 within the existing project history byte limit. The same writer records an
@@ -46,8 +48,17 @@ leaves later writes eligible, while the original command identity stays
 reserved. The completed
 journal records explicit creation and the Turn displays the existing
 structured file receipt. The live fixture records 795 bytes for one created
-file with no previous image. Creation receipts keep file removal unavailable
-until the specific inverse has an anchored authority.
+file with no previous image. The creation inverse uses the same journal as a
+batch with one verified creation. It checks the retained write digest against
+the current regular file, records its current inode in a durable unlink
+marker, and retains its bytes before unlinking. The creation receipt records
+the content digest and workspace identity. It cannot distinguish an external
+replacement with identical bytes. The directory lock serializes cooperating
+writers. An external rename can still race the final path-based unlink.
+Redo restores the retained image using
+exclusive publication. If another file claims the name at publication time,
+the other file stays in place and the original pending Redo can resume after
+the path becomes vacant.
 
 An undo command first records its owner, tenant, Turn, Attempt, workspace,
 change ID and requested projection revision in the same per-path journal.
@@ -81,8 +92,9 @@ that image. One immutable image is kept per source write, within the existing
 metadata and image, including the 88-byte image record.
 
 Redo accepts the same completed Attempt and owner workspace and reads the
-image named by the last authoritative Undo receipt. It requires the current
-file to match the original preimage that Undo restored. Redo uses the same
+image named by the last authoritative Undo receipt. For replacements, it
+requires the current file to match the original preimage that Undo restored.
+For creations, it requires the name to be vacant. Redo uses the same
 revision CAS, path lock, staged inode and durable settlement. Redo requires
 both the Undo receipt and its verified image. A historical Undo receipt can
 replay independently of that requirement.

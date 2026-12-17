@@ -159,6 +159,10 @@ and session correctness:
   seal, reconciliation includes all groups after the projected boundary, and
   the archive mirror uses only the covered rows, including their inline
   previews when available. Synchronous seals reuse the same rows.
+  Reconciliation borrows the sequence-ordered groups and their lineage keys.
+  Advancing a seal moves the start of the active slice without copying span
+  headers or paths. Cold resume uses the pre-resume projection boundary so
+  staged groups still participate in tombstone selection.
   Era rollups and incremental archive snapshots read each episode interval
   in one ordered scan scoped to the frame. A single episode uses a point
   read. Slices skip gaps, while an era seal rejects the first missing or

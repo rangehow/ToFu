@@ -67,6 +67,10 @@ use tofu_model_routing::rate_limit::parse_retry_after_header;
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::AuthMode;
 use crate::push::hub::PushHub;
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_bounded, read_regular_nofollow_in_dir_bounded,
+    BoundedReadError,
+};
 use crate::routes::fernet::open_bound_secret;
 use crate::routes::http_client::{
     request_bytes, request_bytes_public_validated_redirects,
@@ -975,8 +979,15 @@ async fn resolve_single_input_ref(
             else {
                 return Err(format!("input asset '{asset_id_owned}' not found"));
             };
-            let bytes = std::fs::read(&path)
-                .map_err(|e| format!("failed to read input asset bytes: {e}"))?;
+            let bytes = match read_regular_nofollow_bounded(&path, MAX_MEDIA_ASSET_BYTES) {
+                Ok(bytes) => bytes,
+                Err(BoundedReadError::NotFound) => {
+                    return Err(format!("input asset '{asset_id_owned}' not found"));
+                }
+                Err(e) => {
+                    return Err(format!("failed to read input asset bytes: {e}"));
+                }
+            };
             Ok((asset.mime_type, bytes))
         })
         .await
@@ -1014,21 +1025,20 @@ async fn resolve_single_input_ref(
                 return Err("Invalid legacy upload image reference".to_owned());
             }
             let images_dir = routes.uploads_dir().join("images");
-            let path = images_dir.join(&clean);
-            let bytes = crate::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                let canon_dir = std::fs::canonicalize(&images_dir)?;
-                let canon_file = std::fs::canonicalize(&path)?;
-                if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "path escapes uploads/images directory",
-                    ));
-                }
-                std::fs::read(&canon_file)
+            let clean_owned = clean.clone();
+            let bytes = crate::spawn_blocking(move || {
+                read_regular_nofollow_in_dir_bounded(
+                    &images_dir,
+                    &clean_owned,
+                    MAX_MEDIA_ASSET_BYTES,
+                )
             })
             .await
             .map_err(|e| format!("legacy image task failed: {e}"))?
-            .map_err(|e| format!("legacy image '{clean}' not found: {e}"))?;
+            .map_err(|e| match e {
+                BoundedReadError::NotFound => format!("legacy image '{clean}' not found: {e}"),
+                other => format!("legacy image '{clean}' rejected: {other}"),
+            })?;
             let (mime, _) = sniff_media_mime_ext(&bytes, MediaModality::Image, None);
             return Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)));
         }
@@ -2619,7 +2629,20 @@ pub(crate) async fn handle(
                     let Some((asset, blob_path)) = store_clone.read_asset(owner_id, &aid)? else {
                         return Ok(None);
                     };
-                    let file = std::fs::File::open(blob_path)?;
+                    let file = match open_regular_nofollow(&blob_path) {
+                        Ok(file) => file,
+                        Err(
+                            BoundedReadError::NotFound
+                            | BoundedReadError::Symlink
+                            | BoundedReadError::NotRegularFile,
+                        ) => return Ok(None),
+                        Err(BoundedReadError::TooLarge { limit }) => {
+                            return Err(std::io::Error::other(format!(
+                                "media asset exceeds maximum size of {limit} bytes"
+                            )));
+                        }
+                        Err(BoundedReadError::Io(err)) => return Err(err),
+                    };
                     Ok(Some((asset, file)))
                 })
                 .await;
@@ -2857,9 +2880,39 @@ pub(crate) async fn try_execute_legacy_image_generate(
                     let legacy_name_clone = legacy_name.clone();
                     if let Ok(Ok(true)) = crate::spawn_blocking(move || -> std::io::Result<bool> {
                         if let Some((_, blob_path)) = store.read_asset(owner_user_id, &aid)? {
+                            let src = open_regular_nofollow(&blob_path)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            let limit_u64 = u64::try_from(MAX_MEDIA_ASSET_BYTES).unwrap_or(u64::MAX);
+                            if src.metadata()?.len() > limit_u64 {
+                                return Err(std::io::Error::other(format!(
+                                    "media blob exceeds maximum size of {MAX_MEDIA_ASSET_BYTES} bytes"
+                                )));
+                            }
                             std::fs::create_dir_all(&images_dir)?;
-                            std::fs::copy(&blob_path, images_dir.join(&legacy_name_clone))?;
-                            return Ok(true);
+                            let dst_path = images_dir.join(&legacy_name_clone);
+                            let mut dst = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&dst_path)?;
+                            let copy_res = std::io::copy(
+                                &mut src.take(limit_u64.saturating_add(1)),
+                                &mut dst,
+                            );
+                            match copy_res {
+                                Ok(copied) if copied <= limit_u64 => return Ok(true),
+                                Ok(_) => {
+                                    drop(dst);
+                                    let _ = std::fs::remove_file(&dst_path);
+                                    return Err(std::io::Error::other(format!(
+                                        "media blob exceeds maximum size of {MAX_MEDIA_ASSET_BYTES} bytes"
+                                    )));
+                                }
+                                Err(err) => {
+                                    drop(dst);
+                                    let _ = std::fs::remove_file(&dst_path);
+                                    return Err(err);
+                                }
+                            }
                         }
                         Ok(false)
                     })
@@ -3203,6 +3256,27 @@ fn push_tool_media_input_ref(
     Ok(())
 }
 
+fn read_persisted_asset_bytes(
+    store: &GenerationStore,
+    owner_user_id: i64,
+    asset_id: &str,
+) -> Result<Vec<u8>, String> {
+    let (_, blob_path) = store
+        .read_asset(owner_user_id, asset_id)
+        .map_err(|e| format!("failed to read persisted media asset '{asset_id}': {e}"))?
+        .ok_or_else(|| format!("persisted media asset '{asset_id}' missing on disk"))?;
+    match read_regular_nofollow_bounded(&blob_path, MAX_MEDIA_ASSET_BYTES) {
+        Ok(bytes) => Ok(bytes),
+        Err(BoundedReadError::NotFound) => Err(format!(
+            "persisted media asset '{asset_id}' missing on disk"
+        )),
+        Err(e) => Err(format!(
+            "failed to read media blob '{}': {e}",
+            blob_path.display()
+        )),
+    }
+}
+
 async fn run_unified_generation_and_wait(
     routes: &NativeRoutes,
     owner_user_id: i64,
@@ -3223,13 +3297,8 @@ async fn run_unified_generation_and_wait(
     }
     let first_asset_id = settled.assets[0].asset_id.clone();
     let store = GenerationStore::open(&routes.data_dir());
-    let bytes = crate::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let (_, blob_path) = store
-            .read_asset(owner_user_id, &first_asset_id)
-            .map_err(|e| format!("failed to read persisted media asset '{first_asset_id}': {e}"))?
-            .ok_or_else(|| format!("persisted media asset '{first_asset_id}' missing on disk"))?;
-        std::fs::read(&blob_path)
-            .map_err(|e| format!("failed to read media blob '{}': {e}", blob_path.display()))
+    let bytes = crate::spawn_blocking(move || {
+        read_persisted_asset_bytes(&store, owner_user_id, &first_asset_id)
     })
     .await
     .map_err(|e| format!("failed to join media asset read: {e}"))??;
@@ -6064,5 +6133,148 @@ mod tests {
                 "expected None for Retry-After={invalid:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn media_asset_and_legacy_image_reads_reject_symlinks_and_oversized_sparse_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let uploads = tmp.path().join("uploads");
+        let images_dir = uploads.join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01];
+        let real_legacy = images_dir.join("real.png");
+        std::fs::write(&real_legacy, &png).unwrap();
+        let outside_png = outside.path().join("secret.png");
+        std::fs::write(&outside_png, &png).unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(FakeRoutingStore { doc: json!({}) }))
+            .with_data_dir(tmp.path().join("data"))
+            .with_uploads_dir(&uploads);
+        let store = GenerationStore::open(&routes.data_dir());
+        let saved = store
+            .save_asset(
+                1,
+                "gen_1",
+                MediaModality::Image,
+                &png,
+                Some("image/png"),
+                None,
+                1000,
+            )
+            .unwrap();
+        let (_, blob_path) = store.read_asset(1, &saved.asset_id).unwrap().unwrap();
+
+        // 1. Legacy image symlink (even inside images_dir) and oversized sparse file rejected.
+        #[cfg(unix)]
+        {
+            let internal_link = images_dir.join("link.png");
+            std::os::unix::fs::symlink(&real_legacy, &internal_link).unwrap();
+            let link_ref = MediaInputRef {
+                role: MediaInputRole::ReferenceImage,
+                asset_id: None,
+                url: Some("/api/images/link.png".to_owned()),
+                data_uri: None,
+                mime_type: None,
+                name: None,
+            };
+            let err = resolve_single_input_ref(&routes, &store, 1, &link_ref)
+                .await
+                .expect_err("legacy image symlink must be rejected");
+            assert!(err.contains("symlink"), "unexpected legacy link err: {err}");
+        }
+        let sparse_legacy = images_dir.join("sparse.png");
+        std::fs::File::create(&sparse_legacy)
+            .unwrap()
+            .set_len((MAX_MEDIA_ASSET_BYTES + 1) as u64)
+            .unwrap();
+        let sparse_ref = MediaInputRef {
+            role: MediaInputRole::ReferenceImage,
+            asset_id: None,
+            url: Some("/uploads/images/sparse.png".to_owned()),
+            data_uri: None,
+            mime_type: None,
+            name: None,
+        };
+        let err = resolve_single_input_ref(&routes, &store, 1, &sparse_ref)
+            .await
+            .expect_err("oversized sparse legacy image must be rejected");
+        assert!(
+            err.contains("exceeds"),
+            "unexpected legacy sparse err: {err}"
+        );
+
+        // 2. Stored asset blob replaced with symlink is rejected on input resolution and AssetGet.
+        let asset_ref = MediaInputRef {
+            role: MediaInputRole::ReferenceImage,
+            asset_id: Some(saved.asset_id.clone()),
+            url: None,
+            data_uri: None,
+            mime_type: None,
+            name: None,
+        };
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&blob_path).unwrap();
+            std::os::unix::fs::symlink(&outside_png, &blob_path).unwrap();
+            let err = resolve_single_input_ref(&routes, &store, 1, &asset_ref)
+                .await
+                .expect_err("symlinked asset blob must be rejected");
+            assert!(err.contains("symlink"), "unexpected asset link err: {err}");
+
+            let principal = crate::auth::local_admin_context();
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                &format!("/api/v4/media/assets/{}", saved.asset_id),
+                None,
+                &HeaderMap::new(),
+                &[],
+                Some(&principal),
+                "mg-asset-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        // 3. Stored asset blob replaced with oversized sparse file is rejected.
+        let _ = std::fs::remove_file(&blob_path);
+        std::fs::File::create(&blob_path)
+            .unwrap()
+            .set_len((MAX_MEDIA_ASSET_BYTES + 1) as u64)
+            .unwrap();
+        let err = resolve_single_input_ref(&routes, &store, 1, &asset_ref)
+            .await
+            .expect_err("oversized sparse asset blob must be rejected");
+        assert!(
+            err.contains("exceeds"),
+            "unexpected asset sparse err: {err}"
+        );
+
+        // 4. Persisted asset read helper (run_unified_generation_and_wait) enforces same bounds.
+        let err = read_persisted_asset_bytes(&store, 1, &saved.asset_id)
+            .expect_err("read_persisted_asset_bytes must reject oversized sparse blob");
+        assert!(
+            err.contains("exceeds"),
+            "unexpected persisted sparse err: {err}"
+        );
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&blob_path).unwrap();
+            std::os::unix::fs::symlink(&outside_png, &blob_path).unwrap();
+            let err = read_persisted_asset_bytes(&store, 1, &saved.asset_id)
+                .expect_err("read_persisted_asset_bytes must reject symlinked blob");
+            assert!(
+                err.contains("symlink"),
+                "unexpected persisted link err: {err}"
+            );
+        }
+        let _ = std::fs::remove_file(&blob_path);
+        std::fs::write(&blob_path, &png).unwrap();
+        assert_eq!(
+            read_persisted_asset_bytes(&store, 1, &saved.asset_id).unwrap(),
+            png
+        );
     }
 }

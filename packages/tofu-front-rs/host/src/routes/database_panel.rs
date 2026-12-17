@@ -22,7 +22,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -372,14 +372,208 @@ fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
     values
 }
 
-fn read_dotenv(path: &Path) -> BTreeMap<String, String> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return BTreeMap::new();
-    };
-    if meta.len() as usize > MAX_DOTENV_BYTES {
-        return BTreeMap::new();
+/// Typed failure from opening or reading a regular file without following
+/// symlinks and within a caller-supplied existing byte limit.
+#[derive(Debug)]
+pub(crate) enum BoundedReadError {
+    NotFound,
+    Symlink,
+    NotRegularFile,
+    TooLarge { limit: usize },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for BoundedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("file not found"),
+            Self::Symlink => f.write_str("refusing to follow symlink"),
+            Self::NotRegularFile => f.write_str("path is not a regular file"),
+            Self::TooLarge { limit } => {
+                write!(f, "file exceeds maximum size of {limit} bytes")
+            }
+            Self::Io(err) => err.fmt(f),
+        }
     }
-    std::fs::read_to_string(path)
+}
+
+impl std::error::Error for BoundedReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn map_open_errno(err: rustix::io::Errno) -> BoundedReadError {
+    use rustix::io::Errno;
+    match err {
+        Errno::NOENT => BoundedReadError::NotFound,
+        Errno::LOOP => BoundedReadError::Symlink,
+        Errno::ISDIR | Errno::NXIO => BoundedReadError::NotRegularFile,
+        other => BoundedReadError::Io(other.into()),
+    }
+}
+
+#[cfg(not(unix))]
+fn map_open_io_error(err: std::io::Error) -> BoundedReadError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        BoundedReadError::NotFound
+    } else {
+        BoundedReadError::Io(err)
+    }
+}
+
+fn open_regular_nofollow_with_meta(
+    path: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), BoundedReadError> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_errno)?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let lmeta = std::fs::symlink_metadata(path).map_err(map_open_io_error)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(BoundedReadError::Symlink);
+        }
+        if !lmeta.file_type().is_file() {
+            return Err(BoundedReadError::NotRegularFile);
+        }
+        std::fs::File::open(path).map_err(map_open_io_error)?
+    };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    Ok((file, meta))
+}
+
+fn read_open_regular_bounded(
+    file: std::fs::File,
+    meta: &std::fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
+        return Err(BoundedReadError::TooLarge { limit: max_bytes });
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge { limit: max_bytes });
+    }
+    Ok(bytes)
+}
+
+/// Open `path` read-only without following a final symlink or blocking on
+/// FIFOs/special files, verifying `fstat` reports a regular file.
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, BoundedReadError> {
+    open_regular_nofollow_with_meta(path).map(|(file, _)| file)
+}
+
+/// Open `path` via [`open_regular_nofollow`] and read at most `max_bytes`.
+pub(crate) fn read_regular_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let (file, meta) = open_regular_nofollow_with_meta(path)?;
+    read_open_regular_bounded(file, &meta, max_bytes)
+}
+
+/// Open `path` via [`open_regular_nofollow`] and read at most `max_bytes` of UTF-8.
+pub(crate) fn read_regular_nofollow_to_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedReadError> {
+    let bytes = read_regular_nofollow_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| {
+        BoundedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })
+}
+
+/// Atomically open a single-segment regular file `leaf` directly inside `dir`
+/// without following symlinks on either `dir` or `leaf`, and read at most
+/// `max_bytes`.
+pub(crate) fn read_regular_nofollow_in_dir_bounded(
+    dir: &Path,
+    leaf: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let mut comps = Path::new(leaf).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(BoundedReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file name must be a single path segment",
+        )));
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+
+        let dir_fd = open(
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_errno)?;
+        let file_fd = openat(
+            &dir_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_open_errno)?;
+        std::fs::File::from(file_fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let dir_meta = std::fs::symlink_metadata(dir).map_err(map_open_io_error)?;
+        if dir_meta.file_type().is_symlink() {
+            return Err(BoundedReadError::Symlink);
+        }
+        if !dir_meta.file_type().is_dir() {
+            return Err(BoundedReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                "parent path is not a directory",
+            )));
+        }
+        let candidate = dir.join(leaf);
+        let lmeta = std::fs::symlink_metadata(&candidate).map_err(map_open_io_error)?;
+        if lmeta.file_type().is_symlink() {
+            return Err(BoundedReadError::Symlink);
+        }
+        let canon_dir = std::fs::canonicalize(dir).map_err(map_open_io_error)?;
+        let canon_file = std::fs::canonicalize(&candidate).map_err(map_open_io_error)?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err(BoundedReadError::Symlink);
+        }
+        std::fs::File::open(&candidate).map_err(map_open_io_error)?
+    };
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegularFile);
+    }
+    read_open_regular_bounded(file, &meta, max_bytes)
+}
+
+fn read_dotenv(path: &Path) -> BTreeMap<String, String> {
+    read_regular_nofollow_to_string_bounded(path, MAX_DOTENV_BYTES)
         .map(|text| parse_dotenv(&text))
         .unwrap_or_default()
 }
@@ -395,9 +589,20 @@ fn update_dotenv_file_atomic(
     remove: &[&str],
 ) -> Result<(), String> {
     let _guard = dotenv_mutex().lock().unwrap_or_else(|e| e.into_inner());
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("Refusing to rewrite a symlinked .env file".to_owned());
-    }
+    let (raw, existed) = match read_regular_nofollow_bounded(path, MAX_DOTENV_BYTES) {
+        Ok(bytes) => (bytes, true),
+        Err(BoundedReadError::NotFound) => (Vec::new(), false),
+        Err(BoundedReadError::Symlink) => {
+            return Err("Refusing to rewrite a symlinked .env file".to_owned());
+        }
+        Err(BoundedReadError::NotRegularFile) => {
+            return Err("Refusing to rewrite a non-regular .env file".to_owned());
+        }
+        Err(BoundedReadError::TooLarge { .. }) => {
+            return Err(".env exceeds maximum size limit".to_owned());
+        }
+        Err(BoundedReadError::Io(err)) => return Err(err.to_string()),
+    };
     for (name, value) in updates {
         if !valid_dotenv_name(name)
             || has_forbidden_dotenv_char(value)
@@ -408,15 +613,7 @@ fn update_dotenv_file_atomic(
             ));
         }
     }
-    let raw = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(err.to_string()),
-    };
-    if raw.len() > MAX_DOTENV_BYTES {
-        return Err(".env exceeds maximum size limit".to_owned());
-    }
-    let existing = String::from_utf8(raw.clone())
+    let existing = String::from_utf8(raw)
         .map_err(|_| format!("{}: .env must be valid UTF-8", path.display()))?;
     let mut touched: BTreeSet<&str> = updates.keys().map(String::as_str).collect();
     for key in remove {
@@ -443,7 +640,7 @@ fn update_dotenv_file_atomic(
     if encoded.len() > MAX_DOTENV_BYTES {
         return Err(".env exceeds maximum size limit".to_owned());
     }
-    if encoded == raw && path.exists() {
+    if existed && encoded == existing.as_bytes() {
         return Ok(());
     }
     let parent = path
@@ -476,7 +673,7 @@ fn update_dotenv_file_atomic(
 
 fn read_panel_raw(config_dir: &Path) -> Map<String, Value> {
     let path = config_dir.join("database_panel.json");
-    std::fs::read_to_string(&path)
+    read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
@@ -500,10 +697,7 @@ fn preferences_from_panel_raw(raw: &Map<String, Value>) -> Value {
 
 fn read_migration_checkpoint_from(data_dir: &Path) -> Value {
     let cp = data_dir.join("tofudb-import-checkpoint.json");
-    if !cp.is_file() {
-        return Value::Null;
-    }
-    std::fs::read_to_string(&cp)
+    read_regular_nofollow_to_string_bounded(&cp, crate::MAX_NATIVE_JSON_BODY_BYTES)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .unwrap_or(Value::Null)
@@ -512,7 +706,9 @@ fn read_migration_checkpoint_from(data_dir: &Path) -> Value {
 fn read_storage_connection_doc(data_dir: &Path) -> Map<String, Value> {
     for filename in ["native-storage-connection.json", "storage-connection.json"] {
         let path = data_dir.join(filename);
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) =
+            read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+        {
             if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
                 return obj;
             }
@@ -2399,6 +2595,157 @@ mod tests {
             assert!(!text.contains("Io("), "leaked Debug Io: {text}");
             assert!(!text.contains("os error"), "leaked os error: {text}");
             assert!(!text.contains(&root_str), "leaked path: {text}");
+        }
+    }
+
+    #[test]
+    fn database_panel_reads_reject_symlinks_and_oversized_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let make_sparse = |path: &Path, len: usize| {
+            let f = std::fs::File::create(path).unwrap();
+            f.set_len(len as u64).unwrap();
+        };
+        let pad_json = |payload: &str| {
+            let pad = (crate::MAX_NATIVE_JSON_BODY_BYTES + 1).saturating_sub(payload.len());
+            format!("{}{payload}", " ".repeat(pad))
+        };
+
+        // Valid baseline reads still succeed.
+        let valid_env = root.path().join("valid.env");
+        std::fs::write(&valid_env, "OK=yes\n").unwrap();
+        assert_eq!(
+            read_dotenv(&valid_env).get("OK").map(String::as_str),
+            Some("yes")
+        );
+
+        // read_dotenv: symlink and oversized sparse file are rejected as empty.
+        #[cfg(unix)]
+        {
+            let secret_env = outside.path().join("secret.env");
+            std::fs::write(&secret_env, "SECRET=leaked\n").unwrap();
+            let env_link = root.path().join("link.env");
+            std::os::unix::fs::symlink(&secret_env, &env_link).unwrap();
+            assert!(
+                read_dotenv(&env_link).is_empty(),
+                "read_dotenv must refuse symlinked .env"
+            );
+
+            let mut updates = BTreeMap::new();
+            updates.insert("K".to_owned(), "V".to_owned());
+            let err = update_dotenv_file_atomic(&env_link, &updates, &[])
+                .expect_err("update_dotenv_file_atomic must refuse live symlink");
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+
+            let dangling = root.path().join("dangling.env");
+            std::os::unix::fs::symlink(outside.path().join("missing.env"), &dangling).unwrap();
+            let err = update_dotenv_file_atomic(&dangling, &updates, &[])
+                .expect_err("update_dotenv_file_atomic must refuse dangling symlink");
+            assert!(err.contains("symlink"), "unexpected err: {err}");
+        }
+        let sparse_env = root.path().join("sparse.env");
+        make_sparse(&sparse_env, MAX_DOTENV_BYTES + 1);
+        assert!(read_dotenv(&sparse_env).is_empty());
+        let mut updates = BTreeMap::new();
+        updates.insert("K".to_owned(), "V".to_owned());
+        let err = update_dotenv_file_atomic(&sparse_env, &updates, &[])
+            .expect_err("update_dotenv_file_atomic must reject oversized sparse .env");
+        assert!(err.contains("maximum size"), "unexpected err: {err}");
+
+        let dir_env = root.path().join("dir.env");
+        std::fs::create_dir(&dir_env).unwrap();
+        let err = update_dotenv_file_atomic(&dir_env, &updates, &[])
+            .expect_err("update_dotenv_file_atomic must reject directory");
+        assert!(err.contains("non-regular"), "unexpected err: {err}");
+
+        // read_panel_raw, read_migration_checkpoint_from, read_storage_connection_doc.
+        #[cfg(unix)]
+        {
+            let secret_json = outside.path().join("secret.json");
+            std::fs::write(&secret_json, r#"{"leaked":true}"#).unwrap();
+
+            let cfg_dir = root.path().join("cfg-link");
+            std::fs::create_dir(&cfg_dir).unwrap();
+            std::os::unix::fs::symlink(&secret_json, cfg_dir.join("database_panel.json")).unwrap();
+            assert!(read_panel_raw(&cfg_dir).is_empty());
+
+            let data_dir = root.path().join("data-link");
+            std::fs::create_dir(&data_dir).unwrap();
+            std::os::unix::fs::symlink(
+                &secret_json,
+                data_dir.join("tofudb-import-checkpoint.json"),
+            )
+            .unwrap();
+            assert_eq!(read_migration_checkpoint_from(&data_dir), Value::Null);
+            std::os::unix::fs::symlink(
+                &secret_json,
+                data_dir.join("native-storage-connection.json"),
+            )
+            .unwrap();
+            assert!(read_storage_connection_doc(&data_dir).is_empty());
+        }
+
+        let cfg_big = root.path().join("cfg-big");
+        std::fs::create_dir(&cfg_big).unwrap();
+        std::fs::write(
+            cfg_big.join("database_panel.json"),
+            pad_json(r#"{"big":true}"#),
+        )
+        .unwrap();
+        assert!(read_panel_raw(&cfg_big).is_empty());
+        make_sparse(
+            &cfg_big.join("database_panel.json"),
+            crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+        );
+        assert!(read_panel_raw(&cfg_big).is_empty());
+
+        let data_big = root.path().join("data-big");
+        std::fs::create_dir(&data_big).unwrap();
+        std::fs::write(
+            data_big.join("tofudb-import-checkpoint.json"),
+            pad_json(r#"{"step":9}"#),
+        )
+        .unwrap();
+        assert_eq!(read_migration_checkpoint_from(&data_big), Value::Null);
+        std::fs::write(
+            data_big.join("native-storage-connection.json"),
+            pad_json(r#"{"mode":"native"}"#),
+        )
+        .unwrap();
+        assert!(read_storage_connection_doc(&data_big).is_empty());
+        make_sparse(
+            &data_big.join("native-storage-connection.json"),
+            crate::MAX_NATIVE_JSON_BODY_BYTES + 1,
+        );
+        assert!(read_storage_connection_doc(&data_big).is_empty());
+
+        // Exact boundary & NotFound & FIFO non-blocking coverage for the shared helper.
+        assert!(matches!(
+            read_regular_nofollow_bounded(&root.path().join("absent"), 16),
+            Err(BoundedReadError::NotFound)
+        ));
+        let exact = root.path().join("exact.bin");
+        std::fs::write(&exact, b"abcd").unwrap();
+        assert_eq!(read_regular_nofollow_bounded(&exact, 4).unwrap(), b"abcd");
+        assert!(matches!(
+            read_regular_nofollow_bounded(&exact, 3),
+            Err(BoundedReadError::TooLarge { limit: 3 })
+        ));
+        #[cfg(unix)]
+        {
+            let fifo = root.path().join("pipe.env");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            assert!(matches!(
+                read_regular_nofollow_bounded(&fifo, MAX_DOTENV_BYTES),
+                Err(BoundedReadError::NotRegularFile)
+            ));
+            let err = update_dotenv_file_atomic(&fifo, &updates, &[])
+                .expect_err("FIFO .env must be rejected without blocking");
+            assert!(err.contains("non-regular"), "unexpected err: {err}");
         }
     }
 }

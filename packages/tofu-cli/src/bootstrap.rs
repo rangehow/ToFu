@@ -328,7 +328,7 @@ For lifecycle diagnostics, run `tofu doctor`."
 
 fn run_bootstrap_loop(project: &Path) -> i32 {
     loop {
-        let env = match bootstrap_status::load_dotenv_into_env(project) {
+        let mut env = match bootstrap_status::load_dotenv_into_env(project) {
             Ok(env) => env,
             Err(err) => {
                 eprintln!("[bootstrap] Invalid project .env: {err}");
@@ -336,6 +336,11 @@ fn run_bootstrap_loop(project: &Path) -> i32 {
                 return 2;
             }
         };
+        let data_root = bootstrap_providers::bootstrap_data_root(project, &env);
+        env.insert(
+            "TOFU_DATA_DIR".into(),
+            data_root.to_string_lossy().into_owned(),
+        );
         let (host, port) = match bootstrap_status::get_config(&env) {
             Ok(config) => config,
             Err(err) => {

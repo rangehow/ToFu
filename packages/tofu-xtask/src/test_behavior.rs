@@ -334,14 +334,14 @@ pub(crate) fn plan_behavior(
     direct_only: bool,
 ) -> BehaviorPlan {
     let mut plan = BehaviorPlan::default();
-    let mut seen_files: BTreeSet<String> = BTreeSet::new();
-    for raw in changed_files {
-        let norm = normalize_rel_path(raw);
-        if !norm.is_empty() {
-            seen_files.insert(norm);
-        }
-    }
-    plan.changed_files = seen_files.into_iter().collect();
+    // Explicit CLI paths are normalized at parsing time. Git paths are literal.
+    plan.changed_files = changed_files
+        .iter()
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut reasons: BTreeSet<String> = BTreeSet::new();
 
     for path in &plan.changed_files {
@@ -735,49 +735,30 @@ pub(crate) fn parse_workspace_graph(
     Ok(WorkspaceGraph::from_crates(items))
 }
 
-fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, String> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| format!("test-behavior: failed to run git: {error}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "test-behavior: git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(normalize_rel_path)
-        .filter(|line| !line.is_empty())
-        .collect())
-}
-
 fn detect_changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
-    let mut files: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref_name) = base {
-        files.extend(git_lines(root, &["diff", "--name-only", ref_name])?);
-        files.extend(git_lines(
-            root,
-            &["ls-files", "--others", "--exclude-standard"],
-        )?);
-        return Ok(files.into_iter().collect());
-    }
-    files.extend(git_lines(root, &["diff", "--name-only", "HEAD"])?);
-    files.extend(git_lines(
+    use crate::git_changes::{diff, records};
+    let mut files: BTreeSet<_> = diff(root, base.unwrap_or("HEAD"))?.into_iter().collect();
+    files.extend(records(
         root,
-        &["ls-files", "--others", "--exclude-standard"],
+        &["ls-files", "-z", "--others", "--exclude-standard"],
     )?);
-    if files.is_empty() {
-        // Clean working tree: inspect the most recent commit (`HEAD~1..HEAD`).
-        if let Ok(last_commit) = git_lines(root, &["diff", "--name-only", "HEAD~1", "HEAD"]) {
-            files.extend(last_commit);
-        }
+    if base.is_none() && files.is_empty() {
+        // A clean checkout uses the last commit, including root and merge commits.
+        files.extend(records(
+            root,
+            &[
+                "diff-tree",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-commit-id",
+                "-r",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "HEAD",
+                "--",
+            ],
+        )?);
     }
     Ok(files.into_iter().collect())
 }
@@ -1477,6 +1458,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "v1\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "c1"]);
+        assert_eq!(detect_changed_files(root, None).unwrap(), vec!["a.txt"]);
         std::fs::write(root.join("b.txt"), "v1\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "c2"]);
@@ -1493,6 +1475,27 @@ mod tests {
         // Explicit --base includes committed delta since HEAD~1 plus dirty + untracked.
         let from_base = detect_changed_files(root, Some("HEAD~1")).unwrap();
         assert_eq!(from_base, vec!["a.txt", "b.txt", "new.txt"]);
+
+        git(&["config", "core.quotePath", "true"]);
+        git(&["config", "diff.renames", "true"]);
+        std::fs::create_dir_all(root.join("packages/tofu-cli/src")).unwrap();
+        std::fs::create_dir_all(root.join("packages/tofu-manager/src")).unwrap();
+        let old = "packages/tofu-cli/src/原 文件.rs";
+        let new = "packages/tofu-manager/src/新 文件.rs";
+        let fresh = "frontend/src/中文.test.ts";
+        std::fs::write(root.join(old), "fn run() {}").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "source"]);
+        git(&["mv", old, new]);
+        std::fs::create_dir_all(root.join("frontend/src")).unwrap();
+        std::fs::write(root.join(fresh), "").unwrap();
+        let paths = detect_changed_files(root, None).unwrap();
+        assert_eq!(paths, [fresh, old, new]);
+        let plan = plan_behavior(&sample_graph(), &paths, false, true);
+        assert!(plan.vitest_related.contains(fresh));
+        assert!(plan.rust_packages.contains("tofu-cli"));
+        assert!(plan.rust_packages.contains("tofu-manager"));
+        assert!(detect_changed_files(root, Some("missing-ref")).is_err());
     }
 
     #[test]

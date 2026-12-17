@@ -65,6 +65,14 @@ only normal and build edges. Changes under a crate's `tests/` stay within
 the owning crate. A known integration test target runs individually, and
 shared fixtures select the owner's suite.
 
+The test and ship planners read NUL-delimited Git paths and request both
+sides of a move. Parsing display text loses quoted filenames and can drop
+the original owner of a renamed source file. A clean test checkout without
+an explicit base compares HEAD to its first parent, or to the empty tree
+for a root commit. Shipping tracks committed and dirty tracked paths.
+An unknown running revision requires a full build. An unreadable Git diff
+fails planning so that it cannot authorize reuse of stale binaries.
+
 For automated agent live verification and zero-friction local shipping, use
 `make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):
 

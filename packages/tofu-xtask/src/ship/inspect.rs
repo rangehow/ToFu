@@ -145,61 +145,38 @@ pub(super) fn git_head(root: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-pub(super) fn git_changed_files_since(root: &Path, base_rev: Option<&str>) -> Vec<String> {
+pub(super) fn git_changed_files_since(
+    root: &Path,
+    base_rev: Option<&str>,
+) -> Result<Vec<String>, String> {
+    use crate::git_changes::{diff, records};
     let mut files = BTreeSet::new();
-    let root_s = root.to_string_lossy().to_string();
     if let Some(base) = base_rev.filter(|s| !s.is_empty()) {
-        if let Ok(out) = Command::new("git")
-            .args([
-                "-C",
-                &root_s,
-                "diff",
-                "--name-only",
-                &format!("{base}..HEAD"),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        files.insert(t.to_owned());
-                    }
-                }
-            }
-        }
+        files.extend(diff(root, &format!("{base}..HEAD"))?);
     }
-    // Always include tracked uncommitted changes (excluding generated static/vite).
-    if let Ok(out) = Command::new("git")
-        .args([
-            "-C",
-            &root_s,
+    // Keep staged and unstaged changes, even if they cancel one another.
+    // With rename detection off every porcelain v1 record is "XY <path>".
+    for record in records(
+        root,
+        &[
             "status",
-            "--porcelain",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
             "--untracked-files=no",
             "--",
             ".",
             ":(exclude)static/vite",
             ":(exclude)static/.vite-build-*",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if line.len() > 3 {
-                    let path_part = line[3..].trim();
-                    let final_path = path_part
-                        .rsplit_once(" -> ")
-                        .map(|(_, dst)| dst)
-                        .unwrap_or(path_part);
-                    if !final_path.is_empty() {
-                        files.insert(final_path.to_owned());
-                    }
-                }
-            }
-        }
+        ],
+    )? {
+        let name = record
+            .get(3..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("unexpected git status record: {record:?}"))?;
+        files.insert(name.to_owned());
     }
-    files.into_iter().collect()
+    Ok(files.into_iter().collect())
 }
 
 pub(super) fn measure_frontend_bundle(root: &Path) -> Result<Value, String> {

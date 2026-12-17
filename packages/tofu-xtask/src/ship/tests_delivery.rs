@@ -19,6 +19,53 @@ use super::tests_planner::{healthy_live, sample_graph};
 use super::verify_live::verify_live_usage;
 use super::*;
 
+#[test]
+fn ship_counts_both_owners_of_staged_and_committed_renames() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    git(&["config", "core.quotePath", "true"]);
+    git(&["config", "diff.renames", "true"]);
+    let old = "packages/tofu-server/src/数据.rs";
+    let new = "frontend/src/moved -> 组件.ts";
+    fs::create_dir_all(root.join("packages/tofu-server/src")).unwrap();
+    fs::create_dir_all(root.join("frontend/src")).unwrap();
+    fs::write(root.join(old), "// shared").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "source"]);
+    let base = git_head(root).unwrap();
+    git(&["mv", old, new]);
+    let staged = git_changed_files_since(root, Some(&base)).unwrap();
+    assert_eq!(staged, [new, old]);
+    git(&["commit", "-qm", "move"]);
+    let committed = git_changed_files_since(root, Some(&base)).unwrap();
+    assert_eq!(committed, staged);
+    assert!(git_changed_files_since(root, Some("missing-ref")).is_err());
+    let plan = compute_ship_plan(
+        &sample_graph(),
+        &committed,
+        &healthy_live(),
+        false,
+        false,
+        false,
+    );
+    assert!(plan.build.server && plan.build.engine && plan.build.frontend);
+}
+
 fn spawn_loopback_http(
     responses: Vec<(&'static str, String)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -488,7 +535,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         .unwrap();
     let head = git_head(repo_root).unwrap();
     assert_eq!(head.len(), 40);
-    let _changed = git_changed_files_since(repo_root, Some(&head));
+    git_changed_files_since(repo_root, Some(&head)).unwrap();
 
     // End-to-end run_ship --plan against an ephemeral closed port (never touches 15000)
     let unused_srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

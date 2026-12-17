@@ -253,6 +253,61 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
     expect(host.lastElementChild?.textContent).toBe('Summary');
   });
 
+  it.each([
+    ['first row', '', setStreamingMarkdownHtml],
+    ['later row', '<tr><td>First</td></tr>\n', setStreamingMarkdownHtml],
+    ['settlement', '<tr><td>First</td></tr>\n', setCompletedMarkdownHtml],
+  ] as const)('preserves focus, selection and horizontal scroll in a growing table (%s)', (_, prefix, paint) => {
+    const host = makeHost();
+    const table = (suffix: string) => '<div class="md-table-wrapper"><table><tbody>' + prefix
+      + '<tr><td align="right"><a href="#guide">指南</a> 详细说明' + suffix + '</td></tr>\n</tbody></table></div>';
+    setStreamingMarkdownHtml(host, table('**'));
+    const wrapper = host.firstElementChild!;
+    const link = host.querySelector('a')!;
+    link.focus();
+    const text = link.nextSibling!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(text, 1, text, 5);
+    wrapper.scrollLeft = 96;
+
+    const next = table('<strong>示例</strong>') + '<p>Done</p>';
+    paint(host, next);
+    expect(host.innerHTML).toBe(next);
+    expect(host.firstElementChild).toBe(wrapper);
+    expect(wrapper.scrollLeft).toBe(96);
+    expect(document.activeElement).toBe(link);
+    expect(selection.toString()).toBe('详细说明');
+
+    setCompletedMarkdownHtml(host, next.replace('Done', 'Done.'));
+    expect(document.activeElement).toBe(link);
+    expect(selection.toString()).toBe('详细说明');
+  });
+
+  it('replaces revised table links and applies changed table sections on replay', () => {
+    const host = makeHost();
+    const table = '<table><thead><tr><th>Guide</th></tr></thead>'
+      + '<tbody><tr><td>Read <a href="#a">more</a></td></tr></tbody></table>';
+    setStreamingMarkdownHtml(host, table);
+    const link = host.querySelector('a')!;
+    const revised = table.replace('#a', '#b');
+    setCompletedMarkdownHtml(host, revised);
+    expect(link.isConnected).toBe(false);
+    expect(host.innerHTML).toBe(revised);
+
+    const replaced = revised.replace('Guide', 'Index').replace('<tbody>', '<tbody class="index">');
+    setCompletedMarkdownHtml(host, replaced);
+    expect(host.innerHTML).toBe(replaced);
+  });
+
+  it('keeps both row groups when a replay appends a second table body', () => {
+    const host = makeHost();
+    const first = '<table><tbody><tr><td>First</td></tr></tbody>';
+    setStreamingMarkdownHtml(host, first + '</table>');
+    const next = first + '<tbody><tr><td>Second</td></tr></tbody></table>';
+    setStreamingMarkdownHtml(host, next);
+    expect(host.innerHTML).toBe(next);
+  });
+
   it('preserves .md-table-wrapper scrollLeft, <table>, <thead>, and leading <tr> nodes while streaming GFM tables', () => {
     const host = makeHost();
     const wrap = (bodyRows: string, suffix = '') =>

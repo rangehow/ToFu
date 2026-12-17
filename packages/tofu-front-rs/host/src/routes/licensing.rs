@@ -856,6 +856,8 @@ async fn handle_certificate(
     }
 }
 
+// TODO(enterprise): scope commercial issuer admin access per tenant/organization role
+// instead of granting host-wide issuer control to any principal with the global "admin" scope.
 fn require_admin_gate(
     method: &Method,
     path: &str,
@@ -902,9 +904,28 @@ fn map_admin_error(
             request_id,
         ),
         AdminError::InvalidInput(msg) => v4_bad_request(method, &msg, path, request_id),
-        AdminError::Crypto(msg) => v4_internal_error(method, &msg, path, request_id),
+        AdminError::Crypto(msg) => {
+            eprintln!("[licensing] admin cryptographic error (request_id={request_id}): {msg}");
+            v4_internal_error(
+                method,
+                "Commercial license cryptographic operation failed",
+                path,
+                request_id,
+            )
+        }
         AdminError::Store(err) => map_store_error(method, path, request_id, err),
     }
+}
+
+async fn admin_overview_response(
+    routes: &NativeRoutes,
+    method: &Method,
+    overview: crate::licensing::admin::AdminOverview,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let mut payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
+    payload["afdian_configured"] = json!(afdian::configured(routes).await);
+    v4_json_response(method, StatusCode::OK, &payload, request_id)
 }
 
 async fn handle_admin_overview(
@@ -922,11 +943,7 @@ async fn handle_admin_overview(
     let store = std::sync::Arc::clone(routes.license_store());
     let res = crate::spawn_blocking(move || store.admin_overview(now)).await;
     match res {
-        Ok(Ok(overview)) => {
-            let mut payload = json!(overview);
-            payload["afdian_configured"] = json!(afdian::configured(routes).await);
-            v4_json_response(method, StatusCode::OK, &payload, request_id)
-        }
+        Ok(Ok(overview)) => admin_overview_response(routes, method, overview, request_id).await,
         Ok(Err(err)) => map_store_error(method, path, request_id, err),
         Err(_) => v4_internal_error(method, "Failed to read admin overview", path, request_id),
     }
@@ -989,13 +1006,10 @@ async fn handle_admin_fulfillment(
     let Ok(action) = serde_json::from_value(parsed.remove("action").unwrap_or(Value::Null)) else {
         return v4_bad_request(method, "Unknown fulfillment action", path, request_id);
     };
+    let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
-    match crate::spawn_blocking(move || {
-        store.confirm_fulfillment(&license_id, action, now_seconds() as u64)
-    })
-    .await
-    {
-        Ok(Ok(overview)) => v4_json_response(method, StatusCode::OK, &json!(overview), request_id),
+    match crate::spawn_blocking(move || store.confirm_fulfillment(&license_id, action, now)).await {
+        Ok(Ok(overview)) => admin_overview_response(routes, method, overview, request_id).await,
         Ok(Err(err)) => map_admin_error(method, path, request_id, err),
         Err(_) => v4_internal_error(method, "Could not record fulfillment", path, request_id),
     }
@@ -1019,7 +1033,16 @@ async fn handle_admin_mint(
     };
     let renewal = match parsed.remove("renew_license_id") {
         None => None,
-        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 160 => Some(id),
+        Some(Value::String(id)) => {
+            if id.chars().any(char::is_control) {
+                return v4_bad_request(method, "Invalid prior license ID", path, request_id);
+            }
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed.len() > 160 {
+                return v4_bad_request(method, "Invalid prior license ID", path, request_id);
+            }
+            Some(trimmed.to_owned())
+        }
         _ => return v4_bad_request(method, "Invalid prior license ID", path, request_id),
     };
     let req = if let Some(number) = parsed.get("afdian_order") {
@@ -2112,5 +2135,242 @@ mod tests {
             .await
             .expect("handled");
         assert_eq!(bad_mint.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn admin_fulfillment_includes_afdian_configured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = now_seconds().max(0.0) as u64;
+        let store = Arc::new(LicenseStore::new(dir.path(), vec![]));
+        store.init_issuer_key(false, now).expect("init issuer");
+        let req = serde_json::from_value(json!({
+            "tier": "pro",
+            "days": 30,
+            "order_ref": "AFD-CHK-1",
+            "payment": {"currency": "CNY", "amount_minor": 19900}
+        }))
+        .expect("mint req");
+        let minted = store.admin_mint(req, now).expect("mint").minted.remove(0);
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(store);
+        let admin = owner_ctx(1);
+
+        let resp_false = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/fulfillment",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    json!({"license_id": minted.license_id, "action": "delivered"}).to_string(),
+                ),
+                Some(&admin),
+                "req-fulfill-false",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(resp_false.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(resp_false).await["data"]["afdian_configured"],
+            json!(false)
+        );
+
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("mkdir config");
+        std::fs::write(
+            config_dir.join("payments.json"),
+            serde_json::to_vec(&json!({
+                "afdian": {
+                    "user_id": "merchant-1",
+                    "token": "tok-1",
+                    "early_bird_sku": "sku-pro"
+                }
+            }))
+            .expect("payments json"),
+        )
+        .expect("write payments.json");
+
+        let resp_true = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/fulfillment",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(
+                    json!({"license_id": minted.license_id, "action": "refunded"}).to_string(),
+                ),
+                Some(&admin),
+                "req-fulfill-true",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(resp_true.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(resp_true).await["data"]["afdian_configured"],
+            json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_mint_renew_license_id_trims_and_rejects_control_chars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = now_seconds().max(0.0) as u64;
+        let store = Arc::new(LicenseStore::new(dir.path(), vec![]));
+        store.init_issuer_key(false, now).expect("init issuer");
+        let req = serde_json::from_value(json!({
+            "tier": "pro",
+            "days": 30,
+            "order_ref": "PRIOR-1",
+            "payment": {"currency": "CNY", "amount_minor": 19900}
+        }))
+        .expect("mint req");
+        let prior = store
+            .admin_mint(req, now)
+            .expect("mint prior")
+            .minted
+            .remove(0);
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(store);
+        let admin = owner_ctx(1);
+
+        let post_mint = |body: Value| {
+            let routes = &routes;
+            let admin = &admin;
+            async move {
+                routes
+                    .handle(
+                        &Method::POST,
+                        "/api/v4/licensing/admin/mint",
+                        None,
+                        &HeaderMap::new(),
+                        Bytes::from(body.to_string()),
+                        Some(admin),
+                        "req-renew-id",
+                    )
+                    .await
+                    .expect("handled")
+            }
+        };
+
+        let too_long = "a".repeat(161);
+        let padded_too_long = format!(" {} ", "a".repeat(161));
+        for bad in [
+            json!(null),
+            json!(123),
+            json!(""),
+            json!("   "),
+            json!(format!("{}\n", prior.license_id)),
+            json!(format!("\n{}", prior.license_id)),
+            json!(format!("\t{}", prior.license_id)),
+            json!(format!("{}\r", prior.license_id)),
+            json!(format!("{}x\x00y", prior.license_id)),
+            json!(too_long),
+            json!(padded_too_long),
+        ] {
+            let resp = post_mint(json!({
+                "tier": "pro",
+                "days": 30,
+                "order_ref": "BAD-RENEW",
+                "payment": {"currency": "CNY", "amount_minor": 19900},
+                "renew_license_id": bad
+            }))
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad={bad:?}");
+            let payload = read_json(resp).await;
+            assert_eq!(payload["detail"], "Invalid prior license ID", "bad={bad:?}");
+        }
+
+        // Exact 160-byte trimmed ID with surrounding spaces passes syntax validation
+        // and reaches the store lookup.
+        let padded_boundary = format!("  {}  ", "a".repeat(160));
+        let boundary_resp = post_mint(json!({
+            "tier": "pro",
+            "days": 30,
+            "order_ref": "BOUNDARY-RENEW",
+            "payment": {"currency": "CNY", "amount_minor": 19900},
+            "renew_license_id": padded_boundary
+        }))
+        .await;
+        assert_eq!(boundary_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_json(boundary_resp).await["detail"],
+            "Unknown prior license"
+        );
+
+        // Padded valid prior license ID is trimmed before lookup and persistence.
+        let ok_resp = post_mint(json!({
+            "tier": "pro",
+            "days": 30,
+            "order_ref": "OK-RENEW",
+            "payment": {"currency": "CNY", "amount_minor": 19900},
+            "renew_license_id": format!("  {}  ", prior.license_id)
+        }))
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json = read_json(ok_resp).await;
+        assert_eq!(
+            ok_json["data"]["minted"][0]["renewed_from"],
+            prior.license_id
+        );
+    }
+
+    #[tokio::test]
+    async fn map_admin_error_crypto_returns_static_500_without_leaking_inner_message() {
+        let resp = super::map_admin_error(
+            &Method::POST,
+            "/api/v4/licensing/admin/mint",
+            "req-crypto-leak",
+            crate::licensing::AdminError::Crypto("SENSITIVE_INNER_CRYPTO_DETAIL_98765".to_owned()),
+        );
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let payload = read_json(resp).await;
+        let serialized = payload.to_string();
+        assert!(
+            !serialized.contains("SENSITIVE_INNER_CRYPTO_DETAIL_98765"),
+            "response leaked inner crypto message: {serialized}"
+        );
+        assert_eq!(
+            payload["detail"],
+            "Commercial license cryptographic operation failed"
+        );
+
+        // End-to-end check: corrupted issuer_key.json returns static 500 without decode internals.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = now_seconds().max(0.0) as u64;
+        let store = Arc::new(LicenseStore::new(dir.path(), vec![]));
+        store.init_issuer_key(false, now).expect("init issuer");
+        let key_path = dir.path().join("licensing").join("issuer_key.json");
+        let mut stored: Value =
+            serde_json::from_slice(&std::fs::read(&key_path).expect("read key")).expect("json");
+        stored["private_pkcs8_b64"] = json!("!!!invalid-base64-marker!!!");
+        std::fs::write(&key_path, serde_json::to_vec(&stored).expect("encode")).expect("write key");
+
+        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir.path())
+            .with_license_store(store);
+        let admin = owner_ctx(1);
+        let http_resp = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/licensing/admin/mint",
+                None,
+                &HeaderMap::new(),
+                Bytes::from(json!({"tier": "pro", "days": 30}).to_string()),
+                Some(&admin),
+                "req-crypto-http",
+            )
+            .await
+            .expect("handled");
+        assert_eq!(http_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let http_payload = read_json(http_resp).await;
+        assert_eq!(
+            http_payload["detail"],
+            "Commercial license cryptographic operation failed"
+        );
+        let http_text = http_payload.to_string();
+        assert!(!http_text.contains("base64url"));
+        assert!(!http_text.contains("invalid-base64-marker"));
     }
 }

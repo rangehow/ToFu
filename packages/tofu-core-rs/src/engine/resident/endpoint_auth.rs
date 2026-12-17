@@ -1,6 +1,8 @@
 //! Control endpoint metadata, bearer-token authentication, and resident health.
 
 use super::*;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 
 pub(in crate::engine) fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -113,7 +115,7 @@ impl ControlEndpoint {
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path)
+        let raw = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
             .map_err(|err| format!("failed reading control file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
             .map_err(|err| format!("invalid control file JSON {}: {err}", path.display()))?;
@@ -170,7 +172,7 @@ impl ControlEndpoint {
         // Read the small state file and key memoization on exact file contents
         // rather than coarse mtime/size stamps (which collide on same-tick
         // same-length in-place rewrites on Linux tmpfs/ext4/FUSE).
-        let raw = std::fs::read_to_string(path)
+        let raw = read_regular_nofollow_to_string_bounded(path, MAX_FRAME_BODY_BYTES)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let hit = cache.lock().ok().and_then(|guard| {
             guard
@@ -295,5 +297,105 @@ impl ResidentHealth {
             "activeConnections": self.active_connections,
             "startedAtMs": self.started_at_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, OpenOptionsExt};
+    #[cfg(unix)]
+    use std::sync::mpsc;
+
+    #[cfg(unix)]
+    fn run_nonblocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_endpoint_and_state_reads_reject_symlink_fifo_and_oversize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = ControlEndpoint {
+            format: FORMAT.to_owned(),
+            service_id: "svc-1".into(),
+            token: "tok-1".into(),
+            host: "127.0.0.1".into(),
+            port: 4321,
+        };
+        let ep_target = dir.path().join("ep-target.json");
+        std::fs::write(&ep_target, ep.to_json().to_string()).unwrap();
+        let state_target = dir.path().join("state-target.json");
+        std::fs::write(
+            &state_target,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "state": "ready",
+                "serviceId": "svc-1",
+                "commandControl": ep.to_json(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ep_link = dir.path().join("ep-link.json");
+        symlink(&ep_target, &ep_link).unwrap();
+        let err = ControlEndpoint::from_file(&ep_link).expect_err("endpoint symlink must fail");
+        assert!(err.contains("failed reading control file"), "{err}");
+
+        let state_link = dir.path().join("state-link.json");
+        symlink(&state_target, &state_link).unwrap();
+        let err = ControlEndpoint::from_service_state_file(&state_link).expect_err("state symlink");
+        assert!(err.contains("failed reading state file"), "{err}");
+
+        let fifo = dir.path().join("pipe.json");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let f1 = fifo.clone();
+        let err = run_nonblocking(&fifo, "ControlEndpoint::from_file", move || {
+            ControlEndpoint::from_file(&f1)
+        })
+        .expect_err("endpoint fifo must fail");
+        assert!(err.contains("failed reading control file"), "{err}");
+        let f2 = fifo.clone();
+        let err = run_nonblocking(
+            &fifo,
+            "ControlEndpoint::from_service_state_file",
+            move || ControlEndpoint::from_service_state_file(&f2),
+        )
+        .expect_err("state fifo must fail");
+        assert!(err.contains("failed reading state file"), "{err}");
+
+        let big = dir.path().join("big.json");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        let err = ControlEndpoint::from_file(&big).expect_err("oversize endpoint must fail");
+        assert!(err.contains("exceeds maximum size"), "{err}");
+        let err =
+            ControlEndpoint::from_service_state_file(&big).expect_err("oversize state must fail");
+        assert!(err.contains("exceeds maximum size"), "{err}");
     }
 }

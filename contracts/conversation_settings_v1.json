@@ -45,6 +45,7 @@
     "planMode": {"author": "composer", "adopt": true, "cache": true},
     "delegateMode": {"author": "composer", "adopt": true, "cache": true},
     "disabledTools": {"author": "composer", "adopt": true, "cache": true},
+    "toolProfile": {"author": "composer", "adopt": true, "cache": true},
     "projectPath": {"author": "composer", "adopt": true, "cache": true, "catalog": true},
     "projectPaths": {"author": "composer", "adopt": true, "cache": true, "catalog": true},
     "readOnlyPaths": {"author": "composer", "adopt": true, "cache": true, "catalog": true},

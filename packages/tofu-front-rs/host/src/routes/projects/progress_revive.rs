@@ -976,23 +976,27 @@ mod tests {
                 "externalResource": 1,
             })
         );
-        let wakes = wake_port.wakes.lock().unwrap();
-        assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].0, owner);
-        assert_eq!(wakes[0].2, "coord-r1");
-        let brief = &wakes[0].4;
-        assert!(brief.contains("Ready task"));
-        assert!(brief.contains("Dangling decision task") && brief.contains("paper3_wording"));
-        assert!(brief.contains("Pending zombie dispatch") && brief.contains("asgn-zombie-9"));
-        assert!(brief.contains("Actionable GPU wait") && brief.contains("nvidia-smi"));
-        assert!(!brief.contains("Live owner decision task"));
-        assert!(!brief.contains("Terminal limit row"));
-        drop(wakes);
+        {
+            let wakes = wake_port.wakes.lock().unwrap();
+            assert_eq!(wakes.len(), 1);
+            assert_eq!(wakes[0].0, owner);
+            assert_eq!(wakes[0].2, "coord-r1");
+            let brief = &wakes[0].4;
+            assert!(brief.contains("Ready task"));
+            assert!(brief.contains("Dangling decision task") && brief.contains("paper3_wording"));
+            assert!(brief.contains("Pending zombie dispatch") && brief.contains("asgn-zombie-9"));
+            assert!(brief.contains("Actionable GPU wait") && brief.contains("nvidia-smi"));
+            assert!(!brief.contains("Live owner decision task"));
+            assert!(!brief.contains("Terminal limit row"));
+        }
 
         // Durable audit record persisted under owner scope.
-        let recs = store.records.lock().unwrap();
-        assert!(recs.contains_key(&(REVIVE_AUDIT_NAMESPACE.to_owned(), format!("{owner}:rev-1"))));
-        drop(recs);
+        {
+            let recs = store.records.lock().unwrap();
+            assert!(
+                recs.contains_key(&(REVIVE_AUDIT_NAMESPACE.to_owned(), format!("{owner}:rev-1")))
+            );
+        }
 
         // 3. Running coordinator returns already_running without duplicate wake.
         store.active_jobs.lock().unwrap().push(json!({

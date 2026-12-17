@@ -431,10 +431,12 @@ fn inventory_stats_rich_multi_gpu_and_drives_inventory() {
         ),
     ];
 
-    let mut base_highlights = HubHighlights::default();
-    base_highlights.gpu_count = 3;
-    base_highlights.free_models = 7;
-    base_highlights.remote_access_active = true;
+    let base_highlights = HubHighlights {
+        gpu_count: 3,
+        free_models: 7,
+        remote_access_active: true,
+        ..Default::default()
+    };
 
     let summary = tofu_resource_fabric::hub::summarize_hub(&items, base_highlights);
     let st = stats::compute_inventory_stats(&items, &summary.highlights);

@@ -1575,10 +1575,7 @@ pub(crate) fn maybe_spawn_background_auto_discovery(
     tenant_id: &str,
 ) {
     #[cfg(test)]
-    {
-        let _ = (routes, owner, tenant_id);
-        return;
-    }
+    let _ = (routes, owner, tenant_id);
 
     #[cfg(not(test))]
     {

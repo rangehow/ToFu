@@ -2129,23 +2129,24 @@ mod qr_tests {
             .as_deref()
             .is_some_and(|t| t.starts_with("tofu_live_")));
 
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        let (op, payload, cid) = &recorded[0];
-        assert_eq!(op, "credential.create");
-        assert_eq!(payload.get("account_user_id"), Some(&json!("")));
-        assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
-        assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
-        let key_id = payload
-            .get("credential_id")
-            .and_then(Value::as_str)
-            .expect("credential_id");
-        assert!(key_id.starts_with("k_"));
-        assert_eq!(
-            cid.as_deref(),
-            Some(format!("credential.create:{key_id}").as_str())
-        );
-        drop(recorded);
+        {
+            let recorded = commands.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            let (op, payload, cid) = &recorded[0];
+            assert_eq!(op, "credential.create");
+            assert_eq!(payload.get("account_user_id"), Some(&json!("")));
+            assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
+            assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+            let key_id = payload
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .expect("credential_id");
+            assert!(key_id.starts_with("k_"));
+            assert_eq!(
+                cid.as_deref(),
+                Some(format!("credential.create:{key_id}").as_str())
+            );
+        }
 
         let named_admin = AuthContext {
             account_user_id: "  acct_42  ".to_owned(),

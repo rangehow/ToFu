@@ -390,6 +390,15 @@ existing scheduler owner; no second polling loop is added.
 - **`deepseek/deepseek-v4.1-flash-1214`** (released `2026-12-14`): 1,048,576 context window, 384,192 max output, USD/1M off-peak `$0.15` input / `$0.003` cached (`0.02×`) / `$0.60` output and weekday peak `2×` `$0.30` / `$0.006` / `$1.20`; capabilities `["text", "vision", "thinking"]`; DeepSeek `thinking_type` reasoning ladder (`low`/`high`/`max`, default `"high"`, `can_disable: true`, `preserve_history: "replay"`). Surfaced on curated `deepseek` (`lib/model_info/data/deepseek.json` + `provider_templates_static.json`).
 - **Additional verified models registered in built-in catalog & pricing**: `google/gemini-4-neon` (`2026-11-18`, 1,048,576 ctx, `$3.00/$15.00`), `zhipu/glm-5.4` (`2026-11-23`, 1,000,000 ctx, 128,000 max out, `$1.40/$4.40`), `tencent/hy4-flash` (`2026-11-16`, 1,048,576 ctx, `$0.070/$0.281`), `stepfun/step-5` (`2026-11-30`, 1,000,000 ctx, `$1.00/$2.70`), `meta/muse-ember-1.1` (`2026-12-08`, 1,048,576 ctx, `$0.07/$0.35`), and `openai/o3` (`2025-04-16` release date + reasoning ladder). Open-weight or unpriced host-specific models (`nvidia/nemotron-3.5-*`, `google/gemma-4-31b-it`, `opencode/*`, `codex-auto-review`) intentionally omit fabricated list pricing and surface their real upstream-reported envelope cleanly.
 
+The billing API and the engine use the same rate-card builder in
+`packages/tofu-core-utils/src/pricing/mod.rs`. Each card reads one table
+snapshot, including provider overrides and legacy tiers. The HTTP caches
+read the table and digest under the same lock so a concurrent refresh
+cannot store one version under another version's key.
+Explicit prices take priority. Both estimators resolve prefixed Qwen aliases
+before the legacy default and keep otherwise unpriced free variants at zero.
+The estimate cache key includes a revision for these lookup rules.
+
 ## Automatic new-model discovery & built-in catalog reconciliation (2026-12-16)
 
 - **Problem.** Existing owner `tofu.model-routing/v2` documents never reconciled against upgraded built-in catalogs on server startup/read, leaving newly registered official models (`hy4-flash`, `step-5`, `MiniMax-M4`, `glm-5.4`) stuck as `pending_identity` Offerings and leaving newly added curated subscription/provider models (`gpt-6.3-astra`, `deepseek-v4.1-flash-1214`) invisible on already-connected providers. Meanwhile, brand-new upstream models released between catalog updates required manual per-provider listing imports and lost context/pricing metadata when providers like OpenAI `/v1/models` returned bare `{id}` entries.

@@ -131,6 +131,51 @@ fn redirect_policy(follow_redirects: bool) -> reqwest::redirect::Policy {
     })
 }
 
+fn has_nested_reqwest_url(err: &reqwest::Error) -> bool {
+    std::iter::successors(std::error::Error::source(err), |s| s.source()).any(|s| {
+        s.downcast_ref::<reqwest::Error>()
+            .is_some_and(|inner| inner.url().is_some())
+    })
+}
+
+fn sanitize_builder_error(err: reqwest::Error) -> reqwest::Error {
+    let err = err.without_url();
+    // `reqwest::Proxy::all` wraps `url_bad_scheme(url)` inside an outer builder
+    // error, so `without_url()` alone leaves the credentialed URL on `source()`.
+    if has_nested_reqwest_url(&err) {
+        if let Err(clean) = reqwest::Proxy::all("http://") {
+            return clean.without_url();
+        }
+    }
+    err
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    let err = err.without_url();
+    if has_nested_reqwest_url(&err) {
+        if err.is_builder() {
+            return "builder error".to_owned();
+        }
+        if err.is_redirect() {
+            return "error following redirect".to_owned();
+        }
+        if err.is_body() {
+            return "request or response body error".to_owned();
+        }
+        if err.is_decode() {
+            return "error decoding response body".to_owned();
+        }
+        if err.is_upgrade() {
+            return "error upgrading connection".to_owned();
+        }
+        if err.is_request() {
+            return "error sending request".to_owned();
+        }
+        return "HTTP client error".to_owned();
+    }
+    err.to_string()
+}
+
 fn build_reqwest_client(
     follow_redirects: bool,
     direct_loopback: bool,
@@ -150,15 +195,108 @@ fn build_reqwest_client(
             proxy_url.to_owned()
         };
         let proxy = reqwest::Proxy::all(&upgraded)
-            .map_err(|e| format!("Invalid proxy URL: {}", e.without_url()))?;
+            .map_err(sanitize_builder_error)
+            .map_err(|e| format!("Invalid proxy URL: {e}"))?;
         builder = builder.proxy(proxy);
     }
     builder
         .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {}", e.without_url()))
+        .map_err(sanitize_builder_error)
+        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
 }
 
-fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
+type PolicyStamp = Option<(std::time::SystemTime, u64)>;
+type PolicyCacheEntry = (
+    std::path::PathBuf,
+    PolicyStamp,
+    tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy,
+);
+
+fn managed_policy_cache() -> &'static std::sync::Mutex<Option<PolicyCacheEntry>> {
+    static POLICY_CACHE: OnceLock<std::sync::Mutex<Option<PolicyCacheEntry>>> = OnceLock::new();
+    POLICY_CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn select_managed_proxy(
+    policy: &tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy,
+    parsed: &url::Url,
+) -> Option<String> {
+    let specs = policy
+        .specs(
+            parsed,
+            None,
+            tofu_core_utils::network_auth::route_specs::RequestRoute::Managed,
+            |_| None,
+        )
+        .ok()?;
+    specs
+        .first()
+        .and_then(|spec| spec.proxy_url().map(|u| u.as_str().to_owned()))
+}
+
+fn cached_managed_proxy(
+    config_dir: &std::path::Path,
+    stamp: &PolicyStamp,
+    parsed: &url::Url,
+) -> Option<Option<String>> {
+    let guard = managed_policy_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (dir, cached_stamp, policy) = guard.as_ref()?;
+    (dir == config_dir && cached_stamp == stamp).then(|| select_managed_proxy(policy, parsed))
+}
+
+fn load_managed_policy(
+    config_dir: &std::path::Path,
+) -> Option<tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy> {
+    let env = tofu_core_utils::network_auth::route_specs::ProxyEnvironment::capture();
+    tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy::load(
+        config_dir,
+        env,
+        std::iter::empty::<String>(),
+        1,
+    )
+    .ok()
+}
+
+async fn resolve_managed_config_dir_async() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("TOFU_CONFIG_DIR") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let data_dir = std::path::PathBuf::from(std::env::var_os("TOFU_DATA_DIR")?);
+    let sub = data_dir.join("config");
+    if tokio::fs::metadata(&sub).await.is_ok_and(|m| m.is_dir()) {
+        Some(sub)
+    } else {
+        Some(data_dir)
+    }
+}
+
+async fn resolve_managed_proxy_in_dir(
+    config_dir: std::path::PathBuf,
+    parsed: &url::Url,
+) -> Option<String> {
+    let settings_file = config_dir.join("server_config.json");
+    let stamp = tokio::fs::metadata(&settings_file)
+        .await
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    if let Some(hit) = cached_managed_proxy(&config_dir, &stamp, parsed) {
+        return hit;
+    }
+    let reload_dir = config_dir.clone();
+    let policy = crate::spawn_blocking(move || load_managed_policy(&reload_dir))
+        .await
+        .ok()??;
+    let selected = select_managed_proxy(&policy, parsed);
+    let mut guard = managed_policy_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((config_dir, stamp, policy));
+    selected
+}
+
+async fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
     if is_loopback_url(parsed) {
         return None;
     }
@@ -166,15 +304,14 @@ fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
     // (cached by mtime + size) whenever `TOFU_CONFIG_DIR` or `TOFU_DATA_DIR`
     // is configured, so front-host outbound callers honor `proxy_pool`
     // (including `socks5h://`) and `proxy_bypass_domains`.
-    static POLICY_CACHE: OnceLock<
-        std::sync::Mutex<
-            Option<(
-                std::path::PathBuf,
-                Option<(std::time::SystemTime, u64)>,
-                tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy,
-            )>,
-        >,
-    > = OnceLock::new();
+    let config_dir = resolve_managed_config_dir_async().await?;
+    resolve_managed_proxy_in_dir(config_dir, parsed).await
+}
+
+fn resolve_managed_proxy_for_url_sync(parsed: &url::Url) -> Option<String> {
+    if is_loopback_url(parsed) {
+        return None;
+    }
     let config_dir = std::env::var_os("TOFU_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -192,37 +329,16 @@ fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
     let stamp = std::fs::metadata(&settings_file)
         .ok()
         .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
-    let cache = POLICY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reload = match guard.as_ref() {
-        Some((dir, cached_stamp, _)) => dir != &config_dir || cached_stamp != &stamp,
-        None => true,
-    };
-    if needs_reload {
-        let env = tofu_core_utils::network_auth::route_specs::ProxyEnvironment::capture();
-        if let Ok(policy) = tofu_core_utils::network_auth::route_specs::NetworkRoutePolicy::load(
-            &config_dir,
-            env,
-            std::iter::empty::<String>(),
-            1,
-        ) {
-            *guard = Some((config_dir, stamp, policy));
-        } else {
-            return None;
-        }
+    if let Some(hit) = cached_managed_proxy(&config_dir, &stamp, parsed) {
+        return hit;
     }
-    let (_, _, policy) = guard.as_ref()?;
-    let specs = policy
-        .specs(
-            parsed,
-            None,
-            tofu_core_utils::network_auth::route_specs::RequestRoute::Managed,
-            |_| None,
-        )
-        .ok()?;
-    specs
-        .first()
-        .and_then(|spec| spec.proxy_url().map(|u| u.as_str().to_owned()))
+    let policy = load_managed_policy(&config_dir)?;
+    let selected = select_managed_proxy(&policy, parsed);
+    let mut guard = managed_policy_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some((config_dir, stamp, policy));
+    selected
 }
 
 /// Evict-only retention bound for pooled shared `reqwest::Client` instances
@@ -273,16 +389,11 @@ impl<V: Clone> LruClientPool<V> {
     }
 }
 
-pub(crate) fn shared_reqwest_client_for_url(
-    parsed: &url::Url,
+fn shared_reqwest_client_with_proxy(
     follow_redirects: bool,
+    direct_loopback: bool,
+    proxy: Option<String>,
 ) -> Result<reqwest::Client, OutboundError> {
-    let direct_loopback = is_loopback_url(parsed);
-    let proxy = if direct_loopback {
-        None
-    } else {
-        resolve_managed_proxy_for_url(parsed)
-    };
     static CLIENT_POOL: OnceLock<std::sync::Mutex<LruClientPool<reqwest::Client>>> =
         OnceLock::new();
     let pool = CLIENT_POOL.get_or_init(|| {
@@ -298,6 +409,35 @@ pub(crate) fn shared_reqwest_client_for_url(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert_or_get(key, built))
+}
+
+async fn shared_reqwest_client_for_url_async(
+    parsed: &url::Url,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, OutboundError> {
+    let direct_loopback = is_loopback_url(parsed);
+    let proxy = if direct_loopback {
+        None
+    } else {
+        resolve_managed_proxy_for_url(parsed).await
+    };
+    shared_reqwest_client_with_proxy(follow_redirects, direct_loopback, proxy)
+}
+
+/// Synchronous wrapper retained for callers outside this module (e.g.
+/// `update_release.rs`); async helpers in this module use
+/// `shared_reqwest_client_for_url_async` and share the same policy cache.
+pub(crate) fn shared_reqwest_client_for_url(
+    parsed: &url::Url,
+    follow_redirects: bool,
+) -> Result<reqwest::Client, OutboundError> {
+    let direct_loopback = is_loopback_url(parsed);
+    let proxy = if direct_loopback {
+        None
+    } else {
+        resolve_managed_proxy_for_url_sync(parsed)
+    };
+    shared_reqwest_client_with_proxy(follow_redirects, direct_loopback, proxy)
 }
 
 fn is_loopback_url(parsed: &url::Url) -> bool {
@@ -318,10 +458,11 @@ fn is_loopback_url(parsed: &url::Url) -> bool {
 fn parse_http_url(raw_url: &str) -> Result<url::Url, OutboundError> {
     let trimmed = raw_url.trim();
     let parsed = url::Url::parse(trimmed)
-        .map_err(|e| OutboundError::network(format!("Invalid URI {raw_url}: {e}")))?;
+        .map_err(|e| OutboundError::network(format!("Invalid URI: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(OutboundError::network(format!(
-            "Unsupported URL scheme: {raw_url}"
+            "Unsupported URL scheme: {}",
+            parsed.scheme()
         )));
     }
     Ok(parsed)
@@ -619,7 +760,7 @@ pub(crate) async fn request_bytes(
     max_response_bytes: usize,
 ) -> Result<OutboundResponse, OutboundError> {
     let parsed = parse_http_url(raw_url)?;
-    let client = shared_reqwest_client_for_url(&parsed, follow_redirects)?;
+    let client = shared_reqwest_client_for_url_async(&parsed, follow_redirects).await?;
     let req = build_reqwest_request(&client, method, parsed, headers, body)?;
 
     let timeout_dur = Duration::from_secs(timeout_secs.max(1));
@@ -632,7 +773,7 @@ pub(crate) async fn request_bytes(
             if e.is_timeout() {
                 OutboundError::timeout(format!("Request timed out ({timeout_secs}s)"))
             } else {
-                OutboundError::network(format!("HTTP request failed: {e}"))
+                OutboundError::network(format!("HTTP request failed: {}", format_reqwest_error(e)))
             }
         })?;
 
@@ -653,7 +794,7 @@ pub(crate) async fn request_bytes(
                 if e.is_timeout() {
                     OutboundError::timeout("Response body read timed out")
                 } else {
-                    OutboundError::network(format!("Body read failed: {e}"))
+                    OutboundError::network(format!("Body read failed: {}", format_reqwest_error(e)))
                 }
             })?;
         let Some(chunk) = chunk_opt else {
@@ -712,6 +853,13 @@ pub(crate) struct OpenedStreamResponse {
 }
 
 impl OpenedStreamResponse {
+    /// Borrow the upstream response headers without allocation (for example
+    /// `Retry-After` or `x-ratelimit-reset*`).
+    #[allow(dead_code)]
+    pub(crate) fn headers(&self) -> &http::HeaderMap {
+        self.resp.headers()
+    }
+
     /// Drain up to `max_bytes` from a non-2xx upstream response for error diagnostics.
     pub(crate) async fn read_error_body(mut self, max_bytes: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -741,7 +889,10 @@ impl OpenedStreamResponse {
                     if e.is_timeout() {
                         OutboundError::timeout("Upstream stream timed out")
                     } else {
-                        OutboundError::network(format!("Stream read error: {e}"))
+                        OutboundError::network(format!(
+                            "Stream read error: {}",
+                            format_reqwest_error(e)
+                        ))
                     }
                 })?;
             let Some(chunk) = chunk_opt else {
@@ -776,7 +927,7 @@ pub(crate) async fn open_post_stream(
     timeout_secs: u64,
 ) -> Result<OpenedStreamResponse, OutboundError> {
     let parsed = parse_http_url(raw_url)?;
-    let client = shared_reqwest_client_for_url(&parsed, false)?;
+    let client = shared_reqwest_client_for_url_async(&parsed, false).await?;
     let req = build_reqwest_request(&client, "POST", parsed, headers, Some(body))?;
 
     let chunk_timeout = Duration::from_secs(timeout_secs.max(1));
@@ -787,7 +938,10 @@ pub(crate) async fn open_post_stream(
             if e.is_timeout() {
                 OutboundError::timeout("Upstream connect timed out")
             } else {
-                OutboundError::network(format!("Upstream connect failed: {e}"))
+                OutboundError::network(format!(
+                    "Upstream connect failed: {}",
+                    format_reqwest_error(e)
+                ))
             }
         })?;
     let status = resp.status().as_u16();
@@ -1233,14 +1387,288 @@ mod native_http_client_tests {
             "http://proxyuser:s3cr3t-pass@",
             "socks5://proxyuser:s3cr3t-pass@",
             "mailto:proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@?token=xyz",
+            "mailto:proxyuser:s3cr3t-pass@bad host",
             "data:proxyuser:s3cr3t-pass:bad",
         ] {
             let err = build_reqwest_client(false, false, Some(bad_proxy)).unwrap_err();
             assert!(
-                !err.contains("s3cr3t-pass") && !err.contains("proxyuser"),
+                !err.contains("s3cr3t-pass") && !err.contains("proxyuser") && !err.contains("xyz"),
                 "proxy error for {bad_proxy} leaked credentials: {err}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_builder_error_strips_nested_source_credentials() {
+        // Confirm `reqwest::Proxy::all` with a hostless non-HTTP scheme leaves a
+        // nested URL on `source()` even after `.without_url()`, so the guard stays active.
+        let raw_nested = reqwest::Proxy::all("mailto:proxyuser:s3cr3t-pass@")
+            .unwrap_err()
+            .without_url();
+        assert!(
+            has_nested_reqwest_url(&raw_nested),
+            "expected nested URL in reqwest::Proxy::all error before sanitization"
+        );
+        let formatted_nested = format_reqwest_error(raw_nested);
+        assert!(
+            !formatted_nested.contains("s3cr3t-pass") && !formatted_nested.contains("proxyuser"),
+            "format_reqwest_error leaked credentials: {formatted_nested}"
+        );
+
+        for bad_proxy in [
+            "http://proxyuser:s3cr3t-pass@127.0.0.1:99999",
+            "http://proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@",
+            "mailto:proxyuser:s3cr3t-pass@?token=xyz",
+            "mailto:proxyuser:s3cr3t-pass@bad host",
+            "data:proxyuser:s3cr3t-pass:bad",
+        ] {
+            let err = sanitize_builder_error(reqwest::Proxy::all(bad_proxy).unwrap_err());
+            assert!(err.url().is_none(), "expected stripped url for {bad_proxy}");
+            assert!(
+                !has_nested_reqwest_url(&err),
+                "expected no nested url for {bad_proxy}"
+            );
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            for (kind, text) in [("Display", display), ("Debug", debug)] {
+                assert!(
+                    !text.contains("s3cr3t-pass")
+                        && !text.contains("proxyuser")
+                        && !text.contains("xyz"),
+                    "proxy error {kind} leaked credentials for {bad_proxy}: {text}"
+                );
+            }
+            for src in std::iter::successors(std::error::Error::source(&err), |s| s.source()) {
+                let s = src.to_string();
+                assert!(
+                    !s.contains("s3cr3t-pass") && !s.contains("proxyuser") && !s.contains("xyz"),
+                    "proxy error source leaked credentials for {bad_proxy}: {s}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_stream_response_exposes_upstream_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::spawn_task(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nX-RateLimit-Reset-Requests: 15s\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let opened = open_post_stream(&format!("http://{addr}/chat"), &[], b"{}".to_vec(), 5)
+            .await
+            .unwrap_or_else(|e| panic!("expected stream open: {e:?}"));
+        assert_eq!(opened.status, 429);
+        assert_eq!(
+            opened
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
+        assert_eq!(
+            opened
+                .headers()
+                .get("x-ratelimit-reset-requests")
+                .and_then(|v| v.to_str().ok()),
+            Some("15s")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_managed_proxy_in_dir_caches_reloads_and_preserves_on_error() {
+        let loopback = url::Url::parse("http://127.0.0.1:8080/x").unwrap();
+        assert_eq!(resolve_managed_proxy_for_url(&loopback).await, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let target = url::Url::parse("https://example.org/v1").unwrap();
+        let settings = dir.join("server_config.json");
+
+        // Missing settings file returns None without crashing.
+        assert_eq!(
+            resolve_managed_proxy_in_dir(dir.clone(), &target).await,
+            None
+        );
+
+        // First valid load populates the shared cache entry keyed by (dir, (mtime, len)).
+        let first_body = br#"{"proxy_bypass_domains":["example.org"]}"#;
+        std::fs::write(&settings, first_body).unwrap();
+        let first_meta = std::fs::metadata(&settings).unwrap();
+        let first_stamp = Some((first_meta.modified().unwrap(), first_meta.len()));
+        let first = resolve_managed_proxy_in_dir(dir.clone(), &target).await;
+        assert_eq!(first, None);
+        assert_eq!(
+            cached_managed_proxy(&dir, &first_stamp, &target),
+            Some(None)
+        );
+
+        // Second call with unchanged metadata hits the cache.
+        assert_eq!(
+            resolve_managed_proxy_in_dir(dir.clone(), &target).await,
+            None
+        );
+        assert_eq!(
+            cached_managed_proxy(&dir, &first_stamp, &target),
+            Some(None)
+        );
+
+        // Changing file size invalidates and reloads asynchronously.
+        let second_body = br#"{"proxy_bypass_domains":["example.org","extra.example"]}"#;
+        std::fs::write(&settings, second_body).unwrap();
+        let second_meta = std::fs::metadata(&settings).unwrap();
+        let second_stamp = Some((second_meta.modified().unwrap(), second_meta.len()));
+        assert_ne!(first_stamp, second_stamp);
+        assert_eq!(cached_managed_proxy(&dir, &second_stamp, &target), None);
+        assert_eq!(
+            resolve_managed_proxy_in_dir(dir.clone(), &target).await,
+            None
+        );
+        assert_eq!(
+            cached_managed_proxy(&dir, &second_stamp, &target),
+            Some(None)
+        );
+
+        // Corrupt reload returns None without overwriting the last valid cache entry.
+        std::fs::write(&settings, b"{not-json").unwrap();
+        assert_eq!(
+            resolve_managed_proxy_in_dir(dir.clone(), &target).await,
+            None
+        );
+        assert_eq!(
+            cached_managed_proxy(&dir, &second_stamp, &target),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn parse_http_url_errors_omit_credentials_and_query_tokens() {
+        for raw in [
+            "http://user:secret@bad host?token=xyz",
+            "https://user:secret@127.0.0.1:99999/v1?token=xyz",
+            "ftp://user:secret@example.com/file?token=xyz",
+            "mailto:user:secret@host?token=xyz",
+        ] {
+            let err = parse_http_url(raw).unwrap_err();
+            for needle in ["user", "secret", "token", "xyz"] {
+                assert!(
+                    !err.detail.contains(needle),
+                    "parse_http_url({raw:?}) leaked {needle:?}: {}",
+                    err.detail
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_request_and_stream_errors_omit_credentials_and_query_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::spawn_task(async move {
+            // 1. request_bytes send error (EOF before response headers)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s1).await;
+            drop(s1);
+
+            // 2. request_bytes body read error (truncated response body)
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s2).await;
+            let _ = s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 200\r\n\r\npartial",
+                )
+                .await;
+            drop(s2);
+
+            // 3. open_post_stream connect/send error (EOF before response headers)
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s3).await;
+            drop(s3);
+
+            // 4. stream_lines_into read error (truncated stream body)
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = read_http_head(&mut s4).await;
+            let _ = s4
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 200\r\n\r\ndata: part\n",
+                )
+                .await;
+            drop(s4);
+        });
+
+        let assert_clean = |label: &str, err: OutboundError| {
+            for needle in ["alice", "s3cr3t-pass", "api_key", "tok-xyz"] {
+                assert!(
+                    !err.detail.contains(needle),
+                    "{label} leaked {needle:?}: {}",
+                    err.detail
+                );
+            }
+        };
+
+        let send_err = request_bytes(
+            "GET",
+            &format!("http://alice:s3cr3t-pass@{addr}/req?api_key=tok-xyz"),
+            &[],
+            None,
+            5,
+            false,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_clean("request_bytes send", send_err);
+
+        let body_err = request_bytes(
+            "GET",
+            &format!("http://alice:s3cr3t-pass@{addr}/body?api_key=tok-xyz"),
+            &[],
+            None,
+            5,
+            false,
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert_clean("request_bytes body", body_err);
+
+        let open_err = match open_post_stream(
+            &format!("http://alice:s3cr3t-pass@{addr}/open?api_key=tok-xyz"),
+            &[],
+            b"{}".to_vec(),
+            5,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected open_post_stream to fail on EOF"),
+            Err(err) => err,
+        };
+        assert_clean("open_post_stream", open_err);
+
+        let opened = open_post_stream(
+            &format!("http://alice:s3cr3t-pass@{addr}/sse?api_key=tok-xyz"),
+            &[],
+            b"{}".to_vec(),
+            5,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("expected stream open to succeed: {e:?}"));
+        let (tx, _rx) = mpsc::channel(8);
+        let stream_err = opened.stream_lines_into(tx).await.unwrap_err();
+        assert_clean("stream_lines_into", stream_err);
+
+        server.await.unwrap();
     }
 
     #[test]

@@ -233,7 +233,7 @@ pub fn execute_schema(include_program: bool) -> Value {
                     "type": "string",
                     "minLength": 1,
                     "description": if include_program {
-                        "Async JS body or JSON batch. Filter locally. Derive totals from verified outcomes. Return JSON."
+                        "An async JS body or JSON batch. Filter locally. Derive totals from verified outcomes. Return JSON."
                     } else {
                         "Raw JSON batch {\"calls\":[...]}. Mutually exclusive with calls."
                     },
@@ -241,7 +241,7 @@ pub fn execute_schema(include_program: bool) -> Value {
             );
         }
         let description = if include_program {
-            "JS input or calls. await catalog.search(q). await tools.invoke(name,args) stops on failure even in try/catch. Optional: const r=await tools.call(name,args); return r.status==='ok'?await tools.value(r):r.output. API: search_tools(query=\"execute\")."
+            "Use async JS input or calls. await catalog.search(q). await tools.invoke(name,args) stops on failure even in try/catch. Optional: const r=await tools.call(name,args); return r.status==='ok'?await tools.value(r):r.output. search_tools(query=\"execute\")"
         } else {
             "Run discovered or batched tools via `calls` (array of {name, arguments}) or `input` (raw JSON batch). Use search_tools to discover hidden tool schemas. Permissions and approvals apply."
         };

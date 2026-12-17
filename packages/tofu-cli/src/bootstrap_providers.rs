@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 
@@ -57,100 +58,23 @@ pub fn builtin_provider_templates() -> Vec<Value> {
     ]
 }
 
-fn expand_tilde(raw: &str, env: &Env) -> PathBuf {
-    if raw == "~" {
-        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = env.get("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+/// Resolve the same runtime data directory used by the native launcher.
+pub fn bootstrap_data_root(project: &Path, env: &Env) -> PathBuf {
+    let project = crate::resolve_project_root(Some(project));
+    datapaths::runtime_base(&project, env).join("data")
 }
 
-fn absolute_path(path: PathBuf) -> PathBuf {
-    if path.is_absolute() {
-        path
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path
-    }
+pub(crate) fn configured_data_root(project: &Path) -> Result<PathBuf, String> {
+    let env = crate::bootstrap_status::load_dotenv_into_env(project)?;
+    Ok(bootstrap_data_root(project, &env))
 }
 
-/// Stdlib twin of `lib.runtime.runtime_paths.data_root` for pre-dependency setup.
-pub fn bootstrap_data_root(base_dir: &Path, env: &Env) -> PathBuf {
-    if let Some(explicit) = env
-        .get("TOFU_DATA_DIR")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let resolved = absolute_path(expand_tilde(explicit, env));
-        if resolved.file_name().and_then(|n| n.to_str()) == Some("data") {
-            return resolved;
-        }
-        return resolved.join("data");
-    }
-
-    let per_user_data = || -> PathBuf {
-        if cfg!(windows) {
-            if let Some(local) = env
-                .get("LOCALAPPDATA")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-            {
-                return PathBuf::from(local).join("Tofu").join("data");
-            }
-            if let Some(profile) = env
-                .get("USERPROFILE")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-            {
-                return PathBuf::from(profile)
-                    .join("AppData")
-                    .join("Local")
-                    .join("Tofu")
-                    .join("data");
-            }
-        }
-        let home = env
-            .get("HOME")
-            .filter(|h| !h.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Tofu/data")
-        } else {
-            let base = env
-                .get("XDG_DATA_HOME")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".local/share"));
-            base.join("Tofu/data")
-        }
-    };
-
-    let intree = base_dir.join("data");
-    let layout = env
-        .get("TOFU_DATA_LAYOUT")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "auto".into());
-    let layout = match layout.as_str() {
-        "auto" | "intree" | "xdg" => layout.as_str(),
-        _ => "auto",
-    };
-    let populated = intree.is_dir()
-        && fs::read_dir(&intree)
+fn cli_data_root(project: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    explicit.or_else(|| {
+        configured_data_root(project)
+            .inspect_err(|err| eprintln!("Invalid project .env: {err}"))
             .ok()
-            .and_then(|mut it| it.next())
-            .is_some();
-    if layout == "intree" || (layout == "auto" && populated) {
-        intree
-    } else {
-        per_user_data()
-    }
+    })
 }
 
 fn in_tree_bundle_template_dirs(base_dir: &Path) -> Vec<PathBuf> {
@@ -1145,7 +1069,6 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     };
     let rest = &args[1..];
-    let env = envpolicy::process_environment();
     match sub {
         "data-root" => {
             let mut project = crate::resolve_project_root(None);
@@ -1160,7 +1083,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            println!("{}", bootstrap_data_root(&project, &env).display());
+            let Some(data_root) = cli_data_root(&project, None) else {
+                return 1;
+            };
+            println!("{}", data_root.display());
             0
         }
         "list" => {
@@ -1195,8 +1121,9 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 i += 1;
             }
-            let data_root =
-                data_root_override.unwrap_or_else(|| bootstrap_data_root(&project, &env));
+            let Some(data_root) = cli_data_root(&project, data_root_override) else {
+                return 1;
+            };
             let templates = load_provider_templates(&project, &data_root, &extra_dirs);
             println!("{}", Value::Array(templates));
             0
@@ -1263,11 +1190,19 @@ pub fn run_cli(args: &[String]) -> i32 {
                                 .and_then(Value::as_str)
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| crate::resolve_project_root(None));
-                            let data_root = bootstrap_data_root(&project, &env);
+                            let Some(data_root) = cli_data_root(&project, None) else {
+                                return 1;
+                            };
                             load_provider_templates(&project, &data_root, &[])
                         }
                     };
-                    let rows = discover_models(base_url, api_key, &templates, timeout, &env);
+                    let rows = discover_models(
+                        base_url,
+                        api_key,
+                        &templates,
+                        timeout,
+                        &envpolicy::process_environment(),
+                    );
                     println!("{}", Value::Array(rows));
                     0
                 }
@@ -1277,11 +1212,13 @@ pub fn run_cli(args: &[String]) -> i32 {
                         .and_then(Value::as_str)
                         .map(PathBuf::from)
                         .unwrap_or_else(|| crate::resolve_project_root(None));
-                    let data_root = payload
+                    let explicit_data_root = payload
                         .get("data_root")
                         .and_then(Value::as_str)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| bootstrap_data_root(&project, &env));
+                        .map(PathBuf::from);
+                    let Some(data_root) = cli_data_root(&project, explicit_data_root) else {
+                        return 1;
+                    };
                     let base_url = payload
                         .get("base_url")
                         .and_then(Value::as_str)

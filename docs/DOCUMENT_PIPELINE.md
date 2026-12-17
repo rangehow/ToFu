@@ -58,6 +58,12 @@ verified subset and distinguish new documents from new facts. Reconfirm
 human work and automated work for the current version with the authors.
 Automatic rejection or silent deletion would suppress supported statements.
 
+Grouped references such as `\cref{tab:rates, tab:controls}` give credit to
+both tables. Reading the whole argument as a single key caused false
+missing references and orphan tables. Source, layout and section checks
+resolve the members individually, including starred forms. Ordinary
+single-target references preserve commas in the label itself.
+
 When auditing an existing TeX project, check an included table fragment's
 label in its enclosing table or table* in the section sources. A labelled
 float elsewhere cannot vouch for an unlabelled occurrence. The prose

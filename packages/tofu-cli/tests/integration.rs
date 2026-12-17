@@ -2667,13 +2667,16 @@ fn bootstrap_starts_the_native_server_without_probing_a_python_interpreter() {
         .port();
     fs::write(
         dir.path().join(".env"),
-        format!("BIND_HOST=127.0.0.1\nPORT={port}\n"),
+        format!("BIND_HOST=127.0.0.1\nPORT={port}\nTOFU_DATA_DIR=runtime/data\n"),
     )
     .unwrap();
     let server = dir.path().join("tofu-server");
     let interpreter = dir.path().join("python-probe");
     for (path, script) in [
-        (&server, "#!/bin/sh\nprintf '%s\\n' \"$@\" > native-argv\n"),
+        (
+            &server,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > native-argv\nprintf '%s' \"$TOFU_DATA_DIR\" > native-data-dir\n",
+        ),
         (
             &interpreter,
             "#!/bin/sh\nprintf probed > \"$TOFU_TEST_PYTHON_PROBE\"\n",
@@ -2692,6 +2695,7 @@ fn bootstrap_starts_the_native_server_without_probing_a_python_interpreter() {
         .arg(dir.path())
         .env_remove("PORT")
         .env_remove("BIND_HOST")
+        .env_remove("TOFU_DATA_DIR")
         .env("TOFU_SERVER_BINARY", &server)
         .env(
             "TOFU_TEST_PYTHON_PROBE",
@@ -2706,6 +2710,14 @@ fn bootstrap_starts_the_native_server_without_probing_a_python_interpreter() {
     );
     let argv = fs::read_to_string(dir.path().join("native-argv")).unwrap();
     assert_eq!(argv, format!("serve\n--listen\n127.0.0.1:{port}\n"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("native-data-dir")).unwrap(),
+        dir.path()
+            .canonicalize()
+            .unwrap()
+            .join("runtime/data")
+            .to_string_lossy()
+    );
     assert!(!dir.path().join("python-was-invoked").exists());
 }
 
@@ -2740,7 +2752,16 @@ fn bootstrap_reports_the_native_failure_and_restarts_with_saved_config() {
     let secret = "private-bootstrap-credential";
     fs::write(
         dir.path().join(".env"),
-        format!("BIND_HOST=127.0.0.1\nPORT={port}\nLLM_API_KEY={secret}\n"),
+        format!(
+            "BIND_HOST=127.0.0.1\nPORT={port}\nLLM_API_KEY={secret}\nTOFU_DATA_DIR=runtime/data\n"
+        ),
+    )
+    .unwrap();
+    let templates = dir.path().join("runtime/data/config/provider_templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(
+        templates.join("fixture.json"),
+        r#"{"key":"recovery-provider-fixture","models":[{"model_id":"fixture"}]}"#,
     )
     .unwrap();
     let server = dir.path().join("tofu-server");
@@ -2765,6 +2786,10 @@ exit 47
                 .env_remove("LLM_API_KEY")
                 .env_remove("LLM_API_KEYS")
                 .env_remove("LLM_MODEL")
+                .env_remove("TOFU_DATA_DIR")
+                .env_remove("TOFU_DATA_LAYOUT")
+                .env_remove("XDG_DATA_HOME")
+                .env("HOME", dir.path())
                 .env("TOFU_SERVER_BINARY", &server)
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -2806,6 +2831,12 @@ exit 47
     assert!(events.contains("tofu doctor"), "{events}");
     assert!(events.contains("startup fixture: [redacted]"), "{events}");
     assert!(!events.contains(secret));
+    let response = status_request(&format!(
+        "GET /bootstrap/provider-templates HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    ))
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("recovery-provider-fixture"), "{response}");
     assert_eq!(
         unsafe { libc::kill(failed.0.id() as libc::pid_t, libc::SIGTERM) },
         0
@@ -3326,6 +3357,72 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_provider_tools_use_the_project_data_root() {
+    use std::process::Stdio;
+
+    let fixture = TempDir::new("bootstrap-provider-data-root");
+    let root = fixture.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let data_root = project.join("runtime/data");
+    let templates = data_root.join("config/provider_templates");
+    fs::create_dir_all(&templates).unwrap();
+    fs::write(project.join(".env"), "TOFU_DATA_DIR=runtime/data\n").unwrap();
+    fs::write(
+        templates.join("fixture.json"),
+        r#"{"key":"runtime-provider-fixture","models":[{"model_id":"fixture"}]}"#,
+    )
+    .unwrap();
+    let tofu = || {
+        let mut process = Command::new(tofu_bin());
+        process.current_dir(&root).env_clear().env("HOME", &root);
+        process
+    };
+    let listed = tofu()
+        .args(["bootstrap", "providers", "list", "--project"])
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let listed: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(listed
+        .iter()
+        .any(|item| item["key"] == "runtime-provider-fixture"));
+
+    let overridden = tofu()
+        .args(["bootstrap", "providers", "data-root", "--project"])
+        .arg(&project)
+        .env("TOFU_DATA_DIR", "override/data")
+        .output()
+        .unwrap();
+    assert!(overridden.status.success(), "{overridden:?}");
+    assert_eq!(
+        String::from_utf8(overridden.stdout).unwrap().trim_end(),
+        project.join("override/data").to_string_lossy()
+    );
+
+    let mut persist = tofu()
+        .args(["bootstrap", "providers", "persist"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({
+        "project": project,
+        "base_url": "https://fixture.invalid/v1",
+        "models": [{"model_id": "fixture"}],
+        "default_model": "fixture",
+    });
+    serde_json::to_writer(persist.stdin.take().unwrap(), &payload).unwrap();
+    let output = persist.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(data_root
+        .join("config/.bootstrap-provider-pending.json")
+        .is_file());
+    assert!(data_root.join("config/server_config.json").is_file());
+    assert!(!root.join(".local/share/Tofu/data/config").exists());
+}
+
 #[test]
 fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
     use rustix::fs::{flock, FlockOperation};

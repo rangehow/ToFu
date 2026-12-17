@@ -11,6 +11,7 @@ const lazyState = vi.hoisted(() => ({
   openTarget: null as ((target: OpenTarget) => void) | null,
   showcaseModuleLoads: 0,
   showcaseCreates: [] as Array<{ projectPath: string; variant: string; destroyed: boolean }>,
+  drawerModuleLoads: 0,
   drawerCreates: 0,
 }));
 
@@ -45,6 +46,7 @@ vi.mock('../paper/project-paper-showcase', () => {
 });
 
 vi.mock('./drawers', async importOriginal => {
+  lazyState.drawerModuleLoads += 1;
   const actual = await importOriginal<typeof import('./drawers')>();
   return {
     ...actual,
@@ -81,7 +83,7 @@ describe('read-only transport', () => {
   });
 });
 
-describe('mountWorld lazy panel showcase and drawer instantiation', () => {
+describe('mountWorld lazy panel showcase and drawer loading', () => {
   const frames: FrameRequestCallback[] = [];
   const paint = () => { for (const frame of frames.splice(0)) frame(0); };
 
@@ -99,7 +101,7 @@ describe('mountWorld lazy panel showcase and drawer instantiation', () => {
     document.body.replaceChildren();
   });
 
-  it('keeps project-paper-showcase unloaded and drawer uninstantiated until opening a project brief or payroll/desk', async () => {
+  it('keeps project-paper-showcase and drawers unloaded until opening a project brief or payroll/desk', async () => {
     const { mountWorld } = await import('./app');
     const root = document.createElement('div');
     document.body.append(root);
@@ -119,16 +121,18 @@ describe('mountWorld lazy panel showcase and drawer instantiation', () => {
       paint();
       expect(lazyState.showcaseModuleLoads).toBe(0);
       expect(lazyState.showcaseCreates).toHaveLength(0);
+      expect(lazyState.drawerModuleLoads).toBe(0);
       expect(lazyState.drawerCreates).toBe(0);
       const placeholder = root.querySelector<HTMLElement>('.w-drawer')!;
       expect(placeholder).not.toBeNull();
       expect(placeholder.hidden).toBe(true);
       expect(placeholder.childElementCount).toBe(0);
 
-      // Opening payroll instantiates the drawer on demand without loading the paper showcase.
+      // Opening payroll loads and instantiates the drawer on demand without loading the paper showcase.
       lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
       paint();
-      expect(lazyState.drawerCreates).toBe(1);
+      await vi.waitFor(() => expect(lazyState.drawerCreates).toBe(1));
+      expect(lazyState.drawerModuleLoads).toBe(1);
       expect(root.querySelector<HTMLElement>('.w-drawer')!.hidden).toBe(false);
       expect(lazyState.showcaseModuleLoads).toBe(0);
 
@@ -187,6 +191,133 @@ describe('mountWorld lazy panel showcase and drawer instantiation', () => {
     } finally {
       releaseImport?.();
       vi.doUnmock('../paper/project-paper-showcase');
+    }
+  }, 15_000);
+
+  it('guards against mounting a stale drawer when closed or disposed before import resolves, and retries after load failure', async () => {
+    vi.resetModules();
+    let gateActive = false;
+    let releaseDrawer!: () => void;
+    const drawerGate = new Promise<void>(resolve => { releaseDrawer = resolve; });
+    let loads = 0;
+    let created = 0;
+    vi.doMock('./drawers', async () => {
+      loads += 1;
+      if (gateActive) await drawerGate;
+      return {
+        createOfficeDrawer: () => {
+          created += 1;
+          const el = document.createElement('section');
+          el.className = 'w-drawer';
+          el.dataset.mounted = 'true';
+          return {
+            element: el,
+            renderPayroll() { el.hidden = false; },
+            renderDesk() { el.hidden = false; },
+            mode: () => 'payroll' as const,
+            isOpen: () => !el.hidden,
+            hide() { el.hidden = true; },
+            focus() {},
+          };
+        },
+      };
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const { mountWorld } = await import('./app');
+      expect(loads).toBe(0);
+      gateActive = true;
+      const root = document.createElement('div');
+      document.body.append(root);
+      const snapshot: FixtureSnapshot = {
+        capturedAt: 1794533400000,
+        teams: [{
+          kind: 'project', key: PROJECT, name: 'tofu', color: '#58b7a8', leadId: LEAD, order: 0,
+          team: teamPage(memberRunning), assignments: [assignmentReported], progress: progressOverdue,
+          reports: reportProgress, questionTurns: [],
+        }],
+      };
+      const world = mountWorld(root, {
+        openConversation() {}, openQuestion() {}, answerPorts: () => undefined,
+        downloadUrl: id => id, confirmDefault: async () => {}, dock() {}, classic() {}, push: null,
+      }, { now: () => 1794533400000, live: onChange => fixtureLive(snapshot, onChange) });
+      paint();
+      expect(loads).toBe(0);
+      lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
+      await vi.waitFor(() => expect(loads).toBe(1));
+      // Close via Escape while loading: placeholder hides and resolving import must not mount.
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      expect(root.querySelector<HTMLElement>('.w-drawer')!.hidden).toBe(true);
+      releaseDrawer();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(created).toBe(0);
+      world.dispose();
+
+      // Failed import exposes an explicit error + retry without auto-retrying on repaint, then mounts on retry.
+      vi.resetModules();
+      let shouldFail = true;
+      let retryLoads = 0;
+      let retryCreated = 0;
+      vi.doMock('./drawers', async () => {
+        retryLoads += 1;
+        if (shouldFail) throw new Error('drawer chunk offline');
+        return {
+          createOfficeDrawer: () => {
+            retryCreated += 1;
+            const el = document.createElement('section');
+            el.className = 'w-drawer';
+            el.dataset.mounted = 'true';
+            return {
+              element: el,
+              renderPayroll() { el.hidden = false; },
+              renderDesk() { el.hidden = false; },
+              mode: () => 'payroll' as const,
+              isOpen: () => !el.hidden,
+              hide() { el.hidden = true; },
+              focus() {},
+            };
+          },
+        };
+      });
+      const { mountWorld: mountRetryWorld } = await import('./app');
+      const retryRoot = document.createElement('div');
+      document.body.append(retryRoot);
+      const retryWorld = mountRetryWorld(retryRoot, {
+        openConversation() {}, openQuestion() {}, answerPorts: () => undefined,
+        downloadUrl: id => id, confirmDefault: async () => {}, dock() {}, classic() {}, push: null,
+      }, { now: () => 1794533400000, live: onChange => fixtureLive(snapshot, onChange) });
+      try {
+        paint();
+        expect(retryLoads).toBe(0);
+        lazyState.openTarget!({ kind: 'facility', facility: 'payroll' });
+        const retryBtn = await vi.waitFor(() => {
+          const btn = retryRoot.querySelector<HTMLButtonElement>('.w-drawer button');
+          expect(btn).not.toBeNull();
+          return btn!;
+        });
+        expect(retryRoot.querySelector('.w-drawer [role="status"]')).not.toBeNull();
+        expect(warn).toHaveBeenCalledWith('[World] office drawer unavailable', expect.any(Error));
+        expect(retryLoads).toBe(1);
+        expect(retryCreated).toBe(0);
+
+        // Live repaint while errored must not spin-retry.
+        retryWorld.route('/world');
+        paint();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(retryLoads).toBe(1);
+
+        // Explicit retry loads and mounts the drawer.
+        shouldFail = false;
+        retryBtn.click();
+        await vi.waitFor(() => expect(retryCreated).toBe(1));
+        expect(retryRoot.querySelector<HTMLElement>('.w-drawer[data-mounted="true"]')?.hidden).toBe(false);
+      } finally {
+        retryWorld.dispose();
+      }
+    } finally {
+      releaseDrawer?.();
+      vi.doUnmock('./drawers');
+      warn.mockRestore();
     }
   }, 15_000);
 });

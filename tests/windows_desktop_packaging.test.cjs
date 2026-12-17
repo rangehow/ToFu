@@ -448,6 +448,12 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
     }
     const linOut = path.join(work, "lin-out");
+    // Exercise a full-size directory listing, including entries after the
+    // early VERSION match, so validation cannot depend on pipe buffering.
+    const assets = path.join(repo, "static", "icons");
+    for (let i = 0; i < 1024; i++) {
+      fs.writeFileSync(path.join(assets, `icon-${String(i).padStart(128, "0")}.svg`), "<svg/>");
+    }
     execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", linBins, "--out", linOut]);
     const arch = os.arch() === "arm64" ? "aarch64" : "x86_64";
     const tarball = path.join(linOut, `Tofu-0.20.0-linux-${arch}.tar.gz`);

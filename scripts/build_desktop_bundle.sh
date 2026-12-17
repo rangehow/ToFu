@@ -144,7 +144,7 @@ case "$(uname -s)" in
     tar -C "$STAGE" -czf "$TARBALL" .
     TAR_ENTRIES="$(tar -tzf "$TARBALL")"
     for req in ./Tofu ./VERSION ./.tofu-prebuilt ./index.html ./bin/tofu-server ./static/vite/manifest.json ./static/icons/tofu.ico; do
-      printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "$req" || {
+      grep -Fxq "$req" <<< "$TAR_ENTRIES" || {
         echo "tarball missing required entry: $req" >&2
         exit 1
       }

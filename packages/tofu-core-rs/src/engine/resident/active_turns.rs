@@ -140,7 +140,7 @@ pub struct ActiveTurnRegistry {
     quiescing: std::sync::atomic::AtomicBool,
     /// Attempt IDs that reported a resumable boundary while this registry was
     /// quiescing (retained even if they finish settling and unregister before
-    /// the drain builds its final report).
+    /// the drain builds its final report). Lock after `turns` when holding both.
     quiesce_resumable: Mutex<HashSet<String>>,
     /// The last planned-restart drain record (`engine::restart_drain`).
     last_drain: Mutex<Option<Value>>,
@@ -999,27 +999,25 @@ impl ActiveTurnRegistry {
     /// reached a live attempt; a late report for an attempt that already settled
     /// is `false`, never an error, because the settlement is the better news.
     pub fn mark_resumable_boundary(&self, task_id: &str, attempt_id: &str) -> bool {
-        let marked = {
-            let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-            match turns
-                .get_mut(task_id)
-                .filter(|entry| entry.attempt_id == attempt_id)
-            {
-                Some(entry) => {
-                    entry.at_resumable_boundary = true;
-                    true
-                }
-                None => false,
-            }
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = turns
+            .get_mut(task_id)
+            .filter(|entry| entry.attempt_id == attempt_id)
+        else {
+            return false;
         };
-        self.turns_cv.notify_all();
-        if marked && self.is_quiescing() {
+        // Publish both facts under the waiter's lock. A wake or unregister
+        // between them could make a yielding turn look ready for handoff.
+        entry.at_resumable_boundary = true;
+        if self.is_quiescing() {
             self.quiesce_resumable
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(attempt_id.to_owned());
         }
-        marked
+        drop(turns);
+        self.turns_cv.notify_all();
+        true
     }
 
     /// Sorted list of attempt IDs that reported a resumable boundary while this
@@ -1057,20 +1055,41 @@ impl ActiveTurnRegistry {
     /// at a resumable boundary) or `timeout` elapses, returning the remaining
     /// live attempts.
     pub fn wait_until_drained_for(&self, timeout: Duration) -> Vec<LiveAttempt> {
+        self.wait_for_turns(timeout, |turns| {
+            turns.values().all(|entry| entry.at_resumable_boundary)
+        })
+    }
+
+    /// A checkpoint reported during quiesce precedes terminal settlement and
+    /// guard drop. Only attempts already resumable before quiesce may remain
+    /// registered without waiting for them to unwind.
+    pub(in crate::engine) fn wait_until_unwound_for(&self, timeout: Duration) -> Vec<LiveAttempt> {
+        self.wait_for_turns(timeout, |turns| {
+            let yielding = self
+                .quiesce_resumable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            turns
+                .values()
+                .all(|entry| entry.at_resumable_boundary && !yielding.contains(&entry.attempt_id))
+        })
+    }
+
+    fn wait_for_turns(
+        &self,
+        timeout: Duration,
+        done: impl Fn(&HashMap<String, ActiveTurnEntry>) -> bool,
+    ) -> Vec<LiveAttempt> {
         let deadline = Instant::now().checked_add(timeout);
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let live = Self::project_live_attempts(&turns);
-            if live.is_empty() || live.iter().all(|attempt| attempt.at_resumable_boundary) {
-                return live;
-            }
+        while !done(&turns) {
             let Some(deadline) = deadline else {
                 turns = self.turns_cv.wait(turns).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return live;
+                break;
             }
             let (next_turns, _) = self
                 .turns_cv
@@ -1078,6 +1097,7 @@ impl ActiveTurnRegistry {
                 .unwrap_or_else(|e| e.into_inner());
             turns = next_turns;
         }
+        Self::project_live_attempts(&turns)
     }
 
     /// Wait until every attempt has unregistered: the state a stop reaches after

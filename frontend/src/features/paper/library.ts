@@ -604,7 +604,9 @@ export function bindProjectManuscript(ms: PaperManuscriptOverview | null): void 
   shared._paperQAHistory = [];
   shared._paperReportCache = '';
   shared._paperReviewCache = '';
-  shared._paperReviewVenue = '';
+  const preset = (ms?.venue_hint || ms?.check_health.simulated_review?.venue || '').toLowerCase();
+  shared._paperReviewVenue = ['acl', 'emnlp', 'neurips', 'icml', 'iclr', 'cvpr', 'iccv', 'eccv', 'nlpcc', 'generic'].includes(preset)
+    ? preset : preset ? 'generic' : '';
   shared._paperImages = [];
   shared._paperArxivId = '';
   shared._paperHash = '';

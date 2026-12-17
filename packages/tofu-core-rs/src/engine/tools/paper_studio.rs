@@ -86,6 +86,21 @@ fn run_pdflatex_cmd(
     (true, last_log)
 }
 
+fn finish_reference_layout(mut typeset: impl FnMut(usize) -> (bool, String)) -> (bool, String) {
+    // BibTeX citations can shift a column break on the cross-reference pass.
+    // lineno renders with the previous pass's column map while writing a new one.
+    let stale = |log: &str| log.contains("Package lineno Warning: Line number reference failed");
+    let result = typeset(2);
+    if !result.0 || !stale(&result.1) {
+        return result;
+    }
+    let (ok, log) = typeset(1);
+    if ok && stale(&log) {
+        return (false, format!("! Review line numbers did not stabilize. Check column breaks before publishing.\n{log}"));
+    }
+    (ok, log)
+}
+
 fn render_single_pdf_png(pdf_path: &Path, png_stem: &Path, dpi: u32) -> Option<PathBuf> {
     let ok = Command::new("pdftoppm")
         .args(["-png", "-r", &dpi.to_string(), "-singlefile"])
@@ -261,6 +276,31 @@ fn load_paper_meta(project_dir: &Path) -> Value {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or_else(|| json!({}))
+}
+
+fn manuscript_visual_mode(
+    meta: &Value,
+    venue_label: &str,
+    stage: &str,
+    main: &str,
+) -> (bool, document_engine::PdfVisualMode) {
+    let imported_review = venue_label.trim().is_empty() && venue::uses_acl_review_layout(main);
+    let two_column = meta["two_column"]
+        .as_bool()
+        .unwrap_or_else(|| imported_review || venue::venue_is_two_column(venue_label));
+    let acl = imported_review || venue::venue_is_acl_family(venue_label);
+    let is_acl_review =
+        acl && !stage.eq_ignore_ascii_case("camera_ready") && !stage.eq_ignore_ascii_case("final");
+    let margin_pt = if acl { 65.0 } else { 50.0 };
+    (
+        two_column,
+        document_engine::PdfVisualMode::ManuscriptPage {
+            two_column,
+            margin_left_pt: margin_pt,
+            margin_right_pt: margin_pt,
+            is_acl_review,
+        },
+    )
 }
 
 fn render_pdf_pages(pdf_path: &Path, out_dir: &Path, dpi: u32) -> Vec<PathBuf> {
@@ -548,6 +588,13 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
     let mut body_lines = Vec::new();
     let mut section_files = Vec::new();
     let mut blueprints = serde_json::Map::new();
+    blueprints.insert(
+        "title".into(),
+        json!(writing_craft::section_writing_blueprint(
+            "title",
+            venue_label
+        )),
+    );
     blueprints.insert(
         "abstract".into(),
         json!(writing_craft::section_writing_blueprint(
@@ -1355,8 +1402,8 @@ fn run_paper_compile(
             .output();
     }
 
-    // Final 2 passes resolve all citations, `\ref`/`\eqref`, and `\FloatBarrier\label{tofu-pipeline-body-end}`.
-    let (ok_final, log_final) = run_pdflatex_cmd(&build_dir, main_file, engine, 2);
+    let (ok_final, log_final) =
+        finish_reference_layout(|passes| run_pdflatex_cmd(&build_dir, main_file, engine, passes));
     if !ok_final {
         let err_lines: Vec<&str> = log_final
             .lines()
@@ -1424,31 +1471,12 @@ fn run_paper_compile(
     let venue_label = meta["venue"].as_str().unwrap_or("");
     let stage = meta["stage"].as_str().unwrap_or("submission");
     let paper_type = meta["paper_type"].as_str().unwrap_or("long");
-    let two_column = meta["two_column"]
-        .as_bool()
-        .unwrap_or_else(|| venue::venue_is_two_column(venue_label));
-    let is_acl_review = venue::venue_is_acl_family(venue_label)
-        && !stage.eq_ignore_ascii_case("camera_ready")
-        && !stage.eq_ignore_ascii_case("final");
-    // Exact geometry margins (ACL A4: 2.5cm = 70.87pt; fallback letter/ICML: 0.78in = 56pt).
-    let margin_pt = if venue::venue_is_acl_family(venue_label) {
-        65.0
-    } else {
-        50.0
-    };
+    let main_tex_str = std::fs::read_to_string(project_dir.join(main_file)).unwrap_or_default();
+    let (two_column, visual_mode) =
+        manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
     let visual_geometry_audit = if pdf_out_path.is_file() {
         run_pdftotext_bbox(&pdf_out_path)
-            .map(|xml| {
-                document_engine::audit_pdf_visual_geometry(
-                    &xml,
-                    document_engine::PdfVisualMode::ManuscriptPage {
-                        two_column,
-                        margin_left_pt: margin_pt,
-                        margin_right_pt: margin_pt,
-                        is_acl_review,
-                    },
-                )
-            })
+            .map(|xml| document_engine::audit_pdf_visual_geometry(&xml, visual_mode))
             .unwrap_or(Value::Null)
     } else {
         Value::Null
@@ -1458,7 +1486,6 @@ fn run_paper_compile(
         .enumerate()
         .filter_map(|(i, p)| audit_page_preview_png(p, i + 1, total_pages, two_column))
         .collect();
-    let main_tex_str = std::fs::read_to_string(project_dir.join(main_file)).unwrap_or_default();
     let mut section_pairs: Vec<(String, String)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(project_dir.join("sections")) {
         for e in entries.flatten() {
@@ -1475,7 +1502,7 @@ fn run_paper_compile(
     }
     let pdf_plain_text = std::fs::read(&pdf_out_path)
         .ok()
-        .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).1);
+        .map(|b| tofu_paper::pdf_text::extract_manuscript_text(&b).unwrap_or_default());
     let catalogue = venue::shipped_catalogue();
     let venue_conformance = if !venue_label.is_empty() {
         venue::audit_venue_conformance(
@@ -1759,7 +1786,10 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
             }
         }
     }
-    let table_audit = document_engine::booktabs_table_quality_audit(&tables_vec);
+    let table_audit = document_engine::booktabs_table_quality_audit_in_project(
+        &tables_vec,
+        sections_map.values().map(String::as_str),
+    );
     if let Some(arr) = table_audit["errors"].as_array() {
         for e in arr {
             if let Some(s) = e.as_str() {
@@ -1841,6 +1871,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
 
     // 8. Venue conformance & compiled PDF visual geometry audit (if main.tex / main.pdf exist)
     let main_tex_str = std::fs::read_to_string(project_dir.join("main.tex")).unwrap_or_default();
+    if let Some(note) = writing_craft::title_scope_advice(&main_tex_str) {
+        warnings.push(note.to_owned());
+    }
     let section_pairs: Vec<(String, String)> = sections_map
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -1854,7 +1887,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         .then(|| {
             std::fs::read(&main_pdf_path)
                 .ok()
-                .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).1)
+                .map(|b| tofu_paper::pdf_text::extract_manuscript_text(&b).unwrap_or_default())
         })
         .flatten();
     let catalogue = venue::shipped_catalogue();
@@ -1889,27 +1922,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
     };
 
     let visual_geometry_audit = if main_pdf_path.is_file() {
-        let two_column = meta["two_column"]
-            .as_bool()
-            .unwrap_or_else(|| venue::venue_is_two_column(venue_label));
-        let is_acl_review = venue::venue_is_acl_family(venue_label)
-            && !stage.eq_ignore_ascii_case("camera_ready")
-            && !stage.eq_ignore_ascii_case("final");
-        let margin_pt = if venue::venue_is_acl_family(venue_label) {
-            65.0
-        } else {
-            50.0
-        };
+        let (_, visual_mode) = manuscript_visual_mode(&meta, venue_label, stage, &main_tex_str);
         if let Some(xml) = run_pdftotext_bbox(&main_pdf_path) {
-            let vga = document_engine::audit_pdf_visual_geometry(
-                &xml,
-                document_engine::PdfVisualMode::ManuscriptPage {
-                    two_column,
-                    margin_left_pt: margin_pt,
-                    margin_right_pt: margin_pt,
-                    is_acl_review,
-                },
-            );
+            let vga = document_engine::audit_pdf_visual_geometry(&xml, visual_mode);
             if vga["total_text_overlaps"].as_u64().unwrap_or(0) > 0 {
                 errors.push(format!(
                     "pdf.visual-overlap: {} colliding text bounding-box pair(s) detected in compiled main.pdf",
@@ -1990,9 +2005,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "visual_geometry_audit": visual_geometry_audit,
         "bib_entry_count": bib_entries.len(),
         "next_step_hint": if ready && warnings.is_empty() {
-            "All ACL/CCF-A gates passed cleanly! Your paper is ready for final delivery."
+            "Automated checks passed. Inspect the rendered pages and assess the contribution against the closest work before submission."
         } else if ready {
-            "Zero hard errors! Polish the remaining `warnings` (depth, prose craft, table/figure polish, or orphan labels) and re-run `paper_compile` + `paper_audit` to elevate the paper to Oral/Best-Paper polish."
+            "Review the remaining warnings against the manuscript. Recompile and repeat the audit after edits."
         } else {
             "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, venue conformance, visual overlaps, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
         }
@@ -2023,6 +2038,21 @@ mod tests {
         assert_eq!(tex.matches("Same input").count(), 1);
         assert!(tex.contains(r"\linewidth"));
         std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn paper_studio_consumes_the_line_number_map_before_publishing() {
+        let stale = "Package lineno Warning: Line number reference failed, re-run to get it right.";
+        let mut passes = [(true, stale.to_string()), (true, "stable".to_string())].into_iter();
+        assert_eq!(
+            finish_reference_layout(|_| passes.next().unwrap()),
+            (true, "stable".to_string())
+        );
+        let mut stable = [(true, "stable".to_string())].into_iter();
+        assert!(finish_reference_layout(|_| stable.next().unwrap()).0);
+        let mut failure = [(false, stale.to_string())].into_iter();
+        assert!(!finish_reference_layout(|_| failure.next().unwrap()).0);
+        assert!(!finish_reference_layout(|_| (true, stale.to_string())).0);
     }
 
     #[test]

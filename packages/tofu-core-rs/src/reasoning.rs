@@ -209,12 +209,22 @@ pub fn capture_intent(request: &Value, temperature: &Value) -> Result<Intent> {
         Some(_) => return unsupported("non-object build_body extra"),
     };
     check_extra(extra)?;
+    if depth == Some("persistent")
+        && (effort.is_some()
+            || enabled == Some(false)
+            || WIRE.iter().any(|key| extra.contains_key(*key)))
+    {
+        return contract_error(
+            "reasoning_effort_conflict",
+            "persistent excludes fixed reasoning controls",
+        );
+    }
     let control = ["off", "default", "lowest", "enabled"];
     let (mode, value, strict): (String, Option<String>, bool) =
         if enabled == Some(false) && !matches!(depth, Some("off" | "default") | None) {
             ("off".into(), None, true)
         } else if let Some(depth) = depth {
-            let mode = if control.contains(&depth) {
+            let mode = if depth == "persistent" || control.contains(&depth) {
                 depth
             } else {
                 "preset"
@@ -730,7 +740,16 @@ pub fn compile(
         .filter(|r| r.is_object())
         .unwrap_or(&empty);
     let legacy_unconfigured = !truthy(reasoning.get("support"));
-    if profile.is_none() || legacy_unconfigured {
+    if mode == "persistent" {
+        // The selected protocol and endpoint are known only at the wire boundary.
+        // Carry intent separately; never clamp to Max or inject a default effort.
+        body.insert("_responses_persistent".into(), json!(true));
+    } else if value.as_deref() == Some("persistent") {
+        return contract_error(
+            "unsupported_effort",
+            "persistent requires explicit thinking_depth",
+        );
+    } else if profile.is_none() || legacy_unconfigured {
         let format = get_str(reasoning, "wire_format").unwrap_or("");
         let mut legacy_value = value.clone().unwrap_or_else(|| "medium".into());
         if mode == "preset"

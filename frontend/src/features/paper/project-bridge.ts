@@ -57,6 +57,8 @@ let refreshController: AbortController | null = null;
 const listeners = new Set<BridgeListener>();
 /** Completed steps keyed by `${projectId}::${manuscriptId}` so sibling papers stay independent. */
 const completedByManuscript = new Map<string, Set<string>>();
+/** Deliberate, session-only snapshots. No manuscript text or reviewer prose. */
+export const pinnedReviews = new Map<string, { hash: string; scores: Record<string, number> }>();
 /** Last selected manuscript per project ID (and normalized path) so Showcase <-> Paper Mode stay synced. */
 const selectedByProject = new Map<string, string>();
 
@@ -179,6 +181,7 @@ export function clearActiveProjectPaper(): void {
 }
 
 export function resetProjectPaperBridgeMemory(): void {
+  pinnedReviews.clear();
   completedByManuscript.clear();
   selectedByProject.clear();
   clearActiveProjectPaper();

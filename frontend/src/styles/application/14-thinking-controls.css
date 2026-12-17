@@ -186,3 +186,36 @@
 .ps-dd-depth-wrap{margin-top:var(--space-1-5);padding-top:var(--space-2);border-top:1px solid var(--border);position:sticky;bottom:calc(-1 * var(--space-1-5));margin-bottom:calc(-1 * var(--space-1-5));padding-bottom:var(--space-1-5);background:var(--bg-secondary);z-index:2}
 
 .depth-slider-notice{margin:calc(var(--space-2) - var(--space-1) / 4) 0 0;font-size:var(--font-size-xs);line-height:1.5;color:var(--text-secondary);white-space:normal}
+
+/* A separate opt-in, not a notch beyond Max. The inactive rail keeps its position. */
+.depth-persistent:not([hidden]){
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  gap:var(--space-0-5) var(--space-2);
+  align-items:center;
+  text-align:start;
+  width:100%;
+  margin-top:var(--space-1);
+  padding:var(--space-2) var(--space-3);
+  border:1px solid var(--border);
+  border-radius:var(--radius-md);
+  background:transparent;
+  color:var(--text-primary);
+  font:inherit;
+  font-size:var(--font-size-sm);
+  font-weight:var(--weight-semibold);
+  cursor:pointer;
+}
+.depth-persistent small{grid-column:1;font-size:var(--font-size-xs);font-weight:var(--weight-regular);color:var(--text-secondary);white-space:normal}
+.depth-persistent::after{
+  content:'';
+  grid-area:1/2/3/3;
+  width:var(--space-4);
+  aspect-ratio:1;
+  border:1px solid var(--border);
+  border-radius:50%;
+}
+.depth-persistent:not([hidden]):is(:hover,[aria-pressed=true]){color:var(--accent);background:var(--accent-subtle);border-color:var(--accent)}
+.depth-persistent[aria-pressed=true]::after{border-color:currentColor;background:currentColor;box-shadow:inset 0 0 0 var(--space-1) var(--bg-secondary)}
+.depth-persistent:focus-visible{outline:none;box-shadow:var(--focus-ring)}
+.depth-slider:has(.depth-persistent[aria-pressed=true]) .depth-slider-rail{opacity:.45}

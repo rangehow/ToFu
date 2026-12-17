@@ -326,6 +326,12 @@ components:
           enum: [available, no_route]
           description: No route retains declared capability for display without granting execution access.
         default_depth: {type: [string, 'null'], maxLength: 64}
+        persistent:
+          type: boolean
+          description: >-
+            All eligible routes support the opt-in thinkingDepth token persistent.
+            This is a separate mode, never a fixed effort, default or restoration target.
+            Missing means unavailable.
         restoration:
           type: object
           additionalProperties: false

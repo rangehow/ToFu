@@ -2068,7 +2068,7 @@ pub(super) fn recover_crashed_running_attempt(
 const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RestartSuccessorOutcome {
+pub(super) enum RestartSuccessorOutcome {
     /// A live (`pending` or `running`) successor attempt exists and is
     /// dispatched (either freshly created/dispatched or adopted after a
     /// concurrent create).
@@ -2527,20 +2527,12 @@ fn reconcile_successor_create_conflict(
     ConflictResolution::Done(RestartSuccessorOutcome::NotDispatched)
 }
 
-/// Shared eligibility + creation + dispatch helper for resuming a
-/// restart-interrupted Attempt (`recover_crashed_running_attempt` and
-/// `PLANNED_RESTART` seamless worker handoff in `execute_job.rs`).
-///
-/// Returns `Some(successor_attempt_id)` when a storage-issued successor attempt
-/// is live (`pending` dispatched or `running`) or already `completed` (including
-/// successors adopted after a concurrent creation conflict); returns `None`
-/// (without failing noisily on known ineligible shapes or already-settled/
-/// unacknowledged-later-turn stand-downs) when no live/completed successor is
-/// present (including `failed`/`cancelled` concurrent successors so callers do
-/// not strand them in `running`), or when the source Attempt requires
-/// human/project re-admission, uses an external CLI runtime, carries an
-/// attended `_coordinatorReportScope`, or is paused by the restart storm guard.
-pub(super) fn try_dispatch_restart_successor(
+/// Test-only `Option<String>` adapter over
+/// [`dispatch_or_reconcile_restart_successor`]; production callers match
+/// [`RestartSuccessorOutcome`] directly so already-terminal and already-settled
+/// outcomes are never collapsed into a live handoff or a synthetic failure.
+#[cfg(test)]
+fn try_dispatch_restart_successor(
     ctx: &ServeContext,
     conversation_id: &str,
     turn_id: &str,
@@ -2568,7 +2560,10 @@ pub(super) fn try_dispatch_restart_successor(
     }
 }
 
-fn dispatch_or_reconcile_restart_successor(
+/// Shared eligibility + creation + dispatch helper for resuming a
+/// restart-interrupted Attempt (`recover_crashed_running_attempt` and
+/// `PLANNED_RESTART` seamless worker handoff in `execute_job.rs`).
+pub(super) fn dispatch_or_reconcile_restart_successor(
     ctx: &ServeContext,
     conversation_id: &str,
     turn_id: &str,

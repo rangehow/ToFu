@@ -2399,6 +2399,8 @@ mod tests {
     fn test_op_delimited_text_and_op_extract_rtf_read_bounded_with_limit() {
         use std::io::Write;
         use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
 
         struct DirGuard(std::path::PathBuf);
         impl Drop for DirGuard {
@@ -2407,85 +2409,92 @@ mod tests {
             }
         }
 
-        let run_fifo = |name: &str, prefix: Vec<u8>, fill_byte: u8, total_fill: usize| {
-            let dir = DirGuard(
-                std::env::temp_dir().join(format!("tofu-ingest-{name}-{}", uuid::Uuid::new_v4())),
-            );
-            std::fs::create_dir_all(&dir.0).unwrap();
-            let fifo = dir.0.join("stream");
-            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-            assert!(status.success(), "mkfifo failed");
-            let writer_path = fifo.clone();
-            let handle = std::thread::spawn(move || {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&writer_path)
-                    .unwrap();
-                let mut written = 0usize;
-                if f.write_all(&prefix).is_err() {
-                    return written;
-                }
-                written += prefix.len();
-                let chunk = vec![fill_byte; 4096];
-                let mut left = total_fill;
-                while left > 0 {
-                    let n = left.min(chunk.len());
-                    match f.write(&chunk[..n]) {
-                        Ok(0) | Err(_) => break,
-                        Ok(k) => {
-                            written += k;
-                            left -= k;
-                        }
-                    }
-                }
-                written
-            });
-            (dir, fifo, handle)
+        let dir = DirGuard(
+            std::env::temp_dir().join(format!("tofu-ingest-bounded-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let write_large = |name: &str, prefix: &[u8], fill_byte: u8, total_fill: usize| {
+            let path = dir.0.join(name);
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(prefix).unwrap();
+            let chunk = vec![fill_byte; 4096];
+            let mut left = total_fill;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                f.write_all(&chunk[..n]).unwrap();
+                left -= n;
+            }
+            path
         };
 
         let total_fill = 4 * 1024 * 1024usize;
 
-        // 1. op_delimited_text with limit=20 must stop reading far below 4 MiB.
-        let (_csv_dir, csv_fifo, csv_writer) =
-            run_fifo("csv", b"a,b\n1,2\n3,4\n".to_vec(), b'x', total_fill);
+        // 1. Regular-file reads truncate cleanly with limit (byte-read bounds are
+        //    asserted via CountingReader in test_bounded_delimited_and_rtf_reader_edge_cases).
+        let csv_path = write_large("sample.csv", b"a,b\n1,2\n3,4\n", b'x', total_fill);
         let csv_res = op_delimited_text(&json!({
-            "path": csv_fifo.to_str().unwrap(),
+            "path": csv_path.to_str().unwrap(),
             "kind": ".csv",
             "limit": 20
         }))
         .unwrap();
-        let csv_written = csv_writer.join().unwrap();
-        assert!(
-            csv_written < 1024 * 1024,
-            "op_delimited_text drained {csv_written} bytes despite limit=20"
-        );
         assert!(csv_res["warnings"]
             .as_array()
             .unwrap()
             .iter()
             .any(|w| w.as_str().unwrap_or("").contains("Text truncated")));
 
-        // 2. op_extract_rtf with limit=11 must skip header group, extract text, and stop far below 4 MiB.
-        let (_rtf_dir, rtf_fifo, rtf_writer) = run_fifo(
-            "rtf",
-            br"{\rtf1{\fonttbl{Arial}}Hello world ".to_vec(),
+        let rtf_path = write_large(
+            "sample.rtf",
+            br"{\rtf1{\fonttbl{Arial}}Hello world ",
             b'a',
             total_fill,
         );
         let rtf_res = op_extract_rtf(&json!({
-            "path": rtf_fifo.to_str().unwrap(),
+            "path": rtf_path.to_str().unwrap(),
             "limit": 11
         }))
         .unwrap();
-        let rtf_written = rtf_writer.join().unwrap();
-        assert!(
-            rtf_written < 1024 * 1024,
-            "op_extract_rtf drained {rtf_written} bytes despite limit=11"
-        );
         assert_eq!(rtf_res["text"], "Hello world");
         assert_eq!(
             rtf_res["warnings"],
             json!(["Text was truncated to 11 characters"])
+        );
+
+        // 2. Writerless FIFO paths must be rejected promptly without blocking.
+        let fifo = dir.0.join("stream");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let assert_rejects_fifo =
+            |label: &str, f: fn(&Value) -> StudioResult<Value>, body: Value| {
+                let (tx, rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(f(&body));
+                });
+                let err = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("{label} blocked opening writerless FIFO"))
+                    .expect_err("FIFO payload path must be rejected");
+                let _ = handle.join();
+                assert_eq!(err.error_type, "OSError", "{label}");
+                assert!(
+                    err.message.contains("not a regular file"),
+                    "{label}: {}",
+                    err.message
+                );
+            };
+
+        assert_rejects_fifo(
+            "op_delimited_text",
+            op_delimited_text,
+            json!({"path": fifo.to_str().unwrap(), "kind": ".csv", "limit": 20}),
+        );
+        assert_rejects_fifo(
+            "op_extract_rtf",
+            op_extract_rtf,
+            json!({"path": fifo.to_str().unwrap(), "limit": 11}),
         );
     }
 

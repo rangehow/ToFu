@@ -7,6 +7,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebRead, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
@@ -72,6 +73,7 @@ enum Request {
     CommandWebCheck(Vec<PublicPage>),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
+    RejectedMutation(String),
     Upload(WorkspaceUploadRequest),
     Execute(WorkspaceExecRequest),
     Placement(Box<AdviceRequest>),
@@ -86,8 +88,19 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     if size == 0 {
+        let limit = MAX_FRAME_BODY_BYTES;
         let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await?;
+        AsyncReadExt::take(
+            &mut *stream,
+            u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1),
+        )
+        .read_to_end(&mut bytes)
+        .await?;
+        if bytes.len() > limit {
+            return Ok(Request::RejectedMutation(format!(
+                "Workspace mutation payload exceeds {limit} bytes; use WORKSPACE_UPLOAD_FRAME (workspace upload) for larger payloads."
+            )));
+        }
         return serde_json::from_slice(&bytes)
             .map(Request::Mutation)
             .map_err(io::Error::other);
@@ -163,7 +176,9 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
 
 async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<NativeRoutes>) {
     let ttl = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
-    let Ok(Ok(request)) = tokio::time::timeout(ttl, receive(&mut stream, owner)).await else {
+    let deadline = tokio::time::Instant::now() + ttl;
+    let Ok(Ok(request)) = tokio::time::timeout_at(deadline, receive(&mut stream, owner)).await
+    else {
         return;
     };
     // The currently authenticated execution authority is a personal Home.
@@ -255,6 +270,27 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             // if the caller disconnects while waiting for the result.
             let result = routes.mutate_workspace(owner, request).await;
             let _ = mutation_reply(&mut stream, result).await;
+        }
+        Request::RejectedMutation(message) => {
+            if mutation_reply(
+                &mut stream,
+                Err(io::Error::new(io::ErrorKind::InvalidData, message)),
+            )
+            .await
+            .is_ok()
+                && stream.shutdown().await.is_ok()
+            {
+                // Half-close and discard the peer's unread request tail without
+                // buffering (bounded by the existing receive deadline). On
+                // Linux AF_UNIX, closing with unread receive-queue bytes raises
+                // EPIPE for a still-writing `request_workspace_mutation` and
+                // sets ECONNRESET on `receive_mutation`'s trailing read.
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    tokio::io::copy(&mut stream, &mut tokio::io::sink()),
+                )
+                .await;
+            }
         }
         Request::Upload(request) => {
             let (incoming, mut outgoing) = stream.into_split();
@@ -394,4 +430,288 @@ async fn mutation_reply(
     };
     output.write_u8(status).await?;
     output.write_all(message.as_bytes()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use serde_json::{json, Map, Value};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tofu_resource_fabric::network::relay_socket;
+    use tofu_resource_fabric::workspace_mutation::FileMutation;
+
+    struct WorkspaceTestStore {
+        queries: Arc<AtomicUsize>,
+        home_root: Option<PathBuf>,
+    }
+
+    impl ApiStoragePort for WorkspaceTestStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            if operation == "record.list" {
+                return Ok(json!([]));
+            }
+            if operation == "record.get"
+                && payload.get("namespace").and_then(Value::as_str)
+                    == Some("resource_fabric_config")
+            {
+                if let Some(root) = &self.home_root {
+                    return Ok(json!({
+                        "version": 1,
+                        "value": {
+                            "home_roots": [{
+                                "resource_id": "home-workspace",
+                                "name": "Home",
+                                "path": root,
+                                "filesystem_id": "home-volume"
+                            }],
+                            "grants": [{
+                                "id": "home-access",
+                                "node_id": "home",
+                                "resource_id": "home-workspace",
+                                "capabilities": ["workspace.read", "workspace.search", "workspace.write"]
+                            }],
+                            "workspaces": [{
+                                "id": "fixture-project",
+                                "name": "Fixture",
+                                "bindings": [{
+                                    "alias": "files",
+                                    "node_id": "home",
+                                    "resource_id": "home-workspace",
+                                    "mode": "read_write",
+                                    "primary": true
+                                }]
+                            }]
+                        }
+                    }));
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Err(RouteStorageError::new(
+                "database_unsupported",
+                "unused in test",
+                false,
+                None,
+                None,
+            ))
+        }
+    }
+
+    fn mutation_request_of_json_len(target_len: usize) -> WorkspaceMutationRequest {
+        let base = WorkspaceMutationRequest {
+            uri: "tofu://workspace/fixture-project/files/note.txt".into(),
+            operation: FileMutation::Write {
+                content: String::new(),
+                append: false,
+                overwrite: true,
+            },
+        };
+        let base_len = serde_json::to_vec(&base).unwrap().len();
+        assert!(target_len >= base_len);
+        let req = WorkspaceMutationRequest {
+            uri: base.uri,
+            operation: FileMutation::Write {
+                content: "a".repeat(target_len - base_len),
+                append: false,
+                overwrite: true,
+            },
+        };
+        assert_eq!(serde_json::to_vec(&req).unwrap().len(), target_len);
+        req
+    }
+
+    #[tokio::test]
+    async fn mutation_receive_caps_reads_at_limit_plus_one_and_accepts_exact_limit() {
+        let owner = 7u64;
+
+        // Exact MAX_FRAME_BODY_BYTES payload is accepted and parsed.
+        let exact_body =
+            serde_json::to_vec(&mutation_request_of_json_len(MAX_FRAME_BODY_BYTES)).unwrap();
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let writer = tokio::spawn(async move {
+            client.write_u64(owner).await.unwrap();
+            client.write_u16(0).await.unwrap();
+            client.write_all(&exact_body).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let parsed = receive(&mut server, owner as i64).await.unwrap();
+        writer.await.unwrap();
+        assert!(matches!(
+            parsed,
+            Request::Mutation(ref req) if req.uri == "tofu://workspace/fixture-project/files/note.txt"
+        ));
+
+        // Payload exceeding MAX_FRAME_BODY_BYTES by 1024 bytes stops reading at cap + 1,
+        // leaving the remaining 1023 bytes unread in the socket buffer.
+        let excess = 1024usize;
+        let oversized = vec![b'{'; MAX_FRAME_BODY_BYTES + excess];
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let writer = tokio::spawn(async move {
+            client.write_u64(owner).await.unwrap();
+            client.write_u16(0).await.unwrap();
+            let _ = client.write_all(&oversized).await;
+            let _ = client.shutdown().await;
+        });
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(5), receive(&mut server, owner as i64))
+                .await
+                .expect("receive must not hang on oversized mutation")
+                .expect("oversized mutation must return Ok rejection rather than Err");
+        assert!(!matches!(rejected, Request::Mutation(_)));
+        let mut leftover = Vec::new();
+        server.read_to_end(&mut leftover).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(
+            leftover.len(),
+            excess - 1,
+            "receive must not buffer past MAX_FRAME_BODY_BYTES + 1"
+        );
+
+        // Wrong owner fails with PermissionDenied before reading any payload byte.
+        let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        client.write_u64(owner + 1).await.unwrap();
+        client.write_u16(0).await.unwrap();
+        client.write_u8(b'z').await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), receive(&mut server, owner as i64))
+            .await
+            .expect("owner mismatch must fail without waiting for payload EOF")
+            .err()
+            .expect("owner mismatch must return Err");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(server.read_u8().await.unwrap(), b'z');
+    }
+
+    #[tokio::test]
+    async fn mutation_handle_replies_status_one_on_oversized_and_accepts_valid() {
+        // 1. Valid oversized JSON via relay_socket::request_workspace_mutation gets a clean
+        //    status-byte-1 error reply (Ok(Err(...))) without invoking storage/mutation,
+        //    both just past the cap (+1024 B) and past the Unix socket buffer (+512 KiB).
+        let queries = Arc::new(AtomicUsize::new(0));
+        let routes = NativeRoutes::with_store(Arc::new(WorkspaceTestStore {
+            queries: Arc::clone(&queries),
+            home_root: None,
+        }));
+        for excess in [1024usize, 512 * 1024] {
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let server = tokio::net::UnixStream::from_std(server).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let server_task = tokio::spawn(handle(server, 1, routes.clone()));
+            let oversized_req = mutation_request_of_json_len(MAX_FRAME_BODY_BYTES + excess);
+            let reply = tokio::task::spawn_blocking(move || {
+                relay_socket::request_workspace_mutation(client, 1, &oversized_req)
+            })
+            .await
+            .unwrap();
+            server_task.await.unwrap();
+            let message = reply
+                .unwrap_or_else(|err| {
+                    panic!("oversized mutation (+{excess}) must receive framed reply: {err:?}")
+                })
+                .expect_err("oversized mutation must return status byte 1 error");
+            assert!(
+                message.contains("WORKSPACE_UPLOAD_FRAME"),
+                "rejection message should mention WORKSPACE_UPLOAD_FRAME, got: {message:?}"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "oversized mutation must be refused before entering mutate_workspace"
+            );
+        }
+
+        // 2. Unclosed oversized raw stream also gets status byte 1 immediately without EOF.
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let server_task = tokio::spawn(handle(server, 1, routes));
+        let raw_oversized = vec![b'{'; MAX_FRAME_BODY_BYTES + 1024];
+        let write_task = tokio::spawn(async move {
+            let _ = writer.write_u64(1).await;
+            let _ = writer.write_u16(0).await;
+            let _ = writer.write_all(&raw_oversized).await;
+            // Keep write half open until reader finishes so reply cannot rely on EOF.
+            writer
+        });
+        let (status, raw_msg) = tokio::time::timeout(Duration::from_secs(5), async {
+            let status = reader
+                .read_u8()
+                .await
+                .expect("unclosed oversized mutation must return status byte 1, not EOF");
+            let mut msg = String::new();
+            reader.read_to_string(&mut msg).await.unwrap();
+            (status, msg)
+        })
+        .await
+        .expect("handle must reply promptly once payload passes cap + 1");
+        drop(write_task.await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("handle must finish promptly after peer closes")
+            .unwrap();
+        assert_eq!(status, 1);
+        assert!(
+            raw_msg.contains("WORKSPACE_UPLOAD_FRAME"),
+            "unexpected rejection reply: {raw_msg:?}"
+        );
+        assert_eq!(queries.load(Ordering::SeqCst), 0);
+
+        // 3. Valid <= MAX_FRAME_BODY_BYTES mutation still succeeds end-to-end.
+        let data_dir = tempfile::tempdir().unwrap();
+        let home_root = tempfile::tempdir().unwrap();
+        let ok_queries = Arc::new(AtomicUsize::new(0));
+        let ok_routes = NativeRoutes::with_store(Arc::new(WorkspaceTestStore {
+            queries: ok_queries,
+            home_root: Some(home_root.path().to_path_buf()),
+        }))
+        .with_data_dir(data_dir.path());
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let server = tokio::net::UnixStream::from_std(server).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let server_task = tokio::spawn(handle(server, 1, ok_routes));
+        let valid_req = WorkspaceMutationRequest {
+            uri: "tofu://workspace/fixture-project/files/note.txt".into(),
+            operation: FileMutation::Write {
+                content: "hello".into(),
+                append: false,
+                overwrite: true,
+            },
+        };
+        let ok_reply = tokio::task::spawn_blocking(move || {
+            relay_socket::request_workspace_mutation(client, 1, &valid_req)
+        })
+        .await
+        .unwrap()
+        .expect("valid mutation must receive a framed reply");
+        server_task.await.unwrap();
+        assert!(ok_reply.is_ok(), "valid mutation failed: {ok_reply:?}");
+        assert_eq!(
+            std::fs::read_to_string(home_root.path().join("note.txt")).unwrap(),
+            "hello"
+        );
+    }
 }

@@ -50,6 +50,7 @@ test('projection carries the registered name and rows render it instead of the p
   assert.deepEqual(rows.map(row => row.display_name).sort(), ['DeepSeek V4 Flash', 'DeepSeek V4.1 Flash']);
   const f = fixture(), picker = createModelPicker(f.ports);
   picker.populate(rows);
+  picker.toggle({ stopPropagation() {} });
   const labels = [...f.d.querySelectorAll('.ps-dd-label')].map(node => node.textContent);
   assert.ok(labels.includes('DeepSeek V4 Flash'), labels.join('|'));
   assert.ok(labels.includes('DeepSeek V4.1 Flash'), labels.join('|'));
@@ -61,6 +62,7 @@ test('a row with no registered name keeps the pricing fallback and never renders
   const rows = projectModelPickerCatalog(value);
   const f = fixture(), picker = createModelPicker(f.ports);
   picker.populate(rows);
+  picker.toggle({ stopPropagation() {} });
   const labels = [...f.d.querySelectorAll('.ps-dd-label')].map(node => node.textContent);
   assert.ok(labels.includes('DeepSeek V4 Flash'), labels.join('|'));
   assert.ok(!labels.includes('deepseek-v4-flash'), labels.join('|'));

@@ -748,6 +748,30 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
             .unwrap()
     );
 
+    // Asking for every hit must preserve the ranking and the tenant's filters
+    // even when hybrid candidate expansion saturates the requested limit.
+    let all = vectors.search_vectors(&kv, embedding, doc_count).unwrap();
+    assert_eq!(all.len(), doc_count);
+    assert_eq!(
+        vectors.search_vectors(&kv, embedding, usize::MAX).unwrap(),
+        all
+    );
+    assert_eq!(
+        vectors
+            .search_vectors_cached(&kv, &cache, root, embedding, usize::MAX)
+            .unwrap(),
+        all
+    );
+    let all_vip = HybridQuery {
+        limit: usize::MAX,
+        ..query.clone()
+    };
+    assert_eq!(tenant_a.search(&kv, &all_vip).unwrap(), a_hits);
+    assert_eq!(
+        tenant_a.search_cached(&kv, &cache, root, &all_vip).unwrap(),
+        a_hits
+    );
+
     // Tenant B only sees its own single doc, never tenant A's 380 docs.
     let b_hits = tenant_b.search(&kv, &query).unwrap();
     assert_eq!(b_hits.len(), 1);

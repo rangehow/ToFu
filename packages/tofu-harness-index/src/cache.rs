@@ -813,8 +813,14 @@ impl DocumentTable {
 
         // Stream the DocMeta headers without materializing the per-document term lists.
         let doc_prefix = index.doc_prefix();
-        let mut docs: Vec<LoadedDoc> =
-            Vec::with_capacity(usize::try_from(stats.doc_count).unwrap_or(0));
+        // Compact postings address documents by u32. A corrupt header must
+        // neither exceed that representation nor size the allocation.
+        if stats.doc_count > u64::from(u32::MAX) {
+            return Err(IndexError::Codec(
+                "BM25 document count exceeds u32::MAX".to_string(),
+            ));
+        }
+        let mut docs = Vec::new();
         kv.scan_prefix_each(&doc_prefix, &mut |key, val| {
             let doc_id_bytes = &key[doc_prefix.len()..];
             let doc_id_key = std::str::from_utf8(doc_id_bytes)
@@ -1882,6 +1888,16 @@ impl LoadedVector {
         (curr_slot, curr_dist_opt)
     }
 
+    fn search_heaps(&self, ef: usize) -> (BinaryHeap<MinSlotCand>, BinaryHeap<MaxSlotCand>) {
+        // Each slot can enter each heap at most once. A requested beam wider
+        // than the loaded graph needs no extra storage.
+        let nodes = self.num_nodes();
+        (
+            BinaryHeap::with_capacity(ef.saturating_mul(2).min(nodes)),
+            BinaryHeap::with_capacity(ef.saturating_add(1).min(nodes)),
+        )
+    }
+
     fn search_layer(
         &self,
         metric: DistanceMetric,
@@ -1892,9 +1908,7 @@ impl LoadedVector {
         level: u8,
     ) -> Vec<(f32, u32)> {
         let mut visited = VisitedBitset::new(self.num_nodes());
-        let mut candidates: BinaryHeap<MinSlotCand> =
-            BinaryHeap::with_capacity(ef.saturating_mul(2));
-        let mut results: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
+        let (mut candidates, mut results) = self.search_heaps(ef);
 
         if let Some(ep_dist) = entry_dist {
             visited.insert(entry_slot);
@@ -1957,9 +1971,7 @@ impl LoadedVector {
         F: FnMut(u32) -> bool,
     {
         let mut visited = VisitedBitset::new(self.num_nodes());
-        let mut candidates: BinaryHeap<MinSlotCand> =
-            BinaryHeap::with_capacity(ef.saturating_mul(2));
-        let mut matched: BinaryHeap<MaxSlotCand> = BinaryHeap::with_capacity(ef + 1);
+        let (mut candidates, mut matched) = self.search_heaps(ef);
 
         if let Some(ep_dist) = entry_dist {
             visited.insert(entry_slot);
@@ -2119,6 +2131,19 @@ mod tests {
     use crate::kv::MemKv;
     use crate::vector::VectorQuantization;
     use serde_json::json;
+
+    #[test]
+    fn cached_bm25_refuses_unrepresentable_document_count_before_allocating() {
+        use crate::kv::KvWrite;
+        let index = Bm25Index::new(IndexScope::for_tenant("acme", "chunks").unwrap());
+        let mut kv = MemKv::new();
+        let stats = [u64::MAX.to_le_bytes(), 0u64.to_le_bytes()].concat();
+        kv.put(index.meta_key(), stats).unwrap();
+        assert!(matches!(
+            DocumentTable::load(&index, &kv),
+            Err(IndexError::Codec(_))
+        ));
+    }
 
     #[test]
     fn cached_bm25_checks_each_matching_document_once_even_when_rejected() {

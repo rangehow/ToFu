@@ -143,14 +143,13 @@ their task. No offscreen rows are cached.
 
 The 5,000-task test checks every visible task key and permits article
 insertions and removals only for changes in window size across its plain-row
-jumps. Following the [wall-clock policy](TESTING_STRATEGY.md#wall-clock-policy),
-check the timing targets separately. This command requires both under 8 ms
-per scroll and under 50 ms for projection.
+jumps. Vitest runs this file in a dedicated phase and checks both under
+8 ms per scroll and under 50 ms for projection. Run it independently with
+the following command.
 
 ```sh
-set -o pipefail
 node_modules/.bin/vitest run frontend/src/features/coordinator-task-history.test.ts \
-  --no-file-parallelism --disableConsoleIntercept 2>&1 | grep -F 'ms projection met'
+  --disableConsoleIntercept
 ```
 
 ### One progress source (owner decision 2026-11-08)

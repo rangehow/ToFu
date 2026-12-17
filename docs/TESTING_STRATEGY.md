@@ -110,6 +110,11 @@ Tests specify outcomes; they do not freeze the implementation.
 
 ## Wall-clock policy
 
+The browser suite measures office layout and task history in separate
+Vitest project phases after the parallel unit files. Concurrent worker
+startup can consume a whole layout budget while the measured process is
+descheduled. Each file still runs once with its original timing assertions.
+
 The per-test hang guard, not the assertion, owns wall-clock limits. A test that
 waits for another thread or process releases it from observed state, never from
 a shorter private timer than the work being waited for. A test that measures a

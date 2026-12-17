@@ -363,14 +363,12 @@ it('keeps scrolling through 5,000 tasks cheap: bounded DOM and fast windows', as
   const offsets = rowOffsets(rows, ROW);
   visibleRange(offsets, 200_000, 600);
   const projected = performance.now() - model;
-  // Report both performance budgets. The wall-clock policy in TESTING_STRATEGY.md
-  // makes the actual work and rendered windows the portable regression checks.
-  const withinBudget = scrolled / 500 < 8 && projected < 50;
   const report = `task history, 5000 tasks: ${maxRows} rows mounted at most; 500 scroll windows ${scrolled.toFixed(0)} ms `
     + `(${(scrolled / 500).toFixed(2)} ms each); rows + offsets ${projected.toFixed(1)} ms; 79 page loads ${loaded.toFixed(0)} ms; `
-    + `${articleEdits} article insertions/removals; <8 ms/scroll and <50 ms projection ${withinBudget ? 'met' : 'MISSED'}`;
-  if (withinBudget) console.info(report);
-  else console.warn(report);
+    + `${articleEdits} article insertions/removals`;
+  console.info(report);
+  expect(scrolled / 500, report).toBeLessThan(8);
+  expect(projected, report).toBeLessThan(50);
   expect(offsets[rows.length]).toBe(total);
   expect(windows).toEqual(windows.map((_, step) => {
     const [first, end] = visibleRange(offsets, jump(step), 600);

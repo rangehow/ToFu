@@ -133,11 +133,41 @@ from another directory.
 
 ### Worktree hygiene (`tofu project prune-worktrees`)
 
-Settled managed worktrees under `data/integration/worktrees/` are reclaimed
-automatically (evict-only) when their branch/checkpoint lands via
-`tofu-project-cli land` or when an owner discards a clean, merged managed
-workspace (`packages/tofu-project/src/worktree_prune.rs`). For repository-wide
-auditing and cleanup of accumulated worker worktrees, run:
+Settled managed worktrees under both `data/integration/worktrees/` and
+`data/worktrees/` (derived from `TOFU_DATA_DIR` when set and
+`<main_checkout>/data/`) are reclaimed automatically (evict-only) when their
+branch/checkpoint lands via `tofu-project-cli land` — safely deleting merged
+`worker/asgn-*` branches via `git branch -d` — when `review_project_work`
+accepts a landed or already-merged assignment, when a failed/cancelled delegated
+worker settles with a clean, already-merged worktree, or when an owner discards
+a clean, merged managed workspace (`packages/tofu-project/src/worktree_prune.rs`,
+`packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs`).
+
+`discover_worktree_parent_repos(data_root, main_checkout)` resolves every
+distinct parent Git repository referenced by `gitdir:` pointers under
+`data/worktrees/*/.git`, `data/worktrees/swarm/**/.git`, and
+`data/integration/worktrees/**/.git` (bounded depth). Both
+`tofu maintenance prune` (`packages/tofu-cli/src/maintenance.rs`) and
+`tofu-manager`'s existing hourly scratch-maintenance sweep
+(`packages/tofu-manager/src/scratch_retention.rs`, detached and fail-soft)
+prune across all discovered parent repositories. `prune_worktrees` also sweeps
+orphaned interrupted `.removing-<name>-<unix_ms>` directories (skipping future
+or malformed timestamps, active locks/leases, live process `cwd`/open-fd
+references, and entries owned by another live repository).
+
+On the same hourly cadence, `tofu-manager` performs fail-closed retention for:
+
+- `data/shadow-checkpoints/<32-hex>` — deletes an entry only when its
+  `workspace.json` sidecar (written by
+  `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`) hashes to the
+  directory name, is unlocked/unreferenced, and its recorded workspace path
+  returns `ENOENT`; legacy entries lacking `workspace.json` are skipped
+  untouched, and live entries are compacted fail-soft with
+  `git -c gc.autoDetach=false gc --auto --quiet`.
+- `data/releases/manager/<64-hex>` — trims old manager release slots while
+  retaining `manager-current`, the executing manager's directory, the 3 newest
+  slots (current + previous 2), and any directory mapped by a live process
+  (also surfaced by `tofu maintenance prune`).
 
 - `tofu project prune-worktrees --dry-run [--into <checkout>] [--json]` —
   read-only inventory classifying every linked worktree.

@@ -115,7 +115,12 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     let (sup_url, sup_handle) = spawn_loopback_http(vec![
         (
             "200 OK",
-            json!({"ok": true, "executable": {"sha256": "5".repeat(64)}}).to_string(),
+            json!({
+                "ok": true,
+                "identity": "path-replaced",
+                "executable": {"sha256": "5".repeat(64), "published": false}
+            })
+            .to_string(),
         ),
         (
             "200 OK",
@@ -178,6 +183,8 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert!(snap.release_slot_verified);
     assert!(snap.has_slot_server && snap.has_slot_engine && snap.has_slot_sql_authority);
     assert!(snap.has_slot_manager);
+    assert_eq!(snap.manager_published, Some(false));
+    assert_eq!(snap.manager_identity.as_deref(), Some("path-replaced"));
     assert!(snap.has_tofu_db);
     assert_eq!(
         snap.manager_published_sha.as_deref(),

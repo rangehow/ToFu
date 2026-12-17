@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use tofu_manager::json::python_pretty;
 use tofu_project::worktree_prune::{
-    prune_worktrees, report_to_json, PruneWorktreesOptions, PruneWorktreesReport,
+    discover_worktree_parent_repos, prune_worktrees, report_to_json, PruneWorktreesOptions,
+    PruneWorktreesReport,
 };
 
 #[derive(Clone, Debug)]
@@ -67,6 +68,7 @@ pub struct MaintenancePruneReport {
     pub resource_class: &'static str,
     pub project_path: String,
     pub worktrees: Option<Value>,
+    pub worktree_repos: Vec<Value>,
     pub items: Vec<ReclaimItem>,
     pub candidate_count: usize,
     pub reclaimed_count: usize,
@@ -84,6 +86,7 @@ impl MaintenancePruneReport {
             "resourceClass": self.resource_class,
             "projectPath": self.project_path,
             "worktrees": self.worktrees,
+            "worktreeRepos": self.worktree_repos,
             "items": self.items.iter().map(ReclaimItem::to_json).collect::<Vec<_>>(),
             "candidateCount": self.candidate_count,
             "reclaimedCount": self.reclaimed_count,
@@ -490,6 +493,56 @@ fn scan_unreferenced_releases_and_scratch(
         }
     }
 
+    // 1b. Old manager release slots beyond `manager-current` + 3 newest (current + previous 2).
+    if let Ok(mgr_current) = fs::canonicalize(releases.join("manager-current")) {
+        let manager_dir = releases.join("manager");
+        if let Ok(entries) = fs::read_dir(&manager_dir) {
+            let mut slots: Vec<(PathBuf, std::time::SystemTime)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let path = entry.path();
+                        let meta = fs::symlink_metadata(&path).ok()?;
+                        if meta.file_type().is_dir() {
+                            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                            return Some((path, mtime));
+                        }
+                    }
+                    None
+                })
+                .collect();
+            slots.sort_by_key(|a| std::cmp::Reverse(a.1));
+            let mut keep = BTreeSet::new();
+            keep.insert(mgr_current);
+            for (path, _) in slots.iter().take(3) {
+                if let Ok(real) = fs::canonicalize(path) {
+                    keep.insert(real);
+                }
+            }
+            for (path, _) in slots {
+                let real = canonical_lossy(&path);
+                if keep.contains(&real)
+                    || path_has_live_process(&real, procs)
+                    || procs.exes.iter().any(|exe| exe.starts_with(&real))
+                {
+                    continue;
+                }
+                record_reclaim_candidate(
+                    items,
+                    "stale_manager_release_slot",
+                    &path,
+                    true,
+                    apply,
+                    errors,
+                    reclaimed_count,
+                    reclaimed_bytes,
+                    candidate_bytes,
+                );
+            }
+        }
+    }
+
     // 2. Dead-PID ship scratch directories under `data/scratch/ship/`.
     let ship_scratch = project.join("data/scratch/ship");
     if let Ok(entries) = fs::read_dir(&ship_scratch) {
@@ -761,13 +814,34 @@ pub fn run_maintenance_prune(opts: &MaintenancePruneOptions) -> MaintenancePrune
         }
     }
 
-    let wt_report: Option<PruneWorktreesReport> = prune_worktrees(
-        &project,
-        PruneWorktreesOptions { apply: opts.apply },
-        Some(&env_map),
-    )
-    .ok();
+    let mut data_roots = vec![project.join("data")];
+    if let Some(explicit) = env_map
+        .get("TOFU_DATA_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(explicit);
+        let normalized = if p.file_name().is_some_and(|n| n == "data") {
+            p
+        } else {
+            p.join("data")
+        };
+        if canonical_lossy(&normalized) != canonical_lossy(&data_roots[0]) {
+            data_roots.push(normalized);
+        }
+    }
+    let mut parent_repos: Vec<PathBuf> = Vec::new();
+    let mut seen_repos: HashSet<PathBuf> = HashSet::new();
+    for data_root in &data_roots {
+        for repo in discover_worktree_parent_repos(data_root, &project) {
+            if seen_repos.insert(repo.clone()) {
+                parent_repos.push(repo);
+            }
+        }
+    }
 
+    let mut wt_report: Option<PruneWorktreesReport> = None;
+    let mut worktree_repo_reports: Vec<Value> = Vec::new();
     let mut registered_worktrees = HashSet::new();
     let mut errors = 0usize;
     let mut corrupt_refs_found = 0usize;
@@ -776,16 +850,43 @@ pub fn run_maintenance_prune(opts: &MaintenancePruneOptions) -> MaintenancePrune
     let mut reclaimed_bytes = 0u64;
     let mut candidate_bytes = 0u64;
 
-    if let Some(ref wt) = wt_report {
+    let mut repo_env = env_map.clone();
+    if repo_env
+        .get("TOFU_DATA_DIR")
+        .map(|s| s.trim())
+        .unwrap_or("")
+        .is_empty()
+    {
+        repo_env.insert(
+            "TOFU_DATA_DIR".into(),
+            data_roots[0].to_string_lossy().into_owned(),
+        );
+    }
+
+    for repo in &parent_repos {
+        if !repo.join(".git").exists() && !repo.join("HEAD").is_file() {
+            continue;
+        }
+        let Ok(wt) = prune_worktrees(
+            repo,
+            PruneWorktreesOptions { apply: opts.apply },
+            Some(&repo_env),
+        ) else {
+            continue;
+        };
         errors += wt.errors;
-        corrupt_refs_found = wt.corrupt_refs_found;
-        repaired_corrupt_refs = wt.repaired_corrupt_refs;
+        corrupt_refs_found += wt.corrupt_refs_found;
+        repaired_corrupt_refs += wt.repaired_corrupt_refs;
         reclaimed_bytes = reclaimed_bytes.saturating_add(wt.reclaimed_target_bytes);
         candidate_bytes = candidate_bytes.saturating_add(wt.reclaimed_target_bytes);
         for entry in &wt.entries {
             if entry.status != "removed" && entry.status != "pruned" {
                 registered_worktrees.insert(canonical_lossy(Path::new(&entry.path)));
             }
+        }
+        worktree_repo_reports.push(report_to_json(&wt));
+        if repo == &project && wt_report.is_none() {
+            wt_report = Some(wt);
         }
     }
 
@@ -859,6 +960,7 @@ pub fn run_maintenance_prune(opts: &MaintenancePruneOptions) -> MaintenancePrune
         resource_class: "retention",
         project_path: project.to_string_lossy().into_owned(),
         worktrees: wt_report.as_ref().map(report_to_json),
+        worktree_repos: worktree_repo_reports,
         items,
         candidate_count,
         reclaimed_count,
@@ -976,7 +1078,19 @@ pub fn run(args: &[String]) -> i32 {
             "Tofu maintenance prune ({}, class={}) — project: {}",
             report.mode, report.resource_class, report.project_path
         );
-        if let Some(wt) = &report.worktrees {
+        if report.worktree_repos.len() > 1 {
+            for wt in &report.worktree_repos {
+                println!(
+                    "  worktrees ({}): scanned={} reclaimable={} removed={} corrupt_refs={} repaired_corrupt_refs={}",
+                    wt["mainCheckout"].as_str().unwrap_or(""),
+                    wt["scanned"].as_u64().unwrap_or(0),
+                    wt["reclaimable"].as_u64().unwrap_or(0),
+                    wt["removed"].as_u64().unwrap_or(0),
+                    wt["corruptRefsFound"].as_u64().unwrap_or(0),
+                    wt["repairedCorruptRefs"].as_u64().unwrap_or(0),
+                );
+            }
+        } else if let Some(wt) = &report.worktrees {
             println!(
                 "  worktrees: scanned={} reclaimable={} removed={} corrupt_refs={} repaired_corrupt_refs={}",
                 wt["scanned"].as_u64().unwrap_or(0),
@@ -1137,5 +1251,85 @@ mod tests {
         assert!(!expired_tmp.exists());
         assert!(live_pid_tmp.exists(), "live-PID tmpdir must be preserved");
         assert!(non_tofu_tmp.exists(), "non-Tofu tmpdir must be preserved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn maintenance_prune_covers_discovered_secondary_repos_and_old_manager_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let secondary = dir.path().join("secondary");
+        let tmp_sandbox = dir.path().join("tmpdir");
+        let target_sandbox = dir.path().join("target_dir");
+        for d in [&root, &secondary, &tmp_sandbox, &target_sandbox] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for repo in [&root, &secondary] {
+            git(repo, &["init", "-b", "main"]);
+            fs::write(repo.join("README.md"), "ok\n").unwrap();
+            git(repo, &["add", "README.md"]);
+            git(repo, &["commit", "-m", "init"]);
+        }
+
+        let worktrees = root.join("data/worktrees");
+        fs::create_dir_all(&worktrees).unwrap();
+        let sec_clean = worktrees.join("asgn-sec-clean");
+        let sec_dirty = worktrees.join("asgn-sec-dirty");
+        git(
+            &secondary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-sec-clean",
+                sec_clean.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        git(
+            &secondary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-sec-dirty",
+                sec_dirty.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        fs::write(sec_dirty.join("wip.txt"), "keep\n").unwrap();
+
+        // Populate 5 manager releases; keep manager-current (newest) + 2 previous.
+        let mgr_dir = root.join("data/releases/manager");
+        fs::create_dir_all(&mgr_dir).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut slots = Vec::new();
+        for (i, ch) in ['1', '2', '3', '4', '5'].into_iter().enumerate() {
+            let slot = mgr_dir.join(ch.to_string().repeat(64));
+            fs::create_dir_all(&slot).unwrap();
+            fs::File::open(&slot)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs((i as u64) * 60))
+                .unwrap();
+            slots.push(slot);
+        }
+        std::os::unix::fs::symlink(&slots[4], root.join("data/releases/manager-current")).unwrap();
+
+        let applied = run_maintenance_prune(&MaintenancePruneOptions {
+            project: root.clone(),
+            apply: true,
+            json: false,
+            tmpdir_override: Some(tmp_sandbox),
+            target_dir_override: Some(target_sandbox),
+        });
+        assert_eq!(applied.errors, 0, "{applied:?}");
+        assert_eq!(applied.worktree_repos.len(), 2, "{applied:?}");
+        assert!(!sec_clean.exists());
+        assert!(sec_dirty.join("wip.txt").is_file());
+        assert!(!slots[0].exists());
+        assert!(!slots[1].exists());
+        assert!(slots[2].is_dir());
+        assert!(slots[3].is_dir());
+        assert!(slots[4].is_dir());
     }
 }

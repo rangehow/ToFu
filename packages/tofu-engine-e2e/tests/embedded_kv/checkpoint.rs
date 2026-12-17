@@ -6,7 +6,7 @@ use std::time::Instant;
 use tofu_db::entity::{EntityDatabase, ScanDirection};
 
 impl Fixture {
-    pub(super) fn scan_native_checkpoint(&self, db: &EntityDatabase) {
+    pub(super) fn scan_native_checkpoint(&self, db: &EntityDatabase, rows: usize) {
         let read = db.begin_read(1, 1).unwrap();
         let mut n = 0;
         read.scan_prefix(db, NS, &[], ScanDirection::Forward, |k, v| {
@@ -15,10 +15,10 @@ impl Fixture {
             Ok(std::ops::ControlFlow::Continue(()))
         })
         .unwrap();
-        assert_eq!(n, self.values.len());
+        assert_eq!(n, rows);
     }
 
-    pub(super) fn scan_sqlite_checkpoint(&self, db: &Connection) {
+    pub(super) fn scan_sqlite_checkpoint(&self, db: &Connection, expected: usize) {
         let mut scan = db.prepare("SELECT k,v FROM objects ORDER BY k").unwrap();
         let mut rows = scan.query([]).unwrap();
         let mut n = 0;
@@ -30,7 +30,7 @@ impl Fixture {
             assert_eq!(row.get_ref(1).unwrap().as_blob().unwrap(), self.values[n]);
             n += 1;
         }
-        assert_eq!(n, self.values.len());
+        assert_eq!(n, expected);
     }
 }
 

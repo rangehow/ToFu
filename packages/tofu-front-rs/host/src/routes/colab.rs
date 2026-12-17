@@ -1,5 +1,6 @@
 //! Owner-scoped Google Colab authorization and live runtime discovery.
 
+use super::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
 use super::fernet::{open_bound_secret, seal_bound_secret};
 use super::{
     now_millis, parse_query_pairs, random_hex, require_owner_id, sha256_hex, v4_bad_request,
@@ -10,7 +11,7 @@ use crate::auth::AuthContext;
 use crate::BoxBody;
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::{future::Future, io, pin::Pin};
+use std::{future::Future, pin::Pin};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
     NAMESPACE as CHANGES_NAMESPACE,
@@ -95,9 +96,15 @@ async fn save(
 }
 
 async fn configured_client(routes: &NativeRoutes) -> Result<Option<OAuthClient>, &'static str> {
-    match tokio::fs::read(routes.config_dir().join("colab-oauth.json")).await {
+    let path = routes.config_dir().join("colab-oauth.json");
+    let read = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .map_err(|_| "Colab OAuth configuration could not be loaded.")?;
+    match read {
         Ok(contents) => OAuthClient::from_json(&contents).map(Some),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(BoundedReadError::NotFound) => Ok(None),
         Err(_) => Err("Colab OAuth configuration could not be loaded."),
     }
 }
@@ -1206,5 +1213,85 @@ mod tests {
             suggested_redirect_uri(&h),
             format!("http://[::1]:15000{CALLBACK_PATH}")
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_configured_client_rejects_symlink_fifo_and_oversized() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes =
+            NativeRoutes::with_store(std::sync::Arc::new(EmptyStore)).with_data_dir(tmp.path());
+        let cfg = routes.config_dir();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let path = cfg.join("colab-oauth.json");
+
+        assert!(configured_client(&routes).await.unwrap().is_none());
+
+        let valid = serde_json::to_vec(&json!({
+            "client_id": "cid.apps.googleusercontent.com",
+            "client_secret": "csec",
+            "redirect_uri": format!("http://localhost:15000{CALLBACK_PATH}"),
+        }))
+        .unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        assert!(configured_client(&routes).await.unwrap().is_some());
+
+        let mut oversized = valid.clone();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(
+            configured_client(&routes).await.is_err(),
+            "oversized colab-oauth.json must be rejected"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-colab.json");
+            std::fs::write(&outside, &valid).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(
+                configured_client(&routes).await.is_err(),
+                "symlink colab-oauth.json must be rejected"
+            );
+            std::fs::remove_file(&path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = std::sync::Arc::clone(&routes);
+            let task = tokio::spawn(async move { configured_client(&routes_bg).await.is_err() });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(is_err)) => assert!(is_err, "FIFO colab-oauth.json must be rejected"),
+                Ok(Err(e)) => panic!("colab FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("configured_client blocked on FIFO");
+                }
+            }
+        }
     }
 }

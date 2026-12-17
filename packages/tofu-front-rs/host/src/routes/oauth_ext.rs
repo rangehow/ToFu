@@ -14,6 +14,7 @@
 
 use super::oauth_reachability::{self, OAuthEndpoint};
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::oauth_local_tokens::{
     has_any_local_token, read_local_tokens, token_expiry, token_subject,
 };
@@ -291,15 +292,16 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContex
         Err(_) if super::oauth::can_use_host_oauth_files(routes, ctx) => {
             // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
             let p = routes.data_dir().join("oauth_tokens.json");
-            if !p.is_file() {
-                return Some(false);
-            }
-            let empty = std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v.as_object().map(Map::is_empty))
-                .unwrap_or(false);
-            Some(!empty)
+            let has_token = crate::spawn_blocking(move || {
+                read_regular_nofollow_to_string_bounded(&p, crate::MAX_NATIVE_JSON_BODY_BYTES)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .and_then(|v| v.as_object().map(|m| !m.is_empty()))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            Some(has_token)
         }
         Err(_) => Some(false),
     }
@@ -2132,6 +2134,123 @@ mod tests {
                 "{label}: expected no ETag header, got {:?}",
                 resp.headers().get(http::header::ETAG)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_has_any_oauth_token_rejects_symlink_fifo_oversized_and_corrupt() {
+        struct FailingStore;
+        impl ApiStoragePort for FailingStore {
+            fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_unavailable",
+                    "down",
+                    true,
+                    None,
+                    None,
+                ))
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Err(RouteStorageError::new(
+                    "database_unavailable",
+                    "down",
+                    true,
+                    None,
+                    None,
+                ))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(FailingStore))
+            .with_data_dir(tmp.path())
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::Private,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+        let admin = AuthContext {
+            key_id: "k".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let legacy = tmp.path().join("oauth_tokens.json");
+
+        assert_eq!(has_any_oauth_token(&routes, 1, &admin).await, Some(false));
+
+        std::fs::write(&legacy, "{}").unwrap();
+        assert_eq!(has_any_oauth_token(&routes, 1, &admin).await, Some(false));
+
+        let valid = r#"{"codex":{"access_token":"tok"}}"#;
+        std::fs::write(&legacy, valid).unwrap();
+        assert_eq!(has_any_oauth_token(&routes, 1, &admin).await, Some(true));
+
+        // Corrupt JSON must fail closed (Some(false)), not fail open.
+        std::fs::write(&legacy, "{corrupt").unwrap();
+        assert_eq!(
+            has_any_oauth_token(&routes, 1, &admin).await,
+            Some(false),
+            "corrupt legacy oauth_tokens.json must fail closed"
+        );
+
+        let mut oversized = valid.as_bytes().to_vec();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&legacy, &oversized).unwrap();
+        assert_eq!(
+            has_any_oauth_token(&routes, 1, &admin).await,
+            Some(false),
+            "oversized legacy oauth_tokens.json must fail closed"
+        );
+        std::fs::remove_file(&legacy).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-oauth-tokens.json");
+            std::fs::write(&outside, valid).unwrap();
+            std::os::unix::fs::symlink(&outside, &legacy).unwrap();
+            assert_eq!(
+                has_any_oauth_token(&routes, 1, &admin).await,
+                Some(false),
+                "symlink legacy oauth_tokens.json must fail closed"
+            );
+            std::fs::remove_file(&legacy).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&legacy)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let routes_bg = Arc::clone(&routes);
+            let admin_bg = admin.clone();
+            let task =
+                tokio::spawn(async move { has_any_oauth_token(&routes_bg, 1, &admin_bg).await });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(res)) => assert_eq!(res, Some(false), "FIFO legacy file must fail closed"),
+                Ok(Err(e)) => panic!("has_any_oauth_token FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &legacy,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("has_any_oauth_token blocked on FIFO");
+                }
+            }
         }
     }
 }

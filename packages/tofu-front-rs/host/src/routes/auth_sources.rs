@@ -9,6 +9,7 @@
 //!   through to Python).
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::site_packs::pack_auth_catalog_async;
 use crate::routes::{
     now_seconds, parse_json_body, percent_decode_segment, require_owner_id,
@@ -74,7 +75,11 @@ fn proxy_hostname(proxy: &str) -> String {
 
 async fn load_legacy_knowledge_domains_async(config_dir: PathBuf) -> HashSet<String> {
     let path = config_dir.join("site_knowledge.json");
-    let Ok(text) = tokio::fs::read_to_string(path).await else {
+    let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    else {
         return HashSet::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -100,7 +105,11 @@ async fn read_merged_rows_async(
     catalog: &[Map<String, Value>],
 ) -> Vec<Map<String, Value>> {
     let mut rows: Vec<Map<String, Value>> = Vec::new();
-    if let Ok(text) = tokio::fs::read_to_string(&path).await {
+    if let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    {
         if let Ok(Value::Object(store)) = serde_json::from_str::<Value>(&text) {
             if let Some(arr) = store.get("sources").and_then(Value::as_array) {
                 for item in arr {
@@ -1648,6 +1657,128 @@ mod tests {
                     "{method} {path} principal_some={} must return 401",
                     principal.is_some()
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_auth_sources_readers_reject_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let knowledge_path = cfg.join("site_knowledge.json");
+        let store_file = cfg.join("auth_sources.json");
+
+        assert!(load_legacy_knowledge_domains_async(cfg.clone())
+            .await
+            .is_empty());
+        assert!(read_merged_rows_async(store_file.clone(), &[])
+            .await
+            .is_empty());
+
+        let valid_knowledge = r#"{"sites":{"www.example.org":{"notes":"ok"}}}"#;
+        std::fs::write(&knowledge_path, valid_knowledge).unwrap();
+        assert!(load_legacy_knowledge_domains_async(cfg.clone())
+            .await
+            .contains("example.org"));
+
+        let valid_store = r#"{"version":1,"sources":[{"domain":"example.com","enabled":true}]}"#;
+        std::fs::write(&store_file, valid_store).unwrap();
+        assert_eq!(
+            read_merged_rows_async(store_file.clone(), &[]).await.len(),
+            1
+        );
+
+        let mut oversized_k = valid_knowledge.as_bytes().to_vec();
+        oversized_k.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&knowledge_path, &oversized_k).unwrap();
+        assert!(
+            load_legacy_knowledge_domains_async(cfg.clone())
+                .await
+                .is_empty(),
+            "oversized site_knowledge.json must be rejected"
+        );
+        std::fs::remove_file(&knowledge_path).unwrap();
+
+        let mut oversized_s = valid_store.as_bytes().to_vec();
+        oversized_s.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&store_file, &oversized_s).unwrap();
+        assert!(
+            read_merged_rows_async(store_file.clone(), &[])
+                .await
+                .is_empty(),
+            "oversized auth_sources.json must be rejected"
+        );
+        std::fs::remove_file(&store_file).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside_k = tmp.path().join("outside-knowledge.json");
+            std::fs::write(&outside_k, valid_knowledge).unwrap();
+            std::os::unix::fs::symlink(&outside_k, &knowledge_path).unwrap();
+            assert!(
+                load_legacy_knowledge_domains_async(cfg.clone())
+                    .await
+                    .is_empty(),
+                "symlink site_knowledge.json must be rejected"
+            );
+            std::fs::remove_file(&knowledge_path).unwrap();
+
+            let outside_s = tmp.path().join("outside-sources.json");
+            std::fs::write(&outside_s, valid_store).unwrap();
+            std::os::unix::fs::symlink(&outside_s, &store_file).unwrap();
+            assert!(
+                read_merged_rows_async(store_file.clone(), &[])
+                    .await
+                    .is_empty(),
+                "symlink auth_sources.json must be rejected"
+            );
+            std::fs::remove_file(&store_file).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&knowledge_path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let cfg_bg = cfg.clone();
+            let task = tokio::spawn(async move {
+                load_legacy_knowledge_domains_async(cfg_bg).await.is_empty()
+            });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(empty)) => assert!(empty, "FIFO site_knowledge.json must be rejected"),
+                Ok(Err(e)) => panic!("knowledge FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &knowledge_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("load_legacy_knowledge_domains_async blocked on FIFO");
+                }
+            }
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&store_file)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let store_bg = store_file.clone();
+            let task =
+                tokio::spawn(async move { read_merged_rows_async(store_bg, &[]).await.is_empty() });
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(empty)) => assert!(empty, "FIFO auth_sources.json must be rejected"),
+                Ok(Err(e)) => panic!("auth_sources FIFO task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &store_file,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("read_merged_rows_async blocked on FIFO");
+                }
             }
         }
     }

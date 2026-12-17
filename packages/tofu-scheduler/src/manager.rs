@@ -1092,6 +1092,13 @@ pub fn finalize_settle_execution(
     }
     let exec_str = match execution_task_id {
         Value::String(s) => s.clone(),
+        Value::Object(_) | Value::Array(_) => {
+            // Keep the compact ID spelling stable even with serde_json's
+            // preserve_order feature. The submitted payload keeps its order.
+            let mut id = execution_task_id.clone();
+            id.sort_all_objects();
+            id.to_string()
+        }
         other => other.to_string(),
     };
     let payload = json!({
@@ -2585,6 +2592,32 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("scheduler.ensure:7:"));
+    }
+
+    #[test]
+    fn settlement_replays_nested_execution_ids_without_reordering_the_payload() {
+        let left = json!([{"z":1, "a":{"y":2, "b":3}}]);
+        let right = json!([{"a":{"b":3, "y":2}, "z":1}]);
+        for suffix in ["run".to_owned(), "x".repeat(MAX_RECEIPT_COMMAND_ID_BYTES)] {
+            let settle = |id: &Value| {
+                finalize_settle_execution(
+                    4,
+                    id,
+                    "ok",
+                    "2026-11-30T09:00:00",
+                    &json!({"indexed":true,"matched":true}),
+                    &suffix,
+                )
+                .unwrap()
+            };
+            let request = settle(&left);
+            assert_eq!(request["command_id"], settle(&right)["command_id"]);
+            assert_eq!(
+                request["payload"]["execution_task_id"].to_string(),
+                left.to_string()
+            );
+            assert_command_id_hygiene(request["command_id"].as_str().unwrap());
+        }
     }
 
     #[test]

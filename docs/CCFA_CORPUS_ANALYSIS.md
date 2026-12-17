@@ -6,6 +6,95 @@ production pipeline (`packages/tofu-research/src/research/figures.rs`,
 `writing_craft.rs`, `document.rs`, `venue.rs`, `packages/tofu-paper/src/novelty_engine.rs`,
 `document_engine.rs`).
 
+## Titles and abstracts across recent venues
+
+Snapshot on 2026-12-17. The descriptive question was whether an engineering
+inventory in a title is a reliable signal of a strong paper. We separated
+awards, review ratings and citation counts because each selects different work.
+These are observational comparisons. They cannot establish that changing
+punctuation, length or figure placement changes acceptance.
+
+| Group | Titles | Colon | Question mark | Digit | Median title words | Median abstract words | Abstract with % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ACL long 2025–26, award matches | 67 | 53 | 1 | 5 | 10 | 166 | 18 |
+| Other ACL long papers | 3,757 | 2,623 | 188 | 140 | 10 | 163 | 982 |
+| ICLR 2025, mean rating ≥ 8 | 137 | 66 | 2 | 7 | 9 | 185 | 16 |
+| Other rated ICLR 2025 acceptances | 3,566 | 1,823 | 114 | 233 | 9 | 187 | 371 |
+| ICLR 2026, mean rating ≥ 8 | 18 | 8 | 0 | 3 | 9 | 186 | 2 |
+| Other rated ICLR 2026 acceptances | 5,333 | 3,213 | 136 | 378 | 9 | 185 | 599 |
+
+**Reproduction.** Read [ACL 2025](https://aclanthology.org/volumes/2025.acl-long/)
+and [ACL 2026](https://aclanthology.org/volumes/2026.acl-long/) excluding the
+volume records. Match the official [2025](https://2025.aclweb.org/program/awards/)
+and [2026](https://2026.aclweb.org/program/best_papers/) award lists by normalized
+title. Resolve the typography variants in [Pre³](https://aclanthology.org/2025.acl-long.551/)
+and [I0T](https://aclanthology.org/2025.acl-long.1319/) by Anthology ID.
+Only matched long papers enter the award row. One other ACL paper lacked
+an abstract. For [Paper Copilot's OpenReview aggregates](https://github.com/papercopilot/paperlists/tree/main/iclr)
+use the annual JSON files (LFS SHA-256 prefixes `d288d0348d12` and `3f5dd3a3b627`),
+positive `rating_avg[0]` and exactly Poster, Spotlight or Oral status.
+The ≥ 8 split describes this sample only. Rating scales and decisions vary
+by year, and the 2026 high-rating group is small. Count whitespace-delimited
+words after removing markup, literal punctuation, ASCII digits and a digit
+followed by optional space and a percent sign. For even groups the table
+uses the upper middle observation.
+
+**Title decisions.** The medians barely separate groups. Colons are common
+in the ACL sample and much less consistent in the ICLR sample. Neither
+high group had a standalone decimal or integer followed by B for model
+size. That pattern misses spelled-out units and is also rare in comparison
+groups. An evaluation of scale can justify a number. In
+[Mapping 1,000+ Language Models](https://aclanthology.org/2025.acl-long.1584/)
+coverage is a contribution and the opening map makes it visible. A range
+that simply lists training runs can move into the methods. Ask what would
+change in the claim if the range disappeared. Preserve an earned hook,
+then check that its subtitle names the actual probe.
+
+**Abstract decisions.** A percentage sign is a poor proxy for evidence.
+Name one matched comparison in its original units, with the subject and
+setting of that comparison. Where a mechanism is proposed, indicate the
+control that could have made it fail. A reversal on natural data belongs
+beside the result it narrows. In a theory paper give the condition under
+which a result holds and an example that distinguishes it from the nearest
+prior statement. The body should develop the reason for expecting the
+opposite outcome, then subject it to a test.
+
+As a separate high-rating example, [Synthetic continued pretraining](https://proceedings.iclr.cc/paper_files/paper/2025/file/6dcf277ea32ce3288914faf369fe6de0-Paper-Conference.pdf)
+had a mean of 8 in the 2025 dataset. A three-word title names the general
+operation. The abstract moves from redundant evidence on the web to a
+small corpus where a fact might appear only once. The introduction asks
+why ordinary paraphrasing should be enough. Figure 1 illustrates the
+generation process and section 4.2 returns to the source-only and paraphrase
+baselines. A reusable writing test is whether a skeptical reader's simplest
+alternative in the introduction becomes an actual control in the results.
+
+### How the opening hands off to the body
+
+We read the introductions, first visuals and corresponding arguments in
+ten purposively chosen full texts. Page numbers count from the first PDF
+page. OpenAlex citation counts for the first three were 15,785, 7,679
+and 1,342 in this snapshot. Counts can change and favor older work.
+Four of ten first figures were on page one, four on page two, one on
+page three and one on page seven.
+
+| Paper | Opening evidence | What the body must deliver |
+| --- | --- | --- |
+| [BART](https://aclanthology.org/2020.acl-main.703/) | p. 2, contrast information flow across architectures | Separate what can be attributed to corruption from what can be attributed to the architecture. |
+| [Lost in the Middle](https://aclanthology.org/2024.tacl-1.9/) | p. 2, accuracy against evidence position | Vary position while keeping the task recognizable. Compare multi-document QA with key retrieval to probe the explanation. |
+| [ALCE](https://aclanthology.org/2023.emnlp-main.398/) | p. 1, an input, passages and a cited response | Evaluate answer quality and support for each attribution separately. |
+| [Native Sparse Attention](https://aclanthology.org/2025.acl-long.1126/) | p. 1, accuracy and efficiency | Explain the operations behind the tradeoff and give measured costs under stated hardware conditions. |
+| [Language Models Resist Alignment](https://aclanthology.org/2025.acl-long.1141/) | p. 1, behavioral trajectory | Give an operational meaning to the headline metaphor and test the mechanism that would explain the trajectory. |
+| [A Theory of Response Sampling](https://aclanthology.org/2025.acl-long.1454/) | p. 2, a motivating contrast | Turn the observation into a precise question and derive predictions whose assumptions a reader can inspect. |
+| [Log-likelihood map](https://aclanthology.org/2025.acl-long.1584/) | p. 1, a map of the population | Explain the representation and test which model relationships it preserves. |
+| [Memory efficiency in sentence processing](https://aclanthology.org/2026.acl-long.1550/) | p. 2, resource and noise model | Connect an unobserved cognitive construct to an observable prediction. |
+| [Local attention](https://aclanthology.org/2026.acl-long.1739/) | p. 3, a forbidden automaton configuration | Define the object before giving the visual witness and formal argument. |
+| [The Imperfective Paradox](https://aclanthology.org/2026.acl-long.689/) | p. 1, minimal examples in a table, p. 7, first figure | Let readers make the inference themselves before reporting aggregate prompting effects. |
+
+Use the same choice when revising. Retain a visual only if its comparison
+can be stated in a sentence and the main text returns to it. Check the
+actual compiled page, column width, units and uncertainty. Preserve the
+underlying values and provide a table for seed variation when showing means.
+
 ## Opening design in six recent award papers
 
 These observations refer to the linked author PDFs. Page numbers count from

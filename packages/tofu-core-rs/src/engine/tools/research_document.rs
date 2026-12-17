@@ -68,6 +68,8 @@ fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
     let mut view = json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
         "self_review":artifacts["intake"].get("self_review").cloned().unwrap_or_else(|| json!(record["brief"]["writer_model"] == record["brief"]["judge_model"])),
         "overview_page":artifacts["render"]["compile_qa"]["overview_page"],
+        "title_options":artifacts["outline"]["title_options"],
+        "opening_rationale":artifacts["outline"]["opening_rationale"],
         "results_page":artifacts["render"]["compile_qa"]["results_page"],
         "results_chart":artifacts["render"]["results_chart"],
         "error":record["error"],"errors":artifacts[stage]["errors"],
@@ -239,6 +241,18 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn author_can_inspect_the_opening_before_rendering() {
+        let record = json!({"owner_user_id":5,"task_id":"t","stage":"draft",
+            "brief":{"title":"Author title","sources_text":"private"},
+            "artifacts":{"outline":{"title_options":[{"title":"Possible finding","boundary":"templated documents"}],"opening_rationale":"paired measures"}}});
+        assert!(progress(&record, 6, "t").is_none());
+        let view = progress(&record, 5, "t").unwrap();
+        assert_eq!(view["title_options"][0]["boundary"], "templated documents");
+        assert_eq!(view["opening_rationale"], "paired measures");
+        assert!(!view.to_string().contains("private"));
+    }
 
     #[test]
     fn paper_region_failure_explains_availability_without_revealing_the_brief() {

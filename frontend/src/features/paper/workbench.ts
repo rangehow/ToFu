@@ -12,7 +12,7 @@ import {
   renderLibraryPdfQuickNav,
   renderProjectFastReadGuide,
 } from './fast-read-guide';
-import { cancelProjectPaperRefresh, getActiveProjectManuscript } from './project-bridge';
+import { cancelProjectPaperRefresh, getActiveProjectManuscript, refreshActiveProjectPaper } from './project-bridge';
 import { bindProjectManuscript } from './library';
 import type { PaperManuscriptOverview } from './project-overview-client';
 
@@ -280,6 +280,11 @@ export async function openPaperWorkbench(load: () => Promise<void>): Promise<voi
   const token = ++generation;
   const paper = String(state()._activePaperId || '');
   renderPaperWorkbench();
+  if (getActiveProjectManuscript() && state()._reportView?.('review')?.stream?.status === 'done') {
+    const refreshed = await refreshActiveProjectPaper();
+    if (refreshed && token === generation) renderPaperWorkbench();
+    return;
+  }
   if (!state()._paperHash && !state()._paperParsedText) return;
   let failed = false;
   try { await load(); } catch { failed = true; }

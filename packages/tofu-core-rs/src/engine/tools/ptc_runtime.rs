@@ -3066,11 +3066,8 @@ impl<'a> Vm<'a> {
                 }
                 "parseInt" => {
                     let s = args.first().map(JsValue::to_js_string).unwrap_or_default();
-                    let radix = args.get(1).map(|v| v.to_number() as u32).unwrap_or(10);
-                    let n = i64::from_str_radix(s.trim(), radix)
-                        .map(|v| v as f64)
-                        .unwrap_or(f64::NAN);
-                    return Ok(JsValue::Number(n));
+                    let radix = args.get(1).map_or(0.0, JsValue::to_number);
+                    return Ok(JsValue::Number(js_parse_int(&s, radix)));
                 }
                 "parseFloat" => {
                     let s = args.first().map(JsValue::to_js_string).unwrap_or_default();
@@ -3968,6 +3965,34 @@ fn cmp_values(l: &JsValue, r: &JsValue, pred: impl FnOnce(std::cmp::Ordering) ->
     }
 }
 
+// ECMAScript parseInt applies ToInt32, then consumes the valid digit prefix.
+// Never pass an unchecked guest radix into Rust's digit conversion.
+fn js_parse_int(text: &str, radix: f64) -> f64 {
+    let mut radix = radix.trunc().rem_euclid(2_f64.powi(32)) as u32;
+    let text = text.trim_start();
+    let sign = if text.starts_with('-') { -1.0 } else { 1.0 };
+    let mut digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if matches!(radix, 0 | 16) {
+        if let Some(rest) = digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+        {
+            digits = rest;
+            radix = 16;
+        } else if radix == 0 {
+            radix = 10;
+        }
+    }
+    if !(2..=36).contains(&radix) {
+        return f64::NAN;
+    }
+    let mut prefix = digits.chars().map_while(|c| c.to_digit(radix));
+    let Some(first) = prefix.next() else {
+        return f64::NAN;
+    };
+    sign * prefix.fold(f64::from(first), |n, d| n * f64::from(radix) + f64::from(d))
+}
+
 fn normalize_slice_idx(idx: isize, len: isize) -> usize {
     if idx < 0 {
         (len + idx).max(0) as usize
@@ -4232,6 +4257,15 @@ mod tests {
             &MockBridge,
         );
         assert_eq!(result.value, json!([7, [2], ["b2"]]), "{:?}", result.error);
+    }
+
+    #[test]
+    fn ptc_parse_int_validates_guest_radix_and_reads_only_the_digit_prefix() {
+        let result = execute_ptc_program(
+            r#"return [parseInt("11",0),parseInt("-0x10"),parseInt("22px",10),isNaN(parseInt("1",1)),isNaN(parseInt("1",37))];"#,
+            &MockBridge,
+        );
+        assert_eq!(result.value, json!([11, -16, 22, true, true]));
     }
 
     #[test]

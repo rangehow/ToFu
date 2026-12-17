@@ -2,6 +2,8 @@
 
 use super::*;
 
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_memory::frontmatter::{json_object_line, parse_fields};
 
 pub(crate) struct Frontmatter<'a> {
@@ -160,13 +162,7 @@ pub(super) fn read_flat_memory_file(
     include_body: bool,
     include_filepath: bool,
 ) -> FlatFileOutcome {
-    let Ok(link_meta) = std::fs::symlink_metadata(filepath) else {
-        return FlatFileOutcome::Skip;
-    };
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return FlatFileOutcome::Skip;
-    }
-    let Ok(text) = std::fs::read_to_string(filepath) else {
+    let Ok(text) = read_regular_nofollow_to_string_bounded(filepath, MAX_FRAME_BODY_BYTES) else {
         return FlatFileOutcome::Skip;
     };
     project_flat_memory_file(&text, filepath, scope, include_body, include_filepath)
@@ -221,7 +217,7 @@ pub(super) fn read_versioned_flat_memory_file(
         return Err(Unavailable);
     }
     #[cfg(unix)]
-    let mut file = {
+    let file = {
         use rustix::fs::{open, Mode, OFlags};
         File::from(
             open(
@@ -233,13 +229,24 @@ pub(super) fn read_versioned_flat_memory_file(
         )
     };
     #[cfg(not(unix))]
-    let mut file = File::open(filepath).map_err(|_| Unavailable)?;
+    let file = File::open(filepath).map_err(|_| Unavailable)?;
     let revision = file.metadata().map_err(|_| Unavailable)?;
     if !memory_source_revision_matches(&entry, &revision) {
         return Err(Changed);
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(|_| Unavailable)?;
+    let limit = MAX_FRAME_BODY_BYTES;
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if revision.len() > limit_u64 {
+        return Err(Unavailable);
+    }
+    let mut buf = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| Unavailable)?;
+    if buf.len() > limit {
+        return Err(Unavailable);
+    }
+    let text = String::from_utf8(buf).map_err(|_| Unavailable)?;
     if text.len() as u64 != revision.len() || !flat_memory_revision_is_current(filepath, &revision)
     {
         return Err(Changed);
@@ -1538,5 +1545,114 @@ pub(crate) fn find_lesson_by_id(
         | LocatedMemory::NotFound
         | LocatedMemory::RevisionConflict => Ok(None),
         LocatedMemory::Fallback => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_and_versioned_memory_reads_reject_oversized_non_utf8_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("ok.md");
+        std::fs::write(&valid, "---\nname: OK\n---\nHello memory.\n").unwrap();
+
+        match read_flat_memory_file(&valid, "global", true, false) {
+            FlatFileOutcome::Ok { record, .. } => {
+                assert_eq!(record["name"], json!("OK"));
+                assert_eq!(record["body"], json!("Hello memory."));
+            }
+            FlatFileOutcome::Skip => panic!("valid flat memory file should load"),
+        }
+        assert!(matches!(
+            read_versioned_flat_memory_file(&valid, "global"),
+            Ok((FlatFileOutcome::Ok { .. }, _))
+        ));
+
+        let missing = tmp.path().join("missing.md");
+        assert!(matches!(
+            read_flat_memory_file(&missing, "global", true, false),
+            FlatFileOutcome::Skip
+        ));
+        assert!(matches!(
+            read_versioned_flat_memory_file(&missing, "global"),
+            Err(VersionedMemoryReadError::Unavailable)
+        ));
+
+        let bad_utf8 = tmp.path().join("bad.md");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(matches!(
+            read_flat_memory_file(&bad_utf8, "global", true, false),
+            FlatFileOutcome::Skip
+        ));
+        assert!(matches!(
+            read_versioned_flat_memory_file(&bad_utf8, "global"),
+            Err(VersionedMemoryReadError::Unavailable)
+        ));
+
+        let oversized = tmp.path().join("oversized.md");
+        let oversize_file = File::create(&oversized).unwrap();
+        oversize_file
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        assert!(
+            matches!(
+                read_flat_memory_file(&oversized, "global", true, false),
+                FlatFileOutcome::Skip
+            ),
+            "read_flat_memory_file must reject files larger than MAX_FRAME_BODY_BYTES"
+        );
+        assert!(
+            matches!(
+                read_versioned_flat_memory_file(&oversized, "global"),
+                Err(VersionedMemoryReadError::Unavailable)
+            ),
+            "read_versioned_flat_memory_file must reject files larger than MAX_FRAME_BODY_BYTES"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.md");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            assert!(matches!(
+                read_flat_memory_file(&link, "global", true, false),
+                FlatFileOutcome::Skip
+            ));
+            assert!(matches!(
+                read_versioned_flat_memory_file(&link, "global"),
+                Err(VersionedMemoryReadError::Unavailable)
+            ));
+
+            let fifo = tmp.path().join("pipe.md");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_flat = fifo.clone();
+            let flat_res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_flat_memory_file FIFO",
+                move || {
+                    matches!(
+                        read_flat_memory_file(&fifo_flat, "global", true, false),
+                        FlatFileOutcome::Skip
+                    )
+                },
+            );
+            assert!(flat_res);
+
+            let fifo_ver = fifo.clone();
+            let ver_res = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_versioned_flat_memory_file FIFO",
+                move || {
+                    matches!(
+                        read_versioned_flat_memory_file(&fifo_ver, "global"),
+                        Err(VersionedMemoryReadError::Unavailable)
+                    )
+                },
+            );
+            assert!(ver_res);
+        }
     }
 }

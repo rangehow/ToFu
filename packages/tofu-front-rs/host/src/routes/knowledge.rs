@@ -16,16 +16,15 @@
 use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, query_param, random_hex,
-    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    require_owner_id, v4_bad_request, v4_conditional_read_response, v4_internal_error,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    NativeRoutes, RouteStorageError,
 };
-use crate::{full_body, BoxBody};
-use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use crate::BoxBody;
+use http::header::{HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use tofu_knowledge_studio::knowledge::{
     ingest::PLAIN_EXTENSIONS,
     search::{query_terms, QueryTerms, RankedExcerpts, CANDIDATE_LIMIT, MAX_RESULT_CHARS},
@@ -173,7 +172,12 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            Some(handle_asset(routes, method, path, &asset_id, principal, request_id).await)
+            Some(
+                handle_asset(
+                    routes, method, path, &asset_id, headers, principal, request_id,
+                )
+                .await,
+            )
         }
     }
 }
@@ -536,6 +540,7 @@ async fn handle_asset(
     method: &Method,
     path: &str,
     asset_id: &str,
+    headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -561,19 +566,12 @@ async fn handle_asset(
         .unwrap_or("")
         .to_owned();
     let data_dir = routes.data_dir().to_path_buf();
-    let headers_only = method == Method::HEAD;
-    let result = crate::spawn_blocking(move || {
-        let mut file = super::knowledge_source::open_asset(&data_dir, owner, &stored_name)?;
-        if headers_only {
-            return Ok::<_, std::io::Error>((file.metadata()?.len(), Bytes::new()));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok((bytes.len() as u64, Bytes::from(bytes)))
+    let opened = crate::spawn_blocking(move || {
+        super::knowledge_source::open_asset(&data_dir, owner, &stored_name)
     })
     .await;
-    let (len, bytes) = match result {
-        Ok(Ok(original)) => original,
+    let file = match opened {
+        Ok(Ok(file)) => tokio::fs::File::from_std(file),
         _ => {
             return v4_not_found(method, "Knowledge asset not found", path, request_id);
         }
@@ -584,23 +582,29 @@ async fn handle_asset(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
+    let options = crate::static_http::StaticOptions {
+        content_type: Some(
+            HeaderValue::from_str(mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        ),
+        cache_control: "private, no-store",
+        is_font: false,
+        advertise_accept_ranges: true,
+        cache_representation: false,
+    };
 
-    let mut response = Response::new(full_body(bytes));
-    *response.status_mut() = StatusCode::OK;
-    if let Ok(value) = HeaderValue::from_str(mime) {
-        response.headers_mut().insert(CONTENT_TYPE, value);
+    match crate::static_http::serve_open_file_result(method, headers, file, options).await {
+        Ok(mut response) => {
+            response
+                .headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            response
+        }
+        Err(StatusCode::NOT_FOUND) => {
+            v4_not_found(method, "Knowledge asset not found", path, request_id)
+        }
+        Err(_) => v4_internal_error(method, "Internal server error", path, request_id),
     }
-    response
-        .headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    response.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    response
 }
 
 // ── Knowledge writes & lexical search ──────────────────────────────────
@@ -1200,5 +1204,350 @@ mod tests {
         assert_eq!(category_for_kind(".MD", None), "text");
         assert_eq!(category_for_kind(".txt", Some("manual")), "manual");
         assert_eq!(catalog_snapshot(Value::Null)["privacy"], "local_only");
+    }
+
+    #[tokio::test]
+    async fn handle_asset_streams_with_range_head_parity_headers_and_isolation() {
+        use crate::routes::ApiStoragePort;
+        use http::header::{
+            HeaderValue, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+            CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE, X_CONTENT_TYPE_OPTIONS,
+        };
+        use http_body_util::BodyExt;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        struct AssetStore;
+        impl ApiStoragePort for AssetStore {
+            fn query(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if op != "knowledge.asset.get"
+                    || payload.get("user_id").and_then(Value::as_i64) != Some(7)
+                {
+                    return Ok(Value::Null);
+                }
+                let asset_id = payload
+                    .get("asset_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let row = match asset_id {
+                    "a1" => json!({ "stored_name": "sample.png", "mime_type": "image/png" }),
+                    "missing" => json!({ "stored_name": "nope.png", "mime_type": "image/png" }),
+                    "link" => json!({ "stored_name": "link.png", "mime_type": "image/png" }),
+                    "fifo" => json!({ "stored_name": "fifo.png", "mime_type": "image/png" }),
+                    _ => return Ok(Value::Null),
+                };
+                Ok(row)
+            }
+            fn command(
+                &self,
+                _: &str,
+                _: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let assets_dir = tmp.path().join("knowledge-files").join("7").join("assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let payload = b"0123456789abcdef";
+        std::fs::write(assets_dir.join("sample.png"), payload).unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(AssetStore)).with_data_dir(tmp.path());
+        let owner7 = AuthContext {
+            key_id: "k7".into(),
+            name: "u7".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let owner8 = AuthContext {
+            owner_user_id: Some(8),
+            ..owner7.clone()
+        };
+
+        let get_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-get",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("image/png")
+        );
+        assert_eq!(
+            get_resp.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            get_resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            get_resp.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            get_resp.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("16")
+        );
+        assert!(get_resp.headers().get(CONTENT_DISPOSITION).is_none());
+        let etag = get_resp.headers().get(ETAG).cloned().unwrap();
+        let last_modified = get_resp.headers().get(LAST_MODIFIED).cloned().unwrap();
+        assert_eq!(
+            get_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            payload
+        );
+
+        let head_resp = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("image/png")
+        );
+        assert_eq!(
+            head_resp.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            head_resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            head_resp.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            head_resp.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("16")
+        );
+        assert_eq!(head_resp.headers().get(ETAG).unwrap(), &etag);
+        assert_eq!(
+            head_resp.headers().get(LAST_MODIFIED).unwrap(),
+            &last_modified
+        );
+        assert!(head_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(RANGE, HeaderValue::from_static("bytes=4-9"));
+        let partial = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &range_headers,
+            &[],
+            Some(&owner7),
+            "req-range",
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(CONTENT_RANGE).unwrap(),
+            &HeaderValue::from_static("bytes 4-9/16")
+        );
+        assert_eq!(
+            partial.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("6")
+        );
+        assert_eq!(
+            partial.headers().get(ACCEPT_RANGES).unwrap(),
+            &HeaderValue::from_static("bytes")
+        );
+        assert_eq!(
+            partial.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            partial.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            partial
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"456789"
+        );
+
+        let partial_head = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &range_headers,
+            &[],
+            Some(&owner7),
+            "req-range-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_head.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial_head.headers().get(CONTENT_RANGE).unwrap(),
+            &HeaderValue::from_static("bytes 4-9/16")
+        );
+        assert_eq!(
+            partial_head.headers().get(CONTENT_LENGTH).unwrap(),
+            &HeaderValue::from_static("6")
+        );
+        assert_eq!(
+            partial_head.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert!(partial_head
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert(RANGE, HeaderValue::from_static("bytes=99-120"));
+        let unsatisfiable = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &bad_range,
+            &[],
+            Some(&owner7),
+            "req-416",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            unsatisfiable.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+
+        let other = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner8),
+            "req-other",
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.status(), StatusCode::NOT_FOUND);
+
+        let unauth = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/a1",
+            None,
+            &HeaderMap::new(),
+            &[],
+            None,
+            "req-unauth",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let missing = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/knowledge/assets/missing",
+            None,
+            &HeaderMap::new(),
+            &[],
+            Some(&owner7),
+            "req-missing",
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.png");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, assets_dir.join("link.png")).unwrap();
+            let link_resp = handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/knowledge/assets/link",
+                None,
+                &HeaderMap::new(),
+                &[],
+                Some(&owner7),
+                "req-link",
+            )
+            .await
+            .unwrap();
+            assert_eq!(link_resp.status(), StatusCode::NOT_FOUND);
+
+            let fifo = assets_dir.join("fifo.png");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let fifo_resp = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo,
+                false,
+                "knowledge handle_asset FIFO",
+                handle(
+                    &routes,
+                    &Method::GET,
+                    "/api/v4/knowledge/assets/fifo",
+                    None,
+                    &HeaderMap::new(),
+                    &[],
+                    Some(&owner7),
+                    "req-fifo",
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fifo_resp.status(), StatusCode::NOT_FOUND);
+        }
     }
 }

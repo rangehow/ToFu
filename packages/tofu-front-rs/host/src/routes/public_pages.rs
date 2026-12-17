@@ -14,6 +14,7 @@
 //! - `GET` / `HEAD` `/public/pages/{token}/raw`
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::open_regular_nofollow;
 use crate::routes::remote_access;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_segment, random_hex, require_owner_id,
@@ -718,10 +719,21 @@ fn build_response(
     resp
 }
 
+const RAW_CONTENT_CSP: &str = "default-src 'none'; sandbox";
+
+enum RawPayload {
+    File(std::fs::File),
+    Bytes(Vec<u8>),
+}
+
+fn open_public_media_blob(blob_path: &std::path::Path) -> Option<std::fs::File> {
+    open_regular_nofollow(blob_path).ok()
+}
+
 async fn resolve_raw_payload(
     routes: &NativeRoutes,
     record: &PublicPageRecord,
-) -> Option<(Vec<u8>, String, String)> {
+) -> Option<(RawPayload, String, String)> {
     if let Some(ref mid) = record.media_asset_id {
         let store =
             tofu_media_studio::generation::state_machine::GenerationStore::open(&routes.data_dir());
@@ -729,15 +741,15 @@ async fn resolve_raw_payload(
         let mid_clone = mid.clone();
         let loaded = crate::spawn_blocking(move || {
             let (asset, blob_path) = store.read_asset(owner_id, &mid_clone).ok()??;
-            let bytes = std::fs::read(&blob_path).ok()?;
-            Some((bytes, asset.mime_type, asset.filename))
+            let file = open_public_media_blob(&blob_path)?;
+            Some((file, asset.mime_type, asset.filename))
         })
         .await
         .ok()
         .flatten();
-        if let Some((bytes, mime, filename)) = loaded {
+        if let Some((file, mime, filename)) = loaded {
             return Some((
-                bytes,
+                RawPayload::File(file),
                 record.mime.clone().unwrap_or(mime),
                 record.filename.clone().unwrap_or(filename),
             ));
@@ -764,7 +776,7 @@ async fn resolve_raw_payload(
                         .as_str()
                         .unwrap_or("deliverable")
                         .to_owned();
-                    return Some((decoded.bytes, mime, filename));
+                    return Some((RawPayload::Bytes(decoded.bytes), mime, filename));
                 }
             } else if let Some(text) = row.get("content").and_then(Value::as_str) {
                 let (mime, ext) = match record.format.as_str() {
@@ -776,7 +788,11 @@ async fn resolve_raw_payload(
                     .filename
                     .clone()
                     .unwrap_or_else(|| format!("deliverable.{ext}"));
-                return Some((text.as_bytes().to_vec(), mime.to_owned(), fname));
+                return Some((
+                    RawPayload::Bytes(text.as_bytes().to_vec()),
+                    mime.to_owned(),
+                    fname,
+                ));
             }
         }
     }
@@ -790,7 +806,11 @@ async fn resolve_raw_payload(
         .filename
         .clone()
         .unwrap_or_else(|| format!("deliverable.{ext}"));
-    Some((content.as_bytes().to_vec(), mime.to_owned(), fname))
+    Some((
+        RawPayload::Bytes(content.as_bytes().to_vec()),
+        mime.to_owned(),
+        fname,
+    ))
 }
 
 /// Unauthenticated read-only viewer for `/public/pages/{token}` and `/public/pages/{token}/raw`.
@@ -827,15 +847,18 @@ pub(crate) async fn handle_public(
     };
 
     if is_raw {
-        let Some((bytes, mime, filename)) = resolve_raw_payload(routes, &found).await else {
-            return Some(build_response(
+        let raw_not_found = || {
+            build_response(
                 method,
                 StatusCode::NOT_FOUND,
                 "text/plain; charset=utf-8",
-                "default-src 'none'; sandbox",
+                RAW_CONTENT_CSP,
                 b"Deliverable content is no longer available.".to_vec(),
                 None,
-            ));
+            )
+        };
+        let Some((payload, mime, filename)) = resolve_raw_payload(routes, &found).await else {
+            return Some(raw_not_found());
         };
         let safe_name: String = filename
             .chars()
@@ -857,14 +880,57 @@ pub(crate) async fn handle_public(
                 }
             ))
         };
-        return Some(build_response(
-            method,
-            StatusCode::OK,
-            &mime,
-            "default-src 'none'; sandbox",
-            bytes,
-            disp,
-        ));
+        return Some(match payload {
+            RawPayload::File(file) => {
+                let options =
+                    crate::static_http::StaticOptions {
+                        content_type: Some(HeaderValue::from_str(&mime).unwrap_or_else(|_| {
+                            HeaderValue::from_static("application/octet-stream")
+                        })),
+                        cache_control: "private, no-store",
+                        is_font: false,
+                        advertise_accept_ranges: false,
+                        cache_representation: false,
+                    };
+                match crate::static_http::serve_open_file_result(
+                    method,
+                    &HeaderMap::new(),
+                    tokio::fs::File::from_std(file),
+                    options,
+                )
+                .await
+                {
+                    Ok(mut resp) => {
+                        let headers = resp.headers_mut();
+                        headers.insert(
+                            CONTENT_SECURITY_POLICY,
+                            HeaderValue::from_static(RAW_CONTENT_CSP),
+                        );
+                        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+                        headers.insert(
+                            HeaderName::from_static("referrer-policy"),
+                            HeaderValue::from_static("no-referrer"),
+                        );
+                        if let Some(disp) = disp.and_then(|d| HeaderValue::from_str(&d).ok()) {
+                            headers.insert(CONTENT_DISPOSITION, disp);
+                        }
+                        resp
+                    }
+                    Err(StatusCode::NOT_FOUND) => raw_not_found(),
+                    Err(_) => build_response(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain; charset=utf-8",
+                        RAW_CONTENT_CSP,
+                        b"Internal server error.".to_vec(),
+                        None,
+                    ),
+                }
+            }
+            RawPayload::Bytes(bytes) => {
+                build_response(method, StatusCode::OK, &mime, RAW_CONTENT_CSP, bytes, disp)
+            }
+        });
     }
 
     let raw_href = format!("/public/pages/{}/raw", html_escape(&found.token));
@@ -1178,5 +1244,361 @@ mod tests {
             raw.into_body().collect().await.unwrap().to_bytes().as_ref(),
             wav_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn media_asset_public_share_raw_streams_headers_head_and_rejects_symlink_and_fifo() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use http::header::{ETAG, LAST_MODIFIED};
+        use http_body_util::BodyExt;
+        use std::collections::{BTreeSet, HashMap};
+        use std::sync::{Arc, Mutex};
+        use tofu_contracts::generated_media_generation::MediaModality;
+        use tofu_media_studio::generation::state_machine::GenerationStore;
+
+        struct MemStore(Mutex<HashMap<(String, String), Value>>);
+        impl ApiStoragePort for MemStore {
+            fn query(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if op == "record.get" {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if let Some(val) = self.0.lock().unwrap().get(&(ns.clone(), key.clone())) {
+                        return Ok(
+                            json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                        );
+                    }
+                    return Ok(Value::Null);
+                }
+                Ok(json!({}))
+            }
+            fn command(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if op == "record.put" {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    self.0.lock().unwrap().insert((ns, key), val);
+                }
+                Ok(json!({"ok": true}))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_store = GenerationStore::open(tmp.path());
+        let blob_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt payload-bytes";
+        let asset = gen_store
+            .save_asset(
+                1,
+                "mgen_stream_1",
+                MediaModality::Music,
+                blob_bytes,
+                Some("audio/wav"),
+                Some(1.0),
+                1_700_000_000_001,
+            )
+            .unwrap();
+        let (_, blob_path) = gen_store.read_asset(1, &asset.asset_id).unwrap().unwrap();
+
+        let store = Arc::new(MemStore(Mutex::new(HashMap::new())));
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path());
+        let owner1 = AuthContext {
+            key_id: "s1".into(),
+            name: "u1".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+
+        // 1. Inline audio/wav media share: no Content-Disposition, strict headers, streamed validators, HEAD parity.
+        let inline_body = serde_json::to_vec(&json!({
+            "media_asset_id": asset.asset_id,
+            "title": "Inline Track",
+        }))
+        .unwrap();
+        let created_inline = handle_api(
+            &routes,
+            &Method::POST,
+            PUBLIC_PAGES_API_PATH,
+            &HeaderMap::new(),
+            &inline_body,
+            Some(&owner1),
+            "r-inline",
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_inline.status(), StatusCode::CREATED);
+        let inline_val: Value = serde_json::from_slice(
+            &created_inline
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        let inline_token = inline_val["data"]["share"]["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let inline_raw_path = format!("/public/pages/{inline_token}/raw");
+
+        let get_inline = handle_public(&routes, &Method::GET, &inline_raw_path)
+            .await
+            .unwrap();
+        assert_eq!(get_inline.status(), StatusCode::OK);
+        assert_eq!(
+            get_inline.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("audio/wav")
+        );
+        assert_eq!(
+            get_inline.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            get_inline.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+            &HeaderValue::from_static("default-src 'none'; sandbox")
+        );
+        assert_eq!(
+            get_inline.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            get_inline.headers().get("referrer-policy").unwrap(),
+            &HeaderValue::from_static("no-referrer")
+        );
+        assert!(get_inline.headers().get(CONTENT_DISPOSITION).is_none());
+        let expected_len = blob_bytes.len().to_string();
+        assert_eq!(
+            get_inline
+                .headers()
+                .get(CONTENT_LENGTH)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_len
+        );
+        let etag = get_inline
+            .headers()
+            .get(ETAG)
+            .cloned()
+            .expect("streamed media blob must emit ETag");
+        let last_modified = get_inline
+            .headers()
+            .get(LAST_MODIFIED)
+            .cloned()
+            .expect("streamed media blob must emit Last-Modified");
+        assert_eq!(
+            get_inline
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            blob_bytes
+        );
+
+        let head_inline = handle_public(&routes, &Method::HEAD, &inline_raw_path)
+            .await
+            .unwrap();
+        assert_eq!(head_inline.status(), StatusCode::OK);
+        assert_eq!(
+            head_inline.headers().get(CONTENT_TYPE).unwrap(),
+            &HeaderValue::from_static("audio/wav")
+        );
+        assert_eq!(
+            head_inline.headers().get(CACHE_CONTROL).unwrap(),
+            &HeaderValue::from_static("private, no-store")
+        );
+        assert_eq!(
+            head_inline.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+            &HeaderValue::from_static("default-src 'none'; sandbox")
+        );
+        assert_eq!(
+            head_inline.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+            &HeaderValue::from_static("nosniff")
+        );
+        assert_eq!(
+            head_inline.headers().get("referrer-policy").unwrap(),
+            &HeaderValue::from_static("no-referrer")
+        );
+        assert!(head_inline.headers().get(CONTENT_DISPOSITION).is_none());
+        assert_eq!(
+            head_inline
+                .headers()
+                .get(CONTENT_LENGTH)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_len
+        );
+        assert_eq!(head_inline.headers().get(ETAG).unwrap(), &etag);
+        assert_eq!(
+            head_inline.headers().get(LAST_MODIFIED).unwrap(),
+            &last_modified
+        );
+        assert!(head_inline
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        // 2. Non-inline MIME sets sanitized Content-Disposition: attachment on both GET and HEAD.
+        let dl_body = serde_json::to_vec(&json!({
+            "media_asset_id": asset.asset_id,
+            "title": "Downloadable",
+            "mime": "application/octet-stream",
+            "filename": "clip \"1\"/ok.bin",
+        }))
+        .unwrap();
+        let created_dl = handle_api(
+            &routes,
+            &Method::POST,
+            PUBLIC_PAGES_API_PATH,
+            &HeaderMap::new(),
+            &dl_body,
+            Some(&owner1),
+            "r-dl",
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_dl.status(), StatusCode::CREATED);
+        let dl_val: Value =
+            serde_json::from_slice(&created_dl.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let dl_token = dl_val["data"]["share"]["token"].as_str().unwrap();
+        let dl_raw_path = format!("/public/pages/{dl_token}/raw");
+        for method in [Method::GET, Method::HEAD] {
+            let resp = handle_public(&routes, &method, &dl_raw_path).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(CONTENT_DISPOSITION).unwrap(),
+                &HeaderValue::from_static("attachment; filename=\"clip 1ok.bin\"")
+            );
+            assert_eq!(
+                resp.headers().get(CONTENT_SECURITY_POLICY).unwrap(),
+                &HeaderValue::from_static("default-src 'none'; sandbox")
+            );
+            assert_eq!(
+                resp.headers().get(X_CONTENT_TYPE_OPTIONS).unwrap(),
+                &HeaderValue::from_static("nosniff")
+            );
+            assert_eq!(
+                resp.headers().get("referrer-policy").unwrap(),
+                &HeaderValue::from_static("no-referrer")
+            );
+            assert_eq!(
+                resp.headers().get(CACHE_CONTROL).unwrap(),
+                &HeaderValue::from_static("private, no-store")
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            if method == Method::HEAD {
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(body.as_ref(), blob_bytes);
+            }
+        }
+
+        // 3. Forged record belonging to owner 2 pointing at owner 1's asset is isolated (404).
+        let forged_hex = "fedcba9876543210fedcba9876543210";
+        let forged_token = format!("2-{forged_hex}");
+        store.0.lock().unwrap().insert(
+            (PUBLIC_PAGES_NAMESPACE.to_owned(), format!("2:{forged_hex}")),
+            serde_json::to_value(PublicPageRecord {
+                token: forged_token.clone(),
+                owner_id: 2,
+                title: "Cross-owner".into(),
+                kind: "audio".into(),
+                format: "file".into(),
+                artifact_id: None,
+                media_asset_id: Some(asset.asset_id.clone()),
+                content: Some("must not fall through".into()),
+                filename: None,
+                mime: Some("audio/wav".into()),
+                summary: None,
+                created_at_ms: 1,
+            })
+            .unwrap(),
+        );
+        let forged_resp = handle_public(
+            &routes,
+            &Method::GET,
+            &format!("/public/pages/{forged_token}/raw"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forged_resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. Missing, directory, symlink, and FIFO blobs return 404 without blocking
+        // (verified both end-to-end and directly at the blob-open boundary after read_asset).
+        assert!(open_public_media_blob(&blob_path).is_some());
+        std::fs::remove_file(&blob_path).unwrap();
+        assert!(open_public_media_blob(&blob_path).is_none());
+        let missing_resp = handle_public(&routes, &Method::GET, &inline_raw_path)
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        assert!(open_public_media_blob(tmp.path()).is_none());
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-secret.bin");
+            std::fs::write(&outside, b"top-secret").unwrap();
+            std::os::unix::fs::symlink(&outside, &blob_path).unwrap();
+            assert!(open_public_media_blob(&blob_path).is_none());
+            let sym_resp = handle_public(&routes, &Method::GET, &inline_raw_path)
+                .await
+                .unwrap();
+            assert_eq!(sym_resp.status(), StatusCode::NOT_FOUND);
+            std::fs::remove_file(&blob_path).unwrap();
+
+            crate::test_fs_helpers::make_fifo(&blob_path);
+            let fifo_direct = blob_path.clone();
+            assert!(crate::test_fs_helpers::run_sync_no_fifo_block(
+                &blob_path,
+                false,
+                "open_public_media_blob FIFO",
+                move || open_public_media_blob(&fifo_direct).is_none(),
+            ));
+            let fifo_resp = crate::test_fs_helpers::run_async_no_fifo_block(
+                &blob_path,
+                false,
+                "public_pages handle_public FIFO",
+                handle_public(&routes, &Method::GET, &inline_raw_path),
+            )
+            .await
+            .unwrap();
+            assert_eq!(fifo_resp.status(), StatusCode::NOT_FOUND);
+        }
     }
 }

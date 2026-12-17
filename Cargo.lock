@@ -3207,10 +3207,12 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "flate2",
  "h2",
  "hex",
  "http",
+ "indexmap",
  "libc",
  "memchr",
  "regex",

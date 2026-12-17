@@ -3378,7 +3378,10 @@ impl Loop<'_> {
                     })
                     .collect();
                 drop(events);
-                for (index, kind, fields, tool_call_id, ack) in live_events {
+                let mut progress_acks = Vec::new();
+                for ((index, kind, fields, tool_call_id, ack), flush) in
+                    live_event_stream(live_events)
+                {
                     let parent_round_num = tool_round_nums[index];
                     if kind == FILE_WRITE_PREPARED {
                         let accepted = if let Some(effect) = issued.get(&index).filter(|effect| {
@@ -3481,7 +3484,13 @@ impl Loop<'_> {
                         }
                     }
                     self.emit(kind, fields);
-                    let _ = ack.send(self.commit_pending_events());
+                    progress_acks.push(ack);
+                    if flush {
+                        let committed = self.commit_pending_events();
+                        for reply in progress_acks.drain(..) {
+                            let _ = reply.send(committed);
+                        }
+                    }
                 }
                 handles
                     .into_iter()
@@ -4951,6 +4960,43 @@ enum OpenWaveKind {
 type AdmittedGuidance<'a> = Option<Box<dyn FnOnce() -> ToolRun + Send + 'a>>;
 type AdmittedCall<'a> = (usize, ExecutionEffect, AdmittedGuidance<'a>);
 
+type LiveToolEvent = (
+    usize,
+    &'static str,
+    Value,
+    String,
+    std::sync::mpsc::SyncSender<bool>,
+);
+
+/// Mark the end of each ready run of gateway progress for one outer call.
+/// Look ahead by one *without waiting*: a synchronous producer can be blocked
+/// on this very acknowledgement. Effects, file preparation, terminal program
+/// output and unrelated events always retain their own commit boundaries.
+fn live_event_stream(
+    rx: std::sync::mpsc::Receiver<LiveToolEvent>,
+) -> impl Iterator<Item = (LiveToolEvent, bool)> {
+    fn progress((_, kind, fields, _, _): &LiveToolEvent) -> bool {
+        match *kind {
+            "program_progress" => true,
+            "tool_start" | "tool_result" | "tool_complete" => {
+                fields["parentToolCallId"].is_string()
+            }
+            _ => false,
+        }
+    }
+    let mut next = None;
+    std::iter::from_fn(move || {
+        let event = next.take().or_else(|| rx.recv().ok())?;
+        if progress(&event) {
+            next = rx.try_recv().ok();
+        }
+        let flush = !next
+            .as_ref()
+            .is_some_and(|queued| queued.0 == event.0 && progress(queued));
+        Some((event, flush))
+    })
+}
+
 /// Partition admitted tool calls into ordered causal waves:
 /// - Consecutive `ReadOnly` calls execute concurrently in one wave.
 /// - Consecutive file-mutating calls targeting disjoint normalized paths
@@ -5354,6 +5400,57 @@ mod streaming_delta_tests {
     use crate::engine::ports::{DurableStore, EventSink, StoreError};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn queued_gateway_events_flush_at_effects_parent_changes_and_empty_queue() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let mut acks = Vec::new();
+        for (index, kind) in [
+            (0, "tool_result"),
+            (0, "tool_complete"),
+            (0, "program_progress"),
+            (0, "tool_effect"),
+            (0, "tool_start"),
+            (1, "tool_result"),
+            (1, "program_output"),
+            (1, "tool_start"),
+            (1, FILE_WRITE_PREPARED),
+            (1, "tool_complete"),
+        ] {
+            let (ack, received) = mpsc::sync_channel(1);
+            tx.send((
+                index,
+                kind,
+                json!({"parentToolCallId":"outer"}),
+                "outer".to_owned(),
+                ack,
+            ))
+            .unwrap();
+            acks.push(received);
+        }
+        // Producers can be waiting for an ACK without closing the channel.
+        let mut stream = live_event_stream(rx);
+        let mut batch = Vec::new();
+        let mut sizes = Vec::new();
+        for ack in &acks {
+            let ((_, _, _, _, reply), flush) = stream.next().unwrap();
+            assert!(ack.try_recv().is_err());
+            batch.push(reply);
+            if flush {
+                sizes.push(batch.len());
+                for reply in batch.drain(..) {
+                    reply.send(sizes.len() != 1).unwrap();
+                }
+            }
+        }
+        assert_eq!(sizes, [3, 1, 1, 1, 1, 1, 1, 1]);
+        for (i, ack) in acks.into_iter().enumerate() {
+            assert_eq!(ack.try_recv(), Ok(i >= 3));
+        }
+        drop(tx);
+        assert!(stream.next().is_none());
+    }
 
     struct SlowCountingStore {
         recorded: Mutex<Vec<Value>>,

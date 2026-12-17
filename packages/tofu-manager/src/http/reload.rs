@@ -831,16 +831,25 @@ impl CandidateProbe {
 /// which the ladder then read as "this candidate reports no generation" and
 /// [`Server::reload`] collapsed into `200` `"reloading": false`. A failed
 /// measurement is not an absence; see [`CandidateProbe`].
-pub fn probe_source_fingerprint(candidate: &Path) -> CandidateProbe {
+fn probe_source_fingerprint_with_timeout(candidate: &Path, timeout: f64) -> CandidateProbe {
     if !crate::server_binary::is_executable_file(candidate) {
         return CandidateProbe::NoExecutable;
     }
-    let output = match std::process::Command::new(candidate)
-        .arg("source-fingerprint")
-        .output()
-    {
+    let output = match crate::child::run_captured(crate::child::CaptureSpec {
+        program: candidate.as_os_str(),
+        args: vec![std::ffi::OsString::from("source-fingerprint")],
+        cwd: None,
+        env_clear: false,
+        envs: Vec::new(),
+        timeout,
+    }) {
         Ok(output) => output,
-        Err(error) => return CandidateProbe::Unprobed(format!("executing it failed: {error}")),
+        Err(
+            crate::child::CaptureError::Spawn(error) | crate::child::CaptureError::Setup(error),
+        ) => {
+            return CandidateProbe::Unprobed(format!("executing it failed: {error}"));
+        }
+        Err(error) => return CandidateProbe::Unprobed(format!("`source-fingerprint` {error}")),
     };
     if !output.status.success() {
         return CandidateProbe::Unprobed(format!(
@@ -855,6 +864,10 @@ pub fn probe_source_fingerprint(candidate: &Path) -> CandidateProbe {
             "`source-fingerprint` printed bytes that are not a generation: {error}"
         )),
     }
+}
+
+pub fn probe_source_fingerprint(candidate: &Path) -> CandidateProbe {
+    probe_source_fingerprint_with_timeout(candidate, crate::native_engine::SMOKE_TIMEOUT_SECS)
 }
 
 /// Whether the reload ladder may select an image reporting
@@ -878,4 +891,54 @@ pub fn has_reload_candidate_matching(source_root: &Path, expected_fingerprint: &
     )
     .selected()
     .is_some()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        crate::write_executable(&path, body);
+        path
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-manager-reload-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn probe_source_fingerprint_times_out_and_separates_stderr() {
+        let dir = temp_dir("probe");
+        let noisy = write_script(
+            &dir,
+            "noisy-manager",
+            "#!/bin/sh\necho 'warning: stderr noise' >&2\necho 'abc123def'\n",
+        );
+        assert_eq!(
+            probe_source_fingerprint_with_timeout(&noisy, 5.0),
+            CandidateProbe::Reported("abc123def".to_owned())
+        );
+
+        let hanging = write_script(&dir, "hanging-manager", "#!/bin/sh\nsleep 60 &\nwait\n");
+        let started = std::time::Instant::now();
+        match probe_source_fingerprint_with_timeout(&hanging, 0.25) {
+            CandidateProbe::Unprobed(detail) => {
+                assert!(detail.contains("timed out"), "{detail}");
+            }
+            other => panic!("expected Unprobed on timeout, got {other:?}"),
+        }
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

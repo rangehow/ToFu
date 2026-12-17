@@ -20,6 +20,7 @@ use crate::json::ObjectExt;
 use crate::preparation::Parts;
 use crate::timing::now;
 use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard};
@@ -74,18 +75,37 @@ fn restart_joins_prewarm(prewarm_revision: Option<&str>, head: Option<&str>) -> 
     matches!((prewarm_revision, head), (Some(revision), Some(head)) if revision == head)
 }
 
-fn source_head(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
+fn source_head_with(program: &OsStr, root: &Path, timeout: f64) -> Option<String> {
+    let output = crate::child::run_captured(crate::child::CaptureSpec {
+        program,
+        args: vec![
+            OsString::from("-C"),
+            root.as_os_str().to_os_string(),
+            OsString::from("rev-parse"),
+            OsString::from("HEAD"),
+        ],
+        cwd: None,
+        env_clear: false,
+        envs: vec![
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+            (OsString::from("GIT_OPTIONAL_LOCKS"), OsString::from("0")),
+        ],
+        timeout,
+    })
+    .ok()?;
     if !output.status.success() {
         return None;
     }
     let revision = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     (!revision.is_empty()).then_some(revision)
+}
+
+fn source_head(root: &Path) -> Option<String> {
+    source_head_with(
+        OsStr::new("git"),
+        root,
+        crate::native_engine::GIT_TIMEOUT_SECS,
+    )
 }
 
 fn prewarm_record(status: &str, revision: &str, started_at: f64) -> serde_json::Value {
@@ -697,6 +717,34 @@ mod tests {
             try_gate_lock(&lock_path).is_some(),
             "manager.close() must stop and reap the prewarm child so .gate.lock is released before reload/exit"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_head_sets_non_interactive_git_env_separates_stderr_and_times_out() {
+        let root =
+            std::env::temp_dir().join(format!("tofu-manager-prewarm-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_git = root.join("git");
+        crate::write_executable(
+            &fake_git,
+            concat!(
+                "#!/bin/sh\n",
+                "echo 'warning: stderr noise' >&2\n",
+                "if [ \"${GIT_TERMINAL_PROMPT:-}\" != \"0\" ] || [ \"${GIT_OPTIONAL_LOCKS:-}\" != \"0\" ]; then exit 2; fi\n",
+                "echo '0123456789abcdef0123456789abcdef01234567'\n",
+            ),
+        );
+        assert_eq!(
+            source_head_with(fake_git.as_os_str(), &root, 5.0).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        let hanging_git = root.join("git-hang");
+        crate::write_executable(&hanging_git, "#!/bin/sh\nsleep 60 &\nwait\n");
+        assert_eq!(source_head_with(hanging_git.as_os_str(), &root, 0.25), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

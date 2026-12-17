@@ -15,11 +15,12 @@
 //! duplicated. Once the managed root is the only producer, this module has
 //! nothing to remove.
 
+use crate::child::{self, CaptureError, CaptureSpec};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -315,6 +316,47 @@ fn shadow_git_dir_has_transient_activity(git_dir: &Path) -> bool {
     })
 }
 
+fn compact_shadow_git_dir(
+    git_program: &OsStr,
+    git_dir: &Path,
+    timeout: f64,
+    git_available: &mut bool,
+) -> bool {
+    if !*git_available {
+        return false;
+    }
+    match child::run_captured(CaptureSpec {
+        program: git_program,
+        args: vec![
+            OsString::from("-c"),
+            OsString::from("gc.autoDetach=false"),
+            OsString::from("--git-dir"),
+            git_dir.as_os_str().to_os_string(),
+            OsString::from("gc"),
+            OsString::from("--auto"),
+            OsString::from("--quiet"),
+        ],
+        cwd: None,
+        env_clear: false,
+        envs: vec![
+            (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")),
+            (
+                OsString::from("GIT_CONFIG_GLOBAL"),
+                OsString::from("/dev/null"),
+            ),
+            (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+        ],
+        timeout,
+    }) {
+        Ok(out) => out.status.success(),
+        Err(CaptureError::Spawn(err)) if err.kind() == io::ErrorKind::NotFound => {
+            *git_available = false;
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 /// Fail-closed sweep of `<data_root>/shadow-checkpoints/<32-hex>`.
 ///
 /// Deletes an entry ONLY when:
@@ -406,26 +448,14 @@ pub fn sweep_shadow_checkpoints(data_root: &Path) -> ShadowCheckpointSweepReport
                 if git_available
                     && git_dir.join("HEAD").is_file()
                     && !shadow_git_dir_has_transient_activity(&git_dir)
+                    && compact_shadow_git_dir(
+                        OsStr::new("git"),
+                        &git_dir,
+                        crate::native_engine::GIT_TIMEOUT_SECS,
+                        &mut git_available,
+                    )
                 {
-                    match Command::new("git")
-                        .env("GIT_CONFIG_NOSYSTEM", "1")
-                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                        .env("GIT_TERMINAL_PROMPT", "0")
-                        .args(["-c", "gc.autoDetach=false", "--git-dir"])
-                        .arg(&git_dir)
-                        .args(["gc", "--auto", "--quiet"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()
-                    {
-                        Ok(status) if status.success() => report.compacted += 1,
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            git_available = false;
-                        }
-                        Err(_) => {}
-                    }
+                    report.compacted += 1;
                 }
             }
             Err(_) => {
@@ -660,6 +690,76 @@ pub fn discover_worktree_parent_repos(data_root: &Path, main_checkout: &Path) ->
     out
 }
 
+fn run_worktree_prune(
+    binary: &Path,
+    prefix_args: &[&str],
+    repo: &Path,
+    envs: &[(OsString, OsString)],
+    timeout: f64,
+    report: &mut WorktreeSweepReport,
+) {
+    let mut args: Vec<OsString> = prefix_args.iter().map(OsString::from).collect();
+    args.extend([
+        OsString::from("prune-worktrees"),
+        OsString::from("--apply"),
+        OsString::from("--into"),
+        repo.as_os_str().to_os_string(),
+        OsString::from("--json"),
+    ]);
+    match child::run_captured(CaptureSpec {
+        program: binary.as_os_str(),
+        args,
+        cwd: None,
+        env_clear: true,
+        envs: envs.to_vec(),
+        timeout,
+    }) {
+        Ok(out) if out.status.success() => {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+                report.removed +=
+                    parsed.get("removed").and_then(Value::as_u64).unwrap_or(0) as usize;
+                report.pruned_metadata += parsed
+                    .get("prunedMetadata")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                report.repaired_corrupt_refs += parsed
+                    .get("repairedCorruptRefs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                report.errors += parsed.get("errors").and_then(Value::as_u64).unwrap_or(0) as usize;
+            }
+        }
+        Ok(out) => {
+            report.errors += 1;
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            crate::mlog!(
+                Warning,
+                "worktree prune sweep failed for repo={} (exit {:?}): {stderr}",
+                repo.display(),
+                out.status.code()
+            );
+        }
+        Err(CaptureError::Spawn(err) | CaptureError::Setup(err)) => {
+            report.errors += 1;
+            crate::mlog!(
+                Warning,
+                "worktree prune sweep could not spawn {} for repo={}: {err}",
+                binary.display(),
+                repo.display()
+            );
+        }
+        Err(err) => {
+            report.errors += 1;
+            crate::mlog!(
+                Warning,
+                "worktree prune sweep failed for {} on repo={}: {err}",
+                binary.display(),
+                repo.display()
+            );
+        }
+    }
+}
+
 /// Run fail-closed multi-repo `prune-worktrees --apply` via `tofu-project-cli`
 /// (falling back to `tofu project`). Always fail-soft.
 pub fn sweep_worktrees(
@@ -690,54 +790,20 @@ pub fn sweep_worktrees(
             return report;
         };
 
+    let env_pairs: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect();
     for repo in repos {
         report.repos_scanned += 1;
-        let output = Command::new(&binary)
-            .env_clear()
-            .envs(&env)
-            .args(prefix_args)
-            .args(["prune-worktrees", "--apply", "--into"])
-            .arg(&repo)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
-                    report.removed +=
-                        parsed.get("removed").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    report.pruned_metadata += parsed
-                        .get("prunedMetadata")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                    report.repaired_corrupt_refs += parsed
-                        .get("repairedCorruptRefs")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                    report.errors +=
-                        parsed.get("errors").and_then(Value::as_u64).unwrap_or(0) as usize;
-                }
-            }
-            Ok(out) => {
-                report.errors += 1;
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                crate::mlog!(
-                    Warning,
-                    "worktree prune sweep failed for repo={} (exit {:?}): {stderr}",
-                    repo.display(),
-                    out.status.code()
-                );
-            }
-            Err(err) => {
-                report.errors += 1;
-                crate::mlog!(
-                    Warning,
-                    "worktree prune sweep could not spawn {} for repo={}: {err}",
-                    binary.display(),
-                    repo.display()
-                );
-            }
-        }
+        run_worktree_prune(
+            &binary,
+            prefix_args,
+            &repo,
+            &env_pairs,
+            crate::native_engine::GIT_TIMEOUT_SECS,
+            &mut report,
+        );
     }
     report
 }
@@ -879,6 +945,7 @@ pub fn request_project_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1098,6 +1165,94 @@ mod tests {
         assert!(slots[4].is_dir());
         assert!(slots[5].is_dir());
         assert!(non_hex.is_dir());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_git_gc_latches_not_found_and_survives_timeout() {
+        let root = temp_root("shadow-git-gc");
+        let git_dir = root.join("git");
+        fs::create_dir_all(&git_dir).unwrap();
+
+        let mut git_available = true;
+        assert!(!compact_shadow_git_dir(
+            OsStr::new("/nonexistent/tofu-missing-git"),
+            &git_dir,
+            5.0,
+            &mut git_available,
+        ));
+        assert!(
+            !git_available,
+            "ErrorKind::NotFound must flip git_available to false"
+        );
+
+        let marker = root.join("should-not-run");
+        let fake_git = root.join("fake-git");
+        crate::write_executable(
+            &fake_git,
+            &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        );
+        assert!(!compact_shadow_git_dir(
+            fake_git.as_os_str(),
+            &git_dir,
+            5.0,
+            &mut git_available,
+        ));
+        assert!(!marker.exists(), "git_available=false must skip spawning");
+
+        let hanging_git = root.join("hanging-git");
+        crate::write_executable(&hanging_git, "#!/bin/sh\nsleep 60 &\nwait\n");
+        let mut available_after_timeout = true;
+        assert!(!compact_shadow_git_dir(
+            hanging_git.as_os_str(),
+            &git_dir,
+            0.25,
+            &mut available_after_timeout,
+        ));
+        assert!(
+            available_after_timeout,
+            "timeout must not latch git_available to false"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_prune_separates_stderr_preserves_env_clear_and_times_out() {
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let root = temp_root("worktree-prune");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let cli = root.join("fake-cli");
+        crate::write_executable(
+            &cli,
+            concat!(
+                "#!/bin/sh\n",
+                "echo 'warning: unrelated stderr' >&2\n",
+                "if [ -n \"${CARGO_PKG_NAME:-}\" ] || [ -n \"${HOME:-}\" ] || [ \"${TOFU_DATA_DIR:-}\" != \"/expected/data\" ]; then exit 7; fi\n",
+                "printf '{\"removed\":2,\"prunedMetadata\":1,\"repairedCorruptRefs\":3,\"errors\":0}\\n'\n",
+            ),
+        );
+        let envs = vec![(
+            OsString::from("TOFU_DATA_DIR"),
+            OsString::from("/expected/data"),
+        )];
+        let mut report = WorktreeSweepReport::default();
+        run_worktree_prune(&cli, &[], &repo, &envs, 5.0, &mut report);
+        assert_eq!(report.removed, 2, "{report:?}");
+        assert_eq!(report.pruned_metadata, 1, "{report:?}");
+        assert_eq!(report.repaired_corrupt_refs, 3, "{report:?}");
+        assert_eq!(report.errors, 0, "{report:?}");
+
+        let hanging_cli = root.join("hanging-cli");
+        crate::write_executable(&hanging_cli, "#!/bin/sh\nsleep 60 &\nwait\n");
+        let started = std::time::Instant::now();
+        run_worktree_prune(&hanging_cli, &[], &repo, &envs, 0.25, &mut report);
+        assert!(started.elapsed().as_secs_f64() < 5.0);
+        assert_eq!(report.errors, 1, "{report:?}");
 
         let _ = fs::remove_dir_all(root);
     }

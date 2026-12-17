@@ -52,8 +52,8 @@ pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
-const SMOKE_TIMEOUT_SECS: f64 = 10.0;
-const GIT_TIMEOUT_SECS: f64 = 30.0;
+pub(crate) const SMOKE_TIMEOUT_SECS: f64 = 10.0;
+pub(crate) const GIT_TIMEOUT_SECS: f64 = 30.0;
 const INSTALLED_ARTIFACT_MODE: u32 = 0o555;
 const INSTALLED_PIN_MODE: u32 = 0o444;
 const ENV_PIN_KEY: &str = "TOFUDB_EXPECTED_SHA256";

@@ -737,6 +737,31 @@ impl RecoveryLookup {
     }
 }
 impl Catalog {
+    /// A scan may group siblings only from routing pages that have already
+    /// been verified. Never open a page or skip over a cold newer run for
+    /// read-ahead. Ordinary lookups still own all misses and fallback.
+    pub(crate) fn verified_location(&self, id: BlockId) -> Option<PayloadLocation> {
+        for run in self.root.levels.iter().flatten() {
+            let position = run.pages.partition_point(|page| page.last < id);
+            let Some(page) = run.pages.get(position).filter(|page| page.first <= id) else {
+                continue;
+            };
+            let bytes = self
+                .root
+                .verified_pages
+                .lock()
+                .ok()?
+                .get(&page.id)?
+                .upgrade()?;
+            if let Some(location) = lookup_page(&bytes, page, id) {
+                if self.sources.contains(&location.source) {
+                    return Some(location);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn new(manifest: &crate::history::HistoryManifest, root: RoutingRoot) -> Self {
         Self {
             root,

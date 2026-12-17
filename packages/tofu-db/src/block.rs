@@ -1012,11 +1012,68 @@ impl Drop for BackgroundPackerRegistration {
 
 #[derive(Clone, Copy)]
 enum HistoryRead<'a> {
-    /// Only ordinary point reads may populate the shared chunk cache.
+    /// Foreground reads may populate the shared chunk cache.
     Point,
+    Scan(&'a HistoryBatch),
     /// Bulk maintenance and dedup probes preserve foreground cache residency.
     Uncached,
     Recovery(&'a CarriedRecoveryLookup),
+}
+
+type SiblingRanges = Vec<(BlockId, std::ops::Range<usize>)>;
+
+/// Physical hints for one leaf parent. The batch owns no payloads, handles
+/// or cache budget. A frame is consumed on its first demanded read.
+#[derive(Default)]
+pub(crate) struct HistoryBatch {
+    frames: std::cell::RefCell<HashMap<BlockCacheKey, SiblingRanges>>,
+}
+
+impl HistoryBatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.borrow().is_empty()
+    }
+
+    fn admit_siblings(
+        &self,
+        requested: BlockId,
+        frame: HistoryFrame,
+        cache: &RwLock<BlockPayloadCache>,
+    ) {
+        let Some(siblings) = self.frames.borrow_mut().remove(&frame.key) else {
+            return;
+        };
+        let chunk = &frame.bytes[..frame.decoded_len];
+        for (id, range) in siblings {
+            if id == requested {
+                continue;
+            }
+            let Some(bytes) = chunk.get(range) else {
+                continue;
+            };
+            let mut input = Vec::with_capacity(BlockId::DOMAIN.len() + bytes.len());
+            input.extend_from_slice(BlockId::DOMAIN);
+            input.extend_from_slice(bytes);
+            // A failed sibling is never admitted. If demanded later it
+            // follows the normal verified lookup and alternative copies.
+            if let Some(payload) = verified_history_payload(id, input) {
+                if let Ok(mut cache) = cache.write() {
+                    cache.insert_shared(id, Arc::new(payload));
+                }
+            }
+        }
+    }
+}
+
+fn verified_history_payload(id: BlockId, mut input: Vec<u8>) -> Option<Vec<u8>> {
+    let _verify =
+        crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY);
+    if blake3::hash(&input).as_bytes() != &id.0 {
+        return None;
+    }
+    input.copy_within(BlockId::DOMAIN.len().., 0);
+    input.truncate(input.len() - BlockId::DOMAIN.len());
+    Some(input)
 }
 
 enum HistorySourceEncoding {
@@ -1032,6 +1089,11 @@ struct HistorySourceHandle {
     source_bytes: u32,
     encoding: HistorySourceEncoding,
 }
+struct HistoryFrame {
+    key: BlockCacheKey,
+    decoded_len: usize,
+    bytes: Arc<Vec<u8>>,
+}
 impl HistorySourceHandle {
     fn read_payload_slice(
         &self,
@@ -1039,13 +1101,15 @@ impl HistorySourceHandle {
         offset: u32,
         bytes: &mut [u8],
         cache: Option<&RwLock<BlockPayloadCache>>,
-    ) -> io::Result<()> {
+        capture_frame: bool,
+    ) -> io::Result<Option<HistoryFrame>> {
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         match &self.encoding {
             HistorySourceEncoding::Raw => {
-                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)
+                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)?;
+                Ok(None)
             }
             HistorySourceEncoding::ChunkedZstd { chunk_ends } => {
                 let start = offset as usize;
@@ -1065,6 +1129,8 @@ impl HistorySourceHandle {
                     &mut comp_buf,
                 )?;
                 let mut dest_pos = 0usize;
+                let mut frame = None;
+                let capture = capture_frame && first_chunk == last_chunk;
                 for chunk_idx in first_chunk..=last_chunk {
                     let c_start = if chunk_idx == 0 {
                         0usize
@@ -1102,6 +1168,13 @@ impl HistorySourceHandle {
                         cached.filter(|chunk| chunk.get(expected_chunk_len..) == Some(compressed))
                     {
                         target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        if capture {
+                            frame = Some(HistoryFrame {
+                                key,
+                                decoded_len: expected_chunk_len,
+                                bytes: chunk,
+                            });
+                        }
                     } else {
                         let mut chunk = decompress_block_chunk(compressed, expected_chunk_len)?;
                         target.copy_from_slice(&chunk[slice_start..slice_end]);
@@ -1111,14 +1184,22 @@ impl HistorySourceHandle {
                         if let Some(cache) = cache.filter(|_| admit) {
                             chunk.reserve_exact(compressed.len());
                             chunk.extend_from_slice(compressed);
+                            let chunk = Arc::new(chunk);
+                            if capture {
+                                frame = Some(HistoryFrame {
+                                    key,
+                                    decoded_len: expected_chunk_len,
+                                    bytes: Arc::clone(&chunk),
+                                });
+                            }
                             if let Ok(mut cache) = cache.write() {
-                                cache.insert_key(key, Arc::new(chunk));
+                                cache.insert_key(key, chunk);
                             }
                         }
                     }
                     dest_pos += copy_len;
                 }
-                Ok(())
+                Ok(frame)
             }
         }
     }
@@ -4911,21 +4992,75 @@ impl BlockStore {
     #[inline]
     pub(crate) fn get_shared(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         if crate::request_profile::enabled() {
-            self.get_shared_profiled(id)
+            self.get_shared_profiled(id, HistoryRead::Point)
         } else {
-            self.get_shared_measured::<false>(id)
+            self.get_shared_measured::<false>(id, HistoryRead::Point)
+        }
+    }
+
+    pub(crate) fn history_batch(&self, ids: impl IntoIterator<Item = BlockId>) -> HistoryBatch {
+        let mut batch = HistoryBatch::default();
+        let Some(catalog) = self
+            .history_payloads
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+        else {
+            return batch;
+        };
+        for id in ids {
+            let Some(location) = catalog.verified_location(id) else {
+                continue;
+            };
+            let offset = location.offset as usize;
+            let start = offset % V2_CHUNK_BYTES;
+            let end = start + location.length as usize;
+            if end > V2_CHUNK_BYTES {
+                continue;
+            }
+            let key = BlockCacheKey::HistoryChunk {
+                source: location.source,
+                source_bytes: location.source_bytes,
+                index: (offset / V2_CHUNK_BYTES) as u32,
+            };
+            batch
+                .frames
+                .get_mut()
+                .entry(key)
+                .or_default()
+                .push((id, start..end));
+        }
+        batch
+    }
+
+    pub(crate) fn get_shared_scan(
+        &self,
+        id: BlockId,
+        batch: &HistoryBatch,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        if batch.is_empty() {
+            return self.get_shared(id);
+        }
+        if crate::request_profile::enabled() {
+            self.get_shared_profiled(id, HistoryRead::Scan(batch))
+        } else {
+            self.get_shared_measured::<false>(id, HistoryRead::Scan(batch))
         }
     }
 
     // Keep measured timer frames out of callers on the ordinary read path.
     #[cold]
     #[inline(never)]
-    fn get_shared_profiled(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
-        self.get_shared_measured::<true>(id)
+    fn get_shared_profiled(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Arc<Vec<u8>>> {
+        self.get_shared_measured::<true>(id, read)
     }
 
     #[inline(always)]
-    fn get_shared_measured<const MEASURE: bool>(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
+    fn get_shared_measured<const MEASURE: bool>(
+        &self,
+        id: BlockId,
+        read: HistoryRead<'_>,
+    ) -> io::Result<Arc<Vec<u8>>> {
         let _read = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_SHARED_READ,
         );
@@ -4954,7 +5089,7 @@ impl BlockStore {
                 return Ok(payload);
             }
         }
-        let payload = self.get_uncached(id, HistoryRead::Point)?;
+        let payload = self.get_uncached(id, read)?;
         let shared = Arc::new(payload);
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
@@ -5425,13 +5560,15 @@ impl BlockStore {
             );
             self.open_history_source(location.source, location.source_bytes)
         };
-        match opened {
+        let frame = match opened {
             Ok(handle) => {
                 let result = handle.read_payload_slice(
                     location.source,
                     location.offset,
                     payload,
-                    matches!(read, HistoryRead::Point).then_some(&self.cache),
+                    matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+                        .then_some(&self.cache),
+                    matches!(read, HistoryRead::Scan(_)),
                 );
                 if let Err(error) = result {
                     self.invalidate_history_source(location.source, location.source_bytes)?;
@@ -5441,6 +5578,7 @@ impl BlockStore {
                         error
                     });
                 }
+                result?
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let source = self.get_materialized_shared(location.source)?;
@@ -5450,19 +5588,19 @@ impl BlockStore {
                 payload.copy_from_slice(
                     &source[location.offset as usize..(location.offset + location.length) as usize],
                 );
+                None
             }
             Err(error) => return Err(error),
-        }
-        let _verify = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
-        );
-        if blake3::hash(&input).as_bytes() != &id.0 {
+        };
+        if let Some(payload) = verified_history_payload(id, input) {
+            if let (HistoryRead::Scan(batch), Some(frame)) = (read, frame) {
+                batch.admit_siblings(id, frame, &self.cache);
+            }
+            Ok(payload)
+        } else {
             self.invalidate_history_source(location.source, location.source_bytes)?;
-            return Err(invalid_data("history payload content hash mismatch"));
+            Err(invalid_data("history payload content hash mismatch"))
         }
-        input.copy_within(prefix.., 0);
-        input.truncate(location.length as usize);
-        Ok(input)
     }
 
     pub fn get(&self, id: BlockId) -> io::Result<Vec<u8>> {
@@ -5989,7 +6127,9 @@ impl BlockStore {
     fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
         let mut hint_checked = false;
         let mut cold_loose_checked = false;
-        if matches!(read, HistoryRead::Point) && !self.has_published_catalog_locations() {
+        if matches!(read, HistoryRead::Point | HistoryRead::Scan(_))
+            && !self.has_published_catalog_locations()
+        {
             let has_history = self
                 .history_payloads
                 .read()

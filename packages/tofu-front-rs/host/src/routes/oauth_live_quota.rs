@@ -6,6 +6,10 @@
 
 use crate::auth::AuthContext;
 use crate::routes::fernet::open_bound_secret;
+use crate::routes::oauth_flow::{
+    oauth_record_is_borrowed, oauth_record_is_expired, oauth_record_needs_refresh,
+    refresh_service_oauth_token,
+};
 use crate::routes::oauth_local_tokens::{read_local_token, token_subject};
 use crate::routes::plan_quota_network::{
     PlanQuotaEndpoint, PlanQuotaFailure, PlanQuotaKey, PlanQuotaNetwork,
@@ -19,7 +23,7 @@ use tofu_oauth::plan_usage::{
     op_parse_claude_usage, op_parse_codex_usage, parse_claude_status_quota,
     parse_codex_reset_offer, parse_codex_status_quota,
 };
-use tofu_oauth::token_store::{read_legacy_codex_login, LocalCodexFiles};
+use tofu_oauth::token_store::{read_legacy_codex_login, read_owned_codex_record, LocalCodexFiles};
 
 #[derive(Clone)]
 pub(crate) struct CachedOAuthQuota {
@@ -143,7 +147,7 @@ fn local_codex_env() -> Option<(Option<String>, String, Option<u32>)> {
     Some((codex_home, home, uid))
 }
 
-async fn read_stored_oauth_secret_json(
+pub(super) async fn read_stored_oauth_secret_json(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,
@@ -226,6 +230,63 @@ pub(crate) async fn resolve_codex_bearer(
     resolve_codex_bearer_for_owner(routes, owner, &tenant, allow_host_files, document).await
 }
 
+async fn resolve_service_or_borrowed_record(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    provider: &str,
+    secret_ref: Option<&str>,
+    sync_host_file: bool,
+    record: Map<String, Value>,
+) -> Option<Map<String, Value>> {
+    let now = now_seconds();
+    if oauth_record_is_borrowed(&record) {
+        return (!oauth_record_is_expired(&record, provider, now)).then_some(record);
+    }
+    if oauth_record_needs_refresh(&record, provider, now) {
+        if let Some(refreshed) = refresh_service_oauth_token(
+            routes,
+            owner,
+            tenant,
+            provider,
+            secret_ref,
+            sync_host_file,
+            &record,
+        )
+        .await
+        {
+            return Some(refreshed);
+        }
+        return (!oauth_record_is_expired(&record, provider, now)).then_some(record);
+    }
+    Some(record)
+}
+
+fn bearer_from_codex_map(record: &Map<String, Value>) -> Option<ResolvedOAuthBearer> {
+    let token = record
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())?
+        .to_owned();
+    let account_id = record
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let derived = tofu_oauth::jwt::codex_access_token_account_id(&token);
+            (!derived.is_empty()).then_some(derived)
+        });
+    let account_key = account_id.clone().unwrap_or_else(|| token_subject(record));
+    Some(ResolvedOAuthBearer {
+        access_token: token,
+        account_key,
+        chatgpt_account_id: account_id,
+    })
+}
+
 /// Owner/tenant-scoped Codex OAuth bearer resolution shared by live quota
 /// probing and background/on-demand model catalog discovery.
 pub(crate) async fn resolve_codex_bearer_for_owner(
@@ -238,7 +299,7 @@ pub(crate) async fn resolve_codex_bearer_for_owner(
     if allow_host_files {
         let config = routes.config_dir();
         let now = now_seconds();
-        let snap = crate::spawn_blocking(move || {
+        let (snap, owned) = crate::spawn_blocking(move || {
             let env = local_codex_env();
             let local_files = env
                 .as_ref()
@@ -247,29 +308,37 @@ pub(crate) async fn resolve_codex_bearer_for_owner(
                     home_dir: home_dir.as_str(),
                     expected_uid: *uid,
                 });
-            read_legacy_codex_login(&config, owner, "", Some(owner), now, local_files)
+            let owned = read_owned_codex_record(&config, owner, "", Some(owner))
+                .and_then(|(stored, _)| stored.as_object().cloned());
+            let snap = read_legacy_codex_login(&config, owner, "", Some(owner), now, local_files);
+            (snap, owned)
         })
         .await
         .ok()
-        .flatten();
-        if let Some(snap) = snap {
-            let token = snap
-                .get("access_token")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())?
-                .to_owned();
-            let account_id = snap
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .map(str::to_owned);
-            return Some(ResolvedOAuthBearer {
-                access_token: token,
-                account_key: account_id.clone().unwrap_or_default(),
-                chatgpt_account_id: account_id,
-            });
+        .unwrap_or((None, None));
+        if let Some(owned_map) = owned {
+            // Service-owned `codex.json`: refresh if expired or within skew buffer.
+            let candidate = if let Some(refreshed) = resolve_service_or_borrowed_record(
+                routes, owner, tenant, "codex", None, true, owned_map,
+            )
+            .await
+            {
+                Some(refreshed)
+            } else {
+                snap.and_then(|v| v.as_object().cloned())
+            };
+            if let Some(map) = candidate {
+                if let Some(bearer) = bearer_from_codex_map(&map) {
+                    return Some(bearer);
+                }
+            }
+        } else if let Some(snap) = snap {
+            // Borrowed `local_codex` (`~/.codex/auth.json`): strictly read-only.
+            if let Some(map) = snap.as_object() {
+                if let Some(bearer) = bearer_from_codex_map(map) {
+                    return Some(bearer);
+                }
+            }
         }
     }
 
@@ -281,26 +350,22 @@ pub(crate) async fn resolve_codex_bearer_for_owner(
     for reference in refs {
         if let Some(secret) = read_stored_oauth_secret_json(routes, owner, tenant, &reference).await
         {
-            let Some(token) = secret
-                .get("access_token")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
+            let Some(active) = resolve_service_or_borrowed_record(
+                routes,
+                owner,
+                tenant,
+                "codex",
+                Some(&reference),
+                allow_host_files,
+                secret,
+            )
+            .await
             else {
                 continue;
             };
-            let account_id = secret
-                .get("account_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .map(str::to_owned);
-            let account_key = account_id.clone().unwrap_or_else(|| token_subject(&secret));
-            return Some(ResolvedOAuthBearer {
-                access_token: token.to_owned(),
-                account_key,
-                chatgpt_account_id: account_id,
-            });
+            if let Some(bearer) = bearer_from_codex_map(&active) {
+                return Some(bearer);
+            }
         }
     }
     None
@@ -315,20 +380,27 @@ pub(crate) async fn resolve_claude_bearer(
     document: Option<&Map<String, Value>>,
 ) -> Option<ResolvedOAuthBearer> {
     let tenant = tenant_id_str(Some(ctx));
-    if super::oauth::can_use_host_oauth_files(routes, ctx) {
+    let allow_host_files = super::oauth::can_use_host_oauth_files(routes, ctx);
+    if allow_host_files {
         if let Some(tok) = read_local_token(routes, "claude") {
-            let token = tok
-                .get("access_token")
-                .or_else(|| tok.get("accessToken"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty());
-            if let Some(token) = token {
-                return Some(ResolvedOAuthBearer {
-                    access_token: token.to_owned(),
-                    account_key: token_subject(&tok),
-                    chatgpt_account_id: None,
-                });
+            if let Some(active) = resolve_service_or_borrowed_record(
+                routes, owner, &tenant, "claude", None, true, tok,
+            )
+            .await
+            {
+                let token = active
+                    .get("access_token")
+                    .or_else(|| active.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty());
+                if let Some(token) = token {
+                    return Some(ResolvedOAuthBearer {
+                        access_token: token.to_owned(),
+                        account_key: token_subject(&active),
+                        chatgpt_account_id: None,
+                    });
+                }
             }
         }
     }
@@ -342,9 +414,22 @@ pub(crate) async fn resolve_claude_bearer(
         if let Some(secret) =
             read_stored_oauth_secret_json(routes, owner, &tenant, &reference).await
         {
-            let Some(token) = secret
+            let Some(active) = resolve_service_or_borrowed_record(
+                routes,
+                owner,
+                &tenant,
+                "claude",
+                Some(&reference),
+                allow_host_files,
+                secret,
+            )
+            .await
+            else {
+                continue;
+            };
+            let Some(token) = active
                 .get("access_token")
-                .or_else(|| secret.get("accessToken"))
+                .or_else(|| active.get("accessToken"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
@@ -353,7 +438,7 @@ pub(crate) async fn resolve_claude_bearer(
             };
             return Some(ResolvedOAuthBearer {
                 access_token: token.to_owned(),
-                account_key: token_subject(&secret),
+                account_key: token_subject(&active),
                 chatgpt_account_id: None,
             });
         }
@@ -455,42 +540,56 @@ pub(crate) async fn resolve_bearer_for_account_row(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let is_default = account_row.get("is_default").and_then(Value::as_bool) == Some(true);
+    let sync_host_file = is_default && super::oauth::can_use_host_oauth_files(routes, ctx);
     if let Some(reference) = secret_ref {
         if let Some(secret) = read_stored_oauth_secret_json(routes, owner, &tenant, reference).await
         {
-            if let Some(token) = secret
-                .get("access_token")
-                .or_else(|| secret.get("accessToken"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
+            if let Some(active) = resolve_service_or_borrowed_record(
+                routes,
+                owner,
+                &tenant,
+                provider,
+                Some(reference),
+                sync_host_file,
+                secret,
+            )
+            .await
             {
-                let chatgpt_account_id = if provider == "codex" {
-                    secret
-                        .get("account_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|a| !a.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            let derived = tofu_oauth::jwt::codex_access_token_account_id(token);
-                            (!derived.is_empty()).then_some(derived)
-                        })
-                } else {
-                    None
-                };
-                let key = if !account_id.is_empty() {
-                    account_id.to_owned()
-                } else {
-                    chatgpt_account_id
-                        .clone()
-                        .unwrap_or_else(|| token_subject(&secret))
-                };
-                return Some(ResolvedOAuthBearer {
-                    access_token: token.to_owned(),
-                    account_key: key,
-                    chatgpt_account_id,
-                });
+                if let Some(token) = active
+                    .get("access_token")
+                    .or_else(|| active.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    let chatgpt_account_id = if provider == "codex" {
+                        active
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                let derived = tofu_oauth::jwt::codex_access_token_account_id(token);
+                                (!derived.is_empty()).then_some(derived)
+                            })
+                    } else {
+                        None
+                    };
+                    let key = if !account_id.is_empty() {
+                        account_id.to_owned()
+                    } else {
+                        chatgpt_account_id
+                            .clone()
+                            .unwrap_or_else(|| token_subject(&active))
+                    };
+                    return Some(ResolvedOAuthBearer {
+                        access_token: token.to_owned(),
+                        account_key: key,
+                        chatgpt_account_id,
+                    });
+                }
             }
         }
     }
@@ -675,5 +774,214 @@ mod tests {
         cache.invalidate(1, "codex");
         assert!(cache.get(1, "codex", "oa_acct_a").is_none());
         assert!(cache.get(1, "codex", "oa_acct_b").is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_codex_and_claude_refresh_expired_service_tokens_and_keep_local_codex_readonly()
+    {
+        use crate::routes::execution::{
+            CodexRefreshFuture, OAuthTokenExchangeRequest, TaskExecutionFailure, TaskExecutionPort,
+        };
+        use crate::routes::fernet::seal_bound_secret;
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct SecretStore {
+            secrets: Mutex<HashMap<(i64, String, String), String>>,
+        }
+        impl ApiStoragePort for SecretStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "model_routing.secret.get" {
+                    let key = (
+                        payload["owner_user_id"].as_i64().unwrap_or(0),
+                        payload["tenant_id"].as_str().unwrap_or("").to_owned(),
+                        payload["secret_reference"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    if let Some(ct) = self.secrets.lock().unwrap().get(&key).cloned() {
+                        return Ok(json!({"ciphertext": ct}));
+                    }
+                }
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "model_routing.secret.put" {
+                    let key = (
+                        payload["owner_user_id"].as_i64().unwrap_or(0),
+                        payload["tenant_id"].as_str().unwrap_or("").to_owned(),
+                        payload["secret_reference"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    let ct = payload["ciphertext"].as_str().unwrap_or("").to_owned();
+                    self.secrets.lock().unwrap().insert(key, ct);
+                }
+                Ok(json!({}))
+            }
+        }
+
+        struct FakeExec {
+            codex_calls: AtomicUsize,
+            claude_calls: AtomicUsize,
+        }
+        impl TaskExecutionPort for FakeExec {
+            fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+                unreachable!()
+            }
+            fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+                unreachable!()
+            }
+            fn oauth_token_exchange(
+                &self,
+                _: i64,
+                request: OAuthTokenExchangeRequest,
+            ) -> CodexRefreshFuture<'_> {
+                match request {
+                    OAuthTokenExchangeRequest::CodexForm { form } => {
+                        let fields: HashMap<String, String> =
+                            url::form_urlencoded::parse(&form).into_owned().collect();
+                        assert_eq!(
+                            fields.get("grant_type").map(String::as_str),
+                            Some("refresh_token")
+                        );
+                        assert_eq!(
+                            fields.get("refresh_token").map(String::as_str),
+                            Some("codex-rt1")
+                        );
+                        self.codex_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async {
+                            Ok((
+                                http::StatusCode::OK,
+                                json!({
+                                    "access_token": "codex-at2",
+                                    "refresh_token": "codex-rt2",
+                                    "expires_in": 7200,
+                                }),
+                            ))
+                        })
+                    }
+                    OAuthTokenExchangeRequest::ClaudeJson { body } => {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(parsed["grant_type"], "refresh_token");
+                        assert_eq!(parsed["refresh_token"], "claude-rt1");
+                        self.claude_calls.fetch_add(1, Ordering::SeqCst);
+                        Box::pin(async {
+                            Ok((
+                                http::StatusCode::OK,
+                                json!({
+                                    "access_token": "claude-at2",
+                                    "refresh_token": "claude-rt2",
+                                    "expires_in": 7200,
+                                }),
+                            ))
+                        })
+                    }
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SecretStore::default());
+        let exec = Arc::new(FakeExec {
+            codex_calls: AtomicUsize::new(0),
+            claude_calls: AtomicUsize::new(0),
+        });
+        let routes = NativeRoutes::with_store(store.clone())
+            .with_data_dir(tmp.path())
+            .with_task_execution(exec.clone());
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        let now = now_seconds();
+        let ctx = AuthContext {
+            key_id: "k".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: Some("t1".into()),
+        };
+
+        let seed = |reference: &str, doc: Value| {
+            let ct = seal_bound_secret(
+                &routes.config_dir(),
+                &doc.to_string(),
+                super::super::providers::MODEL_ROUTING_SECRET_PURPOSE,
+                7,
+                reference,
+            )
+            .unwrap();
+            store
+                .secrets
+                .lock()
+                .unwrap()
+                .insert((7, "t1".into(), reference.into()), ct);
+        };
+        seed(
+            "oauth_token:codex",
+            json!({
+                "credential_source": "tofu",
+                "access_token": "codex-at1-expired",
+                "refresh_token": "codex-rt1",
+                "account_id": "acct-codex",
+                "expire": now - 30.0,
+            }),
+        );
+        seed(
+            "oauth_token:claude",
+            json!({
+                "credential_source": "tofu",
+                "access_token": "claude-at1-expiring",
+                "refresh_token": "claude-rt1",
+                "email": "claude@example.invalid",
+                "expire": now + 60.0,
+            }),
+        );
+
+        let codex = resolve_codex_bearer(&routes, 7, &ctx, None).await.unwrap();
+        assert_eq!(codex.access_token, "codex-at2");
+        assert_eq!(exec.codex_calls.load(Ordering::SeqCst), 1);
+
+        let claude = resolve_claude_bearer(&routes, 7, &ctx, None).await.unwrap();
+        assert_eq!(claude.access_token, "claude-at2");
+        assert_eq!(exec.claude_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent reads reuse persisted refreshed tokens with zero extra refresh calls.
+        assert_eq!(
+            resolve_codex_bearer(&routes, 7, &ctx, None)
+                .await
+                .unwrap()
+                .access_token,
+            "codex-at2"
+        );
+        assert_eq!(exec.codex_calls.load(Ordering::SeqCst), 1);
+
+        // Borrowed `local_codex` stays strictly read-only even when expired.
+        seed(
+            "oauth_token:codex",
+            json!({
+                "credential_source": "local_codex",
+                "access_token": "local-at-expired",
+                "refresh_token": "local-rt-never-send",
+                "expire": now - 30.0,
+            }),
+        );
+        assert!(resolve_codex_bearer(&routes, 7, &ctx, None).await.is_none());
+        assert_eq!(exec.codex_calls.load(Ordering::SeqCst), 1);
     }
 }

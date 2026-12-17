@@ -92,6 +92,25 @@ The admin OAuth reachability check uses the same authenticated owner route
 authority with subscription scope. Its four fixed OAuth targets carry no
 credentials, preserve redirect status for region-block detection, and use
 the existing eight-second request timeout and 64 KiB response-body limit.
+The proxy connectivity diagnostic (`POST /api/v4/network/proxy-test`) requires
+the `admin` scope (both in `tofu-api-contracts` and defensively inside
+`packages/tofu-front-rs/host/src/routes/server_config.rs`), never accepts a
+caller-supplied target URL, and probes only one of three fixed public HTTPS
+targets selected by `scope` (`subscription` -> `https://api.openai.com/`,
+`global` -> `https://connectivitycheck.gstatic.com/generate_204`, `search` ->
+`https://www.bing.com/robots.txt`) with redirects and retries disabled. Proxy
+URLs are restricted to `http`, `https`, `socks5` (upgraded to `socks5h` so DNS
+resolves at the proxy), and `socks5h`, with no path/query/fragment and a
+non-zero port. Loopback proxies (`localhost`, `*.localhost`, `127.0.0.0/8`,
+`::1`, such as a local `mihomo` listener on `127.0.0.1:17890`) are permitted
+only for a host-level personal administrator (`tenant_id` absent) in `open` or
+`private` mode; all other non-public addresses (RFC 1918, link-local / cloud
+metadata `169.254.0.0/16` / `fe80::/10`, unspecified, CGNAT, ULA, multicast,
+broadcast) and `.local` / `.internal` / `.home.arpa` suffixes are rejected with
+HTTP 400 (`proxy_host_blocked`), and public proxy hostnames are resolved and
+pinned before connecting. Embedded proxy credentials are stripped from the
+echoed `proxy` field, and probe failures emit closed `error_code` values and
+static messages instead of raw transport error strings.
 
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.

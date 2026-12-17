@@ -119,6 +119,13 @@ to the supplied connection.
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 
+Automatic data layout keeps existing checkout data in place and otherwise uses
+the per-user data directory. Frontend build locks, supervisor records and their
+transport or cache files do not select the checkout. The manager resolves the
+data directory before preparation and passes the same absolute path to the
+managed processes. An explicit `TOFU_DATA_DIR` or `TOFU_DATA_LAYOUT` takes
+precedence over automatic selection.
+
 `--prebuilt-only` fails instead of building when no bundle exists for this
 platform; `--source-only` skips the download. Without `--version`, the latest
 published release is used; a pin selects that tag.

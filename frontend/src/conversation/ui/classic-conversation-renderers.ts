@@ -1,14 +1,9 @@
-import { disposeToolEffectNotice } from './renderers/tool-effect-notice';
-import { disposeGoalRecoveryNotice } from './renderers/goal-recovery-notice';
-
-import { disposeUsageRecoveryNotice } from './renderers/usage-recovery-notice';
 /**
  * Compose typed conversation block renderers for ConversationSurface. Owns
  * dispatch and block disposal only; content policy belongs to renderers/.
  */
 import { disposeRichResponseIfLoaded } from '../../rich-response/detect';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
-import { disposeLazyToolResult } from './lazy-tool-result';
 import type { ClassicConversationRendererPorts } from './renderers/ports';
 import {
   renderOriginBlock,
@@ -32,11 +27,12 @@ import {
   renderToolBlock,
   renderProgramBlock,
   renderInjectionBlock,
-  disposeToolBody,
+  disposeToolBlock,
 } from './renderers/tool-blocks';
 import {
   renderActivityEventBlock,
   renderActivityEventGroupBlock,
+  disposeUsageRecoveryNotice,
 } from './renderers/activity-block';
 import {
   renderSystemNoteBlock,
@@ -53,6 +49,7 @@ import {
 } from './renderers/media-blocks';
 import {
   renderAutopilotRunNoticeBlock,
+  disposeGoalRecoveryNotice,
   renderBranchLaneHeader,
   renderQueueStatusBlock,
   renderNativeQueueItem,
@@ -81,32 +78,26 @@ export function createClassicConversationRenderers(
 > {
   return {
     disposeBlock(node) {
-
       disposeUsageRecoveryNotice(node);
       disposeGoalRecoveryNotice(node);
-      disposeToolEffectNotice(node);
       disposeLiveStatusAnimation(node);
 
       const body = node.querySelector<HTMLElement>('.md-content');
       if (body) disposeRichMarkdown(body);
       node.querySelectorAll<HTMLElement>('[data-tool-rich-response]').forEach(disposeRichResponseIfLoaded);
-      disposeLazyToolResult(node);
-      disposeToolBody(node);
+      disposeToolBlock(node);
       disposeThinkingBody(node);
     },
     renderTurnAvatar(node, turn) {
       renderClassicTurnAvatar(node, turn, ports);
     },
     renderBlock(node, block, context) {
-
       if (block.kind !== 'activity-event') disposeUsageRecoveryNotice(node);
       if (block.kind !== 'autopilot-run-notice' || block.value.reason !== 'worker_lost') {
         disposeGoalRecoveryNotice(node);
       }
-      if (block.kind !== 'tool' && block.kind !== 'program') disposeToolEffectNotice(node);
       if (block.kind !== 'tool' && block.kind !== 'program') {
-        disposeLazyToolResult(node);
-        disposeToolBody(node);
+        disposeToolBlock(node);
       }
       if (block.kind !== 'thinking') disposeThinkingBody(node);
       if (block.kind === 'text' && isMachineBrief(context.turn)) {

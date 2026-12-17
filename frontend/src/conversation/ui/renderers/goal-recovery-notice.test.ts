@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderGoalRecoveryNotice, disposeGoalRecoveryNotice } from './goal-recovery-notice';
+import { createTurnState } from '../../domain/turn-store';
+import { selectConversationViewModel } from '../../presentation/conversation-view-model';
 import { selectAutopilotRunNotices } from '../../presentation/view-model/live-turns';
 import { createOrchestrationTaskRequestClient } from '../../../features/orchestration/task-request';
+import { createLazyClassicConversationRenderers } from '../classic-conversation-renderers-lazy';
+import { createConversationSurface } from '../conversation-surface';
 import type { ClassicConversationRendererPorts } from './ports';
 
 afterEach(() => { document.body.replaceChildren(); });
@@ -41,6 +45,40 @@ it('accepts a resume successor without weakening exact identity checks for task 
 });
 
 describe('request lifecycle', () => {
+  it('keeps a replayed Goal conclusion when a pending resume replies on the same block', async () => {
+    const state = createTurnState('conv');
+    state.turnsById.worker = {
+      turnId: 'worker', presentationId: 'worker', conversationId: 'conv', laneId: 'main',
+      actor: 'assistant', kind: 'reply', runId: 'attempt', ordinal: 1, status: 'interrupted',
+      projectionRevision: 1, createdAt: 1, updatedAt: 1, settlement: { cause: 'server_restart' },
+      projection: { orchestration: { goalRunId: 'goal' } },
+    };
+    state.laneOrder.main = ['worker'];
+    const host = mounted();
+    let finish!: (result: { ok: boolean; status: number; runId: string }) => void;
+    const pending = new Promise<{ ok: boolean; status: number; runId: string }>(resolve => {
+      finish = resolve;
+    });
+    const resume = vi.fn(() => pending);
+    const surface = createConversationSurface(host, createLazyClassicConversationRenderers(ports(resume)));
+    try {
+      surface.render(selectConversationViewModel(state));
+      await vi.dynamicImportSettled();
+      host.querySelector<HTMLButtonElement>('[data-goal-recovery] button')!.click();
+      expect(resume).toHaveBeenCalledWith('goal');
+      surface.render(selectConversationViewModel(state, {}, {
+        autopilotSummaries: { goal: { status: 'concluded', reason: 'superseded' } },
+      }));
+      expect(host.querySelector('[data-ap-reason="superseded"]')).not.toBeNull();
+      finish({ ok: true, status: 200, runId: 'successor' });
+      await pending;
+      expect(host.querySelector('[data-ap-reason="superseded"]')).not.toBeNull();
+      expect(host.querySelector('[data-goal-recovery]')).toBeNull();
+    } finally {
+      surface.dispose();
+    }
+  });
+
   it('keeps one request and focus through rerender, distinguishes acceptance from completion', async () => {
     let finish!: (result: { ok: boolean; status: number; runId: string }) => void;
     const request = vi.fn(() => new Promise<{ ok: boolean; status: number; runId: string }>(resolve => { finish = resolve; }));

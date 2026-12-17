@@ -101,8 +101,10 @@ impl StoreError {
 struct Faults {
     /// A compare-and-set loses the race even though nobody else wrote.
     cas_conflict_permille: u64,
-    /// The write commits but the acknowledgment is lost, so the caller retries.
+    /// Lose acknowledgments on arrival writes in the seeded scenarios.
     lost_ack_permille: u64,
+    /// Drop the response to every committed write, including tickets and locators.
+    lose_all_commit_acks: bool,
     /// Every compare-and-set loses: the retry budget must run out cleanly.
     permanent_conflict: bool,
 }
@@ -199,7 +201,7 @@ impl MailboxStore for ChaosStore {
             ledger.rng.permille(permille)
         };
         let written = self.write(namespace, key, value, expected, command)?;
-        if lose_ack {
+        if lose_ack || (written.is_some() && self.ledger().faults.lose_all_commit_acks) {
             // Committed, then the caller never learns it: this is the "remains
             // uncertain" path the retry loop exists for.
             self.note(format!("lost_ack:{key}"));
@@ -332,7 +334,7 @@ impl Scenario {
             faults: Faults {
                 cas_conflict_permille: 180,
                 lost_ack_permille: 220,
-                permanent_conflict: false,
+                ..Faults::default()
             },
         }
     }
@@ -632,6 +634,36 @@ fn seeded_replay_chaos_lands_every_message_exactly_once() {
 }
 
 #[test]
+fn lost_acks_across_all_append_stages_leave_one_confirmed_arrival() {
+    let store = ChaosStore::new(
+        0,
+        Faults {
+            lose_all_commit_acks: true,
+            ..Faults::default()
+        },
+    );
+    let mut message = prepared("worker result", "stable-key");
+    message["message"]["senderTaskId"] = json!("original-task");
+    let id = message_id(&message);
+    let mut replay = message.clone();
+    replay["message"]["senderTaskId"] = json!("retry-task");
+    for request in [&message, &replay] {
+        let receipt = project_mailbox_write::append(&store, "mbx", &binding(), request)
+            .expect("recover the committed writes without a second ticket");
+        assert_eq!(receipt, message["message"]);
+    }
+    assert_eq!(store.arrivals()[&id], [message["message"].clone()]);
+    assert_eq!(
+        store.ledger().notes,
+        [
+            "lost_ack:mbx:tickets".to_owned(),
+            format!("lost_ack:mbx:message:{id}"),
+            "lost_ack:mbx:arrival:1".to_owned(),
+        ]
+    );
+}
+
+#[test]
 fn concurrent_appends_of_one_message_land_exactly_once() {
     // Real threads: `MailboxStore` takes `&self`, so this is genuine
     // concurrency on the versioned CAS rather than an interleaved simulation.
@@ -686,9 +718,8 @@ fn permanent_cas_conflict_refuses_without_leaving_a_partial_row() {
     let store = ChaosStore::new(
         0x9999,
         Faults {
-            cas_conflict_permille: 0,
-            lost_ack_permille: 0,
             permanent_conflict: true,
+            ..Faults::default()
         },
     );
     let message = prepared("uncertain append", "uncertain-key");

@@ -264,6 +264,25 @@ describe('live status wait tick', () => {
     expect(text()).toBe('kunlunbedrock.claude-opus-5.5-m17 のモデルサービスはまだ応答していません（送信から175秒）…');
   });
 
+  it('releases the last wait clock immediately when a lazy block retires', async () => {
+    const { createLazyClassicConversationRenderers } = await import('../classic-conversation-renderers-lazy');
+    vi.useFakeTimers({ now: 1_793_693_000_000, toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const node = document.createElement('div');
+    document.body.appendChild(node);
+    const renderers = createLazyClassicConversationRenderers({
+      renderSafeMarkdownHtml: text => text,
+      localizedText: (_key, _fallback, args) => `Waiting (${args?.elapsed}s)`,
+    });
+    renderers.renderBlock!(node, {
+      kind: 'live-status', blockId: 'live-status', source: {}, identitySource: 'contract',
+      value: { kind: 'attempt', phase: 'waiting_model', label: '', detail: '',
+        detailKey: 'stream.phase.waitingForResponse', detailArgs: { model: 'm', elapsed: 1 } },
+    }, { turn: undefined } as never);
+    expect(vi.getTimerCount()).toBe(1);
+    renderers.disposeBlock!(node);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('pauses waitTickTimer when hidden or in undocked world workspace and immediately syncs on return', async () => {
     vi.useFakeTimers({ now: 1_793_693_000_000, toFake: ['Date', 'setInterval', 'clearInterval'] });
     document.body.dataset.workspace = 'chat';

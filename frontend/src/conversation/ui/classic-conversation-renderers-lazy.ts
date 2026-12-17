@@ -21,6 +21,7 @@ import {
   renderTextBlock,
   disposeRichMarkdown,
   disposeThinkingBody,
+  disposeLiveStatusAnimation,
   renderThinkingBlock,
   renderLiveStatusBlock,
 } from './renderers/text-blocks';
@@ -38,14 +39,10 @@ import {
 import { classifyInternalWakeTurn } from '../presentation/lead-signal-classification';
 
 type ToolBlocksModule = typeof import('./renderers/tool-blocks');
-type LazyToolResultModule = typeof import('./lazy-tool-result');
-type ToolEffectNoticeModule = typeof import('./renderers/tool-effect-notice');
 type ActivityBlockModule = typeof import('./renderers/activity-block');
-type UsageRecoveryModule = typeof import('./renderers/usage-recovery-notice');
 type SystemNoteBlocksModule = typeof import('./renderers/system-note-blocks');
 type MediaBlocksModule = typeof import('./renderers/media-blocks');
 type WorkflowBlocksModule = typeof import('./renderers/workflow-blocks');
-type GoalRecoveryModule = typeof import('./renderers/goal-recovery-notice');
 type PlanBlocksModule = typeof import('./renderers/plan-blocks');
 type CoordinatorReportModule = typeof import('./renderers/coordinator-report-block');
 type MachineBriefModule = typeof import('./renderers/machine-brief-block');
@@ -72,15 +69,13 @@ function createLazyLoader<T>(load: () => Promise<T>) {
   };
 }
 
+// Each family exposes its own teardown. Only the loader used to paint it
+// can synchronously release mounted work without starting another import.
 const toolBlocksLoader = createLazyLoader<ToolBlocksModule>(() => import('./renderers/tool-blocks'));
-const lazyToolResultLoader = createLazyLoader<LazyToolResultModule>(() => import('./lazy-tool-result'));
-const toolEffectNoticeLoader = createLazyLoader<ToolEffectNoticeModule>(() => import('./renderers/tool-effect-notice'));
 const activityBlockLoader = createLazyLoader<ActivityBlockModule>(() => import('./renderers/activity-block'));
-const usageRecoveryLoader = createLazyLoader<UsageRecoveryModule>(() => import('./renderers/usage-recovery-notice'));
 const systemNoteBlocksLoader = createLazyLoader<SystemNoteBlocksModule>(() => import('./renderers/system-note-blocks'));
 const mediaBlocksLoader = createLazyLoader<MediaBlocksModule>(() => import('./renderers/media-blocks'));
 const workflowBlocksLoader = createLazyLoader<WorkflowBlocksModule>(() => import('./renderers/workflow-blocks'));
-const goalRecoveryLoader = createLazyLoader<GoalRecoveryModule>(() => import('./renderers/goal-recovery-notice'));
 const planBlocksLoader = createLazyLoader<PlanBlocksModule>(() => import('./renderers/plan-blocks'));
 const coordinatorReportLoader = createLazyLoader<CoordinatorReportModule>(() => import('./renderers/coordinator-report-block'));
 const machineBriefLoader = createLazyLoader<MachineBriefModule>(() => import('./renderers/machine-brief-block'));
@@ -120,15 +115,14 @@ export function createLazyClassicConversationRenderers(
 
   return {
     disposeBlock(node) {
+      disposeLiveStatusAnimation(node);
       bumpEpoch(node);
-      usageRecoveryLoader.get()?.disposeUsageRecoveryNotice(node);
-      goalRecoveryLoader.get()?.disposeGoalRecoveryNotice(node);
-      toolEffectNoticeLoader.get()?.disposeToolEffectNotice(node);
+      activityBlockLoader.get()?.disposeUsageRecoveryNotice(node);
+      workflowBlocksLoader.get()?.disposeGoalRecoveryNotice(node);
       const body = node.querySelector<HTMLElement>('.md-content');
       if (body) disposeRichMarkdown(body);
       node.querySelectorAll<HTMLElement>('[data-tool-rich-response]').forEach(disposeRichResponseIfLoaded);
-      lazyToolResultLoader.get()?.disposeLazyToolResult(node);
-      toolBlocksLoader.get()?.disposeToolBody(node);
+      toolBlocksLoader.get()?.disposeToolBlock(node);
       disposeThinkingBody(node);
     },
     renderTurnAvatar(node, turn) {
@@ -136,14 +130,12 @@ export function createLazyClassicConversationRenderers(
     },
     renderBlock(node, block, context) {
       bumpEpoch(node);
-      if (block.kind !== 'activity-event') usageRecoveryLoader.get()?.disposeUsageRecoveryNotice(node);
+      if (block.kind !== 'activity-event') activityBlockLoader.get()?.disposeUsageRecoveryNotice(node);
       if (block.kind !== 'autopilot-run-notice' || block.value.reason !== 'worker_lost') {
-        goalRecoveryLoader.get()?.disposeGoalRecoveryNotice(node);
+        workflowBlocksLoader.get()?.disposeGoalRecoveryNotice(node);
       }
       if (block.kind !== 'tool' && block.kind !== 'program') {
-        toolEffectNoticeLoader.get()?.disposeToolEffectNotice(node);
-        lazyToolResultLoader.get()?.disposeLazyToolResult(node);
-        toolBlocksLoader.get()?.disposeToolBody(node);
+        toolBlocksLoader.get()?.disposeToolBlock(node);
       }
       if (block.kind !== 'thinking') disposeThinkingBody(node);
 

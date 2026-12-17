@@ -47,6 +47,11 @@ Manual scheduled-agent delivery commits its
 Turn, worker job and execution count together through that session. A busy
 target leaves the scheduled task unchanged.
 
+Settlement retries use the same command ID even if a structured execution ID
+arrives with different JSON key order. The scheduler sorts object keys
+recursively for both the command prefix and its long-ID fallback. It keeps
+array order, string IDs and the original execution ID in the payload intact.
+
 The SQLite owner session exposes list, summary, status with poll history,
 cancellation, explicit trigger, and supported readiness checks through the
 timer authority. The session requires the configured owner. Triggering skips

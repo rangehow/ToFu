@@ -1,7 +1,7 @@
 /**
  * Tool, program and injection projections. Delegates rich markup to injected
  * ports and lazy full results to the existing lifecycle owner.
- * Entry points: renderToolBlock, renderProgramBlock, renderInjectionBlock.
+ * Entry points: renderToolBlock, renderProgramBlock, renderInjectionBlock, disposeToolBlock.
  * Dependencies: conversation-view-model, program-execution-card,
  * tool-fallback-presentation,
  * lazy-tool-result, ports, stable-dom, localized-copy.
@@ -42,7 +42,7 @@ import {
 import { displayJson, textFor } from './localized-copy';
 import { mountToolDiffReview } from '../tool-diff-review';
 import { decorateToolSummary } from '../tool-summary';
-import { renderToolEffectNotice } from './tool-effect-notice';
+import { disposeToolEffectNotice, renderToolEffectNotice } from './tool-effect-notice';
 import { toolEffectNotice } from '../../presentation/tool-effect-presentation';
 
 
@@ -89,7 +89,14 @@ interface ToolBodyState {
 }
 const toolBodies = new WeakMap<HTMLElement, ToolBodyState>();
 
-/** Retired by Surface unmount; no listeners or result bodies outlive the block. */
+/** Retire the whole occurrence only on removal or replacement by a different family. */
+export function disposeToolBlock(node: HTMLElement): void {
+  disposeToolEffectNotice(node);
+  disposeLazyToolResult(node);
+  disposeToolBody(node);
+}
+
+/** A compatible program repaint can replace its body while retaining loaded evidence. */
 export function disposeToolBody(node: HTMLElement): void {
   const state = toolBodies.get(node);
   if (state) {

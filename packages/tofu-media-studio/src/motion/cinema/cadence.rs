@@ -17,7 +17,8 @@ use super::image_ops::{
     save_rgb_f32, RgbF32,
 };
 use super::{
-    run_command_bounded, MEDIA_PROBE_TIMEOUT, PIPE_CAPTURE_MAX_BYTES, RAW_VIDEO_CAPTURE_MAX_BYTES,
+    run_command_bounded, run_command_bounded_with_stdout, MEDIA_PROBE_TIMEOUT,
+    PIPE_CAPTURE_MAX_BYTES, RAW_VIDEO_CAPTURE_MAX_BYTES,
 };
 
 const CADENCE_W: usize = 480;
@@ -61,23 +62,107 @@ pub fn decode_video_frames(
     video_path: &Path,
     dst_size: Option<(usize, usize)>,
 ) -> io::Result<Vec<RgbF32>> {
+    decode_selected_video_frames(ffmpeg, video_path, dst_size, VideoFrames::All)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VideoFrames {
+    All,
+    One(usize),
+    ValidateOnly,
+}
+
+#[derive(Clone, Copy)]
+struct Rgb24Capture {
+    width: usize,
+    height: usize,
+    frame_bytes: usize,
+    selection: VideoFrames,
+}
+
+impl Rgb24Capture {
+    fn new(width: usize, height: usize, selection: VideoFrames) -> io::Result<Self> {
+        let frame_bytes = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid RGB24 frame size")
+            })?;
+        Ok(Self {
+            width,
+            height,
+            frame_bytes,
+            selection,
+        })
+    }
+
+    fn collect(self, out: &mut Vec<u8>, mut offset: usize, mut chunk: &[u8]) {
+        match self.selection {
+            VideoFrames::All => out.extend_from_slice(chunk),
+            VideoFrames::ValidateOnly => {}
+            VideoFrames::One(index) => {
+                // Reuse one buffer until the requested frame. Short clips hold
+                // their final frame. Pipe reads can split or span frames.
+                while !chunk.is_empty() && offset / self.frame_bytes <= index {
+                    let within = offset % self.frame_bytes;
+                    if within == 0 {
+                        out.clear();
+                    }
+                    let take = chunk.len().min(self.frame_bytes - within);
+                    out.extend_from_slice(&chunk[..take]);
+                    offset += take;
+                    chunk = &chunk[take..];
+                }
+            }
+        }
+    }
+
+    fn decode(self, retained: &[u8], stream_bytes: usize) -> io::Result<Vec<RgbF32>> {
+        if stream_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decoded video produced zero frames",
+            ));
+        }
+        if stream_bytes % self.frame_bytes != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decoded video ended with a partial RGB24 frame",
+            ));
+        }
+        retained
+            .chunks_exact(self.frame_bytes)
+            .map(|chunk| RgbF32::from_raw_rgb24(self.width, self.height, chunk))
+            .collect()
+    }
+}
+
+pub(super) fn decode_selected_video_frames(
+    ffmpeg: &Path,
+    video_path: &Path,
+    dst_size: Option<(usize, usize)>,
+    selection: VideoFrames,
+) -> io::Result<Vec<RgbF32>> {
     // Probe dimensions first when caller wants native resolution.
     let (w, h) = match dst_size {
         Some((w, h)) => (w, h),
         None => probe_video_dimensions(ffmpeg, video_path)?,
     };
+    let capture = Rgb24Capture::new(w, h, selection)?;
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-nostdin", "-i"]).arg(video_path);
     if dst_size.is_some() {
         cmd.args(["-vf", &format!("scale={w}:{h}:flags=area")]);
     }
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
-    let output = run_command_bounded(
+    let output = run_command_bounded_with_stdout(
         &mut cmd,
         MEDIA_PROBE_TIMEOUT,
         RAW_VIDEO_CAPTURE_MAX_BYTES,
         PIPE_CAPTURE_MAX_BYTES,
         "cinema::decode_video_frames",
+        move |out, offset, chunk| capture.collect(out, offset, chunk),
     )?;
     if !output.status.success() {
         let suffix = if output.stderr_truncated {
@@ -96,18 +181,7 @@ pub fn decode_video_frames(
             format!("ffmpeg decoded video exceeded {RAW_VIDEO_CAPTURE_MAX_BYTES} byte limit"),
         ));
     }
-    let frame_bytes = w.checked_mul(h).and_then(|n| n.checked_mul(3)).unwrap_or(0);
-    if frame_bytes == 0 || output.stdout.len() < frame_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "decoded video produced zero frames",
-        ));
-    }
-    let mut frames = Vec::with_capacity(output.stdout.len() / frame_bytes);
-    for chunk in output.stdout.chunks_exact(frame_bytes) {
-        frames.push(RgbF32::from_raw_rgb24(w, h, chunk)?);
-    }
-    Ok(frames)
+    capture.decode(&output.stdout, output.stdout_bytes)
 }
 
 /// Load a sorted directory of PNG/JPG frames (`000.png`, `001.png`, ...).
@@ -431,4 +505,74 @@ pub fn check_clip_full(
         "cadence": cadence,
         "contact_sheet": sheet_path_str,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{read_pipe_bounded_and_drain, PipeOutput};
+    use super::{Rgb24Capture, VideoFrames};
+    use std::io::Read;
+
+    fn capture(
+        raw: &[u8],
+        split: usize,
+        limit: usize,
+        selection: VideoFrames,
+    ) -> (Rgb24Capture, PipeOutput) {
+        let mut input = raw[..split].chain(&raw[split..]);
+        let capture = Rgb24Capture::new(1, 1, selection).unwrap();
+        let output = read_pipe_bounded_and_drain(&mut input, limit, |out, offset, chunk| {
+            capture.collect(out, offset, chunk);
+        })
+        .unwrap();
+        assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        (capture, output)
+    }
+
+    #[test]
+    fn video_preview_rejects_partial_rgb24_frame_after_requested_frame() {
+        for selection in [
+            VideoFrames::One(0),
+            VideoFrames::ValidateOnly,
+            VideoFrames::All,
+        ] {
+            let (capture, output) = capture(b"RGBx", 3, 4, selection);
+            let err = capture.decode(&output.data, output.bytes).unwrap_err();
+            assert!(err.to_string().contains("partial RGB24 frame"));
+            assert!(capture.decode(&[], 0).is_err());
+        }
+    }
+
+    #[test]
+    fn video_preview_matches_full_decode_at_every_pipe_split_and_holds_last_frame() {
+        let raw = b"ABCDEFGHIJKL";
+        let (all, output) = capture(raw, 0, raw.len(), VideoFrames::All);
+        let frames = all.decode(&output.data, output.bytes).unwrap();
+        assert_eq!(frames.len(), 4);
+        for split in 0..=raw.len() {
+            for index in [0, 1, 2, 3, 4, usize::MAX] {
+                let (one, output) = capture(raw, split, raw.len(), VideoFrames::One(index));
+                assert_eq!(output.data.len(), 3);
+                let selected = one.decode(&output.data, output.bytes).unwrap();
+                assert_eq!(selected.len(), 1);
+                assert_eq!(selected[0].data, frames[index.min(3)].data);
+            }
+        }
+    }
+
+    #[test]
+    fn video_preview_counts_discarded_bytes_towards_the_decode_limit() {
+        let raw = b"AAABBBCCCDDD";
+        for (selection, expected) in [
+            (VideoFrames::One(1), &b"BBB"[..]),
+            (VideoFrames::ValidateOnly, &b""[..]),
+        ] {
+            for limit in [9, raw.len()] {
+                let (_, output) = capture(raw, 5, limit, selection);
+                assert_eq!(output.bytes, limit);
+                assert_eq!(output.truncated, limit < raw.len());
+                assert_eq!(output.data, expected);
+            }
+        }
+    }
 }

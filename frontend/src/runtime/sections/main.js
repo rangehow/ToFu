@@ -577,16 +577,50 @@ function _adaptiveRailWidth(paneW, msgMeasure) {
 }
 
 let _lastRailPaneWidth = 0;
+let _railMirrorRaf = null;
+let _railMirrorToken = 0;
+function _cancelRailMirrorFrame() {
+  _railMirrorToken += 1;
+  if (_railMirrorRaf !== null) {
+    const id = _railMirrorRaf;
+    _railMirrorRaf = null;
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id);
+  }
+}
 function _mirrorRailGeometry(entries) {
   const hasEntry = Array.isArray(entries) && entries.length > 0;
+  /* Cancel any pending coalesced RO write before proceeding so a newer RO
+   * update or a synchronous call (e.g. syncConvDockLayout) cannot be
+   * overwritten by a stale frame. */
+  _cancelRailMirrorFrame();
   if (!hasEntry && _isComposerHidden()) {
     _lastRailPaneWidth = 0;
     return;
   }
   const chatInner = document.querySelector('.chat-inner');
   const inputInner = document.querySelector('.input-inner');
-  const cont = document.querySelector('.chat-container');
   if (!chatInner || !inputInner) return;
+  /* Skip the write when unchanged — a no-op setProperty still invalidates
+   * style, and the RO fires per frame during the drawer/sidebar animation.
+   * 02-composer-geometry.css already defaults .input-inner's --rail-w and
+   * --rail-gap to 0px, so remove inline properties when granted === 0 instead
+   * of writing '0px' onto .input-inner right before sibling ROs run. */
+  const syncVar = (el, name, value) => {
+    if (el.style.getPropertyValue(name) === value) return;
+    if (value) el.style.setProperty(name, value);
+    else el.style.removeProperty(name);
+  };
+  const applyVars = (rw, rg) => {
+    syncVar(chatInner, '--rail-w', rw);
+    syncVar(chatInner, '--rail-gap', rg);
+    syncVar(inputInner, '--rail-w', rw);
+    syncVar(inputInner, '--rail-gap', rg);
+  };
+  const dockOpen = Boolean(document.body?.classList.contains('conv-dock-open'));
+  if (!hasEntry && dockOpen) {
+    applyVars('', '');
+    return;
+  }
   /* Compute the grant HERE from .chat-container's inline size — the exact
    * pane (viewport − sidebar − drawer), the same width the `chatpane`
    * container query keys on. A percentage or cqw inside the CSS grid-track
@@ -598,14 +632,14 @@ function _mirrorRailGeometry(entries) {
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
   const entryWidth = hasEntry ? entries[0]?.contentRect?.width : undefined;
-  const paneW = typeof entryWidth === 'number' ? entryWidth : (cont ? cont.clientWidth : 0);
+  const cont = Number.isFinite(entryWidth) ? null : document.querySelector('.chat-container');
+  const paneW = Number.isFinite(entryWidth) ? entryWidth : (cont ? cont.clientWidth : 0);
   if (paneW <= 0) {
     _lastRailPaneWidth = 0;
     return;
   }
   const wasHidden = _lastRailPaneWidth === 0;
   _lastRailPaneWidth = paneW;
-  const dockOpen = document.body.classList.contains('conv-dock-open');
   let granted = 0;
   if (!dockOpen && paneW >= _RAIL_MIN_PANE) {
     const msgMeasure = parseFloat(
@@ -614,36 +648,61 @@ function _mirrorRailGeometry(entries) {
   }
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
-  /* Skip the write when unchanged — a no-op setProperty still invalidates
-   * style, and the RO fires per frame during the drawer/sidebar animation.
-   * 02-composer-geometry.css already defaults .input-inner's --rail-w and
-   * --rail-gap to 0px, so remove inline properties when granted === 0 instead
-   * of writing '0px' onto .input-inner right before sibling ROs run. */
-  const syncVar = (el, name, value) => {
-    if (el.style.getPropertyValue(name) === value) return;
-    if (value) el.style.setProperty(name, value);
-    else el.style.removeProperty(name);
-  };
-  syncVar(chatInner, '--rail-w', rw);
-  syncVar(chatInner, '--rail-gap', rg);
-  syncVar(inputInner, '--rail-w', rw);
-  syncVar(inputInner, '--rail-gap', rg);
+  const changed = chatInner.style.getPropertyValue('--rail-w') !== rw
+    || chatInner.style.getPropertyValue('--rail-gap') !== rg
+    || inputInner.style.getPropertyValue('--rail-w') !== rw
+    || inputInner.style.getPropertyValue('--rail-gap') !== rg;
+  if (changed) {
+    if (hasEntry && typeof requestAnimationFrame === 'function') {
+      /* Defer RO custom-property writes into a single rAF so sibling
+       * ResizeObserver callbacks (e.g. paneResize) read clean post-layout
+       * geometry without write-before-read style invalidation. */
+      const token = ++_railMirrorToken;
+      const id = requestAnimationFrame(() => {
+        if (token !== _railMirrorToken) return;
+        _railMirrorRaf = null;
+        _railMirrorToken += 1;
+        applyVars(rw, rg);
+      });
+      if (token === _railMirrorToken) _railMirrorRaf = id;
+    } else {
+      applyVars(rw, rg);
+    }
+  }
   if (wasHidden && _reflowDeferredWhileHidden) {
     _reflowDeferredWhileHidden = false;
     _scheduleReflow();
   }
 }
 function _installRailGeometryMirror() {
-  if (_isComposerHidden()) {
+  const hidden = _isComposerHidden();
+  if (hidden) {
     _lastRailPaneWidth = 0;
     _reflowDeferredWhileHidden = true;
-  } else {
-    _mirrorRailGeometry();
   }
   const cont = document.querySelector('.chat-container');
   if (cont && typeof ResizeObserver === 'function') {
-    try { new ResizeObserver(_mirrorRailGeometry).observe(cont); }
-    catch (err) { console.warn('rail-geometry mirror ResizeObserver failed:', err); }
+    /* Rely on ResizeObserver's initial delivery instead of forcing a
+     * synchronous clientWidth layout flush during boot. */
+    let observer = null;
+    try {
+      observer = new ResizeObserver(_mirrorRailGeometry);
+      observer.observe(cont);
+      if (typeof retainedCompositionLifecycle !== 'undefined') {
+        retainedCompositionLifecycle.add(() => {
+          observer?.disconnect();
+          observer = null;
+          _cancelRailMirrorFrame();
+        });
+      }
+    } catch (err) {
+      observer?.disconnect();
+      observer = null;
+      console.warn('rail-geometry mirror ResizeObserver failed:', err);
+      if (!hidden) _mirrorRailGeometry();
+    }
+  } else if (!hidden && typeof ResizeObserver !== 'function') {
+    _mirrorRailGeometry();
   }
 }
 
@@ -1389,10 +1448,10 @@ function _startBuildWatch() {
   })();
   // Apply stored input-send-mode hint text on load
   try { refreshInputSendHint(); } catch (_) {}
-  /* Composer left-edge lock: mirror the rail grant onto .input-inner now
-   * (first paint) and on every .chat-container resize (sidebar/drawer/
-   * window). Without the boot call the composer renders one frame with the
-   * no-rail defaults and then snaps. */
+  /* Composer left-edge lock: mirror the rail grant onto .input-inner via
+   * ResizeObserver's initial delivery (or synchronously when unavailable) and
+   * on every .chat-container resize (sidebar/drawer/window), avoiding a forced
+   * synchronous layout flush at boot. */
   try { _installRailGeometryMirror(); } catch (e) { console.warn('rail mirror install failed:', e); }
   // fetchToggle / fetchBadge removed — fetch is always on
   document

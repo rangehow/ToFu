@@ -885,3 +885,137 @@ it('followLatest({ force: true, defer: true }) cancels cleanly on dispose and on
     cleanups.pop()!();
   }
 });
+
+it('paneResize cancels a queued followLatest frame after pinning synchronously on entry and fallback paths', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('main');
+  const root = document.createElement('article');
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 1400;
+  let clientHeight = 500;
+  let scrollTop = 200;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let canFollow = true;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = Math.max(0, value); },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    if (typeof options.top === 'number') scrollTop = Math.max(0, options.top);
+  }) as unknown as typeof viewport.scrollTo;
+  const frames: Array<() => void> = [];
+  const cancels: Array<ReturnType<typeof vi.fn>> = [];
+  const port = createConversationViewportPort(viewport, {
+    canFollowLatest: () => canFollow,
+    scheduleAfterLayout: (cb) => {
+      frames.push(cb);
+      const cancel = vi.fn();
+      cancels.push(cancel);
+      return cancel;
+    },
+  });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  // Positive-entry resize pins synchronously and cancels the queued followLatest frame.
+  port.followLatest?.(root, { force: false });
+  expect(cancels).toHaveLength(1);
+  expect(cancels[0]).not.toHaveBeenCalled();
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(scrollCalls).toEqual([{ top: 950, behavior: 'instant' }]);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(1);
+  expect(cancels[0]).toHaveBeenCalledTimes(1);
+
+  // Even an adversarial flush of the cancelled frame performs no second writeBottom().
+  scrollCalls.length = 0;
+  scrollHeightReads = 0;
+  clientHeightReads = 0;
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollHeightReads).toBe(0);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+
+  // An unchanged-height resize does not pin and leaves a queued followLatest frame alive.
+  scrollHeight = 1600;
+  port.followLatest?.(root, { force: false });
+  expect(cancels).toHaveLength(2);
+  FakeResizeObserver.deliver([{ contentRect: { height: 450 } }]);
+  expect(cancels[1]).not.toHaveBeenCalled();
+  clientHeight = 450;
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollCalls).toEqual([{ top: 1150, behavior: 'instant' }]);
+
+  // Empty-entry fallback resize also cancels a queued followLatest frame after pinning.
+  scrollHeight = 1800;
+  clientHeight = 420;
+  scrollCalls.length = 0;
+  port.followLatest?.(root, { force: false });
+  expect(cancels).toHaveLength(3);
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  FakeResizeObserver.deliver([]);
+  expect(clientHeightReads).toBe(1);
+  expect(scrollHeightReads).toBe(1);
+  expect(scrollCalls).toEqual([{ top: 1380, behavior: 'instant' }]);
+  expect(cancels[2]).toHaveBeenCalledTimes(1);
+  scrollCalls.length = 0;
+  scrollHeightReads = 0;
+  clientHeightReads = 0;
+  frames.splice(0).forEach(cb => cb());
+  expect(scrollHeightReads).toBe(0);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+
+  // When canFollowLatest blocks resize pinning, the queued frame is preserved.
+  canFollow = false;
+  scrollHeight = 2000;
+  port.followLatest?.(root, { force: true, defer: true });
+  expect(cancels).toHaveLength(4);
+  FakeResizeObserver.deliver([{ contentRect: { height: 400 } }]);
+  expect(cancels[3]).not.toHaveBeenCalled();
+  expect(scrollCalls).toEqual([]);
+});
+
+it('paneResize leaves a queued scrollToTurn layout correction intact', () => {
+  const cancel = vi.fn();
+  const f = fixture(cancel);
+  f.viewport.getBoundingClientRect = () => ({ top: 0, bottom: 200 } as DOMRect);
+  let olderTop = 200;
+  const turn = document.createElement('section');
+  turn.dataset.turnId = 'older';
+  turn.getBoundingClientRect = () => ({
+    top: olderTop - f.viewport.scrollTop,
+    bottom: olderTop - f.viewport.scrollTop + 100,
+  } as DOMRect);
+  f.root.append(turn);
+
+  expect(f.port.scrollToTurn?.(f.root, 'older')).toBe(true);
+  expect(f.port.following).toBe(false);
+  expect(f.viewport.scrollTop).toBe(200);
+
+  FakeResizeObserver.deliver([{ contentRect: { height: 180 } }]);
+  expect(cancel).not.toHaveBeenCalled();
+  expect(f.viewport.scrollTop).toBe(200);
+
+  olderTop = 260;
+  f.flush();
+  expect(f.viewport.scrollTop).toBe(260);
+});

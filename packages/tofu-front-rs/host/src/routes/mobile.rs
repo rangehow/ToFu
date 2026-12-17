@@ -77,6 +77,10 @@ const ANDROID_PAGE_SCRIPT_TAIL: &str = r#"  var err = document.getElementById('e
     })
     .then(function (body) {
       var d = body && body.data ? body.data : body;
+      if (!d || !d.available || !d.url) {
+        err.textContent = 'APK unavailable. Open this server in your phone browser.';
+        return;
+      }
       var link = document.getElementById('link');
       link.href = d.url;
       link.textContent = d.url;
@@ -176,22 +180,46 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 
 const APK_DOWNLOAD_TOKEN_TTL_SECS: f64 = 3600.0;
 
-fn apk_path(routes: &NativeRoutes) -> PathBuf {
-    if let Ok(explicit) = std::env::var("TOFU_ANDROID_APK_PATH") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reject empty files and e.g. HTML error pages before advertising the APK or
+/// issuing a download credential. Signing and manifest checks belong to publication.
+async fn local_apk(routes: &NativeRoutes) -> Option<(PathBuf, std::fs::Metadata, bool)> {
+    use tokio::io::AsyncReadExt;
+    let explicit = env_non_empty("TOFU_ANDROID_APK_PATH");
+    let path = explicit.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+        routes
+            .project_root()
+            .join("android")
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("release")
+            .join("app-release.apk")
+    });
+    let meta = tokio::fs::metadata(&path).await.ok()?;
+    if !meta.is_file() {
+        return None;
     }
-    routes
-        .project_root()
-        .join("android")
-        .join("app")
-        .join("build")
-        .join("outputs")
-        .join("apk")
-        .join("release")
-        .join("app-release.apk")
+    let mut file = tokio::fs::File::open(&path).await.ok()?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic).await.ok()?;
+    (magic == *b"PK\x03\x04").then_some((path, meta, explicit.is_none()))
+}
+
+fn client_url(url: String) -> Option<String> {
+    let absolute = if url.starts_with('/') && !url.starts_with("//") && !url.contains('\\') {
+        format!("https://local.invalid{url}")
+    } else {
+        url.clone()
+    };
+    is_credential_free_http_url(&absolute, 2048).then_some(url)
 }
 
 fn parse_android_gradle_version_text(raw: &str) -> Option<String> {
@@ -257,30 +285,22 @@ async fn parse_android_gradle_version_async(project_root: &Path) -> Option<Strin
 pub(crate) async fn mobile_client_health_fields_async(
     routes: &NativeRoutes,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let env_non_empty = |name: &str| {
-        std::env::var(name)
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
-    let mobile_client_url = match env_non_empty("TOFU_MOBILE_CLIENT_URL") {
-        Some(url) => Some(url),
-        None => tokio::fs::metadata(apk_path(routes))
-            .await
-            .is_ok_and(|m| m.is_file())
-            .then(|| "/api/v4/mobile/android".to_owned()),
+    let override_url = env_non_empty("TOFU_MOBILE_CLIENT_URL");
+    let (mobile_client_url, gradle_output) = match override_url.as_deref() {
+        Some(url) if url != "/api/v4/mobile/android" => (override_url.and_then(client_url), false),
+        _ => match local_apk(routes).await {
+            Some((_, _, gradle_output)) => {
+                (Some("/api/v4/mobile/android".to_owned()), gradle_output)
+            }
+            None => (None, false),
+        },
     };
     let mobile_client_version = match env_non_empty("TOFU_MOBILE_CLIENT_VERSION") {
-        Some(ver) => Some(ver),
-        None => {
-            if mobile_client_url.is_some() {
-                parse_android_gradle_version_async(&routes.project_root()).await
-            } else {
-                None
-            }
-        }
+        _ if mobile_client_url.is_none() => None,
+        None if gradle_output => parse_android_gradle_version_async(&routes.project_root()).await,
+        version => version,
     };
-    let ios_client_url = env_non_empty("TOFU_IOS_CLIENT_URL");
+    let ios_client_url = env_non_empty("TOFU_IOS_CLIENT_URL").and_then(client_url);
     (mobile_client_url, mobile_client_version, ios_client_url)
 }
 
@@ -489,15 +509,14 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let file = apk_path(routes);
-            if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
+            let Some((file, _, _)) = local_apk(routes).await else {
                 return Some(v4_not_found(
                     method,
                     "No local APK build found. Configure private release signing and run ./gradlew assembleRelease in android/ (or set TOFU_ANDROID_APK_PATH).",
                     path,
                     request_id,
                 ));
-            }
+            };
             let extra = [
                 (
                     CONTENT_DISPOSITION,
@@ -540,6 +559,14 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
+            let Some((_, meta, _)) = local_apk(routes).await else {
+                return Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &json!({"available": false, "tokenEmbedded": false}),
+                    request_id,
+                ));
+            };
             let embedded_token = if *method == Method::GET {
                 mint_apk_download_token(routes, owner_id, principal).await
             } else {
@@ -558,42 +585,28 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let file = apk_path(routes);
-            let mut payload = Map::new();
-            let apk_meta = tokio::fs::metadata(&file)
-                .await
+            let mod_ms = meta
+                .modified()
                 .ok()
-                .filter(|m| m.is_file());
-            let available = apk_meta.is_some();
-            payload.insert("available".to_owned(), Value::Bool(available));
-            payload.insert("url".to_owned(), Value::String(url));
-            payload.insert("tokenEmbedded".to_owned(), Value::Bool(token_embedded));
-            payload.insert("qr".to_owned(), Value::String(qr));
-            if let Some(meta) = apk_meta {
-                payload.insert("sizeBytes".to_owned(), Value::from(meta.len()));
-                let mod_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
-            }
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let payload = json!({
+                "available": true, "url": url, "tokenEmbedded": token_embedded,
+                "qr": qr, "sizeBytes": meta.len(), "modifiedMs": mod_ms
+            });
             if token_embedded {
                 Some(v4_json_response_with_headers(
                     method,
                     StatusCode::OK,
-                    &Value::Object(payload),
+                    &payload,
                     request_id,
                     Some("private, no-store"),
                     &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
                 ))
             } else {
                 Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &Value::Object(payload),
-                    request_id,
+                    method, headers, &payload, request_id,
                 ))
             }
         }
@@ -644,28 +657,27 @@ pub(crate) async fn handle(
             ))
         }
         MobileRoute::AndroidPage => {
-            let file = apk_path(routes);
-            let status = if let Ok(meta) = tokio::fs::metadata(&file).await {
-                if meta.is_file() {
-                    let unix_secs = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let offset = local_utc_offset_seconds(unix_secs);
-                    let dt = civil_from_unix_secs(unix_secs.saturating_add(offset), 0);
-                    let built = format!(
-                        "{:04}-{:02}-{:02} {:02}:{:02}",
-                        dt.year, dt.month, dt.day, dt.hour, dt.minute
-                    );
-                    let mib = (meta.len() as f64) / (1024.0 * 1024.0);
-                    format!("APK ready — {mib:.1} MiB, built {built}")
-                } else {
-                    "No local build yet — configure private release signing, then run <code>./gradlew assembleRelease</code> in android/.".to_owned()
-                }
+            let status = if let Some((_, meta, _)) = local_apk(routes).await {
+                let unix_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let offset = local_utc_offset_seconds(unix_secs);
+                let dt = civil_from_unix_secs(unix_secs.saturating_add(offset), 0);
+                let built = format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}",
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute
+                );
+                let mib = (meta.len() as f64) / (1024.0 * 1024.0);
+                format!("APK ready — {mib:.1} MiB, built {built}")
             } else {
-                "No local build yet — configure private release signing, then run <code>./gradlew assembleRelease</code> in android/.".to_owned()
+                return Some(html_response(method, r#"<!doctype html><meta charset="utf-8">
+                    <meta name="viewport" content="width=device-width,initial-scale=1">
+                    <title>Tofu Android</title><h1>Android APK 暂不可用</h1>
+                    <p>请用手机浏览器打开此服务器，或在资源中心选择「手机连接」。</p>
+                    <p lang="en">APK unavailable. Open this server in a phone browser or use Mobile Connect in Resources.</p>"#.to_owned()));
             };
             let html = format!(
                 "<!doctype html><meta charset=\"utf-8\">\
@@ -1805,6 +1817,22 @@ pub(crate) fn qr_png_data_uri(payload: &str) -> Option<String> {
 #[cfg(test)]
 mod qr_tests {
     use super::*;
+
+    #[test]
+    fn mobile_download_overrides_reject_credentials_and_unsafe_schemes() {
+        for raw in [
+            "javascript:alert(1)",
+            "//foreign.test/app",
+            "/\\foreign.test",
+            "https://user:secret@example.test/app",
+            "/app?token=secret",
+        ] {
+            assert_eq!(client_url(raw.into()), None);
+        }
+        for raw in ["/downloads/tofu.apk", "https://example.test/app"] {
+            assert_eq!(client_url(raw.into()).as_deref(), Some(raw));
+        }
+    }
 
     #[test]
     fn qr_encoder_emits_valid_finder_patterns_and_png() {

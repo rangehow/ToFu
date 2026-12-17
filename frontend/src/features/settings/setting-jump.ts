@@ -46,6 +46,7 @@ export interface SettingJumpTarget {
 export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> = Object.freeze({
   /* ── Top-level hub & tab targets ── */
   'general': { tab: 'general' },
+  'desktop-downloads': { tab: 'general', elementId: 'settingsDesktopCard' },
   'models-hub': { tab: 'models-hub' },
   'capabilities': { tab: 'capabilities' },
   'extensions': { tab: 'extensions' },

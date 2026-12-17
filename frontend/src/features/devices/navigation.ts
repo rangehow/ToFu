@@ -56,12 +56,16 @@ export function closeDevicesOverlay(path: string, showList: (path: string) => vo
   }
 }
 
+export async function jumpToSettingsTab(tab: string): Promise<void> {
+  const modules = window.TofuModules;
+  if (!modules?.invokeFeature) throw new Error('Settings navigation unavailable');
+  // invokeFeature excludes the routing stub. resolveAction can already be the real owner.
+  await modules.invokeFeature('jumpToSetting', [tab], () => undefined);
+}
+
 /** The existing Search tab owns all grants; the section has no client/profile focus contract. */
 export async function openBrowserAccessSettings(): Promise<void> {
-  const modules = window.TofuModules;
-  const jump = modules?.resolveAction('jumpToSetting');
-  if (typeof jump !== 'function' || !modules?.invokeFeature) throw new Error('Settings navigation unavailable');
-  await modules.invokeFeature('jumpToSetting', ['search'], jump);
+  await jumpToSettingsTab('search');
   const access = document.getElementById('browserAccessList');
   if (!access) throw new Error('Browser access view unavailable');
   let disclosure = access.closest('details');

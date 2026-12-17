@@ -886,6 +886,13 @@ impl Engine {
                     &record.payload,
                     &mut carried_ranges,
                 )?;
+            // Only a catalogued, unconfirmed record can need a rollback in
+            // the shared pending set. Loose replay owns its own undo list.
+            let stage_before = if has_catalog && record.sequence > state.durable_sequence {
+                Some(blocks.recovery_stage_sequence()?)
+            } else {
+                None
+            };
             let mut truncate_here = false;
             for (slot, block_id) in envelope.block_ids.iter().enumerate() {
                 check_cancelled()?;
@@ -941,6 +948,9 @@ impl Engine {
                 }
             }
             if truncate_here {
+                if let Some(before) = stage_before {
+                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                }
                 break;
             }
             if let Some(Some(root)) = envelope.authority_state_update {
@@ -966,6 +976,9 @@ impl Engine {
                         {
                             if record.sequence > state.durable_sequence {
                                 keep_records = index;
+                                if let Some(before) = stage_before {
+                                    blocks.discard_recovery_record(before, &envelope.block_ids)?;
+                                }
                                 break;
                             }
                             return Err(io::Error::new(

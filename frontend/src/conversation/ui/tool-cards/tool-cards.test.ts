@@ -168,6 +168,73 @@ describe('research_document', () => {
     expect(presentation().renderCardHtml({ ...round, toolContent:
       '{"status":"partial","artifactRef":"spill"}\n' + JSON.stringify(delivered) }, chrome)).toBe('');
   });
+  it('keeps proposed titles, their limits and self-review separate from reported results', () => {
+    const outline = {
+      ...result, stage: 'draft', status: 'running', errors: null, self_review: true,
+      opening_rationale: 'Lead with the negative result.',
+      title_options: [
+        { title: 'Verification always succeeds <img src=x>', support: '3 of 71 clusters.',
+          difference: 'Same budget as the control.', boundary: 'No support outside this task set.' },
+        { title: 'When does verification help?', boundary: 'Exploratory.' },
+      ],
+    };
+    const host = render({ ...round, toolContent: JSON.stringify(outline) }, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
+    const choices = [...host.querySelectorAll<HTMLDetailsElement>('details.ptool-coord-more')]
+      .find(item => item.querySelector('summary')?.textContent === 'Draft titles and opening');
+    expect(choices).toBeDefined();
+    expect(choices!.open).toBe(false);
+    choices!.querySelector('summary')!.click();
+    expect(choices!.open).toBe(true);
+    expect(choices!.textContent).toContain(outline.opening_rationale);
+    const options = choices!.querySelectorAll('li');
+    expect(options).toHaveLength(2);
+    for (const value of Object.values(outline.title_options[0])) expect(options[0].textContent).toContain(value);
+    expect(options[1].textContent).toContain('Exploratory.');
+    expect(options[1].textContent).not.toContain('3 of 71');
+    expect(options[1].textContent).toContain('Not provided');
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.querySelector('.ptool-coord-quotes')?.textContent).not.toContain('always succeeds');
+    expect(primaryText(host)).toContain('Same model as the writer');
+  });
+  it('does not promote incomplete title data or a missing review setting to a finding or review', () => {
+    const info = { ...result, status: 'running', stage: 'draft', errors: null, claims: null,
+      experiment_requests: [], title_options: [null, { title: '  ' }, { support: 'No title' }],
+      opening_rationale: 'Explain the scope before comparing methods.' };
+    const card = (value: unknown) => render({ ...round, toolContent: JSON.stringify(value) }, 'en');
+    const copy = primaryText(card(info));
+    expect(copy).toContain(info.opening_rationale);
+    expect(copy).not.toMatch(/No title|Findings|Untested|Review setup/);
+    const other = primaryText(card({ ...info, opening_rationale: null, self_review: false }));
+    expect(other).not.toContain('Draft titles and opening');
+    expect(other).toContain('A different model');
+    expect(other).not.toContain('independent');
+  });
+  it('shows actionable provider and stage failures without duplicating errors or leaking markup', () => {
+    const failure = { ...result, stage: 'outline', errors: null, error: 'research_document_provider_region_unavailable',
+      provider_hint: 'Check model availability in the current region. <img src=x>' };
+    const card = (value: unknown) => render({ ...round, toolContent: JSON.stringify(value) }, 'en');
+    const host = card(failure);
+    expect(host.querySelector('.ptool-coord-chip--err')?.textContent).toBe('Model unavailable in this region');
+    expect(host.querySelector('.ptool-coord-check [role="img"]')?.getAttribute('aria-label'))
+      .toBe('Model unavailable in this region');
+    expect(primaryText(host)).toContain(failure.provider_hint);
+    expect(primaryText(host)).not.toContain(failure.error);
+    expect(host.querySelector('img')).toBeNull();
+    const repeated = card({ ...failure, errors: [failure.provider_hint, failure.provider_hint] });
+    expect(repeated.querySelectorAll('.ptool-coord-check')).toHaveLength(1);
+    const onlyCode = { ...result, errors: [], error: 'research_document_novelty_no_neighbors' };
+    expect(primaryText(card(onlyCode))).toContain(onlyCode.error);
+    expect(primaryText(card({ ...failure, status: 'running' }))).not.toContain(failure.provider_hint);
+  });
+  it('keeps claims without quotes out of findings and hypotheses even with a strong rating', () => {
+    const claims = [...result.claims, { claim: 'Not measured', strength: 'strong', evidence: '   ' }];
+    const host = render({ ...round, toolContent: JSON.stringify({ ...result, claims }) }, 'en');
+    expect(host.querySelector('.ptool-coord-summary')?.textContent).toBe('Findings 1 · Untested 1');
+    const section = [...host.querySelectorAll('section')].find(node => node.textContent?.includes('Not measured'));
+    expect(section?.querySelector('h4')?.textContent).toBe('Claims without quoted results');
+    expect(section?.querySelector('summary')).toBeNull();
+  });
 });
 
 describe('delegate_project_work', () => {

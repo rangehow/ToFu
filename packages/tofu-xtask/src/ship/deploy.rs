@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use crate::test_behavior::load_workspace_graph;
 
 use super::inspect::{
-    build_frontend_bundle, git_changed_files_since, git_head, inspect_live,
-    measure_frontend_bundle, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
-    DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
+    build_frontend_stage, git_changed_files_since, git_head, inspect_live, measure_frontend_at,
+    run_smoke_gate, sha256_file, short_hash, TempDirDrop, DEFAULT_SERVER_PORT,
+    DEFAULT_SUPERVISOR_PORT,
 };
 use super::planner::{
     compute_ship_plan, LiveSnapshot, ProbeOutcome, ProbeSpec, ShipMode, ShipPlan, VerifyCmdOutcome,
@@ -21,7 +21,8 @@ use super::publish::{
     archive_release_frontend, build_and_activate_release, create_ship_scratch,
     frontend_snapshot_path, measure_live_manifest_sha, poll_live_digest, prune_old_releases,
     prune_stale_frontend_assets, restore_frontend_snapshot, run_script_checked, ship_usage,
-    ActivatedRelease, FrontendSnapshotGuard, FRONTEND_REL_PATH, RELEASE_FRONTEND_DIR_NAME,
+    ActivatedRelease, FrontendBuildFn, FrontendCandidate, MeasureFrontendFn, FRONTEND_REL_PATH,
+    RELEASE_FRONTEND_DIR_NAME,
 };
 
 pub(super) const SHIP_LOCK_REL_PATH: &str = "data/.ship.lock";
@@ -97,14 +98,7 @@ impl ShipLockGuard {
         if contended {
             let holder = read_lock_holder_summary(&mut file);
             eprintln!("[ship] waiting for exclusive lock {SHIP_LOCK_REL_PATH} held by {holder}");
-            loop {
-                #[allow(clippy::incompatible_msrv)]
-                match file.lock() {
-                    Ok(()) => break,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(format!("lock {}: {err}", lock_path.display())),
-                }
-            }
+            super::inspect::lock_exclusive(&file, &lock_path)?;
         }
 
         let started_at_unix = SystemTime::now()
@@ -598,14 +592,12 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     Ok(ExitCode::FAILURE)
 }
 
-type RefreshBuildFn = Box<dyn FnOnce(&Path, &Path, bool) -> Result<u64, String>>;
-type RefreshMeasureFn = Box<dyn FnOnce(&Path) -> Result<Value, String>>;
 type RefreshLiveManifestFn = Box<dyn FnOnce(&str) -> Result<String, String>>;
 type RefreshSmokeFn = Box<dyn FnOnce(&Path, &str, Option<&str>, &Path) -> (bool, i32, u64, String)>;
 
 pub(super) struct FrontendRefreshHooks {
-    pub(super) build_frontend: RefreshBuildFn,
-    pub(super) measure_frontend: RefreshMeasureFn,
+    pub(super) build_frontend: FrontendBuildFn,
+    pub(super) measure_frontend: MeasureFrontendFn,
     pub(super) measure_live_manifest: RefreshLiveManifestFn,
     pub(super) run_smoke: RefreshSmokeFn,
 }
@@ -613,8 +605,8 @@ pub(super) struct FrontendRefreshHooks {
 impl Default for FrontendRefreshHooks {
     fn default() -> Self {
         Self {
-            build_frontend: Box::new(build_frontend_bundle),
-            measure_frontend: Box::new(measure_frontend_bundle),
+            build_frontend: Box::new(build_frontend_stage),
+            measure_frontend: Box::new(measure_frontend_at),
             measure_live_manifest: Box::new(measure_live_manifest_sha),
             run_smoke: Box::new(run_smoke_gate),
         }
@@ -772,7 +764,7 @@ pub(super) fn execute_in_place_ship_with(
             } = hooks;
             let slot_dir = fs::canonicalize(ctx.root.join("data/releases/current"))
                 .map_err(|e| format!("no current release slot to reverify: {e}"))?;
-            let fe_info = measure_frontend(ctx.root)?;
+            let fe_info = measure_frontend(ctx.root, ctx.root)?;
             let manifest_sha = fe_info
                 .get("manifestSha256")
                 .and_then(Value::as_str)
@@ -892,22 +884,25 @@ pub(super) fn run_frontend_only_refresh(
         measure_live_manifest,
         run_smoke,
     } = hooks;
-    let mut fe_snapshot = if build_frontend {
-        Some(FrontendSnapshotGuard::capture(root, scratch)?)
-    } else {
-        None
-    };
+    let candidate = build_frontend
+        .then(|| FrontendCandidate::prepare(root, scratch))
+        .transpose()?;
+    let output = candidate.as_ref().map_or(root, FrontendCandidate::path);
     let fe_build_ms = if build_frontend {
-        run_build(root, scratch, json_output)?
+        run_build(root, output, json_output)?
     } else {
         0
     };
-    let fe_info = measure_frontend(root)?;
+    let fe_info = measure_frontend(root, output)?;
     let manifest_sha = fe_info
         .get("manifestSha256")
         .and_then(Value::as_str)
         .ok_or("missing manifestSha256")?
         .to_owned();
+    let mut fe_snapshot = candidate
+        .as_ref()
+        .map(|c| c.activate(root, scratch, &fe_info, &measure_frontend))
+        .transpose()?;
     let live_manifest_sha = measure_live_manifest(server_url)?;
     if live_manifest_sha != manifest_sha {
         return Err(format!(
@@ -948,7 +943,7 @@ pub(super) fn run_frontend_only_refresh(
             )?;
             receipt_path = Some(candidate);
         }
-        if let Err(err) = archive_release_frontend(root, &slot_dir) {
+        if let Err(err) = archive_release_frontend(output, &slot_dir) {
             eprintln!(
                 "[ship] warning: failed to archive refreshed frontend into {}: {err}",
                 slot_dir.display()

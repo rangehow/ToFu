@@ -120,7 +120,9 @@ impl<'a> Replacement<'a> {
     }
 }
 
-pub(super) struct HistoryLock(File);
+/// Exclusive file-history ownership. Drop explicitly releases the advisory
+/// lock even if a concurrently started child still holds a duplicate fd.
+pub struct HistoryLock(File);
 
 impl HistoryLock {
     fn as_file_mut(&mut self) -> &mut File {
@@ -359,33 +361,45 @@ pub(super) fn lock_history_path(
 ) -> io::Result<(File, HistoryLock)> {
     let session = history_session(data_root, workspace, create)?;
     let locks = history_directory(&session, "file-locks", create)?;
-    let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
-    let lock = File::from(openat(
-        &locks,
-        name,
-        OFlags::RDWR
-            | OFlags::NOFOLLOW
-            | OFlags::CLOEXEC
-            | OFlags::NONBLOCK
-            | if create {
-                OFlags::CREATE
-            } else {
-                OFlags::empty()
-            },
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    if !lock.metadata()?.is_file() {
-        return Err(invalid("Project file history lock is not a regular file"));
+    Ok((session, HistoryLock::acquire(&locks, path, create)?))
+}
+
+impl HistoryLock {
+    /// Join an existing journal from an already-open file-locks directory.
+    /// A batch must fail immediately on contention and never create evidence.
+    pub fn try_existing(locks: &File, path: &str) -> io::Result<Self> {
+        Self::acquire(locks, path, false)
     }
-    flock(
-        &lock,
-        if create {
-            FlockOperation::LockExclusive
-        } else {
-            FlockOperation::NonBlockingLockExclusive
-        },
-    )?;
-    Ok((session, HistoryLock(lock)))
+
+    fn acquire(locks: &File, path: &str, create: bool) -> io::Result<Self> {
+        let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
+        let lock = File::from(openat(
+            locks,
+            name,
+            OFlags::RDWR
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK
+                | if create {
+                    OFlags::CREATE
+                } else {
+                    OFlags::empty()
+                },
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        if !lock.metadata()?.is_file() {
+            return Err(invalid("Project file history lock is not a regular file"));
+        }
+        flock(
+            &lock,
+            if create {
+                FlockOperation::LockExclusive
+            } else {
+                FlockOperation::NonBlockingLockExclusive
+            },
+        )?;
+        Ok(Self(lock))
+    }
 }
 
 pub(super) fn history_session(data_root: &Path, workspace: &str, create: bool) -> io::Result<File> {
@@ -597,6 +611,26 @@ mod tests {
             .expect("unresolved intent must block");
         assert_eq!(conflict.kind(), io::ErrorKind::InvalidData);
         assert!(conflict.to_string().contains("unresolved write intent"));
+    }
+
+    #[test]
+    fn existing_history_lock_releases_ownership_even_with_a_duplicate_descriptor() {
+        let dir = TempDirGuard::new("existing-history-lock-").unwrap();
+        let path = "b.txt";
+        let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
+        let locks = File::open(dir.path()).unwrap();
+        let try_lock = || HistoryLock::try_existing(&locks, path);
+        assert_eq!(try_lock().err().unwrap().kind(), io::ErrorKind::NotFound);
+        File::create(dir.path().join(name)).unwrap();
+        let held = try_lock().unwrap();
+        let inherited = held.0.try_clone().unwrap();
+        assert_eq!(try_lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        let successor = try_lock().unwrap();
+        drop(inherited);
+        assert_eq!(try_lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(successor);
+        assert!(try_lock().is_ok());
     }
 
     #[test]

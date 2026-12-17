@@ -20,5 +20,8 @@ tempfile.workspace = true
 tofu-api-contracts = { path = "../tofu-api-contracts" }
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

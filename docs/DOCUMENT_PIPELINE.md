@@ -8,7 +8,21 @@ The outline writer proposes a finding and a question as alternative
 titles, each tied to a supporting observation, closest prior claim and
 scope limit. The owner can inspect `title_options` and `opening_rationale`
 through the task progress view before rendering. The delivered manifest
-keeps the options alongside the original title. Paper Studio exposes the
+keeps the options alongside the original title. New outlines must include
+suggestions with a nonempty title, supporting observation, scope boundary
+and difference from prior work. The gate checks these fields without
+inferring a title's purpose from its language or punctuation. Earlier
+outlines with no suggestions or an empty list can still be delivered.
+
+The proposed titles, their supporting fields and the opening visual
+including its caption draw on the same result excerpts linked to findings.
+The verifier checks exact numerical tokens in the title fields, visual
+labels and captions, including signs and units. A chart coordinate must
+match the signed value of an observation. A percentage such as −8.36%
+can use the numeric coordinate −8.36 on a percentage axis. A secondary
+run can appear in the experiments section without
+qualifying as evidence for a headline. Delivery repeats these checks.
+Paper Studio exposes the
 same guidance in `paper_frame` and a model-range study title can trigger
 advice in `paper_audit`. It does not block delivery. See the [cross-venue
 comparison](CCFA_CORPUS_ANALYSIS.md#titles-and-abstracts-across-recent-venues).
@@ -99,8 +113,14 @@ An arbitrary positive novelty flag used to suffice. The job now reconstructs
 each comparison from a unique index into the retrieved set. A positive
 comparison needs the prior operation, shared assumption, proposed change
 and a literal span from that work's summary or a survey passage identifying
-the work. Bibliography-only candidates need survey evidence. An unresolved
-closest comparison stops the run even when a more distant paper differs.
+the work. Bibliography-only candidates need survey evidence. The full numeric
+tokens and work identifier must occur together at the quoted location. The
+verifier checks the characters immediately outside the excerpt in the source,
+so dropping a minus sign or slicing a shorter key from another citation fails.
+An unresolved closest comparison stops the run even when a more distant paper
+differs. Repair keeps the selected closest index and retains unresolved rows
+and their quotations. At delivery the engine rebuilds comparisons from the
+saved neighbors and original survey and checks them against the stored audit.
 Reviewers still need to check the choice of neighbor and the meaning of the
 quoted passage.
 
@@ -454,7 +474,11 @@ every number in an output (percentages, decimals, counts, CI bounds,
 p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
 dossier fact's text, the whole text of the result files it cites, and the
-figure captions. The bibliography supplies citation keys only; it is not a
+figure captions. The native manuscript citation check reads the key group
+after optional stars and balanced notes, including multi-key natbib citations
+with page references. It ignores TeX comments and escaped command prefixes.
+The same check runs on drafts, revisions and the selected delivery text.
+The bibliography supplies citation keys only; it is not a
 numeric source, whether it is a `.bib` file or a manual `thebibliography`
 block in an existing draft. Its `volume`, `pages`, `number`, `year` and title
 fields are citation metadata, so `volume = {37}` no longer makes a prose "37"

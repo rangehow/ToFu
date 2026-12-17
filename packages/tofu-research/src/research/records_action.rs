@@ -24,7 +24,9 @@ use crate::research::program::{
     PROGRAM_CONTRACT_VERSION,
 };
 use crate::research::quality_eval::aggregate_research_usage;
-use crate::research::science_reduction::{failed_observation_body, failed_scientific_marker};
+use crate::research::science_reduction::{
+    failed_observation_body, failed_scientific_marker, run_has_measurement,
+};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -840,11 +842,9 @@ pub fn validate_workspace_save_runs(
     if pre_settlement_only {
         for obs in &prior_vec {
             let id = obs.get("id").and_then(Value::as_str).unwrap_or("");
-            if obs.get("execution_status").and_then(Value::as_str) == Some("completed")
-                && incoming_map.get(id).copied() != Some(obs)
-            {
+            if protected_observation(obs) && incoming_map.get(id).copied() != Some(obs) {
                 return Err(ResearchError::bad_request(
-                    "Completed research observations cannot be removed or rewritten; retain the original and add a new result",
+                    "Recorded research observations cannot be removed or rewritten. Retain the original and add a new result.",
                     "runs",
                 ));
             }
@@ -1705,10 +1705,9 @@ pub fn build_tool_receipts(
                 }
             }
         }
-        // A failed JSON decoder cannot supply a compact observation. Preserve
-        // the failure even when its scientific fields lie beyond the preview.
-        if matches!(normalized_status, "error" | "rejected")
-            && !receipt.contains_key("observation_excerpt")
+        // Capture a damaged report before preview truncation, independently
+        // of process status. A successful exit cannot certify a JSON result.
+        if !receipt.contains_key("observation_excerpt")
             && failed_observation_body(&content, dc).is_some_and(failed_scientific_marker)
         {
             receipt.insert("observation_incomplete".into(), json!(true));
@@ -1955,7 +1954,7 @@ pub fn retain_completed_run(workspace: &Value, run: &Value) -> ResearchResult<Va
         .and_then(Value::as_str)
         .unwrap_or("");
     let prior_st = prior.get("status").and_then(Value::as_str).unwrap_or("");
-    let completed = prior_exec == "completed"
+    let completed = protected_observation(prior)
         || (prior_exec.is_empty() && matches!(prior_st, "passed" | "inconclusive"));
     if !completed {
         return Ok(run.clone());
@@ -1985,59 +1984,53 @@ fn receipt_facts(row: &Value) -> Value {
     Value::Object(m)
 }
 
-pub fn completed_receipt_replay(runs: &[Value], receipts: &[Value]) -> ResearchResult<bool> {
-    if receipts.is_empty() {
-        return Ok(false);
+fn protected_observation(run: &Value) -> bool {
+    match run.get("execution_status").and_then(Value::as_str) {
+        Some("completed") => true,
+        Some("failed") => run_has_measurement(run),
+        _ => false,
     }
-    let mut consumed: HashMap<(String, String), Vec<&Value>> = HashMap::new();
-    for run in runs {
-        if run.get("execution_status").and_then(Value::as_str) != Some("completed") {
-            continue;
-        }
-        if let Some(tr) = run.get("tool_receipts").and_then(Value::as_array) {
-            for row in tr {
-                let st = row
-                    .get("source_task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let ci = row.get("call_id").and_then(Value::as_str).unwrap_or("");
-                if !st.is_empty() && !ci.is_empty() {
-                    consumed
-                        .entry((st.to_string(), ci.to_string()))
-                        .or_default()
-                        .push(row);
-                }
+}
+
+fn explicit_source(row: &Value) -> Option<(&str, &str)> {
+    let task = row.get("source_task_id")?.as_str()?;
+    let call = row.get("call_id")?.as_str()?;
+    (!task.is_empty() && !call.is_empty()).then_some((task, call))
+}
+
+/// Consume an explicit source once. A fresh call in the same batch cannot
+/// reattach an old measurement to a new run or a different hypothesis.
+fn fresh_receipts(runs: &[Value], receipts: &[Value]) -> ResearchResult<Vec<Value>> {
+    let mut sources: HashMap<(&str, &str), Vec<&Value>> = HashMap::new();
+    for run in runs.iter().filter(|r| protected_observation(r)) {
+        for row in run["tool_receipts"].as_array().into_iter().flatten() {
+            if let Some(source) = explicit_source(row) {
+                sources.entry(source).or_default().push(row);
             }
         }
     }
-    let mut all_consumed = true;
-    for incoming in receipts {
-        let st = incoming
-            .get("source_task_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let ci = incoming
-            .get("call_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let matches = if !st.is_empty() && !ci.is_empty() {
-            consumed.get(&(st.to_string(), ci.to_string()))
-        } else {
-            None
-        };
-        match matches {
-            None => all_consumed = false,
-            Some(rows) => {
-                let inc_facts = receipt_facts(incoming);
-                if rows.iter().any(|r| receipt_facts(r) != inc_facts) {
+    let mut fresh = Vec::new();
+    for row in receipts {
+        if let Some(source) = explicit_source(row) {
+            let matches = sources.entry(source).or_default();
+            if !matches.is_empty() {
+                let facts = receipt_facts(row);
+                if matches.iter().any(|prior| receipt_facts(prior) != facts) {
                     return Err(ResearchError::value_error(
                         "Research receipt source identity conflicts with retained observation",
                     ));
                 }
+                continue;
             }
+            matches.push(row);
         }
+        fresh.push(row.clone());
     }
-    Ok(all_consumed)
+    Ok(fresh)
+}
+
+pub fn completed_receipt_replay(runs: &[Value], receipts: &[Value]) -> ResearchResult<bool> {
+    Ok(!receipts.is_empty() && fresh_receipts(runs, receipts)?.is_empty())
 }
 
 pub fn continue_pending_receipts_inline(
@@ -2201,6 +2194,13 @@ pub fn stamp_experiment_receipts(
     let mut out = Vec::with_capacity(receipts.len());
     for receipt in receipts {
         let mut r = receipt.as_object().cloned().unwrap_or_default();
+        if r.get("source_task_id")
+            .is_some_and(|v| v.as_str() != Some(task_id))
+        {
+            return Err(ResearchError::value_error(
+                "Research execution cannot replace the source task of a receipt",
+            ));
+        }
         r.insert("source_task_id".into(), Value::String(task_id.to_string()));
         if let Some(obs) = r.get("execution_observation").and_then(Value::as_object) {
             let mut obs_m = obs.clone();
@@ -2280,8 +2280,14 @@ pub fn apply_action_result_core(
                         Some("planned" | "queued" | "running")
                     )
             });
+            let inline_delivery = pre_continued_receipts.is_none() && !stamped.is_empty();
+            let stamped = if inline_delivery {
+                fresh_receipts(&norm_runs, &stamped)?
+            } else {
+                stamped
+            };
             if pre_continued_receipts.is_none()
-                && (completed_receipt_replay(&norm_runs, &stamped)? || consumed_replay)
+                && (consumed_replay || (inline_delivery && stamped.is_empty()))
             {
                 let norm = normalize_program_fields(&Value::Object(draft.clone()))?;
                 if let Some(no) = norm.as_object() {
@@ -2922,6 +2928,166 @@ mod tests {
                 None,
             );
             assert_eq!(replay["outcome_consistent"], false, "{body}");
+        }
+    }
+
+    #[test]
+    fn experiment_replay_preserves_measured_failures_without_turning_them_into_refutations() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, task: &str, run: &str, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({
+                    "run":{"id":run,"status":"passed"},
+                    "claims":[{"id":"c","status":"supported","text":"Measured improvement",
+                        "evidence_refs":["art-pos"]}]
+                }),
+                receipts,
+                task,
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let failed = |body: &str| {
+            let raw = json!({"toolName":"run_command","toolCallId":"call-1","status":"done",
+                "toolContent": format!("$ train\n{body}\n[exit code: 1]")});
+            let rows = build_tool_receipts(&[raw], 10, "run_command", None, None).unwrap();
+            apply(&workspace, "old-task", "trial", &rows)
+        };
+        let failed_trial = failed(r#"{"scientific_outcome":"refuted"}"#);
+        assert_eq!(failed_trial["runs"][0]["execution_status"], "failed");
+        for run_id in ["retry", "trial"] {
+            let result = apply(
+                &failed_trial,
+                "exp-task-1",
+                run_id,
+                std::slice::from_ref(&measured),
+            );
+            assert_eq!(result["runs"].as_array().unwrap().len(), 2);
+            assert_eq!(result["runs"][0], failed_trial["runs"][0]);
+            assert_eq!(result["decision"]["status"], "inconclusive");
+            assert_eq!(result["claims"][0]["status"], "contested");
+            assert_eq!(result["manuscript_audit"]["passed"], false);
+        }
+        assert!(
+            validate_workspace_save_runs(&json!([]), &failed_trial["runs"], None, None, true)
+                .is_err()
+        );
+        let setup = failed("environment unavailable");
+        let recovered = apply(&setup, "exp-task-1", "trial", &[measured]);
+        assert_eq!(recovered["decision"]["status"], "retain");
+        assert_eq!(recovered["claims"][0]["status"], "supported");
+        assert_eq!(recovered["manuscript_audit"]["passed"], true);
+    }
+
+    #[test]
+    fn experiment_replay_never_ignores_a_damaged_scientific_report_after_the_preview() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        use crate::research::science_reduction::reduce_scientific_receipts;
+        let (protocol, _, good) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        for trailer in ["\n[exit code: 0]", ""] {
+            let raw = json!({"toolName":"run_command","toolCallId":"other","status":"done",
+                "toolContent":format!("$ trial\n{}\n{{\"scientific_observations\":NaN}}{trailer}", "x".repeat(4100))});
+            let mut rows = build_tool_receipts(&[raw], 1, "run_command", None, None).unwrap();
+            assert_eq!(rows[0]["observation_incomplete"], true);
+            rows.push(good.clone());
+            let review = reduce_scientific_receipts(
+                &rows,
+                "supported",
+                protocol.clone(),
+                vec!["art-pos".into()],
+                None,
+            );
+            assert_eq!(review["outcome_consistent"], false);
+        }
+    }
+
+    #[test]
+    fn experiment_replay_rejects_conflicting_sources_and_collapses_identical_deliveries() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol,"hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({"run":{"id":"trial","status":"passed"}}),
+                receipts,
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+        };
+        let mut repeated = measured.clone();
+        repeated["observed_at"] = json!(100);
+        let result = apply(&workspace, &[measured.clone(), repeated.clone()]).unwrap();
+        assert_eq!(
+            result["runs"][0]["tool_receipts"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(result["runs"][0]["scientific_outcome"], "supported");
+        let replay = apply(&result, std::slice::from_ref(&repeated)).unwrap();
+        assert_eq!(result["runs"], replay["runs"]);
+        repeated["result_digest"] = json!("c".repeat(64));
+        assert!(apply(&workspace, &[measured.clone(), repeated.clone()]).is_err());
+        assert!(apply(&result, &[repeated]).is_err());
+        assert!(stamp_experiment_receipts(&[measured], "other-task", &[]).is_err());
+    }
+
+    #[test]
+    fn experiment_replay_mixed_with_a_new_call_cannot_rebind_a_consumed_measurement() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        let (protocol, _, measured) =
+            sample_protocol_and_observation(&[0.90, 0.92], &[0.70, 0.72], "art-pos");
+        let workspace = json!({"protocol":protocol, "hypothesis":"Registered hypothesis"});
+        let apply = |workspace: &Value, run: &str, receipts: &[Value]| {
+            apply_action_result_core(
+                "experiment",
+                workspace,
+                &json!({"run":{"id":run,"status":"passed"}}),
+                receipts,
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap()
+        };
+        let mut saved = apply(&workspace, "trial-1", std::slice::from_ref(&measured));
+        assert_eq!(saved["runs"][0]["scientific_outcome"], "supported");
+        saved["hypothesis"] = json!("Different hypothesis");
+        let fresh = json!({
+            "tool":"run_command", "call_id":"setup", "artifact_ref":"art-setup",
+            "status":"done","result_digest":"c".repeat(64), "result_excerpt":"ready"
+        });
+        for receipts in [[measured.clone(), fresh.clone()], [fresh, measured]] {
+            let reapplied = apply(&saved, "trial-2", &receipts);
+            let trial = &reapplied["runs"][1];
+            assert_eq!(trial["scientific_outcome"], "inconclusive");
+            assert_eq!(trial["artifact_refs"], json!(["art-setup"]));
+            assert_eq!(trial["tool_receipts"].as_array().unwrap().len(), 1);
+            assert_eq!(reapplied["decision"]["status"], "inconclusive");
         }
     }
 

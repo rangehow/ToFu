@@ -148,9 +148,8 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Open Video Theater Lightbox with subtitle track & adjust playback speed
     document.getElementById('launchVideo')?.click();
-    await vi.waitFor(() => {
-      expect(document.getElementById('cinemaLightbox')).toBeTruthy();
-    }, { timeout: 10000 });
+    await vi.dynamicImportSettled();
+    expect(document.getElementById('cinemaLightbox')).toBeTruthy();
     const lb = document.getElementById('cinemaLightbox')!;
     expect(lb.querySelector('video track[kind="subtitles"]')?.getAttribute('src')).toContain('demo.vtt');
     lb.querySelector<HTMLButtonElement>('[data-cinema-action="video-speed"][data-speed="1.5"]')?.click();
@@ -160,10 +159,9 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Open Interactive Slide Deck Studio modal, edit text + notes, and switch theme preset
     document.getElementById('launchStudio')?.click();
-    await vi.waitFor(() => {
-      expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
-      expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
-    }, { timeout: 10000 });
+    await vi.dynamicImportSettled();
+    expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
+    expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
     const modal = document.getElementById('cinemaSlideStudioModal')!;
     const iframe = modal.querySelector<HTMLIFrameElement>('[data-studio-iframe]')!;
     expect(iframe.getAttribute('sandbox')).toBe('allow-same-origin');
@@ -336,10 +334,9 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Open Slide Studio (lazy dynamic import)
     document.getElementById('launchStudio')?.click();
-    await vi.waitFor(() => {
-      expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
-      expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
-    }, { timeout: 10000 });
+    await vi.dynamicImportSettled();
+    expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
+    expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
     const modal = document.getElementById('cinemaSlideStudioModal')!;
 
     // Miniature preview iframes exist in the rail
@@ -420,10 +417,9 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
     expect(videoExports[0]).toMatchObject({ conv_id: 'conv-1', path: 'slides/q4.pptx', tts_backend: 'auto' });
     expect(document.getElementById('cinemaSlideStudioModal')).toBeNull();
 
-    await vi.waitFor(() => {
-      expect(document.getElementById('cinemaLightbox')).toBeTruthy();
-      expect(document.querySelector('[data-cue-input="0"]')).toBeTruthy();
-    });
+    await vi.dynamicImportSettled();
+    expect(document.getElementById('cinemaLightbox')).toBeTruthy();
+    expect(document.querySelector('[data-cue-input="0"]')).toBeTruthy();
     const theater = document.getElementById('cinemaLightbox')!;
     const cueInput = theater.querySelector<HTMLTextAreaElement>('[data-cue-input="0"]')!;
     expect(cueInput.value).toContain('Revenue grew 42%');
@@ -558,9 +554,8 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Cross-studio handoff: Slide Studio image element -> Media Studio
     document.getElementById('launchStudio')?.click();
-    await vi.waitFor(() => {
-      expect(document.querySelector('[data-studio-action="refine-image-in-media"]')).toBeTruthy();
-    }, { timeout: 10000 });
+    await vi.dynamicImportSettled();
+    expect(document.querySelector('[data-studio-action="refine-image-in-media"]')).toBeTruthy();
     const modal = document.getElementById('cinemaSlideStudioModal')!;
     expect(modal.querySelector('script')).toBeNull();
     expect(modal.querySelector('[onerror]')).toBeNull();

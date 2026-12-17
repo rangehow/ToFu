@@ -1029,11 +1029,17 @@ Problem: replaying a settling poll supplied only its current-action receipts,
 while the completed run retained its full lineage; comparison treated that subset
 as another experiment. Decision: before constructing a new experiment record,
 index explicit source_task_id/call_id pairs in completed working observations.
-An input containing only already consumed, identical facts preserves those
-observations and ignores new experiment/claim proposals. Changing a model's run
-label cannot make the source novel. Timestamp changes are not new facts; a
-conflicting explicit source rejects. New or unidentified sources retain their
-existing processing path and are not discarded by a guessed identity.
+Each incoming inline receipt is checked against protected observations and
+earlier calls in the same delivery. The same task and call with matching facts
+is consumed once, even if its delivery timestamp differs. Reusing an explicit
+source with changed facts or attributing it to a different task is refused.
+Unidentified receipts keep their ordinary processing path.
+
+When a delivery contains only previously consumed receipts, settlement ignores
+new run and claim proposals. For mixed deliveries only new receipts proceed.
+Treating the entire batch as new would let a fresh setup log rebind an old
+measurement to another hypothesis. This is a source identity check. It cannot
+establish that two distinct task and call identities ran independent trials.
 
 Comparing only proposed run IDs or replacing full lineage with a final poll was
 rejected because both can count the same consumed source twice. Replay never
@@ -1586,11 +1592,27 @@ a successful retry. Keeping only successful attempts would select results by
 execution status. Failed attempts grant no evidence or artifact references.
 Setup failures without scientific results allow an ordinary retry.
 
-Failed commands can leave a scientific result inside a shell transcript or
+The workspace and the direct report audit both review all current results
+and the applicable archive before testing a claim's own citations. A claim
+needs nonblank text and at least one reference. Every reference must resolve
+to a completed result for the claimed outcome. A scoped negative claim can
+cite a refutation. Conflicts, unresolved observations and unreplayed older
+archive outcomes block traceability even when only a winning run is cited.
+
+A digest-backed scientific measurement from a failed or still active trial
+leaves the current comparison unresolved. It contributes neither support nor
+refutation. Status messages and setup failures without scientific data do
+not prevent a verdict. Retrying a failed measured trial under the same run
+name preserves the original and assigns a separate identity to the retry.
+Scientific snapshots include these unresolved measurements so that a
+previously reviewed manuscript cannot hide a later failed comparison.
+
+Commands can leave a scientific result inside a shell transcript or
 behind an error prefix. Capture and replay inspect stdout separately from the
 command header, stderr and exit trailer. A damaged report with a scientific
-field is retained as incomplete even when the field falls beyond the saved
-log preview. Ignoring a failed JSON parse would let a retry hide that result.
+field is retained as incomplete regardless of exit status, even when the
+field falls beyond the saved log preview. Ignoring a failed JSON parse would
+let a retry hide that result.
 Historical receipts can expose only the bytes actually retained.
 
 Audit version 9 applies the closed objects in the
@@ -1608,6 +1630,13 @@ scores, subtraction precedes floating-point conversion so a large common
 offset cannot change the measured effect or its standard error. Integer
 differences, mixed pair operands and rule parameters must convert losslessly
 when used in binary64 arithmetic.
+
+Audit version 10 also checks provisional measurements in a mixed receipt
+chain. A cached version 9 success could omit a running trial that already
+reported measurements. The current decision and manuscript review treat
+that summary as inconclusive until replay, preserving the stored archive
+head, evidence and original verdict. The audit version also binds the
+manuscript snapshot.
 
 Older archive aggregates count as inconclusive until replay. Runs with all
 receipts inline are reduced from those receipts on review. A run with a

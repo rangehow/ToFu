@@ -1606,6 +1606,105 @@ fn frontend_snapshot_and_atomic_restore_preserve_bytes_handle_edge_cases_and_lea
     assert!(list_stray_vite_entries(root).is_empty());
 }
 
+#[test]
+fn staged_frontend_rejects_changed_graphs_without_exposing_them_or_reverting_another_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let vite = root.join(FRONTEND_REL_PATH);
+    let live = vite.join("manifest.json");
+    let old = vite.join("assets/app.js");
+    let manifest = br#"{"frontend/src/main.ts":{"file":"assets/app.js"}}"#;
+    write_file_atomically(&live, manifest);
+    write_file_atomically(&old, b"v1");
+    let stage = FrontendCandidate::prepare(root, &scratch).unwrap();
+    let candidate = stage.path().join("static/vite/assets/app.js");
+    // An in-place write in a tool must not modify any inode in the live graph.
+    fs::write(&candidate, b"v2").unwrap();
+    assert_eq!(fs::read(&old).unwrap(), b"v1");
+    let tools = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let measure: MeasureFrontendFn = Box::new(move |source, output| {
+        // Catch even short-lived exposure followed by a successful restore.
+        assert_eq!(
+            fs::read(source.join("static/vite/assets/app.js")).unwrap(),
+            b"v1"
+        );
+        measure_frontend_at(tools, output)
+    });
+    let info = measure(root, stage.path()).unwrap();
+    fs::write(&candidate, b"tampered").unwrap();
+    let refusal = stage
+        .activate(root, &scratch, &info, &measure)
+        .err()
+        .unwrap();
+    assert!(refusal.contains("frontend-bundle-mismatch"), "{refusal}");
+    assert_eq!(fs::read(&old).unwrap(), b"v1");
+    fs::write(&candidate, b"v2").unwrap();
+    write_file_atomically(&live, b"another publisher");
+    let drift = stage
+        .activate(root, &scratch, &info, &measure)
+        .err()
+        .unwrap();
+    assert!(drift.contains("live frontend changed"), "{drift}");
+    assert_eq!(fs::read(&live).unwrap(), b"another publisher");
+    assert!(!frontend_snapshot_path(&scratch).exists());
+    drop(stage);
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
+}
+
+#[test]
+fn failed_frontend_check_cannot_overwrite_a_later_publisher() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let manifest = root.join("static/vite/manifest.json");
+    write_file_atomically(&manifest, b"previous");
+    let stage = FrontendCandidate::prepare(root, &scratch).unwrap();
+    write_file_atomically(&stage.path().join("static/vite/manifest.json"), b"ours");
+    let measure: MeasureFrontendFn = Box::new(|_, _| Ok(json!({})));
+    let guard = stage
+        .activate(root, &scratch, &json!({}), &measure)
+        .unwrap();
+    assert_eq!(fs::read(&manifest).unwrap(), b"ours");
+    write_file_atomically(&manifest, b"newer");
+    drop(guard);
+    assert_eq!(fs::read(&manifest).unwrap(), b"newer");
+}
+
+#[test]
+fn failed_first_frontend_activation_restores_absence_and_success_keeps_the_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scratch = root.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let live = root.join("static/vite");
+    let manifest = br#"{"main":{"file":"assets/app.js"}}"#;
+    let measure: MeasureFrontendFn = Box::new(move |_, output| {
+        assert!(output.join("static/vite/manifest.json").is_file());
+        Ok(sample_bundle_info(manifest, "assets/app.js"))
+    });
+    for accept in [false, true] {
+        let stage = FrontendCandidate::prepare(root, &scratch).unwrap();
+        write_file_atomically(&stage.path().join("static/vite/manifest.json"), manifest);
+        write_file_atomically(&stage.path().join("static/vite/assets/app.js"), b"v2");
+        let info = measure(root, stage.path()).unwrap();
+        assert!(!live.exists());
+        let mut guard = stage.activate(root, &scratch, &info, &measure).unwrap();
+        assert_eq!(fs::read(live.join("assets/app.js")).unwrap(), b"v2");
+        if accept {
+            guard.commit_and_cleanup();
+        }
+        drop(guard);
+        assert_eq!(live.exists(), accept);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_drift() {
@@ -1629,7 +1728,8 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         activate_manager: false,
     };
 
-    // 1. Concurrent frontend + cargo build where cargo fails -> static/vite restored & snapshot removed.
+    // Observe the serving path while Cargo is still running. Restoring it
+    // after the failure cannot undo a response already seen by a browser.
     {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1642,16 +1742,26 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         let plan = make_plan(true, true);
         let noop_script = root.join("noop.sh");
         write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
+        let (built, finished) = std::sync::mpsc::channel();
         let hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(move |_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
                 );
                 write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+                built.send(()).unwrap();
                 Ok(5)
             }),
-            build_rust: Box::new(|_, _, _| Err("cargo build failed: synthetic error".into())),
+            build_rust: Box::new(move |r, _, _| {
+                finished.recv().unwrap();
+                assert_eq!(
+                    fs::read(r.join("static/vite/manifest.json")).unwrap(),
+                    v1_manifest
+                );
+                assert!(!r.join("static/vite/assets/v2.js").exists());
+                Err("cargo build failed: synthetic error".into())
+            }),
             ..PublishHooks::default()
         };
         let err = match build_and_activate_release_with(
@@ -1695,7 +1805,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         write_executable_script(&noop_script, "#!/bin/sh\nexit 0\n");
         let head_moved = head2.clone();
         let hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -1757,7 +1867,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         let plan = make_plan(true, false);
         let head_same = head1.clone();
         let verify_fail_hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -1765,8 +1875,14 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
                 Ok(3)
             }),
             read_head: Box::new(move |_| Ok(head_same)),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
-            verify_bytes: Box::new(|_, _, _, _, _| Err("build-literals-unverified: test".into())),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            verify_bytes: Box::new(move |r, _, _, _, _| {
+                assert_eq!(
+                    fs::read(r.join("static/vite/manifest.json")).unwrap(),
+                    v1_manifest
+                );
+                Err("build-literals-unverified: test".into())
+            }),
             ..PublishHooks::default()
         };
         let err = match build_and_activate_release_with(
@@ -1795,7 +1911,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         write_executable_script(&fail_script, "#!/bin/sh\necho release boom >&2\nexit 9\n");
         let head_same = head1.clone();
         let release_fail_hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -1803,7 +1919,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
                 Ok(3)
             }),
             read_head: Box::new(move |_| Ok(head_same)),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             verify_bytes: Box::new(|_, _, _, _, _| {
                 Ok(ByteBindingProof {
                     verified: true,
@@ -1837,7 +1953,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         // 3c. Restart script fails after release slot flip -> restores v1.
         let head_same = head1.clone();
         let restart_fail_hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -1845,7 +1961,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
                 Ok(3)
             }),
             read_head: Box::new(move |_| Ok(head_same)),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             verify_bytes: Box::new(|_, _, _, _, _| {
                 Ok(ByteBindingProof {
                     verified: true,
@@ -1890,7 +2006,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
         );
         let head_same = head1.clone();
         let ok_hooks = PublishHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -1899,7 +2015,7 @@ fn publish_archives_release_frontend_and_restores_on_mid_build_failure_and_head_
                 Ok(7)
             }),
             read_head: Box::new(move |_| Ok(head_same)),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             verify_bytes: Box::new(|_, _, _, _, _| {
                 Ok(ByteBindingProof {
                     verified: true,
@@ -2006,7 +2122,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
         &receipt_script,
         true,
         FrontendRefreshHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -2014,7 +2130,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
                 write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
                 Ok(2)
             }),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             measure_live_manifest: Box::new(|_| Ok(sha256_bytes(b"stale-live"))),
             run_smoke: Box::new(|_, _, _, _| unreachable!("smoke must not run on mismatch")),
         },
@@ -2038,7 +2154,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
         &receipt_script,
         true,
         FrontendRefreshHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -2046,7 +2162,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
                 write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
                 Ok(2)
             }),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             measure_live_manifest: Box::new(move |_| Ok(v2_sha_for_smoke)),
             run_smoke: Box::new(|_, _, _, _| (false, 1, 10, "smoke boom".into())),
         },
@@ -2069,14 +2185,14 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
         &fail_receipt,
         true,
         FrontendRefreshHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
                 );
                 Ok(2)
             }),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             measure_live_manifest: Box::new(move |_| Ok(v2_sha_for_receipt)),
             run_smoke: Box::new(|_, _, _, _| (true, 0, 5, String::new())),
         },
@@ -2096,7 +2212,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
         &receipt_script,
         true,
         FrontendRefreshHooks {
-            build_frontend: Box::new(|r, _, _| {
+            build_frontend: Box::new(|_, r, _| {
                 write_file_atomically(
                     &r.join("static/vite/manifest.json"),
                     br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -2104,7 +2220,7 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
                 write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
                 Ok(9)
             }),
-            measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+            measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
             measure_live_manifest: Box::new(move |_| Ok(v2_sha_ok)),
             run_smoke: Box::new(|_, _, _, _| (true, 0, 5, String::new())),
         },
@@ -2826,7 +2942,7 @@ esac
     };
 
     let fe_hooks = |manifest_sha: String| FrontendRefreshHooks {
-        build_frontend: Box::new(|r, _, _| {
+        build_frontend: Box::new(|_, r, _| {
             write_file_atomically(
                 &r.join("static/vite/manifest.json"),
                 br#"{"main":{"file":"assets/v2.js"}}"#,
@@ -2834,7 +2950,7 @@ esac
             write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
             Ok(4)
         }),
-        measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+        measure_frontend: Box::new(|_, _| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
         measure_live_manifest: Box::new(move |_| Ok(manifest_sha)),
         run_smoke: Box::new(|_, _, _, _| (true, 0, 2, String::new())),
     };
@@ -3228,7 +3344,9 @@ esac
                 total_started: Instant::now(),
             },
             FrontendRefreshHooks {
-                measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+                measure_frontend: Box::new(|_, _| {
+                    Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))
+                }),
                 ..FrontendRefreshHooks::default()
             },
         )
@@ -3276,7 +3394,9 @@ esac
                 total_started: Instant::now(),
             },
             FrontendRefreshHooks {
-                measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+                measure_frontend: Box::new(|_, _| {
+                    Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))
+                }),
                 ..FrontendRefreshHooks::default()
             },
         )

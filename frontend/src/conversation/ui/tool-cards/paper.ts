@@ -3,15 +3,21 @@
  */
 import type { ToolChip, ToolPresenter, ToolPresenterContext } from './contracts';
 import {
-  checkRowHtml, disclosureHtml, escape, fieldHtml, listHtml, proseHtml, sectionHtml,
+  checkRowHtml, disclosureHtml, escape, fieldHtml, leadHtml, listHtml, proseHtml, sectionHtml,
 } from './markup';
 import { list, record, text, type ToolView, type UnknownRecord } from './values';
 
-function status(view: ToolView, { t }: ToolPresenterContext): ToolChip | null {
+function issueLabel(result: UnknownRecord, { t }: ToolPresenterContext): string {
+  return result.status === 'stage_failed' && result.error === 'research_document_provider_region_unavailable'
+    ? t('toolCard.paper.modelUnavailable') : t('toolCard.paper.blocked');
+}
+
+function status(view: ToolView, context: ToolPresenterContext): ToolChip | null {
+  const { t } = context;
   const result = view.result;
   if (view.partial || !result || result.ok !== true || !text(view.args.task_id)
       || view.args.task_id !== result.task_id) return null;
-  if (result.status === 'stage_failed') return { tone: 'err', label: t('toolCard.paper.blocked') };
+  if (result.status === 'stage_failed') return { tone: 'err', label: issueLabel(result, context) };
   if (result.status === 'running') return { tone: 'info', label: t('toolCard.status.running') };
   if (result.status === 'delivered' && result.stage === 'done' && text(result.delivery)
       && !result.error && !list(result.errors).length) {
@@ -22,6 +28,19 @@ function status(view: ToolView, { t }: ToolPresenterContext): ToolChip | null {
 
 function resultIds(row: UnknownRecord): string[] {
   return [...new Set(list(row.fact_ids).map(text).filter(Boolean))];
+}
+
+function claimRows(result: UnknownRecord) {
+  const quoted: UnknownRecord[] = [];
+  const unquoted: string[] = [];
+  for (const value of list(result.claims)) {
+    const row = record(value);
+    const claim = text(row.claim);
+    if (!claim) continue;
+    if (text(row.evidence)) quoted.push(row);
+    else unquoted.push(claim);
+  }
+  return { quoted, unquoted };
 }
 
 function quotedResults(row: UnknownRecord, { t }: ToolPresenterContext): string {
@@ -38,13 +57,39 @@ function quotedResults(row: UnknownRecord, { t }: ToolPresenterContext): string 
     listHtml(['<li>' + literal + '</li>'], 'ptool-coord-quotes'), false, text(row.claim));
 }
 
+function criterion(context: ToolPresenterContext, label: string, value: unknown): string {
+  const description = text(value);
+  const detail = description ? proseHtml(context, description, true) : escape(context.t('toolCard.paper.notProvided'));
+  return '<dt>' + escape(label) + '</dt><dd>' + detail + '</dd>';
+}
+
+// The outline contains the writer's proposals. Only the evidence audit
+// supplies findings, even when a proposed title asserts a stronger result.
+function draftChoices(result: UnknownRecord, context: ToolPresenterContext): string {
+  const { t } = context;
+  const opening = text(result.opening_rationale);
+  const options = list(result.title_options).map(record).filter(row => text(row.title));
+  if (!opening && !options.length) return '';
+  const suggestions = listHtml(options.map(row =>
+    '<li class="ptool-coord-prose ptool-coord-nested"><div>' + proseHtml(context, text(row.title), true) + '</div>'
+    + '<dl class="ptool-paper-plan">'
+    + criterion(context, t('toolCard.paper.support'), row.support)
+    + criterion(context, t('toolCard.paper.difference'), row.difference)
+    + criterion(context, t('toolCard.paper.boundary'), row.boundary)
+    + '</dl></li>'));
+  return disclosureHtml(t('toolCard.paper.draftChoices'),
+    '<div class="ptool-coord-prose ptool-coord-section">' + leadHtml(t('toolCard.paper.verifyDraft'))
+    + (opening ? sectionHtml(t('toolCard.paper.opening'), proseHtml(context, opening, true)) : '')
+    + suggestions + '</div>');
+}
+
 export const PAPER_PROGRESS: ToolPresenter = {
   applies: (view, context) => !!status(view, context),
   title: (_, { t }) => t('toolCard.paper.title'),
   summary(view, context) {
     const result = record(view.result);
     const requests = list(result.experiment_requests).length;
-    const findings = list(result.claims).length;
+    const findings = claimRows(result).quoted.length;
     const state = status(view, context);
     return {
       text: findings && requests ? context.t('toolCard.paper.summary', { findings, requests })
@@ -57,30 +102,37 @@ export const PAPER_PROGRESS: ToolPresenter = {
     const result = record(view.result);
     const { t } = context;
     const prose = (value: unknown) => proseHtml(context, text(value), true);
-    const errors = list(result.errors).map(text).filter(Boolean);
-    const findings = list(result.claims).map(record);
+    const errors = new Set(list(result.errors).map(text).filter(Boolean));
+    if (result.status === 'stage_failed') {
+      const reason = text(result.provider_hint) || (errors.size ? '' : text(result.error));
+      if (reason) errors.add(reason);
+    }
+    const { quoted: findings, unquoted } = claimRows(result);
     const requests = list(result.experiment_requests).map(record);
-    const issues = sectionHtml(t('toolCard.paper.problems'), listHtml(errors.map((message) =>
-      checkRowHtml('unmet', t('toolCard.paper.blocked'), prose(message)))));
+    const issues = sectionHtml(t('toolCard.paper.problems'), listHtml([...errors].map(message =>
+      checkRowHtml('unmet', issueLabel(result, context), prose(message)))));
     const measured = sectionHtml(t('toolCard.paper.findings', { n: findings.length }), findings.map((row) =>
       '<div class="ptool-coord-prose"><div>' + prose(row.claim) + '</div>'
       + quotedResults(row, context) + '</div>').join(''));
-    const criterion = (label: string, value: unknown) =>
-      '<dt>' + escape(label) + '</dt><dd>' + prose(value) + '</dd>';
+    const unsupported = sectionHtml(t('toolCard.paper.unquoted'), listHtml(unquoted.map(claim =>
+      checkRowHtml('unknown', t('toolCard.check.unknown'), prose(claim)))));
     const proposed = sectionHtml(t('toolCard.paper.requests', { n: requests.length }), requests.map((row) =>
       '<div class="ptool-coord-prose ptool-coord-nested"><div>' + prose(row.claim) + '</div>'
       + '<dl class="ptool-paper-plan">'
-      + criterion(t('toolCard.paper.comparison'), row.comparison)
-      + criterion(t('toolCard.paper.metric'), row.metric)
-      + criterion(t('toolCard.paper.falsifier'), row.falsifier)
+      + criterion(context, t('toolCard.paper.comparison'), row.comparison)
+      + criterion(context, t('toolCard.paper.metric'), row.metric)
+      + criterion(context, t('toolCard.paper.falsifier'), row.falsifier)
       + '</dl></div>').join(''));
+    const review = typeof result.self_review === 'boolean'
+      ? fieldHtml(t('toolCard.paper.reviewSetup'), escape(result.self_review
+        ? t('toolCard.paper.sameModel') : t('toolCard.paper.otherModel'))) : '';
     const delivery = result.status === 'delivered'
       ? fieldHtml(t('toolCard.field.published'), escape(text(result.delivery))) : '';
-    return issues + measured + proposed + delivery
+    return issues + measured + unsupported + proposed + draftChoices(result, context) + review + delivery
       || fieldHtml(t('toolCard.field.status'), escape(status(view, context)?.label ?? ''));
   },
   debug(view, { t }) {
-    return list(view.result?.claims).map((row, index) =>
-      [t('toolCard.paper.resultIds', { n: index + 1 }), resultIds(record(row)).join(', ')] as const);
+    return claimRows(record(view.result)).quoted.map((row, index) =>
+      [t('toolCard.paper.resultIds', { n: index + 1 }), resultIds(row).join(', ')] as const);
   },
 };

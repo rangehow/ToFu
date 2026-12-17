@@ -253,7 +253,8 @@ impl WalBarrierShared {
         path: &Path,
         offset: u64,
         next_len: u64,
-        parts: &[&[u8]],
+        parts: &[io::IoSlice<'_>],
+        frame_count: usize,
     ) -> io::Result<bool> {
         let mut state = self
             .state
@@ -275,7 +276,7 @@ impl WalBarrierShared {
         if let Some(error) = &state.error {
             return Err(error.replicate());
         }
-        if !state.writes.queue(offset, parts)? {
+        if !state.writes.queue(offset, parts, frame_count)? {
             return Ok(false);
         }
         state.requested_len = state.requested_len.max(next_len);
@@ -353,8 +354,7 @@ impl WalBarrierShared {
             let mut state = self.state.lock().unwrap();
             (state.path.clone(), state.requested_len, state.writes.take())
         };
-        let count = frames.len();
-        let bytes = frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+        let (count, bytes) = (frames.frame_count, frames.bytes);
         let mut wrote = false;
         let mut batches = 0;
         let result = (|| {
@@ -365,7 +365,7 @@ impl WalBarrierShared {
                     ..Default::default()
                 },
             )?;
-            batches = write_buffer::write_frames(file.as_mut(), &frames)?;
+            batches = write_buffer::write_frames(file.as_mut(), &frames.chunks)?;
             wrote = true;
             self.note_written(&path, len);
             file.sync_data()
@@ -397,8 +397,7 @@ impl WalBarrierShared {
             let mut state = self.state.lock().unwrap();
             (state.path.clone(), state.requested_len, state.writes.take())
         };
-        let count = frames.len();
-        let bytes = frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+        let (count, bytes) = (frames.frame_count, frames.bytes);
         let mut batches = 0;
         let result = (|| -> io::Result<()> {
             let mut file = vfs.open(
@@ -408,7 +407,7 @@ impl WalBarrierShared {
                     ..Default::default()
                 },
             )?;
-            batches = write_buffer::write_frames(file.as_mut(), &frames)?;
+            batches = write_buffer::write_frames(file.as_mut(), &frames.chunks)?;
             Ok(())
         })();
         drop(frames);
@@ -764,7 +763,7 @@ impl WalBarrierDriver {
             }
         }
         if let Ok(mut state) = self.barrier.state.lock() {
-            state.writes.pending.clear();
+            state.writes.take();
             state.writes.retained_bytes = 0;
         }
         drained.map(|_| ())
@@ -844,8 +843,7 @@ fn run_wal_barrier_with_sync_hook(
             return;
         }
         if !failed && requested_len > synced_len {
-            let frame_count = frames.len();
-            let frame_bytes = frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+            let (frame_count, frame_bytes) = (frames.frame_count, frames.bytes);
             let mut batches_written = 0;
             let mut write_nanos = 0;
             let mut wrote = false;
@@ -866,10 +864,10 @@ fn run_wal_barrier_with_sync_hook(
                 }
                 let (_, file, allocated_len) = handle.as_mut().expect("opened WAL worker handle");
                 let started = std::time::Instant::now();
-                if !frames.is_empty() {
+                if !frames.chunks.is_empty() {
                     ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
                 }
-                let written = write_frames_and_track(file.as_mut(), &frames, allocated_len);
+                let written = write_frames_and_track(file.as_mut(), &frames.chunks, allocated_len);
                 write_nanos = started.elapsed().as_nanos() as u64;
                 batches_written = written?;
                 wrote = true;
@@ -927,7 +925,7 @@ fn run_wal_barrier_with_sync_hook(
 
 fn write_frames_and_track(
     file: &mut dyn VfsFile,
-    frames: &std::collections::VecDeque<write_buffer::WriteFrame>,
+    frames: &std::collections::VecDeque<write_buffer::QueuedWrite>,
     allocated_len: &mut u64,
 ) -> io::Result<usize> {
     let batches = write_buffer::write_frames(file, frames)?;
@@ -953,7 +951,7 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
                     return;
                 }
                 if state.error.is_none() {
-                    if !state.writes.pending.is_empty() {
+                    if !state.writes.pending.chunks.is_empty() {
                         break (state.path.clone(), state.requested_len, state.writes.take());
                     }
                     // Inline appends queued behind written frames: no frame
@@ -973,8 +971,7 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
                 };
             }
         };
-        let frame_count = frames.len();
-        let frame_bytes = frames.iter().map(|f| f.bytes.len()).sum::<usize>();
+        let (frame_count, frame_bytes) = (frames.frame_count, frames.bytes);
         let started = std::time::Instant::now();
         let result = (|| -> io::Result<usize> {
             if handle
@@ -993,7 +990,7 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
             }
             let (_, file, allocated_len) = handle.as_mut().expect("opened WAL writer handle");
             ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
-            write_frames_and_track(file.as_mut(), &frames, allocated_len)
+            write_frames_and_track(file.as_mut(), &frames.chunks, allocated_len)
         })();
         let write_nanos = started.elapsed().as_nanos() as u64;
         drop(frames);
@@ -1389,41 +1386,45 @@ impl ActiveLog {
     ) -> io::Result<[u8; 32]> {
         let (leading, trailing, hash) = encode_frame_parts(sequence, parent_hash, payload)?;
         let record_len = leading.len() + payload.len() + trailing.len();
-        let current_len = self.len;
-        let next_len = current_len
-            .checked_add(record_len as u64)
-            .ok_or_else(|| invalid_data("active WAL length overflow"))?;
-        crate::fsync_stats::note_wal_append();
-        // Both tiers hand the physical write to the barrier worker, so no
-        // caller holds the authority mutex across file I/O; the tiers differ
-        // only in the frontier that acknowledges (`wait_acknowledged`).
-        if let Some(barrier) = &self.barrier {
-            if barrier.queue_write(
-                &self.path,
-                current_len,
-                next_len,
-                &[&leading, payload, &trailing],
-            )? {
-                crate::fsync_stats::note_wal_encoded_bytes(next_len - current_len);
-                self.len = next_len;
-                return Ok(hash);
-            }
-        }
-        let _inline =
-            crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL_INLINE_WRITE);
-        // A failure proven to have written nothing leaves the log as it was
-        // (`vfs::NothingWritten`); the engine decides whether that needs reopen.
-        self.file.write_all_vectored_at_proving_nothing_written(
-            current_len,
+        self.submit_frames(
             &mut [
                 io::IoSlice::new(&leading),
                 io::IoSlice::new(payload),
                 io::IoSlice::new(&trailing),
             ],
+            record_len,
+            1,
         )?;
+        Ok(hash)
+    }
+
+    /// Submit the whole group at one boundary. A later frame's space
+    /// refusal must never certify that no earlier byte was written.
+    fn submit_frames(
+        &mut self,
+        parts: &mut [io::IoSlice<'_>],
+        record_len: usize,
+        frame_count: usize,
+    ) -> io::Result<()> {
+        let current_len = self.len;
+        let next_len = current_len
+            .checked_add(record_len as u64)
+            .ok_or_else(|| invalid_data("active WAL length overflow"))?;
+        crate::fsync_stats::note_wal_append();
+        if let Some(barrier) = &self.barrier {
+            if barrier.queue_write(&self.path, current_len, next_len, parts, frame_count)? {
+                crate::fsync_stats::note_wal_encoded_bytes(next_len - current_len);
+                self.len = next_len;
+                return Ok(());
+            }
+        }
+        let _inline =
+            crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL_INLINE_WRITE);
+        self.file
+            .write_all_vectored_at_proving_nothing_written(current_len, parts)?;
         self.note_appended(next_len - current_len, next_len)?;
         self.len = next_len;
-        Ok(hash)
+        Ok(())
     }
 
     fn note_appended(&mut self, record_bytes: u64, next_len: u64) -> io::Result<()> {
@@ -1457,10 +1458,9 @@ impl ActiveLog {
     /// Appends one durability group under one durability barrier. Every
     /// record remains independently framed and hash chained so recovery can
     /// retain only a complete prefix when the write is torn. With a barrier
-    /// worker attached each frame queues to it exactly like `append` — no
-    /// authority holder performs the physical write inline — and the group
-    /// still posts a single frontier witness. Without one, the whole group
-    /// stays one inline vectored write.
+    /// worker attached all frames queue together under one lock. The worker
+    /// observes one frontier for the group. An inline write borrows payloads
+    /// using the same vectored interface as a single record.
     pub fn append_batch(
         &mut self,
         first_sequence: u64,
@@ -1496,48 +1496,15 @@ impl ActiveLog {
             hashes.push(hash);
             parent = hash;
         }
-        let current_len = self.len;
-        let next_len = current_len
-            .checked_add(group_bytes as u64)
-            .ok_or_else(|| invalid_data("active WAL length overflow"))?;
-        crate::fsync_stats::note_wal_append();
-        if let Some(barrier) = self.barrier.clone() {
-            let mut offset = current_len;
-            for (payload, (leading, trailing)) in payloads.iter().zip(&frames) {
-                let next = offset + (leading.len() + payload.len() + trailing.len()) as u64;
-                if !barrier.queue_write(&self.path, offset, next, &[leading, payload, trailing])? {
-                    let _inline = crate::fsync_stats::StageTimer::new(
-                        crate::fsync_stats::STAGE_WAL_INLINE_WRITE,
-                    );
-                    self.file.write_all_vectored_at_proving_nothing_written(
-                        offset,
-                        &mut [
-                            io::IoSlice::new(leading.as_slice()),
-                            io::IoSlice::new(payload),
-                            io::IoSlice::new(trailing.as_slice()),
-                        ],
-                    )?;
-                }
-                offset = next;
-            }
-            self.note_appended(next_len - current_len, next_len)?;
-            self.len = next_len;
-            return Ok(hashes);
-        }
-        let mut bytes = Vec::with_capacity(group_bytes);
+        let mut parts = Vec::with_capacity(payloads.len() * 3);
         for (payload, (leading, trailing)) in payloads.iter().zip(&frames) {
-            bytes.extend_from_slice(leading);
-            bytes.extend_from_slice(payload);
-            bytes.extend_from_slice(trailing);
+            parts.extend([
+                io::IoSlice::new(leading),
+                io::IoSlice::new(payload),
+                io::IoSlice::new(trailing),
+            ]);
         }
-        let _inline =
-            crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL_INLINE_WRITE);
-        self.file.write_all_vectored_at_proving_nothing_written(
-            current_len,
-            &mut [io::IoSlice::new(&bytes)],
-        )?;
-        self.note_appended(next_len - current_len, next_len)?;
-        self.len = next_len;
+        self.submit_frames(&mut parts, group_bytes, payloads.len())?;
         Ok(hashes)
     }
 

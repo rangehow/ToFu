@@ -67,6 +67,9 @@ afterEach(() => {
   vi.doUnmock('./client-crash');
   vi.doUnmock('./features');
   vi.doUnmock('./network');
+  vi.doUnmock('./client-error');
+  vi.doUnmock('./artifacts');
+  vi.doUnmock('./motion');
 });
 
 describe('createLazyAsyncDomain', () => {
@@ -193,6 +196,9 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     'providers',
     'health',
     'clientCrash',
+    'clientError',
+    'artifacts',
+    'motion',
     'features',
     'network',
   ] as const;
@@ -229,7 +235,79 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     ]);
   });
 
-  it('resolves, forwards arguments, and replaces registry slots for all 9 newly lazy domains', async () => {
+  it('serves artifacts and motion sync URL builders without loading modules and matches loaded outputs', async () => {
+    const { transport, requests } = createFakeTransport();
+    const api = createEndpointRegistry(transport, () => 'en');
+    const initialArtifacts = api.artifacts;
+    const initialMotion = api.motion;
+
+    const preArtifacts = {
+      raw: api.artifacts.rawUrl('a/1?b=c'),
+      view: api.artifacts.viewUrl('a/1?b=c'),
+      download: api.artifacts.downloadUrl('a/1?b=c'),
+      exportPdf: api.artifacts.exportPdfUrl('a/1?b=c'),
+    };
+    expect(preArtifacts).toEqual({
+      raw: '/prefix/api/artifacts/a%2F1%3Fb%3Dc/raw',
+      view: '/prefix/api/artifacts/a%2F1%3Fb%3Dc/view',
+      download: '/prefix/api/artifacts/a%2F1%3Fb%3Dc/download',
+      exportPdf: '/prefix/api/artifacts/a%2F1%3Fb%3Dc/export?format=pdf',
+    });
+
+    const preMotion = {
+      fileWithPart: api.motion.fileUrl('m/1', 'video/mp4'),
+      fileEmptyPart: api.motion.fileUrl('m/1', ''),
+      fileOmittedPart: api.motion.fileUrl('m/1', undefined as unknown as string),
+      sceneFile: api.motion.sceneFileUrl('m/1', 'scene/2'),
+      cinemaFile: api.motion.cinemaFileUrl('c/1', 'dir/a b.mp4'),
+      slidesNoRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2),
+      slidesZeroRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2, 0),
+      slidesWithRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2, 7),
+    };
+    expect(preMotion).toEqual({
+      fileWithPart: '/prefix/api/v4/motion/videos/m%2F1/file?part=video%2Fmp4',
+      fileEmptyPart: '/prefix/api/v4/motion/videos/m%2F1/file',
+      fileOmittedPart: '/prefix/api/v4/motion/videos/m%2F1/file',
+      sceneFile: '/prefix/api/v4/motion/videos/m%2F1/scenes/scene%2F2/file',
+      cinemaFile: '/prefix/api/v4/motion/cinema/file?conv_id=c%2F1&path=dir%2Fa%20b.mp4',
+      slidesNoRev: '/prefix/api/v4/slides/page-html?conv_id=c%2F1&path=deck%2F1.html&page=2',
+      slidesZeroRev: '/prefix/api/v4/slides/page-html?conv_id=c%2F1&path=deck%2F1.html&page=2',
+      slidesWithRev: '/prefix/api/v4/slides/page-html?conv_id=c%2F1&path=deck%2F1.html&page=2&v=7',
+    });
+
+    await Promise.resolve();
+    expect(api.artifacts).toBe(initialArtifacts);
+    expect(api.motion).toBe(initialMotion);
+    expect(Object.keys(api.artifacts)).toEqual([]);
+    expect(Object.keys(api.motion)).toEqual([]);
+    expect(requests).toEqual([]);
+
+    await api.artifacts.meta('a/1');
+    await api.motion.status();
+    expect(api.artifacts).not.toBe(initialArtifacts);
+    expect(api.motion).not.toBe(initialMotion);
+    expect(Object.keys(api.artifacts)).toContain('rawUrl');
+    expect(Object.keys(api.motion)).toContain('fileUrl');
+
+    expect({
+      raw: api.artifacts.rawUrl('a/1?b=c'),
+      view: api.artifacts.viewUrl('a/1?b=c'),
+      download: api.artifacts.downloadUrl('a/1?b=c'),
+      exportPdf: api.artifacts.exportPdfUrl('a/1?b=c'),
+    }).toEqual(preArtifacts);
+    expect({
+      fileWithPart: api.motion.fileUrl('m/1', 'video/mp4'),
+      fileEmptyPart: api.motion.fileUrl('m/1', ''),
+      fileOmittedPart: api.motion.fileUrl('m/1', undefined as unknown as string),
+      sceneFile: api.motion.sceneFileUrl('m/1', 'scene/2'),
+      cinemaFile: api.motion.cinemaFileUrl('c/1', 'dir/a b.mp4'),
+      slidesNoRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2),
+      slidesZeroRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2, 0),
+      slidesWithRev: api.motion.cinemaSlidesPageHtmlUrl('c/1', 'deck/1.html', 2, 7),
+    }).toEqual(preMotion);
+  });
+
+  it('resolves, forwards arguments, and replaces registry slots for all 12 lazy domains', async () => {
     const { transport, requests, setResponse } = createFakeTransport();
     const api = createEndpointRegistry(transport, () => 'en');
 
@@ -294,6 +372,33 @@ describe('createEndpointRegistry lazy and eager domains', () => {
       options: { method: 'POST', json: { schema: 'tofu.client-crash/v1' }, onError: 'throw' },
     });
 
+    const clientErrorProxy = api.clientError;
+    setResponse(null);
+    await expect(api.clientError.report({ message: 'audit' })).resolves.toBeNull();
+    expect(api.clientError).not.toBe(clientErrorProxy);
+    expect(requests.at(-1)).toEqual({
+      path: '/api/client-error',
+      options: { method: 'POST', json: { message: 'audit' }, onError: 'null', parse: 'none' },
+    });
+
+    const artifactsProxy = api.artifacts;
+    setResponse({ id: 'a/1' });
+    await expect(api.artifacts.meta('a/1')).resolves.toEqual({ id: 'a/1' });
+    expect(api.artifacts).not.toBe(artifactsProxy);
+    expect(requests.at(-1)).toEqual({
+      path: '/api/v4/artifacts/a%2F1',
+      options: { method: 'GET', onError: 'null' },
+    });
+
+    const motionProxy = api.motion;
+    setResponse({ ready: true });
+    await expect(api.motion.status()).resolves.toEqual({ ready: true });
+    expect(api.motion).not.toBe(motionProxy);
+    expect(requests.at(-1)).toEqual({
+      path: '/api/v4/motion/status',
+      options: { method: 'GET', onError: 'null' },
+    });
+
     const featuresProxy = api.features;
     setResponse(null);
     await api.features.set({ debug_mode: true });
@@ -344,30 +449,69 @@ describe('createEndpointRegistry lazy and eager domains', () => {
     expect(api.health).not.toBe(initialHealth);
   });
 
-  it('keeps boot-path, sync-URL, and fire-and-forget clientError domains eagerly instantiated', async () => {
-    const { transport, requests } = createFakeTransport();
+  it('defers importing client-error, artifacts, and motion and lets clientError.report rejections settle via .catch()', async () => {
+    vi.resetModules();
+    let clientErrorAttempts = 0;
+    let artifactsLoads = 0;
+    let motionLoads = 0;
+    const report = vi.fn(async () => null);
+    vi.doMock('./client-error', () => {
+      clientErrorAttempts += 1;
+      if (clientErrorAttempts === 1) throw new Error('offline client-error chunk');
+      return { createClientErrorEndpoints: () => ({ report }) };
+    });
+    vi.doMock('./artifacts', () => {
+      artifactsLoads += 1;
+      return { createArtifactsEndpoints: () => ({ meta: async () => null }) };
+    });
+    vi.doMock('./motion', () => {
+      motionLoads += 1;
+      return { createMotionEndpoints: () => ({ status: async () => null }) };
+    });
+
+    const { createEndpointRegistry: freshCreateRegistry } = await import('./index');
+    const { transport } = createFakeTransport();
+    const api = freshCreateRegistry(transport, () => 'en');
+    const initialClientError = api.clientError;
+
+    api.artifacts.rawUrl('a/1');
+    api.artifacts.viewUrl('a/1');
+    api.artifacts.downloadUrl('a/1');
+    api.artifacts.exportPdfUrl('a/1');
+    api.motion.fileUrl('m/1', 'video');
+    api.motion.sceneFileUrl('m/1', 's/1');
+    api.motion.cinemaFileUrl('c/1', 'p');
+    api.motion.cinemaSlidesPageHtmlUrl('c/1', 'p', 1, 2);
+    await Promise.resolve();
+    expect(clientErrorAttempts).toBe(0);
+    expect(artifactsLoads).toBe(0);
+    expect(motionLoads).toBe(0);
+
+    let caught: unknown = null;
+    const settled = await Promise.resolve(api.clientError.report({ message: 'offline' })).catch((error: unknown) => {
+      caught = error;
+      return 'caught';
+    });
+    expect(settled).toBe('caught');
+    const err = caught as { message?: string; cause?: { message?: string } } | null;
+    expect(err?.cause?.message ?? err?.message).toContain('offline client-error chunk');
+    expect(api.clientError).toBe(initialClientError);
+
+    await expect(Promise.resolve(api.clientError.report({ message: 'retry' })).catch(() => 'unexpected')).resolves.toBeNull();
+    expect(clientErrorAttempts).toBe(2);
+    expect(report).toHaveBeenCalledWith({ message: 'retry' });
+    expect(api.clientError).not.toBe(initialClientError);
+  });
+
+  it('keeps boot-path domains eagerly instantiated', () => {
+    const { transport } = createFakeTransport();
     const api = createEndpointRegistry(transport, () => 'en');
 
     expect(Object.keys(api.bootstrap)).toContain('get');
     expect(Object.keys(api.users)).toContain('me');
     expect(Object.keys(api.folders)).toContain('list');
     expect(Object.keys(api.activity).length).toBeGreaterThan(0);
-    expect(Object.keys(api.artifacts)).toContain('rawUrl');
-    expect(Object.keys(api.motion)).toContain('fileUrl');
     expect(Object.keys(api.conversations)).toContain('exportMarkdownUrl');
-    // Kept eager because artifacts.js:926 calls Api.clientError.report() without .catch().
-    expect(Object.keys(api.clientError)).toEqual(['report']);
-
-    expect(api.artifacts.rawUrl('a/1')).toBe('/prefix/api/artifacts/a%2F1/raw');
-    expect(api.motion.fileUrl('m-1', 'video')).toBe('/prefix/api/v4/motion/videos/m-1/file?part=video');
     expect(typeof api.conversations.exportMarkdownUrl('c-1')).toBe('string');
-
-    const initialClientError = api.clientError;
-    await api.clientError.report({ message: 'audit' });
-    expect(api.clientError).toBe(initialClientError);
-    expect(requests.at(-1)).toEqual({
-      path: '/api/client-error',
-      options: { method: 'POST', json: { message: 'audit' }, onError: 'null', parse: 'none' },
-    });
   });
 });

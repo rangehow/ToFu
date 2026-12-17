@@ -13,7 +13,8 @@ use tofu_manager::{
     datapaths, envpolicy, log_retention,
     native_engine::{managed_engine_destination, pinned_engine_digest},
     resource_policy::{
-        deployment_storage_backend, sqlite_authority_bytes, tofudb_authority_has_data,
+        configured_storage_connection, deployment_storage_backend, sqlite_authority_bytes,
+        tofudb_authority_has_data,
     },
 };
 
@@ -120,11 +121,7 @@ pub(crate) fn initialize_storage(
     approved_engine_sha256: Option<&str>,
 ) -> Result<(), String> {
     let backend = deployment_storage_backend(project, environment)?;
-    if environment
-        .get("TOFU_STORAGE_CONNECTION_FILE")
-        .is_some_and(|path| !path.is_empty())
-        || backend != "tofudb"
-    {
+    if backend != "tofudb" || configured_storage_connection(environment).is_some() {
         return Ok(());
     }
     let data = datapaths::runtime_base(project, environment).join("data");

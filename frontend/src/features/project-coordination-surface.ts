@@ -17,7 +17,7 @@ import type {
   CoordinatorProgressReviveResponse,
   CoordinatorReportState,
 } from '../api/project-coordination.generated';
-import { coordinationText } from './project-coordination-board';
+import { coordinationText } from './project-coordination-text';
 import type { RouterWorkerModelControl } from './router-worker-model';
 import type { RouterResourceCharterControl } from './router-resource-charter';
 import { createCoordinatorConversationId } from './coordinator-conversation-id';

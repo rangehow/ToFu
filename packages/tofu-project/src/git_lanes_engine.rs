@@ -134,6 +134,35 @@ fn stale_err(commit: &str, branch: &str) -> ProjectError {
 
 use tofu_bytes_util::truncate_chars;
 
+/// Read both Git output pipes while writing a batch. Git can produce more
+/// than one pipe buffer of replies before it has consumed all the requests.
+pub fn git_output_with_input(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+) -> std::io::Result<std::process::Output> {
+    let Some(data) = input.filter(|bytes| !bytes.is_empty()) else {
+        return cmd.stdin(Stdio::null()).output();
+    };
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(data));
+        let output = child.wait_with_output()?;
+        let sent = writer?
+            .join()
+            .map_err(|_| std::io::Error::other("Git input writer panicked"))?;
+        // On early refusal preserve Git's diagnostic even if stdin broke.
+        if output.status.success() {
+            sent?;
+        }
+        Ok(output)
+    })
+}
+
 fn run_git_cmd(
     git_bin: &str,
     cwd: &Path,
@@ -154,25 +183,8 @@ fn run_git_cmd(
         cmd.env(k, v);
     }
     cmd.args(args);
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ProjectError::os(format!("failed to spawn git: {e}")))?;
-    if let Some(data) = stdin_bytes {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(data);
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| ProjectError::os(format!("failed waiting on git: {e}")))?;
+    let out = git_output_with_input(&mut cmd, stdin_bytes)
+        .map_err(|e| ProjectError::os(format!("failed to execute git: {e}")))?;
     Ok(GitOutput {
         code: out.status.code().unwrap_or(1),
         stdout: out.stdout,
@@ -3480,6 +3492,25 @@ pub fn gom_threshold_git(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn batch_reads_drain_output_while_sending_input() {
+        let dir = TempDirGuard::new("lanes-batch-pipes-").unwrap();
+        let git = |args: &[&str], input: Option<&[u8]>| {
+            lanes_git(dir.path(), args, &HashMap::new(), &[], "", input, true).unwrap()
+        };
+        git(&["init", "--bare"], None);
+        let oid = git(&["hash-object", "-w", "--stdin"], Some(b"binary\x00\n")).stdout_str();
+        // Both request and reply streams exceed a pipe buffer.
+        let batch = oid.repeat(8192);
+        let out = git(&["cat-file", "--batch"], Some(batch.as_bytes()));
+        assert_eq!(
+            out.stdout,
+            format!("{} blob 8\nbinary\0\n\n", oid.trim())
+                .repeat(8192)
+                .as_bytes()
+        );
+    }
 
     #[test]
     fn a_damaged_managed_manifest_is_quarantined_instead_of_read_as_unmanaged() {

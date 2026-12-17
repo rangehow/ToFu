@@ -172,24 +172,8 @@ pub(crate) fn cl_git(
         "maintenance.auto=false",
     ]);
     cmd.args(args);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| landing_err(format!("failed to spawn git: {e}")))?;
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(bytes);
-        }
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| landing_err(format!("failed waiting on git: {e}")))?;
+    let out = git_lanes_engine::git_output_with_input(&mut cmd, stdin_bytes)
+        .map_err(|e| landing_err(format!("failed to execute git: {e}")))?;
     let code = out.status.code().unwrap_or(1);
     let go = GitOut {
         code,

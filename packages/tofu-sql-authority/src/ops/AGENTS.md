@@ -22,8 +22,9 @@ PostgreSQL backends.
 - **Core & conversation/turn domains**:
   - `core.rs` + `core/` (`codecs`, `events`, `invocations`, `project`, `py`,
     `records.rs` + `records/{discovery_birth,discovery_publication,ideate_map,survey_map}.rs`).
-  - `conversations.rs` + `conversations/` (8 modules: `clone`, `diagnostic`,
-    `legacy`, `portable_import`, `search`, `segments`, `support`, `usage`).
+  - `conversations.rs` + `conversations/` (7 modules: `clone`, `diagnostic`,
+    `legacy`, `portable_import`, `search`, `support`, `usage`). Clone and
+    import use `turns::projection_with_stable_segments` for wire normalization.
   - `turns.rs` + `turns/` (29 modules: `core`, `read`, `write`, `head`, `branch`,
     `lifecycle`, `events`, `taskevents`, `segments`, `patch`, `pages`, `visible`,
     `context`, `ledger`, `archives`, `background`, `dispatch`, `worker`, `recover`,

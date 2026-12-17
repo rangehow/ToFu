@@ -907,18 +907,8 @@ fn legacy_route_snapshot(model_id: &str, provider_id: &str) -> Value {
 
 /// `normalize_projection_document(raw)`.
 pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
-    let source = match raw {
-        Value::String(content) => {
-            let mut document = Obj::new();
-            document.insert("content".into(), Value::String(content.clone()));
-            return Ok(document);
-        }
-        Value::Object(map) => map.clone(),
-        _ => {
-            let mut document = Obj::new();
-            document.insert("content".into(), Value::String(String::new()));
-            return Ok(document);
-        }
+    let Value::Object(source) = raw else {
+        return Ok(Obj::from_iter([("content".into(), json!(raw.as_str().unwrap_or_default()))]));
     };
     let mut result = source.clone();
     bound_projection_completion_previews(&mut result);
@@ -951,32 +941,26 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
         let rounds = normalize_tool_rounds(&result["toolRounds"])?;
         result.insert("toolRounds".into(), rounds);
     }
-    if let Some(Value::Array(segments)) = result.get("segments") {
-        let mut normalized = Vec::with_capacity(segments.len());
+    if let Some(Value::Array(segments)) = result.get_mut("segments") {
         for segment in segments {
-            match segment {
-                Value::Object(fields) if fields.get("_round").is_some_and(Value::is_object) => {
-                    let round = normalize_tool_rounds(&Value::Array(vec![fields["_round"].clone()]))?;
-                    let mut fields = fields.clone();
-                    fields.insert("_round".into(), round[0].clone());
-                    normalized.push(Value::Object(fields));
+            if let Some(round) = segment.get_mut("_round") {
+                if let Value::Object(fields) = round {
+                    *round = public_tool_round(fields)?;
                 }
-                other => normalized.push(other.clone()),
             }
         }
-        result.insert("segments".into(), Value::Array(normalized));
     }
-    let origin = normalize_origin(&source)?;
-    let translation = normalize_translation(&source)?;
-    let context_snapshot = normalize_context(&source);
-    let compaction = normalize_compaction(&source);
-    let image_generation = normalize_image_generation(&source)?;
-    let activity_timeline = normalize_activity_timeline(get(&source, "activityTimeline"));
+    let origin = normalize_origin(source)?;
+    let translation = normalize_translation(source)?;
+    let context_snapshot = normalize_context(source);
+    let compaction = normalize_compaction(source);
+    let image_generation = normalize_image_generation(source)?;
+    let activity_timeline = normalize_activity_timeline(get(source, "activityTimeline"));
     let proposed_plan = match source.get("proposedPlan") {
-        Some(Value::Object(plan)) => proposed_plan_document(plan, get(&source, "content")),
+        Some(Value::Object(plan)) => proposed_plan_document(plan, get(source, "content")),
         _ => None,
     };
-    let plan_execution = plan_execution_document(get(&source, "planExecution"));
+    let plan_execution = plan_execution_document(get(source, "planExecution"));
     if let Some(origin) = origin {
         result.insert("origin".into(), Value::Object(origin));
     } else if let Some(author_origin) = source
@@ -1026,7 +1010,7 @@ pub fn normalize_projection_document(raw: &Value) -> OpResult<Obj> {
             result.shift_remove("planExecution");
         }
     }
-    match normalize_rolled_back(get(&source, "rolledBack")) {
+    match normalize_rolled_back(get(source, "rolledBack")) {
         Some(rolled) => {
             result.insert("rolledBack".into(), Value::Array(rolled));
         }

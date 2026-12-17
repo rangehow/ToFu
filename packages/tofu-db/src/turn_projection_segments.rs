@@ -598,9 +598,8 @@ fn is_tool_carrier(value: &Map<String, Value>) -> bool {
         || json_truthy(value.get("toolCallId"))
 }
 
-/// Port of `execution_batch_keys` (`tofu-sql-authority/src/ops/turns/segments.rs`).
-fn execution_batch_keys(values: &[Value]) -> Vec<BatchKey> {
-    let empty = Map::new();
+/// Only visible rounds advance a batch. Keep archive positions for legacy block IDs.
+fn execution_batch_keys(values: &[Value]) -> Vec<(usize, &Map<String, Value>, BatchKey)> {
     let mut occurrence_counts: std::collections::HashMap<BaseKey, usize> =
         std::collections::HashMap::new();
     let mut keys = Vec::with_capacity(values.len());
@@ -609,7 +608,15 @@ fn execution_batch_keys(values: &[Value]) -> Vec<BatchKey> {
     let mut current_key: Option<BatchKey> = None;
     let mut current_has_tool = false;
     for (position, raw_value) in values.iter().enumerate() {
-        let value = raw_value.as_object().unwrap_or(&empty);
+        let Some(value) = raw_value.as_object() else {
+            continue;
+        };
+        if SYNTHETIC_INBOX_MARKERS
+            .iter()
+            .any(|field| json_truthy(value.get(*field)))
+        {
+            continue;
+        }
         let base = execution_batch_key(value, position);
         let (attempt_id, task_id) = execution_identity(value);
         let unscoped = attempt_id.is_empty() && task_id.is_empty();
@@ -640,7 +647,13 @@ fn execution_batch_keys(values: &[Value]) -> Vec<BatchKey> {
             *counter += 1;
             current_has_tool = false;
         }
-        keys.push(current_key.clone().expect("initialized by the first row"));
+        keys.push((
+            position,
+            value,
+            current_key
+                .clone()
+                .expect("initialized by the first visible row"),
+        ));
         current_has_tool = current_has_tool || is_tool_carrier(value);
         previous_base = Some(base);
         previous_value = Some(value);
@@ -768,23 +781,13 @@ fn assemble_segments(content: &str, thinking: &str, rounds: &[Value]) -> Vec<Map
     let mut trailing_first_tool: Option<usize> = None;
     let mut trailing_batch_live = false;
     let mut trailing_batch_prose = false;
-    for (index, raw) in rounds.iter().enumerate() {
-        let Some(round) = raw.as_object() else {
-            continue;
-        };
-        if SYNTHETIC_INBOX_MARKERS
-            .iter()
-            .any(|field| json_truthy(round.get(*field)))
-        {
-            continue;
-        }
-        let batch_key = &ordered_batch_keys[index];
+    for (index, round, batch_key) in &ordered_batch_keys {
         let new_batch = previous_batch_key != Some(batch_key);
         if new_batch {
             previous_batch_key = Some(batch_key);
         }
         let (round_segments, batch_emitted_prose) =
-            build_round_segments(round, index, batch_key, new_batch);
+            build_round_segments(round, *index, batch_key, new_batch);
         segments.extend(round_segments);
         if new_batch {
             trailing_first_tool = Some(segments.len() - 1);
@@ -1374,6 +1377,22 @@ mod tests {
         let missing = json!({"content": ""}).as_object().unwrap().clone();
         assert!(stable_fields(&missing, "assistant", "running").is_err());
         assert!(!is_stable_for_patch(&missing, "assistant", "running"));
+    }
+
+    #[test]
+    fn archived_turn_segments_match_visible_batches() {
+        let cases: Map<String, Value> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/archived_turn_segments.json"
+        ))
+        .unwrap();
+        for (name, case) in cases {
+            let projection = case["projection"].as_object().unwrap();
+            let status = case["status"].as_str().unwrap();
+            let stable = normalize_unattested_projection_fields(projection, "assistant", status);
+            let segments = stable.segments.as_array().unwrap();
+            let ids: Vec<_> = segments.iter().map(|s| &s["blockId"]).collect();
+            assert_eq!(json!(ids), case["blockIds"], "{name}");
+        }
     }
 
     #[test]

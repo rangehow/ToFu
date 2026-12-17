@@ -31,6 +31,7 @@ const RESUMABLE_FINISH_REASONS: &[&str] = &[
 
 const LIVE_ROUND_STATUSES: &[&str] = &[
     "queued",
+    "running",
     "searching",
     "executing",
     "pending_approval",
@@ -932,71 +933,40 @@ mod tests {
         assert_eq!(merged[2]["type"], "tool_use");
     }
 
+    fn assert_archived_case(name: &str) -> Vec<Value> {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/archived_turn_segments.json"
+        ))
+        .unwrap();
+        let case = &cases[name];
+        let projection = &case["projection"];
+        let segments = assemble_archived_rounds_and_tail(
+            projection["toolRounds"].as_array().unwrap(),
+            projection["content"].as_str().unwrap(),
+            projection["thinking"].as_str().unwrap(),
+        );
+        assert_eq!(json!(block_ids(&segments)), case["blockIds"], "{name}");
+        segments
+    }
+
     #[test]
-    fn archived_tail_stays_outside_a_tool_batch_across_interruption_and_recovery() {
-        let mut rounds = [
-            json!({
-                "attemptId": "a", "llmRound": 1, "roundNum": 1,
-                "toolCallId": "read", "status": "done"
-            }),
-            json!({"_programSynthetic": true, "_programCallId": "program", "roundNum": 2}),
-            json!({
-                "attemptId": "a", "llmRound": 1, "roundNum": 3,
-                "toolCallId": "check", "status": "executing"
-            }),
-        ];
+    fn archived_turn_segments_across_interruption_and_recovery() {
+        let interrupted = assert_archived_case("interrupted");
+        assert_eq!(interrupted[1]["text"], "Checking");
 
-        let interrupted = assemble_archived_rounds_and_tail(&rounds, "Checking", "plan");
-        assert_eq!(
-            block_ids(&interrupted),
-            [
-                "thinking:terminal",
-                "text:terminal",
-                "tool:read",
-                "tool:check"
-            ]
-        );
-
-        rounds[2]["status"] = json!("done");
-        rounds[2]["toolContent"] = json!("ok");
-        let recovered = assemble_archived_rounds_and_tail(&rounds, "Checked", "result");
-        assert_eq!(
-            block_ids(&recovered),
-            [
-                "tool:read",
-                "tool:check",
-                "thinking:terminal",
-                "text:terminal"
-            ]
-        );
+        let recovered = assert_archived_case("recovered");
         assert_eq!(recovered[1]["result"]["content"], "ok");
         assert_eq!(recovered[3]["text"], "Checked");
     }
 
     #[test]
-    fn skipped_rows_preserve_restart_occurrences_and_legacy_positions() {
-        let rounds = [
-            json!({"llmRound": 0, "roundNum": 1, "toolCallId": "first"}),
-            Value::Null,
-            json!({"_userSteerInject": true, "llmRound": 0, "roundNum": 9000001}),
-            json!({"llmRound": 0, "roundNum": 2, "toolCallId": "second"}),
-            json!({
-                "llmRound": 0, "roundNum": 1, "toolCallId": "retry", "assistantContent": "Resuming"
-            }),
-            json!({"assistantContent": "Legacy"}),
-        ];
-        let segments = assemble_archived_rounds_and_tail(&rounds, "", "");
-        assert_eq!(
-            block_ids(&segments),
-            [
-                "tool:first",
-                "tool:second",
-                "text:llm-0:occurrence-1",
-                "tool:retry",
-                "text:legacy-5",
-                "tool:legacy-5",
-            ]
-        );
+    fn archived_turn_segments_keep_running_tool_narration_before_the_batch() {
+        assert_archived_case("runningAfterGap");
+    }
+
+    #[test]
+    fn archived_turn_segments_preserve_restart_occurrences_and_legacy_positions() {
+        assert_archived_case("restart");
     }
 
     #[test]

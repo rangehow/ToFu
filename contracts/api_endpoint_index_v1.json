@@ -7776,6 +7776,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/licensing/admin/fulfillment",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Record verified delivery or a completed full refund",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_admin_fulfillment",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/licensing.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/licensing/admin/init-key",
       "transport": "http",
       "responseContract": "tofu.api/v4",

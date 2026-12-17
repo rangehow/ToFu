@@ -11,10 +11,7 @@ pub fn random_bytes(count: usize) -> Vec<u8> {
 }
 
 pub fn random_hex(bytes: usize) -> String {
-    random_bytes(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(random_bytes(bytes))
 }
 
 #[cfg(test)]

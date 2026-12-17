@@ -282,12 +282,7 @@ impl NativeCheckpointStore {
         let proof = ClaimReplay {
             source_uuid: source_uuid.into(),
             archive_uuid,
-            mutation_sha256: record
-                .identity
-                .request_digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
+            mutation_sha256: hex::encode(record.identity.request_digest),
             context_sha256: mutation.context_sha256,
             claim: mutation.claim,
             updated_at_ms: mutation.updated_at_ms,

@@ -58,7 +58,7 @@ fn random_token() -> String {
             std::process::id()
         )));
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {

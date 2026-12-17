@@ -555,12 +555,7 @@ impl NativeCheckpointStore {
             self.header_bytes,
         )
         .map_err(map_io)?;
-        let digest = record
-            .identity
-            .request_digest
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>();
+        let digest = hex::encode(record.identity.request_digest);
         let mut expected_receipt =
             serde_json::json!({"source_uuid":source_uuid,"version":next,"digest":digest});
         if let Some(archive_uuid) = archive_uuid {

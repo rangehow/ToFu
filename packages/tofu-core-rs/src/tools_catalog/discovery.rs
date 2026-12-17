@@ -1,10 +1,6 @@
 //! Discovery vocabulary, request-local native routing, sticky exposure state,
 //! search tokenization/concept expansion, and bounded Tool Search disclosure state.
 //!
-//! Mirrors `packages/tofu-core-rs/src/tools_catalog`, `packages/tofu-core-rs/src/tools_catalog`,
-//! `packages/tofu-core-rs/src/tools_catalog`, and the search-concept tokenizer of
-//! `packages/tofu-core-rs/src/tools_catalog`.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -22,118 +18,124 @@ const SIGNATURE_ARGUMENT_NAME_LIMIT: usize = 16;
 const SIGNATURE_ARGUMENT_NAME_LENGTH: usize = 64;
 const STICKY_TTL_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
-pub const CAPABILITY_SEARCH_CONCEPTS: &[(&str, &[&str])] = &[
-    (
+const SLIDES_CONCEPT: (&str, &[&str]) = (
+    "slides",
+    &[
         "slides",
-        &[
-            "slides",
-            "slide",
-            "deck",
-            "presentation",
-            "powerpoint",
-            "ppt",
-            "pptx",
-            "keynote",
-            "slide deck",
-            "幻灯片",
-            "演示文稿",
-            "演示",
-            "课件",
-            "路演",
-        ],
-    ),
-    (
+        "slide",
+        "deck",
+        "presentation",
+        "powerpoint",
+        "ppt",
+        "pptx",
+        "keynote",
+        "slide deck",
+        "幻灯片",
+        "演示文稿",
+        "演示",
+        "课件",
+        "路演",
+    ],
+);
+const VIDEO_CONCEPT: (&str, &[&str]) = (
+    "video",
+    &[
         "video",
-        &[
-            "video",
-            "videos",
-            "film",
-            "films",
-            "clip",
-            "clips",
-            "short video",
-            "motion graphics",
-            "mg animation",
-            "视频",
-            "短视频",
-            "影片",
-            "短片",
-            "宣传片",
-            "科普视频",
-            "视频成片",
-        ],
-    ),
-    (
+        "videos",
+        "film",
+        "films",
+        "clip",
+        "clips",
+        "short video",
+        "motion graphics",
+        "mg animation",
+        "视频",
+        "短视频",
+        "影片",
+        "短片",
+        "宣传片",
+        "科普视频",
+        "视频成片",
+    ],
+);
+const IMAGE_CONCEPT: (&str, &[&str]) = (
+    "image",
+    &[
         "image",
-        &[
-            "image",
-            "images",
-            "picture",
-            "pictures",
-            "photo",
-            "illustration",
-            "cover image",
-            "poster",
-            "artwork",
-            "图片",
-            "图像",
-            "封面图",
-            "配图",
-            "海报",
-            "插画",
-        ],
-    ),
-    (
-        "page_render",
-        &[
-            "render",
-            "rendered",
-            "render page",
-            "page preview",
-            "preview",
-            "headless browser",
-            "chromium",
-            "visual check",
-            "frontend preview",
-            "webpage preview",
-            "ui",
-            "渲染",
-            "预览",
-            "实际打开",
-            "真实浏览器",
-            "看看效果",
-            "网页效果",
-            "页面效果",
-            "前端页面",
-            "界面效果",
-        ],
-    ),
-    (
-        "browser_action",
-        &[
-            "click",
-            "press",
-            "tap",
-            "type",
-            "fill",
-            "input",
-            "submit",
-            "navigate",
-            "browse",
-            "dropdown",
-            "checkbox",
-            "scroll",
-            "web page",
-            "webpage",
-            "website",
-            "button",
-            "form field",
-            "浏览器",
-            "网页操作",
-            "点击页面",
-            "网页填写",
-        ],
-    ),
+        "images",
+        "picture",
+        "pictures",
+        "photo",
+        "illustration",
+        "cover image",
+        "poster",
+        "artwork",
+        "图片",
+        "图像",
+        "封面图",
+        "配图",
+        "海报",
+        "插画",
+    ],
+);
+const PAGE_RENDER_CONCEPT: (&str, &[&str]) = (
+    "page_render",
+    &[
+        "render",
+        "rendered",
+        "render page",
+        "page preview",
+        "preview",
+        "headless browser",
+        "chromium",
+        "visual check",
+        "frontend preview",
+        "webpage preview",
+        "ui",
+        "渲染",
+        "预览",
+        "实际打开",
+        "真实浏览器",
+        "看看效果",
+        "网页效果",
+        "页面效果",
+        "前端页面",
+        "界面效果",
+    ],
+);
+const BROWSER_ACTION_CONCEPT: (&str, &[&str]) = (
+    "browser_action",
+    &[
+        "click",
+        "press",
+        "tap",
+        "type",
+        "fill",
+        "input",
+        "submit",
+        "navigate",
+        "browse",
+        "dropdown",
+        "checkbox",
+        "scroll",
+        "web page",
+        "webpage",
+        "website",
+        "button",
+        "form field",
+        "浏览器",
+        "网页操作",
+        "点击页面",
+        "网页填写",
+    ],
+);
+
+pub const CAPABILITY_SEARCH_CONCEPTS: &[(&str, &[&str])] = &[
+    SLIDES_CONCEPT,
+    VIDEO_CONCEPT,
+    IMAGE_CONCEPT,
+    PAGE_RENDER_CONCEPT,
+    BROWSER_ACTION_CONCEPT,
 ];
 
 /// Return the shared capability-search vocabulary once.
@@ -465,117 +467,11 @@ pub const SEARCH_CONCEPTS: &[(&str, &[&str])] = &[
         ],
     ),
     // CAPABILITY_SEARCH_CONCEPTS merged in exact declaration order
-    (
-        "slides",
-        &[
-            "slides",
-            "slide",
-            "deck",
-            "presentation",
-            "powerpoint",
-            "ppt",
-            "pptx",
-            "keynote",
-            "slide deck",
-            "幻灯片",
-            "演示文稿",
-            "演示",
-            "课件",
-            "路演",
-        ],
-    ),
-    (
-        "video",
-        &[
-            "video",
-            "videos",
-            "film",
-            "films",
-            "clip",
-            "clips",
-            "short video",
-            "motion graphics",
-            "mg animation",
-            "视频",
-            "短视频",
-            "影片",
-            "短片",
-            "宣传片",
-            "科普视频",
-            "视频成片",
-        ],
-    ),
-    (
-        "image",
-        &[
-            "image",
-            "images",
-            "picture",
-            "pictures",
-            "photo",
-            "illustration",
-            "cover image",
-            "poster",
-            "artwork",
-            "图片",
-            "图像",
-            "封面图",
-            "配图",
-            "海报",
-            "插画",
-        ],
-    ),
-    (
-        "page_render",
-        &[
-            "render",
-            "rendered",
-            "render page",
-            "page preview",
-            "preview",
-            "headless browser",
-            "chromium",
-            "visual check",
-            "frontend preview",
-            "webpage preview",
-            "ui",
-            "渲染",
-            "预览",
-            "实际打开",
-            "真实浏览器",
-            "看看效果",
-            "网页效果",
-            "页面效果",
-            "前端页面",
-            "界面效果",
-        ],
-    ),
-    (
-        "browser_action",
-        &[
-            "click",
-            "press",
-            "tap",
-            "type",
-            "fill",
-            "input",
-            "submit",
-            "navigate",
-            "browse",
-            "dropdown",
-            "checkbox",
-            "scroll",
-            "web page",
-            "webpage",
-            "website",
-            "button",
-            "form field",
-            "浏览器",
-            "网页操作",
-            "点击页面",
-            "网页填写",
-        ],
-    ),
+    SLIDES_CONCEPT,
+    VIDEO_CONCEPT,
+    IMAGE_CONCEPT,
+    PAGE_RENDER_CONCEPT,
+    BROWSER_ACTION_CONCEPT,
     (
         "create",
         &[
@@ -692,7 +588,7 @@ struct ConceptIndex {
 fn concept_index() -> &'static ConceptIndex {
     static IDX: OnceLock<ConceptIndex> = OnceLock::new();
     IDX.get_or_init(|| {
-        let mut token_sets: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
+        let mut token_concepts: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
         let mut phrase_concepts: Vec<(&'static str, &'static str)> = Vec::new();
         for &(concept, aliases) in SEARCH_CONCEPTS {
             for &alias in aliases {
@@ -702,18 +598,9 @@ fn concept_index() -> &'static ConceptIndex {
                 if alias.contains(' ') || has_cjk {
                     phrase_concepts.push((alias, concept));
                 } else {
-                    token_sets.entry(alias).or_default().insert(concept);
+                    token_concepts.entry(alias).or_default().push(concept);
                 }
             }
-        }
-        let mut token_concepts: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-        for (alias, set) in token_sets {
-            let ordered: Vec<&'static str> = SEARCH_CONCEPTS
-                .iter()
-                .map(|(c, _)| *c)
-                .filter(|c| set.contains(c))
-                .collect();
-            token_concepts.insert(alias, ordered);
         }
         ConceptIndex {
             token_concepts,
@@ -752,12 +639,9 @@ pub fn extract_terms(text_lower: &str) -> Vec<String> {
     }
     let idx = concept_index();
     let mut concepts: HashSet<&'static str> = HashSet::new();
-    let unique_terms: HashSet<&str> = out.iter().map(String::as_str).collect();
-    for term in unique_terms {
-        if let Some(cs) = idx.token_concepts.get(term) {
-            for &c in cs {
-                concepts.insert(c);
-            }
+    for term in &out {
+        if let Some(matched) = idx.token_concepts.get(term.as_str()) {
+            concepts.extend(matched.iter().copied());
         }
     }
     for &(phrase, concept) in &idx.phrase_concepts {
@@ -1499,6 +1383,16 @@ mod tests {
         assert!(!aliases.contains(&"ui".to_string()));
         assert!(aliases.contains(&"preview".to_string()));
         assert!(aliases.contains(&"渲染".to_string()));
+    }
+
+    #[test]
+    fn repeated_capability_terms_emit_one_marker_each_in_catalog_order() {
+        let terms = extract_terms("video slides video slides");
+        assert_eq!(&terms[..4], ["video", "slides", "video", "slides"]);
+        assert_eq!(&terms[4..], ["@slides", "@video"]);
+        assert!(SEARCH_CONCEPTS
+            .windows(CAPABILITY_SEARCH_CONCEPTS.len())
+            .any(|window| window == CAPABILITY_SEARCH_CONCEPTS));
     }
 
     #[test]

@@ -1791,7 +1791,6 @@ mod tests {
     use super::*;
     use crate::engine::seal_codec::{EXPECTED_EPISODE_SCHEMA, EXPECTED_ERA_SCHEMA};
     use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
     use std::sync::atomic::AtomicU64;
     use std::sync::{mpsc, Condvar};
     use std::thread;
@@ -2404,14 +2403,12 @@ mod tests {
 
         // Unavailable storage propagates typed `StoreError` on `StorageLedgerPort`
         // and degrades gracefully (`Ok(default)`) in `sync_project_memory_from_ledger`.
-        let closed_port = {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
+        let offline = tokio::net::TcpSocket::new_v4().unwrap();
+        offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let dead_client = Arc::new(
             StorageV2Client::new(tofu_storage_client::ClientConfig::new(
                 "127.0.0.1",
-                closed_port,
+                offline.local_addr().unwrap().port(),
                 LR_SECRET,
                 7,
                 Some(1),

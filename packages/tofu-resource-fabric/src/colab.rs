@@ -464,10 +464,7 @@ pub fn allocation_runtime_id(grant_id: &str, spec: &RuntimeSpec) -> String {
     digest.update(grant_id.as_bytes());
     digest.update([0]);
     digest.update(serde_json::to_vec(spec).expect("runtime spec serializes"));
-    let suffix: String = digest.finalize()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let suffix: String = hex::encode(&digest.finalize()[..16]);
     format!("tofu-{suffix}")
 }
 

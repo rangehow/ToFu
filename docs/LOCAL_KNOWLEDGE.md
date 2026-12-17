@@ -135,6 +135,15 @@ reranking combines token coverage, exact compact phrases, deterministic intent
 expansion, and title/section evidence. Results are diversified across documents
 and bounded by both result count and total output characters.
 
+The HTTP search route and knowledge studio share identifier and CJK tokenization,
+ordered query expansion and ranked excerpt deduplication in
+`tofu-knowledge-studio/src/knowledge/search.rs`. Recomputing every pair of
+five-character shingle sets repeated work for each accepted result. Each
+search now retains those sets lazily for the returned excerpts only. Incoming
+full text is compared with the visible excerpt and duplicate assets join the
+first matching result. The callers keep their existing case folding and asset
+projection so that sharing the matcher preserves their distinct wire formats.
+
 Each image is represented by two deliberately separate layers:
 
 1. The original immutable pixel asset is authoritative visual evidence.

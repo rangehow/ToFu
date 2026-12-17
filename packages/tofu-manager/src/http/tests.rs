@@ -662,6 +662,9 @@ fn audit_details_render_like_python_dicts() {
 fn query_strings_decode_like_parse_qs() {
     assert_eq!(percent_decode("%2Ftmp%2Fa+b"), "/tmp/a b");
     assert_eq!(percent_decode("100%"), "100%");
+    assert_eq!(percent_decode("%中+%E6%B5%8B"), "%中 测");
+    assert_eq!(percent_decode("%+1"), "% 1");
+    assert_eq!(percent_decode("%00%ff"), "\0\u{fffd}");
 }
 
 /// The 2026-12-13 22:16:03 shape, in the unit: pid 3683 re-exec'd from

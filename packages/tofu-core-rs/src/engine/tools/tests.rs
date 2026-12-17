@@ -296,7 +296,6 @@ fn read_files_accepts_local_and_registered_ranges_in_one_call() {
 #[test]
 fn download_publishes_only_a_complete_shared_file() {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::os::unix::net::UnixListener;
     use tofu_resource_fabric::{
         changes::{PublicWebReview, PublicWebReviewReason},
@@ -314,9 +313,9 @@ fn download_publishes_only_a_complete_shared_file() {
 
     let root = temp_workspace("shared-download");
     let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
-    let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unavailable = tokio::net::TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let proxy = format!("http://{}", unavailable.local_addr().unwrap());
-    drop(unavailable);
     let url = "http://assets.example/data.bin";
     let named = "tofu://service/artifact";
     let payload: Vec<u8> = (0..2_500_000)

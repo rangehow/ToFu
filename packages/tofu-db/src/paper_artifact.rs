@@ -451,7 +451,7 @@ fn load<T: for<'de> Deserialize<'de>>(
     logical_key: &[u8],
     maximum: usize,
 ) -> io::Result<Option<T>> {
-    let logical = hex(logical_key);
+    let logical = hex::encode(logical_key);
     let Some(raw) = versioned_document::get_value_with_blob_owner_bounded(
         db,
         tx,
@@ -483,7 +483,7 @@ fn store<T: Serialize>(
     tx: &mut AuthorityTransaction,
     request: DocumentWrite<'_, T>,
 ) -> io::Result<()> {
-    let logical = hex(request.logical_key);
+    let logical = hex::encode(request.logical_key);
     let expected = db
         .entity_get(tx, &request.key)?
         .as_deref()
@@ -512,10 +512,6 @@ fn store<T: Serialize>(
         request.maximum,
     )?;
     Ok(())
-}
-
-fn hex(raw: &[u8]) -> String {
-    raw.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn get_report(

@@ -467,13 +467,7 @@ fn decode(
                 position_from_bytes(&bytes)?
             }
         } else if Some(prefix) == CONTRACT["cursor"]["legacyPrefix"].as_str() {
-            if signature.len() != 64 || !signature.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(fail());
-            }
-            let signature: Vec<u8> = (0..64)
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).map_err(|_| fail()))
-                .collect::<io::Result<_>>()?;
+            let signature: [u8; 32] = hex::FromHex::from_hex(signature).map_err(|_| fail())?;
             let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| fail())?;
             mac.update(&bytes);
             mac.verify_slice(&signature).map_err(|_| fail())?;

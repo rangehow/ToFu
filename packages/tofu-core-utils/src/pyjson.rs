@@ -10,22 +10,8 @@
 
 use serde_json::{Map, Value};
 
-/// Python truthiness of a JSON value.
-pub fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-    }
-}
-
-/// `str.isspace()` for one character (CPython also counts U+001C..U+001F).
-fn py_space(ch: char) -> bool {
-    ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch)
-}
+use crate::pycompat::py_isspace as py_space;
+pub use tofu_contracts::py_compat::py_truthy_opt as truthy;
 
 /// `not text.strip()`.
 pub fn py_blank(text: &str) -> bool {
@@ -105,8 +91,8 @@ fn write_escaped<W: std::fmt::Write>(out: &mut W, text: &str, ascii: bool) {
     let _ = out.write_char('"');
 }
 
-fn write_value<W: std::fmt::Write>(
-    out: &mut W,
+fn write_value<const PY_FLOATS: bool>(
+    out: &mut impl std::fmt::Write,
     value: &Value,
     spaced: bool,
     sorted: bool,
@@ -120,6 +106,11 @@ fn write_value<W: std::fmt::Write>(
         Value::Bool(flag) => {
             let _ = out.write_str(if *flag { "true" } else { "false" });
         }
+        Value::Number(number) if PY_FLOATS && number.is_f64() => {
+            let _ = out.write_str(&crate::pycompat::py_float_repr(
+                number.as_f64().unwrap_or_default(),
+            ));
+        }
         Value::Number(number) => {
             let _ = write!(out, "{number}");
         }
@@ -130,7 +121,7 @@ fn write_value<W: std::fmt::Write>(
                 if index > 0 {
                     let _ = out.write_str(item_sep);
                 }
-                write_value(out, item, spaced, sorted, ascii);
+                write_value::<PY_FLOATS>(out, item, spaced, sorted, ascii);
             }
             let _ = out.write_char(']');
         }
@@ -146,7 +137,7 @@ fn write_value<W: std::fmt::Write>(
                     }
                     write_escaped(out, key, ascii);
                     let _ = out.write_str(key_sep);
-                    write_value(out, val, spaced, sorted, ascii);
+                    write_value::<PY_FLOATS>(out, val, spaced, sorted, ascii);
                 }
             } else {
                 for (index, (key, val)) in map.iter().enumerate() {
@@ -155,7 +146,7 @@ fn write_value<W: std::fmt::Write>(
                     }
                     write_escaped(out, key, ascii);
                     let _ = out.write_str(key_sep);
-                    write_value(out, val, spaced, sorted, ascii);
+                    write_value::<PY_FLOATS>(out, val, spaced, sorted, ascii);
                 }
             }
             let _ = out.write_char('}');
@@ -163,38 +154,46 @@ fn write_value<W: std::fmt::Write>(
     }
 }
 
-/// `json.dumps(value, ensure_ascii=False)`.
+/// The general compatibility API uses Python float spelling. Recorded engine
+/// wire bytes and tool IDs keep the original serde_json number spelling.
+pub fn py_json_dumps(value: &Value, sort_keys: bool, ensure_ascii: bool, compact: bool) -> String {
+    let mut out = String::new();
+    write_value::<true>(&mut out, value, !compact, sort_keys, ensure_ascii);
+    out
+}
+
+/// json.dumps(value, ensure_ascii=False).
 pub fn dumps_spaced(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, true, false, false);
+    write_value::<false>(&mut out, value, true, false, false);
     out
 }
 
 /// Exact UTF-8 byte length of [`dumps_spaced`] with zero heap allocation.
 pub fn byte_len_spaced(value: &Value) -> usize {
     let mut counter = ByteCounter(0);
-    write_value(&mut counter, value, true, false, false);
+    write_value::<false>(&mut counter, value, true, false, false);
     counter.0
 }
 
 /// `json.dumps(value, sort_keys=True, ensure_ascii=False)` (default separators).
 pub fn dumps_spaced_sorted(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, true, true, false);
+    write_value::<false>(&mut out, value, true, true, false);
     out
 }
 
 /// `json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(',', ':'))`.
 pub fn dumps_sorted_ascii(value: &Value) -> String {
     let mut out = String::new();
-    write_value(&mut out, value, false, true, true);
+    write_value::<false>(&mut out, value, false, true, true);
     out
 }
 
 /// Exact UTF-8 byte length of [`dumps_sorted_ascii`] with zero string allocation.
 pub fn byte_len_sorted_ascii(value: &Value) -> usize {
     let mut counter = ByteCounter(0);
-    write_value(&mut counter, value, false, true, true);
+    write_value::<false>(&mut counter, value, false, true, true);
     counter.0
 }
 
@@ -218,6 +217,20 @@ pub fn public_fields(map: &Map<String, Value>) -> Map<String, Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn float_exponents_remain_compatible_with_each_encoder() {
+        let value = json!({"x":[1e-7, -0.0], "a":"测"});
+        assert_eq!(
+            dumps_spaced(&value),
+            format!(r#"{{"x": [{}, -0.0], "a": "测"}}"#, value["x"][0])
+        );
+        assert_eq!(byte_len_spaced(&value), dumps_spaced(&value).len());
+        assert_eq!(
+            crate::pycompat::py_json_dumps(&value, true, true, true),
+            r#"{"a":"\u6d4b","x":[1e-07,-0.0]}"#
+        );
+    }
 
     #[test]
     fn spaced_and_sorted_forms_match_cpython() {

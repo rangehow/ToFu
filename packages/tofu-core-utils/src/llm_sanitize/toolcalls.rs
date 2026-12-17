@@ -12,8 +12,8 @@ use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::fields::strip_tool_calls;
 use super::py_compat::{
-    dumps_spaced, dumps_spaced_sorted, py_blank, py_prefix, py_str, py_str_or_empty_stripped,
-    py_truthy, sha1_hex, without_key,
+    dumps_spaced, dumps_spaced_sorted, py_blank, py_str, py_str_or_empty_stripped, py_truthy,
+    sha1_hex, without_key,
 };
 
 pub const UNNAMED_TOOL_NAME: &str = "unnamed_tool_call";
@@ -21,15 +21,15 @@ pub const TOOL_NAME_MAX: usize = 64;
 
 fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
-        && name.chars().count() <= TOOL_NAME_MAX
+        && name.len() <= TOOL_NAME_MAX
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn sanitize_tool_name(name: &str) -> String {
-    let replaced: String = name
-        .chars()
+    name.chars()
+        .take(TOOL_NAME_MAX)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -37,8 +37,7 @@ fn sanitize_tool_name(name: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    py_prefix(&replaced, TOOL_NAME_MAX).to_owned()
+        .collect()
 }
 
 /// Deterministic `call_<sha1[:12]>` over `(msg_idx, call_idx, id-less canonical JSON)`.
@@ -158,58 +157,116 @@ impl WireShapeStats {
     }
 }
 
-/// Heal OpenAI-style `tool_calls` and adjacent `tool` receipts on the wire.
-pub fn fix_tool_call_wire_shape(messages: &[Value]) -> (Vec<Value>, WireShapeStats) {
-    let mut stats = WireShapeStats::default();
-    if messages.is_empty() {
-        return (Vec::new(), stats);
+/// The next receipt usually claims the first remaining call. Only build an
+/// index for out-of-order IDs. Both spellings point to the same consumable slot.
+#[derive(Default)]
+struct PendingCalls {
+    slots: Vec<Option<(String, String)>>,
+    first: usize,
+    by_id: Option<HashMap<String, Vec<usize>>>,
+}
+
+impl PendingCalls {
+    fn take(&mut self, id: &str) -> Option<String> {
+        while self.slots.get(self.first)?.is_none() {
+            self.first += 1;
+        }
+        let (original, effective) = self.slots[self.first].as_ref()?;
+        if id.is_empty() || id == original || id == effective {
+            return self.slots[self.first]
+                .take()
+                .map(|(_, effective)| effective);
+        }
+        let index = self.by_id.get_or_insert_with(|| {
+            let mut index = HashMap::<String, Vec<usize>>::new();
+            // Pop the earliest occurrence for duplicate IDs.
+            for (i, slot) in self.slots.iter().enumerate().skip(self.first).rev() {
+                let Some((original, effective)) = slot else {
+                    continue;
+                };
+                index.entry(effective.clone()).or_default().push(i);
+                if !original.is_empty() && original != effective {
+                    index.entry(original.clone()).or_default().push(i);
+                }
+            }
+            index
+        });
+        let positions = index.get_mut(id)?;
+        while let Some(i) = positions.pop() {
+            if let Some((_, effective)) = self.slots[i].take() {
+                return Some(effective);
+            }
+        }
+        None
     }
+}
 
+/// Heal live provider messages in place using the engine's ID spelling.
+pub fn repair_tool_call_maps(
+    messages: Vec<Map<String, Value>>,
+    stringify: fn(&Value) -> String,
+) -> Vec<Map<String, Value>> {
+    repair(messages, |msg| Some(msg), stringify).0
+}
+
+pub(super) fn fix_tool_call_wire_shape(messages: Vec<Value>) -> (Vec<Value>, WireShapeStats) {
+    repair(messages, Value::as_object_mut, py_str)
+}
+
+fn repair<T>(
+    messages: Vec<T>,
+    object: fn(&mut T) -> Option<&mut Map<String, Value>>,
+    stringify: fn(&Value) -> String,
+) -> (Vec<T>, WireShapeStats) {
+    let mut stats = WireShapeStats::default();
     let mut out = Vec::with_capacity(messages.len());
-    let mut unclaimed: Vec<(String, String)> = Vec::new();
-    let mut claimed_ids: HashSet<String> = HashSet::new();
+    let mut unclaimed = PendingCalls::default();
+    let mut claimed_ids = HashSet::new();
 
-    for (idx, msg_val) in messages.iter().enumerate() {
-        let Some(orig_obj) = msg_val.as_object() else {
+    for (idx, mut row) in messages.into_iter().enumerate() {
+        let Some(msg) = object(&mut row) else {
             stats.inc_dropped_message();
-            unclaimed.clear();
+            unclaimed = PendingCalls::default();
             continue;
         };
-        let mut msg = orig_obj.clone();
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
 
         if role == "assistant" && msg.contains_key("tool_calls") {
-            let tcs = match msg.get("tool_calls") {
-                Some(Value::Array(items)) if !items.is_empty() => items.clone(),
+            let tcs = match msg.get_mut("tool_calls") {
+                Some(Value::Array(items)) if !items.is_empty() => std::mem::take(items),
                 _ => {
                     msg.shift_remove("tool_calls");
-                    unclaimed.clear();
-                    out.push(Value::Object(msg));
+                    unclaimed = PendingCalls::default();
+                    out.push(row);
                     continue;
                 }
             };
             let mut kept: Vec<Value> = Vec::with_capacity(tcs.len());
-            let mut kept_claims: Vec<(String, String)> = Vec::with_capacity(tcs.len());
+            unclaimed = PendingCalls {
+                slots: Vec::with_capacity(tcs.len()),
+                ..Default::default()
+            };
             for (tc_i, tc_val) in tcs.into_iter().enumerate() {
                 let Value::Object(mut tc) = tc_val else {
                     stats.inc_dropped_entry();
                     continue;
                 };
                 if let Some(tcid_val) = tc.get("id").filter(|v| !v.is_null() && !v.is_string()) {
-                    let coerced = py_str(tcid_val);
+                    let coerced = stringify(tcid_val);
                     tc.insert("id".to_owned(), Value::String(coerced));
                     stats.inc_fixed_id();
                 }
-                let original_id = match tc.get("id") {
-                    Some(v) if py_truthy(Some(v)) => py_str(v),
-                    _ => String::new(),
-                };
+                let original_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
                 if original_id.is_empty() || claimed_ids.contains(&original_id) {
                     let minted = mint_unique_tool_call_id(idx, tc_i, &tc, &claimed_ids);
                     tc.insert("id".to_owned(), Value::String(minted));
                     stats.inc_fixed_id();
                 }
-                let effective_id = tc.get("id").map(py_str).unwrap_or_default();
+                let effective_id = tc["id"].as_str().expect("normalized call id").to_owned();
                 claimed_ids.insert(effective_id.clone());
 
                 if tc.get("type").and_then(Value::as_str) != Some("function") {
@@ -245,16 +302,14 @@ pub fn fix_tool_call_wire_shape(messages: &[Value]) -> (Vec<Value>, WireShapeSta
                     }
                 }
                 kept.push(Value::Object(tc));
-                kept_claims.push((original_id, effective_id));
+                unclaimed.slots.push(Some((original_id, effective_id)));
             }
             if kept.is_empty() {
                 msg.shift_remove("tool_calls");
-                unclaimed.clear();
             } else {
                 msg.insert("tool_calls".to_owned(), Value::Array(kept));
-                unclaimed = kept_claims;
             }
-            out.push(Value::Object(msg));
+            out.push(row);
             continue;
         }
 
@@ -263,43 +318,32 @@ pub fn fix_tool_call_wire_shape(messages: &[Value]) -> (Vec<Value>, WireShapeSta
                 .get("tool_call_id")
                 .filter(|v| !v.is_null() && !v.is_string())
             {
-                let coerced = py_str(tcid_val);
+                let coerced = stringify(tcid_val);
                 msg.insert("tool_call_id".to_owned(), Value::String(coerced));
                 stats.inc_fixed_id();
             }
-            let tcid = msg
+            let id = msg
                 .get("tool_call_id")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            if let Some(id_str) = tcid {
-                if let Some(claim_idx) = unclaimed
-                    .iter()
-                    .position(|(orig, eff)| orig == &id_str || eff == &id_str)
-                {
-                    let (_orig, eff) = unclaimed.remove(claim_idx);
-                    if id_str != eff {
-                        msg.insert("tool_call_id".to_owned(), Value::String(eff));
-                        stats.inc_fixed_id();
-                    }
-                } else {
-                    stats.inc_dropped_tool();
-                    continue;
-                }
-            } else if !unclaimed.is_empty() {
-                let (_orig, eff) = unclaimed.remove(0);
-                msg.insert("tool_call_id".to_owned(), Value::String(eff));
-                stats.inc_paired_tid();
-            } else {
+                .unwrap_or_default();
+            let Some(effective) = unclaimed.take(id) else {
                 stats.inc_dropped_tool();
                 continue;
+            };
+            if id != effective {
+                if id.is_empty() {
+                    stats.inc_paired_tid();
+                } else {
+                    stats.inc_fixed_id();
+                }
+                msg.insert("tool_call_id".to_owned(), Value::String(effective));
             }
-            out.push(Value::Object(msg));
+            out.push(row);
             continue;
         }
 
-        unclaimed.clear();
-        out.push(Value::Object(msg));
+        unclaimed = PendingCalls::default();
+        out.push(row);
     }
 
     (out, stats)
@@ -438,7 +482,7 @@ pub fn op_fix_tool_call_wire_shape(payload: &Value) -> CoreUtilsResult<Value> {
         .get("messages")
         .and_then(Value::as_array)
         .ok_or_else(|| CoreUtilsError::type_error("messages must be a list"))?;
-    let (out, stats) = fix_tool_call_wire_shape(messages);
+    let (out, stats) = fix_tool_call_wire_shape(messages.clone());
     Ok(json!({
         "messages": out,
         "stats": {

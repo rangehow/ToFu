@@ -177,7 +177,7 @@ pub fn cache_affinity_key(lineage: &str) -> String {
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hex::encode(bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],

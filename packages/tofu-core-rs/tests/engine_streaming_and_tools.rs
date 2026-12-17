@@ -2711,9 +2711,9 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
         connection.write_all(br#"{"status":200,"content_type":"text/plain","location":null,"body_b64":"ZnJvbSBub2Rl","truncated":false}"#).unwrap();
     });
 
-    let offline_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline_proxy = tokio::net::TcpSocket::new_v4().unwrap();
+    offline_proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let offline = offline_proxy.local_addr().unwrap();
-    drop(offline_proxy);
     let owner = HomeResourceEndpoint {
         data_dir: root.clone(),
         owner: 9,

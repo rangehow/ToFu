@@ -248,11 +248,7 @@ pub fn exit_record_path(owner: &Object, directory: &Path) -> (PathBuf, Object) {
     let encoded = canonical_identity_json(&identity);
     let mut digest = Sha256::new();
     digest.update(encoded.as_bytes());
-    let hex: String = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = hex::encode(digest.finalize());
     (directory.join(format!("{hex}.json")), identity)
 }
 

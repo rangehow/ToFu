@@ -465,7 +465,7 @@ mod tests {
 
     enum AuthorityMode {
         RefuseAuthority(&'static str),
-        DeadLoopbackProxy(u16),
+        DeadLoopbackProxy(tokio::net::TcpSocket),
     }
 
     impl HermeticAuthority {
@@ -477,11 +477,10 @@ mod tests {
         }
 
         fn dead_proxy() -> Arc<Self> {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-            let dead_port = listener.local_addr().expect("local addr").port();
-            drop(listener);
+            let offline = tokio::net::TcpSocket::new_v4().unwrap();
+            offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             Arc::new(Self {
-                mode: AuthorityMode::DeadLoopbackProxy(dead_port),
+                mode: AuthorityMode::DeadLoopbackProxy(offline),
                 requested_urls: Mutex::new(Vec::new()),
             })
         }
@@ -499,10 +498,10 @@ mod tests {
                         AuthorityMode::RefuseAuthority(msg) => {
                             Err(CallError::Unavailable(msg.into()))
                         }
-                        AuthorityMode::DeadLoopbackProxy(port) => Ok(json!([{
+                        AuthorityMode::DeadLoopbackProxy(ref offline) => Ok(json!([{
                             "route_id": "dead-proxy",
                             "mode": "proxy",
-                            "proxy_url": format!("http://127.0.0.1:{port}"),
+                            "proxy_url": format!("http://{}", offline.local_addr().unwrap()),
                         }])),
                     }
                 }

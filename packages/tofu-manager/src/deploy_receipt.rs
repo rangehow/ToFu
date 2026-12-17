@@ -200,11 +200,7 @@ pub fn history_entry_sha256(entry: &Value) -> Result<String, String> {
     let canonical = canonical_history_entry(entry)?;
     let mut digest = Sha256::new();
     digest.update(canonical.as_bytes());
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn write_canonical(value: &Value, out: &mut String) -> Result<(), String> {

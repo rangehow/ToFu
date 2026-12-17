@@ -170,7 +170,7 @@ fn snapshot_freezes_supported_inputs_with_the_python_digest() {
     assert!(text.starts_with(r#"[{"path":"fig/a.png","sha256":""#));
     assert_eq!(
         snapshot.digest,
-        sources::hex(&sha2::Sha256::digest(text.as_bytes()))
+        hex::encode(sha2::Sha256::digest(text.as_bytes()))
     );
     let cancelled = || true;
     let error = sources::snapshot_sources(

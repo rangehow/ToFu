@@ -23,8 +23,8 @@ pub(super) fn percent_decode(text: &str) -> String {
         match bytes[index] {
             b'+' => out.push(b' '),
             b'%' if index + 2 < bytes.len() => {
-                match u8::from_str_radix(&text[index + 1..index + 3], 16) {
-                    Ok(byte) => {
+                match <[u8; 1] as hex::FromHex>::from_hex(&bytes[index + 1..index + 3]) {
+                    Ok([byte]) => {
                         out.push(byte);
                         index += 2;
                     }

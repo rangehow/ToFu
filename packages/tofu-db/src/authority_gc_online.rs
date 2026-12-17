@@ -224,10 +224,7 @@ fn mark_entity_graphs(
                         error.kind(),
                         format!(
                             "{error} (entity key={} owner={owner_user_id})",
-                            key_bytes
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>()
+                            hex::encode(key_bytes)
                         ),
                     )
                 })?;
@@ -404,10 +401,7 @@ fn mark_entity_graphs_incremental(
                         error.kind(),
                         format!(
                             "{error} (entity key={} owner={owner_user_id})",
-                            key_bytes
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect::<String>()
+                            hex::encode(key_bytes)
                         ),
                     )
                 })?;

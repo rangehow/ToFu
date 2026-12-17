@@ -25,6 +25,8 @@ regex.workspace = true
 rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+sha1.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 sha2.workspace = true
 url.workspace = true
 

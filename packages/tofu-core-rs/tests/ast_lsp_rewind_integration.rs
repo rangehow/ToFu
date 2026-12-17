@@ -240,8 +240,6 @@ fn repo_map_benchmark_on_real_tools_tree_has_zero_truncation_and_high_throughput
 #[cfg(unix)]
 #[test]
 fn live_mock_lsp_supports_atomic_multifile_rename_confinement_code_action_and_call_hierarchy() {
-    use std::os::unix::fs::PermissionsExt;
-
     let ws = temp_dir("tofu-r2f-lsp-live");
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
@@ -276,7 +274,6 @@ fn live_mock_lsp_supports_atomic_multifile_rename_confinement_code_action_and_ca
     );
     let escape_uri = "file:///tmp/tofu_lsp_escape_forbidden.rs";
 
-    let server_script = ws.join("mock_lsp_full.sh");
     let script = format!(
         r#"#!/bin/sh
 send_msg() {{
@@ -339,11 +336,9 @@ while body=$(read_msg); do
 done
 "#,
     );
-    fs::write(&server_script, script).unwrap();
-    fs::set_permissions(&server_script, fs::Permissions::from_mode(0o755)).unwrap();
-
     let mutex = FileEditMutex::new();
-    let srv = server_script.to_str().unwrap();
+    let srv = "/bin/sh";
+    let args = ["-c", script.as_str()];
 
     // A. Confinement attack MUST be refused BEFORE touching any file (not even src/lib.rs!)
     let (esc_out, esc_err, esc_touched) = tool_code_symbols_with_server_command(
@@ -351,7 +346,7 @@ done
         &mutex,
         &json!({"action": "rename", "path": "src/lib.rs", "line": 1, "column": 8, "new_name": "escape_attack"}),
         srv,
-        &[],
+        &args,
     );
     assert!(esc_err, "confinement escape must fail: {esc_out}");
     assert!(esc_touched.is_empty());
@@ -369,7 +364,7 @@ done
         &mutex,
         &json!({"action": "rename", "path": "src/lib.rs", "line": 1, "column": 8, "new_name": "compute_omega", "apply": false}),
         srv,
-        &[],
+        &args,
     );
     assert!(!dry_err, "{dry_out}");
     assert!(dry_out.contains("[dry-run]"), "{dry_out}");
@@ -384,7 +379,7 @@ done
         &mutex,
         &json!({"action": "rename", "path": "src/lib.rs", "line": 1, "column": 8, "new_name": "compute_omega"}),
         srv,
-        &[],
+        &args,
     );
     assert!(!ren_err, "{ren_out}");
     assert!(ren_touched.len() >= 4, "touched={ren_touched:?}");
@@ -408,7 +403,7 @@ done
         &mutex,
         &json!({"action": "code_action", "path": "src/lib.rs", "line": 1, "column": 1}),
         srv,
-        &[],
+        &args,
     );
     assert!(!list_err, "{list_out}");
     assert!(list_out.contains("Convert return to inline"), "{list_out}");
@@ -419,7 +414,7 @@ done
         &mutex,
         &json!({"action": "code_action", "path": "src/lib.rs", "line": 1, "column": 1, "action_title": "Convert return to inline", "apply": true}),
         srv,
-        &[],
+        &args,
     );
     assert!(!act_err, "{act_out}");
     assert_eq!(act_touched.len(), 1);
@@ -433,7 +428,7 @@ done
         &mutex,
         &json!({"action": "call_hierarchy_incoming", "path": "src/lib.rs", "line": 2, "column": 8}),
         srv,
-        &[],
+        &args,
     );
     assert!(!inc_err, "{inc_out}");
     assert!(inc_out.contains("src/caller.rs:2:8 run"), "{inc_out}");
@@ -443,7 +438,7 @@ done
         &mutex,
         &json!({"action": "call_hierarchy_outgoing", "path": "src/lib.rs", "line": 2, "column": 8}),
         srv,
-        &[],
+        &args,
     );
     assert!(!out_err, "{out_out}");
     assert!(out_out.contains("src/lib.rs:4:8 helper_beta"), "{out_out}");
@@ -765,8 +760,6 @@ fn shadow_git_handles_binary_exec_bits_selective_rewind_and_production_port_read
 #[cfg(unix)]
 #[test]
 fn w7_lsp317_pull_diagnostics_progress_readiness_and_timed_out_distinction() {
-    use std::os::unix::fs::PermissionsExt;
-
     let ws = temp_dir("tofu-w7-lsp317-pull");
     fs::create_dir_all(ws.join("src")).unwrap();
     let lib_rs = ws.join("src/lib.rs");
@@ -775,7 +768,6 @@ fn w7_lsp317_pull_diagnostics_progress_readiness_and_timed_out_distinction() {
     // Marker file controls whether mock LSP is still indexing (`$/progress` active) or ready.
     let ready_marker = ws.join(".indexing_done");
     let end_sent_marker = ws.join(".progress_end_sent");
-    let server_script = ws.join("mock_lsp317_pull.sh");
     let script = format!(
         r#"#!/bin/sh
 READY="{ready}"
@@ -837,10 +829,7 @@ done
         end_sent = end_sent_marker.display(),
         lib_path = lib_rs.display(),
     );
-    fs::write(&server_script, script).unwrap();
-    fs::set_permissions(&server_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-    register_warm_session_with_command(&ws, &lib_rs, server_script.to_str().unwrap(), &[])
+    register_warm_session_with_command(&ws, &lib_rs, "/bin/sh", &["-c", &script])
         .expect("register pull mock LSP");
 
     // 1. While `$/progress` is active, status MUST be `Indexing` (NEVER `WarmClean`!).
@@ -919,10 +908,7 @@ done
     fs::create_dir_all(ws_silent.join("src")).unwrap();
     let silent_rs = ws_silent.join("src/silent.rs");
     fs::write(&silent_rs, "pub fn ok() {}\n").unwrap();
-    let silent_script = ws_silent.join("mock_silent_lsp.sh");
-    fs::write(
-        &silent_script,
-        r#"#!/bin/sh
+    let silent_script = r#"#!/bin/sh
 send_msg() {
   body="$1"
   len=$(printf '%s' "$body" | wc -c | tr -d ' ')
@@ -949,17 +935,9 @@ while body=$(read_msg); do
       ;;
   esac
 done
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&silent_script, fs::Permissions::from_mode(0o755)).unwrap();
-    register_warm_session_with_command(
-        &ws_silent,
-        &silent_rs,
-        silent_script.to_str().unwrap(),
-        &[],
-    )
-    .expect("register silent push-only mock LSP");
+"#;
+    register_warm_session_with_command(&ws_silent, &silent_rs, "/bin/sh", &["-c", silent_script])
+        .expect("register silent push-only mock LSP");
     let st_timeout = post_edit_lsp_status(&ws_silent, &silent_rs);
     assert_eq!(
         st_timeout,
@@ -975,8 +953,6 @@ done
 #[cfg(unix)]
 #[test]
 fn w7_cross_file_diagnostics_delta_surfaces_broken_caller_in_edit_file_result() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Part A: LSP 3.17 pull (`relatedDocuments` + `workspace/diagnostic`) wired through full
     // `ProductionToolPort` `read_file` -> `edit_file`!
     let ws = temp_dir("tofu-w7-crossfile-pull");
@@ -994,7 +970,6 @@ fn w7_cross_file_diagnostics_delta_surfaces_broken_caller_in_edit_file_result() 
     let uri_b = format!("file://{}", canon_b.display());
     let uri_c = format!("file://{}", canon_c.display());
 
-    let pull_script = ws.join("mock_crossfile_pull.sh");
     let script_a = format!(
         r#"#!/bin/sh
 send_msg() {{
@@ -1042,10 +1017,7 @@ done
         uri_c = uri_c,
         file_a_path = canon_a.display(),
     );
-    fs::write(&pull_script, script_a).unwrap();
-    fs::set_permissions(&pull_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-    register_warm_session_with_command(&ws, &file_a, pull_script.to_str().unwrap(), &[])
+    register_warm_session_with_command(&ws, &file_a, "/bin/sh", &["-c", &script_a])
         .expect("register cross-file pull mock LSP");
 
     let port = ProductionToolPort::new(ws.clone(), 1, "turn-w7-crossfile", None, None);
@@ -1098,11 +1070,8 @@ done
     let uri_pa = format!("file://{}", fs::canonicalize(&pa).unwrap().display());
     let uri_pb = format!("file://{}", fs::canonicalize(&pb).unwrap().display());
 
-    let push_script = ws_push.join("mock_crossfile_push.sh");
-    fs::write(
-        &push_script,
-        format!(
-            r#"#!/bin/sh
+    let push_script = format!(
+        r#"#!/bin/sh
 send_msg() {{
   body="$1"
   len=$(printf '%s' "$body" | wc -c | tr -d ' ')
@@ -1134,11 +1103,8 @@ while body=$(read_msg); do
   esac
 done
 "#
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&push_script, fs::Permissions::from_mode(0o755)).unwrap();
-    register_warm_session_with_command(&ws_push, &pa, push_script.to_str().unwrap(), &[])
+    );
+    register_warm_session_with_command(&ws_push, &pa, "/bin/sh", &["-c", &push_script])
         .expect("register push-only cross-file mock LSP");
 
     fs::write(&pa, "pub struct Config { pub bind_port: u16 }\n").unwrap();
@@ -1314,11 +1280,8 @@ fn w7_lsp_discovery_cold_checks_and_deleted_worktree_retention_cleanup() {
     let wt_rs = wt.join("lib.rs");
     fs::write(&wt_rs, "pub fn ping() {}\n").unwrap();
     let pid_file = temp_dir("tofu-w7-pid-store").join("child.pid");
-    let wt_script = wt.join("mock_wt_lsp.sh");
-    fs::write(
-        &wt_script,
-        format!(
-            r#"#!/bin/sh
+    let wt_script = format!(
+        r#"#!/bin/sh
 echo "$$" > "{pid}"
 send_msg() {{
   body="$1"
@@ -1347,13 +1310,9 @@ while body=$(read_msg); do
   esac
 done
 "#,
-            pid = pid_file.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wt_script, fs::Permissions::from_mode(0o755)).unwrap();
-
-    register_warm_session_with_command(&wt, &wt_rs, wt_script.to_str().unwrap(), &[])
+        pid = pid_file.display()
+    );
+    register_warm_session_with_command(&wt, &wt_rs, "/bin/sh", &["-c", &wt_script])
         .expect("register deleted-worktree mock LSP");
     assert!(is_session_warm_or_spawning(&wt, &wt_rs));
     let child_pid: u32 = fs::read_to_string(&pid_file)

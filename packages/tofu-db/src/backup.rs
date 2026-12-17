@@ -1323,10 +1323,7 @@ where
                 error.kind(),
                 format!(
                     "{error} (entity key={} owner={})",
-                    key.encoded()
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>(),
+                    hex::encode(key.encoded()),
                     key.owner_user_id()
                 ),
             )

@@ -6,7 +6,7 @@ use std::{
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -44,14 +44,19 @@ enum Preparation {
 }
 
 pub(crate) async fn install(data_dir: PathBuf, network: Arc<ResourceNetwork>, owner: u64) -> Value {
-    let Some(platform) = host_platform() else {
-        return json!({"provider":"antigravity","status":"unsupported"});
-    };
     // Once accepted, the host transaction can finish even if the browser closes its view.
     let install = tokio::spawn(async move {
-        let prepared = tokio::task::spawn_blocking(move || prepare(&data_dir))
-            .await
-            .map_err(|_| "install_failed")??;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let Some(platform) = host_platform() else {
+                return Ok(None);
+            };
+            prepare(&data_dir).map(|prep| Some((platform, prep)))
+        })
+        .await
+        .map_err(|_| "install_failed")??;
+        let Some((platform, prepared)) = prepared else {
+            return Ok(json!({"provider":"antigravity","status":"unsupported"}));
+        };
         match prepared {
             Preparation::Existing(executable) => {
                 Ok(json!({"provider":"antigravity","status":"already","executable":executable}))
@@ -81,14 +86,19 @@ pub(crate) async fn install(data_dir: PathBuf, network: Arc<ResourceNetwork>, ow
     }
 }
 
+fn is_musl_host() -> bool {
+    static IS_MUSL: OnceLock<bool> = OnceLock::new();
+    *IS_MUSL.get_or_init(|| match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Path::new("/lib/libc.musl-x86_64.so.1").exists(),
+        ("linux", "aarch64") => Path::new("/lib/libc.musl-aarch64.so.1").exists(),
+        _ => false,
+    })
+}
+
 fn host_platform() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") if Path::new("/lib/libc.musl-x86_64.so.1").exists() => {
-            Some("linux_amd64_musl")
-        }
-        ("linux", "aarch64") if Path::new("/lib/libc.musl-aarch64.so.1").exists() => {
-            Some("linux_arm64_musl")
-        }
+        ("linux", "x86_64") if is_musl_host() => Some("linux_amd64_musl"),
+        ("linux", "aarch64") if is_musl_host() => Some("linux_arm64_musl"),
         ("linux", "x86_64") => Some("linux_amd64"),
         ("linux", "aarch64") => Some("linux_arm64"),
         ("macos", "x86_64") => Some("darwin_amd64"),

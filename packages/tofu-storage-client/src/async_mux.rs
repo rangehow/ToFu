@@ -188,16 +188,64 @@ async fn write_single_frame<W: AsyncWrite + Unpin>(
     writer.flush().await.map_err(|_| TransportError::Io)
 }
 
-async fn connect_tcp_loopback(host: &str, port: u16) -> io::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+fn validate_loopback_addrs(addrs: &[SocketAddr]) -> io::Result<()> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no loopback address resolved",
+        ));
+    }
+    for addr in addrs {
+        if !tofu_contracts::net::is_loopback_or_mapped(addr.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing non-loopback address {addr}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn run_before_deadline<T, F>(
+    deadline: tokio::time::Instant,
+    timeout_msg: &'static str,
+    fut: F,
+) -> io::Result<T>
+where
+    F: std::future::Future<Output = io::Result<T>>,
+{
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, timeout_msg))?
+}
+
+async fn connect_tcp_loopback(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let addrs: Vec<SocketAddr> = run_before_deadline(
+        deadline,
+        "loopback DNS lookup timed out",
+        tokio::net::lookup_host((host, port)),
+    )
+    .await?
+    .collect();
+    validate_loopback_addrs(&addrs)?;
     let mut last_error = None;
     for addr in addrs {
-        match TcpStream::connect(addr).await {
+        match run_before_deadline(
+            deadline,
+            "loopback TCP connect timed out",
+            TcpStream::connect(addr),
+        )
+        .await
+        {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok(stream);
             }
             Err(err) => {
+                if err.kind() == io::ErrorKind::TimedOut {
+                    return Err(err);
+                }
                 #[cfg(target_os = "linux")]
                 if matches!(
                     err.raw_os_error(),
@@ -207,9 +255,21 @@ async fn connect_tcp_loopback(host: &str, port: u16) -> io::Result<TcpStream> {
                     if let Ok(sock) = TcpSocket::new_v4() {
                         let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0);
                         if sock.bind(source).is_ok() {
-                            if let Ok(stream) = sock.connect(addr).await {
-                                let _ = stream.set_nodelay(true);
-                                return Ok(stream);
+                            match run_before_deadline(
+                                deadline,
+                                "loopback TCP connect timed out",
+                                sock.connect(addr),
+                            )
+                            .await
+                            {
+                                Ok(stream) => {
+                                    let _ = stream.set_nodelay(true);
+                                    return Ok(stream);
+                                }
+                                Err(retry_err) if retry_err.kind() == io::ErrorKind::TimedOut => {
+                                    return Err(retry_err);
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -223,35 +283,38 @@ async fn connect_tcp_loopback(host: &str, port: u16) -> io::Result<TcpStream> {
 
 async fn connect_split_and_handshake(
     config: &AsyncMuxConfig,
+    timeout: Duration,
 ) -> TransportResult<(MuxReader, MuxWriter, u32)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
     #[cfg(unix)]
     let stream = if let Some(ref sock_path) = config.unix_socket {
         if sock_path.exists() {
-            match UnixStream::connect(sock_path).await {
-                Ok(unix) => MuxStream::Unix(unix),
-                Err(_) => MuxStream::Tcp(
-                    connect_tcp_loopback(&config.host, config.port)
+            match tokio::time::timeout(remaining(), UnixStream::connect(sock_path)).await {
+                Ok(Ok(unix)) => MuxStream::Unix(unix),
+                Ok(Err(_)) | Err(_) => MuxStream::Tcp(
+                    connect_tcp_loopback(&config.host, config.port, remaining())
                         .await
                         .map_err(|_| TransportError::Io)?,
                 ),
             }
         } else {
             MuxStream::Tcp(
-                connect_tcp_loopback(&config.host, config.port)
+                connect_tcp_loopback(&config.host, config.port, remaining())
                     .await
                     .map_err(|_| TransportError::Io)?,
             )
         }
     } else {
         MuxStream::Tcp(
-            connect_tcp_loopback(&config.host, config.port)
+            connect_tcp_loopback(&config.host, config.port, remaining())
                 .await
                 .map_err(|_| TransportError::Io)?,
         )
     };
     #[cfg(not(unix))]
     let stream = MuxStream::Tcp(
-        connect_tcp_loopback(&config.host, config.port)
+        connect_tcp_loopback(&config.host, config.port, remaining())
             .await
             .map_err(|_| TransportError::Io)?,
     );
@@ -522,16 +585,18 @@ impl AsyncMuxClient {
                 .and_then(|()| rx.borrow().clone())
                 .ok_or(TransportError::NotDispatched),
             Action::Connect(tx) => {
-                let (reader, writer, schema_id) =
-                    match tokio::time::timeout(timeout, connect_split_and_handshake(&self.config))
-                        .await
-                    {
-                        Ok(Ok(connected)) => connected,
-                        Ok(Err(
-                            err @ (TransportError::Wire { .. } | TransportError::Protocol(_)),
-                        )) => return Err(err),
-                        _ => return Err(TransportError::NotDispatched),
-                    };
+                let (reader, writer, schema_id) = match tokio::time::timeout(
+                    timeout,
+                    connect_split_and_handshake(&self.config, timeout),
+                )
+                .await
+                {
+                    Ok(Ok(connected)) => connected,
+                    Ok(Err(err @ (TransportError::Wire { .. } | TransportError::Protocol(_)))) => {
+                        return Err(err)
+                    }
+                    _ => return Err(TransportError::NotDispatched),
+                };
                 let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
                 if matches!(*slot, SlotState::Closed) {
                     return Err(TransportError::NotDispatched);
@@ -857,5 +922,65 @@ mod tests {
         };
         assert_eq!(request.correlation_id, second.correlation_id);
         conn.shutdown();
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_loopback_validates_loopback_and_rejects_non_loopback() {
+        for ok in ["127.0.0.1:7000", "[::1]:7000", "[::ffff:127.0.0.1]:7000"] {
+            let addr: SocketAddr = ok.parse().unwrap();
+            assert!(
+                validate_loopback_addrs(&[addr]).is_ok(),
+                "expected loopback {ok} to be accepted"
+            );
+        }
+        for bad in ["192.0.2.1:7000", "[::ffff:10.0.0.1]:7000", "10.0.0.1:7000"] {
+            let addr: SocketAddr = bad.parse().unwrap();
+            let err = validate_loopback_addrs(&[addr])
+                .expect_err(&format!("expected non-loopback {bad} to be rejected"));
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+        let mixed = [
+            "127.0.0.1:7000".parse().unwrap(),
+            "192.0.2.1:7000".parse().unwrap(),
+        ];
+        assert_eq!(
+            validate_loopback_addrs(&mixed).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(validate_loopback_addrs(&[]).is_err());
+
+        for bad_host in ["192.0.2.1", "::ffff:10.0.0.1"] {
+            let res = tokio::time::timeout(
+                Duration::from_millis(300),
+                connect_tcp_loopback(bad_host, 80, Duration::from_millis(100)),
+            )
+            .await
+            .expect("non-loopback rejection must not hang");
+            let err = res.expect_err(&format!("expected {bad_host} to be rejected"));
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _stream = connect_tcp_loopback("127.0.0.1", port, Duration::from_secs(2))
+            .await
+            .expect("127.0.0.1 listener should connect");
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_loopback_honors_short_timeout() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            run_before_deadline(
+                deadline,
+                "loopback TCP connect timed out",
+                std::future::pending::<io::Result<TcpStream>>(),
+            ),
+        )
+        .await
+        .expect("run_before_deadline must time out promptly");
+        let err = outcome.expect_err("stalled connect must fail with TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

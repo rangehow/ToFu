@@ -111,6 +111,8 @@ export interface ScrollAnchorPort<Snapshot = unknown> {
    * alignment to one block of the Turn (an ask_human question) and highlights it. */
   scrollToTurn?(root: HTMLElement, turnId: string, onScroll?: () => void, target?: RevealTarget): boolean;
   isNearBottom?(threshold?: number): boolean;
+  /** Last positive viewport height observed without forcing layout, or null when hidden/unknown. */
+  cachedClientHeight?(): number | null;
 
   suspendFollow?(): void;
   dispose?(): void;

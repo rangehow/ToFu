@@ -35,7 +35,7 @@ function quotedResults(row: UnknownRecord, { t }: ToolPresenterContext): string 
     : row.strength === 'moderate' ? t('toolCard.paper.moderate') : '';
   const literal = escape(quote).replace(/\r?\n/g, '<br>\n');
   return disclosureHtml([source, rating].filter(Boolean).join(' · '),
-    listHtml(['<li>' + literal + '</li>'], 'ptool-coord-quotes'));
+    listHtml(['<li>' + literal + '</li>'], 'ptool-coord-quotes'), false, text(row.claim));
 }
 
 export const PAPER_PROGRESS: ToolPresenter = {

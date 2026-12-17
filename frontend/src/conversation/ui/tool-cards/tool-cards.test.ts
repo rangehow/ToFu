@@ -144,6 +144,19 @@ describe('research_document', () => {
     expect(host.querySelectorAll('.ptool-coord-quotes li')).toHaveLength(1);
     expect(host.querySelector('.ptool-coord-debug-row')).toBeNull();
   });
+  it('names identical evidence toggles with their own original finding without interpreting markup', () => {
+    const claims = [
+      { ...result.claims[0], claim: 'Trial A: "<b>no gain</b>" & no loss.' },
+      { ...result.claims[0], claim: 'Trial B" onclick="alert(1)"><img src=x> failed.', fact_ids: ['trial-b'] },
+    ];
+    const host = render({ ...round, toolContent: JSON.stringify({ ...result, claims }) }, 'en');
+    const toggles = [...host.querySelectorAll('details.ptool-coord-more > summary')];
+    const label = 'View 1 result · Strong evidence (author rating)';
+    expect(toggles.map(toggle => toggle.textContent)).toEqual([label, label]);
+    expect(toggles.map(toggle => toggle.getAttribute('aria-label')))
+      .toEqual(claims.map(row => `${label} · ${row.claim}`));
+    expect(host.querySelector('img, b, [onclick]')).toBeNull();
+  });
   it('refuses to infer delivery from an incomplete, mismatched or spilled snapshot', () => {
     const delivered = { ...result, stage: 'done', status: 'delivered', errors: null, delivery: '/delivered' };
     const card = (value: unknown) => ({ ...round, toolContent: JSON.stringify(value) });

@@ -16,7 +16,7 @@ import { observeBackendUnavailable, observeStorageUnavailable, resolvePath as re
 import { normalizeTokenUsage } from '../token-usage';
 import { featureRegistry } from '../feature-registry';
 /* Generated once during the classic-to-ESM migration. Vite owns this module. */
-import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18n';
+import { _applyI18n, _i18nLang, _onLanguageChange, clearFailedI18nDomains, setLanguage, t } from '../i18n';
 import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
@@ -689,6 +689,14 @@ const backendAvailabilityRestartScope = Object.freeze({
   },
 });
 retainedCompositionLifecycle.add(subscribeBootReadiness(() => updateSendButton()));
+let _lastBackendAvailabilityPhase = backendAvailabilityMonitor.snapshot().phase;
+retainedCompositionLifecycle.add(backendAvailabilityMonitor.subscribe((phase) => {
+  const recovered = _lastBackendAvailabilityPhase !== 'online' && phase === 'online';
+  _lastBackendAvailabilityPhase = phase;
+  if (recovered && clearFailedI18nDomains()) {
+    _applyI18n();
+  }
+}));
 const storageAvailabilityMonitor = createStorageAvailabilityMonitor({
   document,
   schedule: backendAvailabilitySchedule,
@@ -13960,9 +13968,16 @@ function _purgeEmptyConvs() {
      *   conversation AND its project bar state (2026-08-21 report: "switching
      *   conversations loses the project bar's per-conv state"; frontend.log
      *   showed the user re-attaching via mpApplyFolders 4× in 7 minutes). */
+    /* Only purge purely client-local unsaved drafts. Server-backed shells are
+     *   marked `_localOnly = false` when adopted from catalog/coordination
+     *   endpoints; endpoints whose contract omits `rev` (such as
+     *   `CoordinatorConversationPage` in presence.js for `worker-*` rows, and
+     *   `createEmptyChat` in main_toolbar_ui.js) yield 0-turn shells without
+     *   `_serverRev`. Dropping them here caused coordinator groups to re-fetch
+     *   and re-adopt the exact same rows on every conversation switch. */
     const turnCount = runtimeScope.ConversationTurnRead?.ordered?.(c)?.length || 0;
     const keep = turnCount > 0 || c.id === activeConvId || (c._serverTurnCount || 0) > 0 || c._turnSnapshotRequired
-      || !!c.projectPath || Number.isInteger(c._serverRev);
+      || !!c.projectPath || Number.isInteger(c._serverRev) || c._localOnly === false;
     if (!keep) purged.push(`${c.id.slice(0,8)}(turns=${turnCount},srv=${c._serverTurnCount||0},snapshotRequired=${!!c._turnSnapshotRequired})`);
     return keep;
   });

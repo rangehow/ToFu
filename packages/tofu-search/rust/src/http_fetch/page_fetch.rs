@@ -34,6 +34,33 @@ pub(super) fn loopback_proxy_resolves_dns(proxy_url: Option<&str>) -> bool {
         })
 }
 
+fn redact_parsed_url(url: &reqwest::Url) -> String {
+    let Some(host) = url.host_str() else {
+        return format!("{}:<redacted>", url.scheme());
+    };
+    match url.port() {
+        Some(port) => format!("{}://{}:{}{}", url.scheme(), host, port, url.path()),
+        None => format!("{}://{}{}", url.scheme(), host, url.path()),
+    }
+}
+
+/// Format a URL for error messages with userinfo, query, and fragment stripped.
+/// Returns a placeholder when the URL cannot be parsed cleanly.
+fn redact_url_for_error(raw: &str) -> String {
+    reqwest::Url::parse(raw)
+        .map(|parsed| redact_parsed_url(&parsed))
+        .unwrap_or_else(|_| "<redacted>".to_string())
+}
+
+fn format_reqwest_error(label: &str, err: reqwest::Error, fallback_url: &reqwest::Url) -> String {
+    let target = err
+        .url()
+        .map(redact_parsed_url)
+        .unwrap_or_else(|| redact_parsed_url(fallback_url));
+    let sanitized = err.without_url();
+    format!("{label} ({target}): {sanitized}")
+}
+
 impl SearchRuntime {
     /// Execute an HTTP request with per-hop URL blocklist & SSRF enforcement
     /// and streaming response byte-budget capping.
@@ -130,13 +157,19 @@ impl SearchRuntime {
                 let Ok(parsed) = pyurl::urlsplit(&current_url, "") else {
                     return Err((
                         "bad_url".into(),
-                        format!("Invalid HTTP(S) URL: {current_url}"),
+                        format!(
+                            "Invalid HTTP(S) URL: {}",
+                            redact_url_for_error(&current_url)
+                        ),
                     ));
                 };
                 if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.netloc.is_empty() {
                     return Err((
                         "bad_url".into(),
-                        format!("Invalid HTTP(S) URL: {current_url}"),
+                        format!(
+                            "Invalid HTTP(S) URL: {}",
+                            redact_url_for_error(&current_url)
+                        ),
                     ));
                 }
                 if let Some(entry) =
@@ -167,7 +200,7 @@ impl SearchRuntime {
                     {
                         return Err((
                             "ssrf_blocked".into(),
-                            format!("Blocked by SSRF guard: private host '{host}'"),
+                            format!("Blocked by SSRF guard: unresolvable or private host '{host}'"),
                         ));
                     }
                 }
@@ -224,16 +257,17 @@ impl SearchRuntime {
                 transport.send(request).await
             } else {
                 self.client.execute(request).await.map_err(|e| {
-                    if e.is_timeout() {
-                        ("timeout".to_string(), format!("Request timed out: {e}"))
+                    let (reason, label) = if e.is_timeout() {
+                        ("timeout", "Request timed out")
                     } else if e.is_connect() {
-                        (
-                            "connect_error".to_string(),
-                            format!("Connection failed: {e}"),
-                        )
+                        ("connect_error", "Connection failed")
                     } else {
-                        ("http_error".to_string(), format!("HTTP error: {e}"))
-                    }
+                        ("http_error", "HTTP error")
+                    };
+                    (
+                        reason.to_string(),
+                        format_reqwest_error(label, e, &request_url),
+                    )
                 })
             }?;
 
@@ -280,8 +314,12 @@ impl SearchRuntime {
             let mut buf: Vec<u8> = Vec::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk_res) = stream.next().await {
-                let chunk = chunk_res
-                    .map_err(|e| ("read_error".to_string(), format!("Body stream error: {e}")))?;
+                let chunk = chunk_res.map_err(|e| {
+                    (
+                        "read_error".to_string(),
+                        format_reqwest_error("Body stream error", e, &request_url),
+                    )
+                })?;
                 let remaining = max_bytes.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
@@ -600,4 +638,255 @@ pub(super) fn body_prefix_end(body: &[u8], previous_len: usize, marker: &[u8]) -
 
 pub(super) fn decoded_non_empty(bytes: &[u8]) -> bool {
     !bytes.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn assert_no_secrets(detail: &str) {
+        for secret in ["TOPSECRET_123", "PASS", "FRAGSECRET", "user:"] {
+            assert!(
+                !detail.contains(secret),
+                "error detail leaked secret {secret:?}: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_url_for_error_strips_userinfo_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_error("http://user:PASS@[::1]:8080/api?key=TOPSECRET_123#FRAGSECRET"),
+            "http://[::1]:8080/api"
+        );
+        assert_eq!(
+            redact_url_for_error("https://user:PASS@example.com:443/v1?api_key=TOPSECRET_123"),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            redact_url_for_error("https://user:PASS@[::1/path?api_key=TOPSECRET_123"),
+            "<redacted>"
+        );
+        assert_eq!(
+            redact_url_for_error("data:text/plain,TOPSECRET_123"),
+            "data:<redacted>"
+        );
+    }
+
+    #[tokio::test]
+    async fn page_fetch_errors_redact_userinfo_query_and_fragment() {
+        // 1. SSRF-blocked loopback and unresolvable hostnames
+        let strict_rt = SearchRuntime::new(RuntimeConfig::default()).unwrap();
+        for blocked_url in [
+            "http://user:PASS@127.0.0.1/secret?api_key=TOPSECRET_123#FRAGSECRET",
+            "http://user:PASS@nonexistent.invalid/secret?api_key=TOPSECRET_123#FRAGSECRET",
+        ] {
+            let page = strict_rt
+                .fetch_page(blocked_url, &FetchOptions::default())
+                .await;
+            assert!(!page.ok, "expected refusal for {blocked_url}");
+            assert_eq!(page.reason, "ssrf_blocked");
+            assert_no_secrets(&page.detail);
+
+            let (reason, detail) = strict_rt
+                .fetch_raw(Method::GET, blocked_url, &[], &[], None, None, false)
+                .await
+                .unwrap_err();
+            assert_eq!(reason, "ssrf_blocked");
+            assert_no_secrets(&detail);
+        }
+
+        // 2. Invalid HTTP(S) URL paths in fetch_http_response (enforce_fetch_skip = false)
+        for bad_url in [
+            "https://user:PASS@[::1/path?api_key=TOPSECRET_123#FRAGSECRET",
+            "ftp://user:PASS@example.com/file?api_key=TOPSECRET_123#FRAGSECRET",
+            "http:///only-path?api_key=TOPSECRET_123#FRAGSECRET",
+            "data:text/plain,TOPSECRET_123",
+        ] {
+            let (reason, detail) = strict_rt
+                .fetch_raw(Method::GET, bad_url, &[], &[], None, None, false)
+                .await
+                .unwrap_err();
+            assert_eq!(reason, "bad_url", "bad_url={bad_url}");
+            assert_no_secrets(&detail);
+        }
+
+        // 3. Connect error (closed loopback port), including separate query_params
+        let mut local_cfg = RuntimeConfig::default();
+        local_cfg.safety.block_private_addresses = false;
+        let local_rt = SearchRuntime::new(local_cfg).unwrap();
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let closed_url = format!(
+            "http://user:PASS@127.0.0.1:{closed_port}/search?api_key=TOPSECRET_123#FRAGSECRET"
+        );
+        let page = local_rt
+            .fetch_page(&closed_url, &FetchOptions::default())
+            .await;
+        assert!(!page.ok);
+        assert_no_secrets(&page.detail);
+        assert!(
+            page.detail
+                .contains(&format!("http://127.0.0.1:{closed_port}/search")),
+            "expected redacted origin+path in detail: {}",
+            page.detail
+        );
+
+        let (_, detail) = local_rt
+            .fetch_raw(
+                Method::GET,
+                &format!("http://127.0.0.1:{closed_port}/query"),
+                &[],
+                &[("api_key".into(), "TOPSECRET_123".into())],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_no_secrets(&detail);
+        assert!(
+            detail.contains(&format!("http://127.0.0.1:{closed_port}/query")),
+            "expected redacted origin+path in detail: {detail}"
+        );
+
+        // 4. Body stream error (truncated response)
+        let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trunc_port = trunc_listener.local_addr().unwrap().port();
+        let trunc_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = trunc_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                    .await;
+            }
+        });
+        let (reason, detail) = local_rt
+            .fetch_raw(
+                Method::GET,
+                &format!(
+                    "http://user:PASS@127.0.0.1:{trunc_port}/stream?api_key=TOPSECRET_123#FRAGSECRET"
+                ),
+                &[],
+                &[],
+                None,
+                Some(Duration::from_secs(2)),
+                false,
+            )
+            .await
+            .unwrap_err();
+        let _ = trunc_task.await;
+        assert_eq!(reason, "read_error");
+        assert_no_secrets(&detail);
+        assert!(
+            detail.contains(&format!("http://127.0.0.1:{trunc_port}/stream")),
+            "expected redacted origin+path in detail: {detail}"
+        );
+
+        // 5. Reqwest timeout error (directly via fetch_http_response so reqwest emits the error)
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_listener.local_addr().unwrap().port();
+        let silent_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = silent_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let (reason, detail) = local_rt
+            .fetch_http_response(
+                Method::GET,
+                &format!(
+                    "http://user:PASS@127.0.0.1:{silent_port}/slow?api_key=TOPSECRET_123#FRAGSECRET"
+                ),
+                &[],
+                &[],
+                None,
+                Duration::from_millis(50),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+        silent_task.abort();
+        assert_eq!(reason, "timeout");
+        assert_no_secrets(&detail);
+        assert!(
+            detail.contains(&format!("http://127.0.0.1:{silent_port}/slow")),
+            "expected redacted origin+path in detail: {detail}"
+        );
+
+        // 6. Redirect to a disallowed scheme with secrets
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: ftp://user:PASS@example.com/hop?api_key=TOPSECRET_123#FRAGSECRET\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let (reason, detail) = local_rt
+            .fetch_raw(
+                Method::GET,
+                &format!("http://127.0.0.1:{redir_port}/start"),
+                &[],
+                &[],
+                None,
+                Some(Duration::from_secs(2)),
+                false,
+            )
+            .await
+            .unwrap_err();
+        let _ = redir_task.await;
+        assert_eq!(reason, "bad_url");
+        assert_no_secrets(&detail);
+        assert!(
+            detail.contains("ftp://example.com/hop"),
+            "expected redacted redirect target in detail: {detail}"
+        );
+
+        // 7. Malformed HTTP response (http_error branch)
+        let bad_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_http_port = bad_http_listener.local_addr().unwrap().port();
+        let bad_http_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = bad_http_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"NOT_HTTP\r\n\r\n").await;
+            }
+        });
+        let (reason, detail) = local_rt
+            .fetch_raw(
+                Method::GET,
+                &format!(
+                    "http://user:PASS@127.0.0.1:{bad_http_port}/broken?api_key=TOPSECRET_123#FRAGSECRET"
+                ),
+                &[],
+                &[],
+                None,
+                Some(Duration::from_secs(2)),
+                false,
+            )
+            .await
+            .unwrap_err();
+        let _ = bad_http_task.await;
+        assert_eq!(reason, "http_error");
+        assert_no_secrets(&detail);
+        assert!(
+            detail.contains(&format!("http://127.0.0.1:{bad_http_port}/broken")),
+            "expected redacted origin+path in detail: {detail}"
+        );
+    }
 }

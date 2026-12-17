@@ -675,16 +675,21 @@ pub(super) fn scoped_tenant(
     principal: &AuthContext,
 ) -> Result<String, AdmissionError> {
     let authority_tenant = routes.store.bound_tenant_id().map(|id| id.to_string());
+    let principal_tenant =
+        crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
     if authority_tenant
         .as_deref()
-        .zip(principal.tenant_id.as_deref())
+        .zip(principal_tenant)
         .is_some_and(|(authority, authenticated)| authority != authenticated)
     {
         return Err(AdmissionError::TenantMismatch);
     }
-    principal
-        .tenant_id
-        .clone()
+    // TODO(enterprise): personal single-user TofuDB has `principal.tenant_id == None`
+    // (or blank) and falls back to the bound storage partition for
+    // `_conversationExecutionIdentity` / `_turnPrincipalTenantId`; require explicit
+    // principal tenants once multi-tenant deployments share one storage authority.
+    principal_tenant
+        .map(str::to_owned)
         .or(authority_tenant)
         .ok_or(AdmissionError::Unavailable)
 }
@@ -696,7 +701,9 @@ pub(super) fn attended_tenant(
     owner: i64,
 ) -> Result<Option<String>, AdmissionError> {
     if let Some(bound_owner) = routes.store.bound_sqlite_owner() {
-        if u64::try_from(owner).ok() != Some(bound_owner) || principal.tenant_id.is_some() {
+        let principal_tenant =
+            crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
+        if u64::try_from(owner).ok() != Some(bound_owner) || principal_tenant.is_some() {
             return Err(AdmissionError::TenantMismatch);
         }
         return Ok(None);
@@ -765,6 +772,7 @@ fn verify_managed_owner_workspace_with_tenant(
     if identity["kind"] != "user" {
         return None;
     }
+    let tenant = crate::licensing::crypto::normalize_tenant(tenant);
     let resolved_tenant = match tenant {
         Some(t) => Some(t.to_owned()),
         None if routes.store.bound_sqlite_owner().is_some() => None,
@@ -934,6 +942,9 @@ pub(super) fn ordinary_config(
         ordinary.insert("modelRef".into(), Value::Object(reference));
     }
     ordinary.insert("chatMode".into(), json!("chat"));
+    let tenant = crate::licensing::crypto::normalize_tenant(tenant);
+    let principal_tenant =
+        crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
     let identity = match capture_execution_identity(
         identity_contract(),
         &ordinary,
@@ -970,14 +981,18 @@ pub(super) fn ordinary_config(
         return Err(AdmissionError::Unavailable);
     };
     // Stamp after `capture_execution_identity`, which strips `reservedConfigFields`.
-    // Keep `principal.tenant_id` (not `tenant`): personal TofuDB mode depends on
-    // `tenant: null` here while `_turnPrincipalTenantId` carries the storage
-    // partition (see `packages/tofu-core-rs/src/engine/serve/execute_job.rs:21-26`).
+    // Keep normalized `principal.tenant_id` (not `tenant`): personal TofuDB mode
+    // depends on `tenant: null` here while `_turnPrincipalTenantId` carries the
+    // storage partition (see `packages/tofu-core-rs/src/engine/serve/execute_job.rs:21-26`),
+    // and blank `Some("")` / `Some("   ")` normalize to `None` to match
+    // `AuthContext::validate`, `inbound_delivery.rs`, and `execute_job.rs`.
+    // TODO(enterprise): stop splitting the storage partition (`tenant`) from
+    // `principal_tenant` once every deployment supplies an authenticated API tenant.
     config.insert(
         tofu_contracts::working_facts_records::ATTEMPT_SCOPE.into(),
         tofu_contracts::working_facts_records::capture_attempt_scope(
             owner as u64,
-            principal.tenant_id.as_deref(),
+            principal_tenant,
             conversation_id,
         ),
     );
@@ -1166,6 +1181,8 @@ pub(super) async fn submit(
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
+    let principal_tenant =
+        crate::licensing::crypto::normalize_tenant(principal.tenant_id.as_deref());
     let tenant = match attended_tenant(routes, principal, owner) {
         Ok(tenant) => tenant,
         Err(error) => return error.response(method, path, request_id),
@@ -1187,7 +1204,7 @@ pub(super) async fn submit(
     // the server-owned whitelist, so a stale local tool preference must not
     // block every ordinary message. Project, worker, flow and plan bindings
     // keep their separate admission checks below.
-    let (document_res, prefetched_routing) = if principal.tenant_id.is_none() {
+    let (document_res, prefetched_routing) = if principal_tenant.is_none() {
         let (doc, routing) = tokio::join!(
             load_conversation_meta(routes, owner, conversation_id, false),
             routes.query(
@@ -1276,7 +1293,7 @@ pub(super) async fn submit(
     //   `externalRuntime` with a canonical base model ID.
     let mut resolved_external_pair: Option<(Value, Option<String>)> =
         explicit_external.clone().map(|sel| (sel, None));
-    if principal.tenant_id.is_none() {
+    if principal_tenant.is_none() {
         let pick_str = |key: &str| -> Option<String> {
             config
                 .get(key)
@@ -1479,7 +1496,7 @@ pub(super) async fn submit(
         };
         if !cfg!(unix)
             || owner != crate::auth::PERSONAL_USER_ID
-            || principal.tenant_id.is_some()
+            || principal_tenant.is_some()
             || !matches!(
                 routes.auth_mode_state().mode,
                 AuthMode::Open | AuthMode::Private
@@ -1794,6 +1811,7 @@ pub(super) async fn submit(
     );
     let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
     config.remove(relay_destination);
+    config.remove(COORDINATOR_REPORT_SCOPE);
     if let Some(scope) = coordinator {
         let role = coordinator_session_role(routes, owner, &scope);
         config.insert("sessionRole".into(), json!(role));
@@ -3542,6 +3560,307 @@ mod tests {
             Some(&capture_attempt_scope(7, Some("acme"), "conv-acme")),
             "ordinary_config must stamp authoritative {ATTEMPT_SCOPE} with principal.tenant_id"
         );
+    }
+
+    #[tokio::test]
+    async fn coordinator_report_scope_is_reserved_and_preserved_for_attended_coordinator() {
+        use tofu_conversation_sync::execution_identity::public_execution_fields;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let project_dir = tmp.path().join("project-alpha");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project_path = project_dir
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let binding_key = format!("7:{}", sha256_hex(project_path.as_bytes()));
+        let forged = json!({
+            "owner": 999,
+            "projectPath": "/tmp/spoofed",
+            "coordinatorId": "coordinator-spoofed",
+            "bindingRevision": 99,
+        });
+        let expected_scope = json!({
+            "owner": 7,
+            "projectPath": project_path,
+            "coordinatorId": "coordinator-alpha",
+            "bindingRevision": 4,
+        });
+
+        let mut raw = Map::new();
+        raw.insert("model".into(), json!("mock-model"));
+        raw.insert(COORDINATOR_REPORT_SCOPE.into(), forged.clone());
+
+        let contract = identity_contract();
+        let public = public_execution_fields(&raw, &contract.reserved_fields);
+        assert!(
+            !public.contains_key(COORDINATOR_REPORT_SCOPE),
+            "public_execution_fields must strip client-supplied {COORDINATOR_REPORT_SCOPE}"
+        );
+        assert!(
+            tofu_storage_client::contract::contract()
+                .private_conversation_setting_keys
+                .contains(COORDINATOR_REPORT_SCOPE),
+            "private_conversation_setting_keys must include {COORDINATOR_REPORT_SCOPE}"
+        );
+        let captured = capture_execution_identity(
+            contract,
+            &raw,
+            7,
+            "user",
+            "user:7",
+            Some("1"),
+            &["chat".to_owned()],
+            CapabilityIssuance::None,
+        )
+        .expect("capture_execution_identity");
+        assert!(
+            !captured.contains_key(COORDINATOR_REPORT_SCOPE),
+            "capture_execution_identity must strip client-supplied {COORDINATOR_REPORT_SCOPE}"
+        );
+
+        struct CoordinatorStore {
+            project_path: String,
+            binding_key: String,
+            writes: Mutex<Vec<Map<String, Value>>>,
+        }
+
+        impl crate::routes::ApiStoragePort for CoordinatorStore {
+            fn bound_tenant_id(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "conversation.get" => Ok(json!({
+                        "metadata": {
+                            "rev": 5,
+                            "settings": { "projectPath": self.project_path }
+                        }
+                    })),
+                    "record.get"
+                        if payload.get("namespace").and_then(Value::as_str)
+                            == Some("project.coordination.binding.v1")
+                            && payload.get("key").and_then(Value::as_str)
+                                == Some(self.binding_key.as_str()) =>
+                    {
+                        Ok(json!({
+                            "version": 4,
+                            "value": {
+                                "user_id": 7,
+                                "projectPath": self.project_path,
+                                "conversationId": "coordinator-alpha",
+                                "availability": "available",
+                            }
+                        }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                assert_eq!(operation, "turn.create_pair");
+                self.writes.lock().unwrap().push(payload.clone());
+                Ok(json!({
+                    "ok": true,
+                    "_needsStart": false,
+                    "conversationRevision": 6,
+                    "attempt": {"attemptId": "att-coord", "taskId": "conversation-attempt:att-coord"}
+                }))
+            }
+        }
+
+        let store = Arc::new(CoordinatorStore {
+            project_path: project_path.clone(),
+            binding_key,
+            writes: Mutex::default(),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+
+        // Forged client-supplied `_coordinatorReportScope` is rejected on submit.
+        let mut forged_body = browser_body();
+        forged_body["config"]["projectPath"] = json!(project_path);
+        forged_body["config"][COORDINATOR_REPORT_SCOPE] = forged;
+        let (status, _) = request(
+            &routes,
+            "coordinator-alpha",
+            "conversations",
+            None,
+            forged_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(store.writes.lock().unwrap().is_empty());
+
+        // Authentic attended coordinator turn receives authoritative scope after capture.
+        let mut clean_body = browser_body();
+        clean_body["config"]["projectPath"] = json!(project_path);
+        let (status, body) = request(
+            &routes,
+            "coordinator-alpha",
+            "conversations",
+            None,
+            clean_body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0]["config"].get(COORDINATOR_REPORT_SCOPE),
+            Some(&expected_scope),
+            "attended coordinator submit must preserve authoritative {COORDINATOR_REPORT_SCOPE}"
+        );
+    }
+
+    #[test]
+    fn personal_mode_tenant_normalizes_omitted_and_blank_equivalently() {
+        use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_principal = |tenant: Option<&str>| AuthContext {
+            key_id: "test".into(),
+            name: "test".into(),
+            scopes: ["chat".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: tenant.is_none(),
+            owner_user_id: Some(7),
+            account_user_id: "account-seven".into(),
+            tenant_id: tenant.map(str::to_owned),
+        };
+        let raw = json!({"model": "mock-model"}).as_object().unwrap().clone();
+
+        // Personal TofuDB (`bound_tenant_id = Some(1)`): None, "", and "   " all match.
+        let tofudb_store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 1,
+            writes: Mutex::default(),
+        });
+        let tofudb_routes = NativeRoutes::with_store(tofudb_store).with_data_dir(tmp.path());
+        for blank in [None, Some(""), Some("   ")] {
+            let principal = make_principal(blank);
+            let tenant = attended_tenant(&tofudb_routes, &principal, 7)
+                .unwrap_or_else(|_| panic!("attended_tenant failed for {blank:?}"));
+            assert_eq!(tenant.as_deref(), Some("1"), "blank={blank:?}");
+            let cfg = ordinary_config(
+                &tofudb_routes,
+                &principal,
+                7,
+                "conv-personal",
+                tenant.as_deref(),
+                &raw,
+                None,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("ordinary_config failed for {blank:?}"));
+            assert_eq!(cfg.get("_turnPrincipalTenantId"), Some(&json!("1")));
+            assert_eq!(
+                cfg["_conversationExecutionIdentity"]["principal"]["tenant_id"],
+                json!("1")
+            );
+            assert_eq!(
+                cfg.get(ATTEMPT_SCOPE),
+                Some(&capture_attempt_scope(7, None, "conv-personal"))
+            );
+            validate_restore_execution_identity(identity_contract(), &cfg, 7)
+                .expect("restorable personal TofuDB identity");
+        }
+
+        // Explicit tenant with surrounding whitespace trims cleanly and rejects mismatch.
+        let trimmed_principal = make_principal(Some(" 1 "));
+        let trimmed_tenant = attended_tenant(&tofudb_routes, &trimmed_principal, 7)
+            .unwrap_or_else(|_| panic!("trimmed tenant must match partition"));
+        assert_eq!(trimmed_tenant.as_deref(), Some("1"));
+        let trimmed_cfg = ordinary_config(
+            &tofudb_routes,
+            &trimmed_principal,
+            7,
+            "conv-explicit",
+            Some(" 1 "),
+            &raw,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("ordinary_config trimmed failed"));
+        assert_eq!(trimmed_cfg.get("_turnPrincipalTenantId"), Some(&json!("1")));
+        assert_eq!(
+            trimmed_cfg.get(ATTEMPT_SCOPE),
+            Some(&capture_attempt_scope(7, Some("1"), "conv-explicit"))
+        );
+        assert!(matches!(
+            attended_tenant(&tofudb_routes, &make_principal(Some("other")), 7),
+            Err(AdmissionError::TenantMismatch)
+        ));
+
+        // Personal SQLite (`bound_sqlite_owner = Some(7)`, `bound_tenant_id = None`).
+        struct SqliteStore;
+        impl crate::routes::ApiStoragePort for SqliteStore {
+            fn bound_sqlite_owner(&self) -> Option<u64> {
+                Some(7)
+            }
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let sqlite_routes =
+            NativeRoutes::with_store(Arc::new(SqliteStore)).with_data_dir(tmp.path());
+        for blank in [None, Some(""), Some("   ")] {
+            let principal = make_principal(blank);
+            let tenant = attended_tenant(&sqlite_routes, &principal, 7)
+                .unwrap_or_else(|_| panic!("sqlite attended_tenant failed for {blank:?}"));
+            assert_eq!(tenant, None, "blank={blank:?}");
+            let cfg = ordinary_config(
+                &sqlite_routes,
+                &principal,
+                7,
+                "conv-sqlite",
+                blank,
+                &raw,
+                None,
+                None,
+            )
+            .unwrap_or_else(|_| panic!("sqlite ordinary_config failed for {blank:?}"));
+            assert_eq!(cfg.get("_turnPrincipalTenantId"), Some(&json!("")));
+            assert_eq!(
+                cfg["_conversationExecutionIdentity"]["principal"]["tenant_id"],
+                Value::Null
+            );
+            assert_eq!(
+                cfg.get(ATTEMPT_SCOPE),
+                Some(&capture_attempt_scope(7, None, "conv-sqlite"))
+            );
+            validate_restore_execution_identity(identity_contract(), &cfg, 7)
+                .expect("restorable personal SQLite identity");
+        }
+        assert!(matches!(
+            attended_tenant(&sqlite_routes, &make_principal(Some("acme")), 7),
+            Err(AdmissionError::TenantMismatch)
+        ));
     }
 
     fn minimal_routing_doc(creator_id: &str) -> Map<String, Value> {

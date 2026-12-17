@@ -9,6 +9,16 @@ conversation, Turn and attempt identity, runs zero or more model/tool rounds,
 and settles through the same durable event path on success, refusal,
 cancellation or crash.
 
+## Usage in benchmark exports
+
+Receiving partial output before cancellation can leave a round without
+provider usage. The ATIF exporter carries the engine's existing estimate
+marker into `final_metrics.extra.estimated` when any round in those totals
+was estimated. The counts stay identical to the recorded turn totals.
+Interruption alone cannot identify an estimate. A process can stop while
+waiting for its next response with only confirmed usage from earlier rounds.
+Older exports lack this marker and cannot establish counting precision.
+
 ## Current owners
 
 | Concern | Owner |

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LeadDeliverable } from './model';
 import { createDeliverableOpener, type DeliverableOpenPorts } from './open';
 import { deliverableRow, type DeliverableRowOptions } from './rows';
@@ -48,7 +48,7 @@ function rowsOf(items: LeadDeliverable[], options: Partial<DeliverableRowOptions
 }
 const flush = async () => { for (let index = 0; index < 5; index += 1) await Promise.resolve(); };
 
-it('opens each deliverable itself: artifact panel, report card, Worker result Turn', () => {
+it('opens each deliverable itself: artifact panel, report card, Worker result Turn', async () => {
   const { calls, open } = ports();
   const opener = createDeliverableOpener(open);
   expect(opener.open(item(1, { id: 'artifact:a', kind: 'deck', artifactId: 'a', summary: undefined }))).toBe(true);
@@ -57,11 +57,15 @@ it('opens each deliverable itself: artifact panel, report card, Worker result Tu
     result: { conversationId: 'worker', turnId: 'wt', ordinal: 4 } }))).toBe(true);
   expect(calls.turn).toEqual([['worker', { turnId: 'wt', ordinal: 4 }]]);
 
-  opener.open(item(3));
+  expect(opener.open(item(3))).toBe(true);
   const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
   expect(dialog.hasAttribute('open')).toBe(true);
   // The conversation's own report_to_user card, opened, with the report message.
-  const card = dialog.querySelector<HTMLDetailsElement>('details.ptool-coord-card[data-tool-card="report_to_user"]')!;
+  const card = await vi.waitFor(() => {
+    const found = dialog.querySelector<HTMLDetailsElement>('details.ptool-coord-card[data-tool-card="report_to_user"]');
+    expect(found).not.toBeNull();
+    return found!;
+  });
   expect(card.open).toBe(true);
   expect(card.textContent).toContain('Body 3');
 });
@@ -143,10 +147,12 @@ it("shows a report in its display translation, as the conversation does, keeping
   expect(first.querySelector<HTMLButtonElement>('.lead-deliverable__open')!.title.split('\n').slice(0, 2)).toEqual(['已交付', 'Shipped']);
   expect(second.querySelector('.lead-deliverable__title')!.textContent).toBe('Delivery 2');
   const { open } = ports();
-  createDeliverableOpener(open).open(translated);
+  expect(createDeliverableOpener(open).open(translated)).toBe(true);
   const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+  await vi.waitFor(() => {
+    expect(dialog.textContent).toContain('全部已合并。');
+  });
   expect(dialog.textContent).toContain('已交付');
-  expect(dialog.textContent).toContain('全部已合并。');
   expect(dialog.textContent).not.toContain('All merged.');
 });
 
@@ -204,4 +210,142 @@ it('a completed task\'s automatic work report reads as a row and opens its final
   expect(dialog.querySelector('[data-tool-card]')).toBeNull();
   expect([...dialog.querySelectorAll('.ui-dialog__footer button')].map(button => button.textContent))
     .toEqual(['leadDeliverables.close']);
+});
+
+describe('lazy tool-card loading for report dialogs', () => {
+  afterEach(() => {
+    vi.doUnmock('../../conversation/ui/tool-cards');
+    vi.resetModules();
+  });
+
+  function setupDeferredToolCards() {
+    let factoryCalls = 0;
+    let mode: 'passthrough' | 'defer' = 'passthrough';
+    let resolveLoad!: (mod: unknown) => void;
+    let rejectLoad!: (err: unknown) => void;
+    const deferred = new Promise<unknown>((resolve, reject) => {
+      resolveLoad = resolve;
+      rejectLoad = reject;
+    });
+    vi.resetModules();
+    vi.doMock('../../conversation/ui/tool-cards', async (importOriginal) => {
+      factoryCalls += 1;
+      if (mode === 'passthrough') return importOriginal();
+      return deferred;
+    });
+    const fakeModule = () => ({
+      createToolCardPresentation: (cardPorts: { markdown: (src: string) => string }) => ({
+        renderCardHtml: (round: { toolArgs?: { title?: string; message?: string } }) =>
+          `<details class="ptool-coord-card" data-tool-card="report_to_user">${cardPorts.markdown(round.toolArgs?.message || '')}</details>`,
+      }),
+    });
+    return {
+      get factoryCalls() { return factoryCalls; },
+      defer() { mode = 'defer'; },
+      resolveWithFake() { resolveLoad(fakeModule()); },
+      rejectWith(err: unknown) { rejectLoad(err); },
+    };
+  }
+
+  it('does not import tool-cards on module load or for completion notes, and ignores resolution after dialog closes', async () => {
+    const loader = setupDeferredToolCards();
+    const { createDeliverableOpener: createLazyOpener } = await import('./open');
+    expect(loader.factoryCalls).toBe(0);
+
+    const rendered: string[] = [];
+    const { open } = ports();
+    open.markdown = (source) => { rendered.push(source); return `<p>${source}</p>`; };
+    const opener = createLazyOpener(open);
+
+    loader.defer();
+    expect(opener.open(item(1, { kind: 'completion', id: 'completion:1', summary: 'Done' }))).toBe(true);
+    expect(loader.factoryCalls).toBe(0);
+    document.querySelector<HTMLDialogElement>('dialog')!.close();
+    rendered.length = 0;
+
+    expect(opener.open(item(2, { summary: 'Stale body' }))).toBe(true);
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    expect(dialog.textContent).toContain('common.loading');
+    expect(dialog.querySelector('[data-tool-card]')).toBeNull();
+    dialog.close();
+    expect(dialog.isConnected).toBe(false);
+
+    loader.resolveWithFake();
+    await flush();
+    expect(dialog.querySelector('[data-tool-card]')).toBeNull();
+    expect(rendered).toEqual([]);
+  });
+
+  it('supersedes an earlier pending report open when another report opens before resolution', async () => {
+    const loader = setupDeferredToolCards();
+    const { createDeliverableOpener: createLazyOpener } = await import('./open');
+    const rendered: string[] = [];
+    const { open } = ports();
+    open.markdown = (source) => { rendered.push(source); return `<p>${source}</p>`; };
+    const opener = createLazyOpener(open);
+
+    loader.defer();
+    expect(opener.open(item(10, { summary: 'First pending' }))).toBe(true);
+    const firstDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    expect(opener.open(item(11, { summary: 'Second pending' }))).toBe(true);
+
+    const openDialogs = document.querySelectorAll<HTMLDialogElement>('dialog.lead-deliverable-dialog');
+    expect(openDialogs).toHaveLength(1);
+    const secondDialog = openDialogs[0];
+    expect(firstDialog.isConnected).toBe(false);
+    expect(secondDialog.textContent).toContain('Delivery 11');
+
+    loader.resolveWithFake();
+    await vi.waitFor(() => {
+      const card = secondDialog.querySelector<HTMLDetailsElement>('details[data-tool-card="report_to_user"]');
+      expect(card).not.toBeNull();
+      expect(card!.open).toBe(true);
+    });
+    expect(firstDialog.querySelector('[data-tool-card]')).toBeNull();
+    expect(secondDialog.textContent).toContain('Second pending');
+    expect(secondDialog.textContent).not.toContain('First pending');
+    expect(rendered).toEqual(['Second pending']);
+  });
+
+  it('renders a localized fallback summary when loading tool-cards fails, and ignores stale rejection after close', async () => {
+    const loader = setupDeferredToolCards();
+    const { createDeliverableOpener: createLazyOpener } = await import('./open');
+    const { open } = ports();
+    const opener = createLazyOpener(open);
+
+    loader.defer();
+    expect(opener.open(item(20, { summary: 'Fallback **body**' }))).toBe(true);
+    const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    await vi.waitFor(() => { expect(loader.factoryCalls).toBe(1); });
+    loader.rejectWith(new Error('network error'));
+
+    await vi.waitFor(() => {
+      expect(dialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
+    });
+    expect(dialog.textContent).toContain('Fallback **body**');
+    dialog.close();
+
+    const emptyLoader = setupDeferredToolCards();
+    const { createDeliverableOpener: createEmptyOpener } = await import('./open');
+    emptyLoader.defer();
+    createEmptyOpener(open).open(item(22, { summary: '' }));
+    const emptyDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    await vi.waitFor(() => { expect(emptyLoader.factoryCalls).toBe(1); });
+    emptyLoader.rejectWith(new Error('offline'));
+    await vi.waitFor(() => {
+      expect(emptyDialog.querySelector('[role="alert"]')?.textContent).toBe('leadDeliverables.error');
+    });
+    emptyDialog.close();
+
+    const staleLoader = setupDeferredToolCards();
+    const { createDeliverableOpener: createStaleOpener } = await import('./open');
+    staleLoader.defer();
+    createStaleOpener(open).open(item(21, { summary: 'Never shown' }));
+    const staleDialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
+    await vi.waitFor(() => { expect(staleLoader.factoryCalls).toBe(1); });
+    staleDialog.close();
+    staleLoader.rejectWith(new Error('late network error'));
+    await flush();
+    expect(staleDialog.querySelector('[role="alert"]')).toBeNull();
+  });
 });

@@ -298,12 +298,25 @@ const PROBE_INIT_SCRIPT = `
             || entry.duration > state.phaseLoafMaxDurationMs;
           let summary = null;
           if (needSummary) {
+            const finiteRound1 = (value) => (
+              value != null && value !== '' && Number.isFinite(Number(value))
+                ? Math.round(Number(value) * 10) / 10
+                : null
+            );
             const scripts = Array.isArray(entry.scripts)
               ? entry.scripts.map((s) => ({
                   sourceURL: String(s.sourceURL || ''),
                   sourceFunctionName: String(s.sourceFunctionName || ''),
-                  sourceCharPosition: Number.isFinite(Number(s.sourceCharPosition)) ? Number(s.sourceCharPosition) : -1,
+                  sourceCharPosition: s.sourceCharPosition != null && s.sourceCharPosition !== ''
+                    && Number.isFinite(Number(s.sourceCharPosition))
+                    ? Number(s.sourceCharPosition)
+                    : -1,
                   invokerType: String(s.invokerType || ''),
+                  name: String(s.name || ''),
+                  invoker: String(s.invoker || ''),
+                  sourceLocation: String(s.sourceLocation || ''),
+                  executionStart: finiteRound1(s.executionStart),
+                  forcedStyleAndLayoutDuration: finiteRound1(s.forcedStyleAndLayoutDuration),
                   duration: Math.round(Number(s.duration || 0) * 10) / 10,
                 }))
               : [];
@@ -733,12 +746,53 @@ async function runGate(opts) {
       const formatted = coldUrls.map((r) => `${r.method} ${r.path} (${r.status}, ${r.ms}ms)`).join(', ');
       process.stdout.write(`  coldApiUrls: ${formatted}\n`);
     }
+    const shortenLoafSource = (raw) => {
+      const value = String(raw || '').trim();
+      if (!value) return '';
+      const schemeIdx = value.search(/https?:\/\//);
+      if (schemeIdx >= 0) {
+        const prefix = value.slice(0, schemeIdx);
+        const rest = value.slice(schemeIdx);
+        const suffixMatch = rest.match(/(:\d+(?::\d+)?)$/);
+        const candidate = suffixMatch ? rest.slice(0, -suffixMatch[1].length) : rest;
+        try {
+          const base = path.basename(new URL(candidate).pathname);
+          if (base) return `${prefix}${base}${suffixMatch ? suffixMatch[1] : ''}`;
+        } catch {}
+      }
+      try { return path.basename(new URL(value).pathname) || value; } catch { return value; }
+    };
     const formatLoafScripts = (loaf) => (loaf?.scripts || []).map((s) => {
-      let src = s.sourceURL || '<anonymous>';
-      try { src = path.basename(new URL(src).pathname) || src; } catch {}
-      const fn = s.sourceFunctionName || '<anon>';
-      const pos = s.sourceCharPosition >= 0 ? `:${s.sourceCharPosition}` : '';
-      return `${fn}@${src}${pos} (${s.invokerType || 'unknown'}, ${s.duration}ms)`;
+      const hasModernSource = Boolean(s.sourceURL || s.sourceFunctionName);
+      const loc = shortenLoafSource(s.sourceLocation);
+      const invoker = shortenLoafSource(s.invoker);
+      const name = String(s.name || '').trim();
+      let target;
+      let kind;
+      if (hasModernSource) {
+        const src = shortenLoafSource(s.sourceURL) || '<anonymous>';
+        const fn = s.sourceFunctionName || '<anon>';
+        const pos = s.sourceCharPosition >= 0 ? `:${s.sourceCharPosition}` : '';
+        target = `${fn}@${src}${pos}`;
+        kind = s.invokerType || invoker || name || 'unknown';
+      } else if (loc) {
+        target = loc;
+        kind = s.invokerType || invoker || name || 'unknown';
+      } else if (invoker) {
+        target = invoker;
+        kind = s.invokerType || name || 'unknown';
+      } else if (name) {
+        target = name;
+        kind = s.invokerType || 'unknown';
+      } else {
+        target = '<anon>@<anonymous>';
+        kind = s.invokerType || 'unknown';
+      }
+      const details = [kind, `${s.duration}ms`];
+      if (Number.isFinite(s.forcedStyleAndLayoutDuration) && s.forcedStyleAndLayoutDuration > 0) {
+        details.push(`layout=${s.forcedStyleAndLayoutDuration}ms`);
+      }
+      return `${target} (${details.join(', ')})`;
     }).join('; ');
     const formatLoafMeta = (loaf) => {
       if (!loaf) return '';

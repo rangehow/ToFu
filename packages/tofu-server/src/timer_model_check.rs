@@ -163,15 +163,16 @@ pub(crate) fn check(
             cancel.cancel("timer evaluation lease elapsed");
         })
     };
-    let (outcome, entered) = metered_text::invoke(
+    let (outcome, entered) = metered_text::invoke(metered_text::InvokeRequest {
+        owner_user_id: request.owner,
         route,
-        output,
+        output_tokens: output,
         transport,
-        "timer_check",
-        charge,
+        lineage: "timer_check",
+        trace_id: charge,
         messages,
-        &cancel,
-    );
+        cancel: &cancel,
+    });
     timeout.abort();
     let (
         true,

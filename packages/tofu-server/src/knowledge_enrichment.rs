@@ -249,15 +249,16 @@ impl KnowledgeEnrichment {
                 .checked_add(route.output)
                 .is_some_and(|tokens| tokens <= route.context)
             {
-                Some(metered_text::invoke(
-                    route.resolved.clone(),
-                    route.output,
+                Some(metered_text::invoke(metered_text::InvokeRequest {
+                    owner_user_id: owner,
+                    route: route.resolved.clone(),
+                    output_tokens: route.output,
                     transport,
-                    "knowledge_visual_enrichment",
-                    format!("knowledge-vision:{owner}:{intent}"),
+                    lineage: "knowledge_visual_enrichment",
+                    trace_id: format!("knowledge-vision:{owner}:{intent}"),
                     messages,
                     cancel,
-                ))
+                }))
             } else {
                 None
             };

@@ -10,7 +10,7 @@ import {
   describeCompactionReason,
   describeCompactionStatus,
   formatTokenCompact,
-} from '../compaction-snapshot';
+} from '../compaction-snapshot-summary';
 
 export interface ContextMeterLatestCompaction {
   readonly archiveId?: string;

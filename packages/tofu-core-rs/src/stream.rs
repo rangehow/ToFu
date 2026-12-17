@@ -105,6 +105,8 @@ pub struct Finished {
     /// multi-round tool loops can replay them losslessly into `input[]` without
     /// altering `Finished.message` or golden stream projections.
     pub responses_reasoning_items: Vec<Value>,
+    /// Ordered, provider-private output for a stateless Persistent tool round.
+    pub(crate) responses_persistent_output: Option<Value>,
 }
 
 impl Finished {
@@ -1523,9 +1525,12 @@ impl Accumulator {
             Translator::Gemini(translator) => translator.model_refusal.clone(),
             _ => None,
         };
-        let responses_reasoning_items = match &mut self.translator {
-            Translator::Responses(translator) => translator.take_encrypted_reasoning_items(),
-            _ => Vec::new(),
+        let (responses_reasoning_items, responses_persistent_output) = match &mut self.translator {
+            Translator::Responses(t) => (
+                t.take_encrypted_reasoning_items(),
+                t.persistent_output.take(),
+            ),
+            _ => (Vec::new(), None),
         };
         let normalized = usage::normalize_usage(&usage)?;
         let convention = usage::usage_cache_convention(&usage)?;
@@ -1549,6 +1554,7 @@ impl Accumulator {
             convention,
             split_input,
             responses_reasoning_items,
+            responses_persistent_output,
         })
     }
 }

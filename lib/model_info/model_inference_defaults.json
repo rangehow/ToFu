@@ -426,6 +426,9 @@
         "gpt-6.3-astra"
       ],
       "inference_profile": {
+        "features": {
+          "responses_persistent_reasoning": "supported"
+        },
         "source": "official",
         "reasoning": {
           "support": "supported",

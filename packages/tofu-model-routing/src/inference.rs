@@ -341,6 +341,16 @@ pub fn validate_inference_profile(
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect());
 
+        if efforts
+            .as_ref()
+            .is_some_and(|efforts| efforts.contains(&"persistent"))
+            || reasoning.get("default_effort").and_then(Value::as_str) == Some("persistent")
+        {
+            return Err(RoutingError::routing(format!(
+                "{field}.reasoning: persistent is a mode, not a fixed effort"
+            ))
+            .with_field(field));
+        }
         if let (Some(effs), Some(def)) = (
             efforts.as_ref(),
             reasoning.get("default_effort").and_then(Value::as_str),

@@ -307,6 +307,19 @@ pub(crate) fn visit_segments<F>(
 where
     F: FnMut(UnstoredHistorySegment) -> io::Result<()>,
 {
+    visit_segments_with_source(transactions, initial_parent_hash, |segment, _| {
+        consume(segment)
+    })
+}
+
+/// The encoder has already verified the chain and copied each envelope
+/// verbatim. A fresh index can consume those same immutable slices while
+/// their exact segment boundaries are known.
+pub(crate) fn visit_segments_with_source(
+    transactions: &[CommittedTransaction],
+    initial_parent_hash: [u8; 32],
+    mut consume: impl FnMut(UnstoredHistorySegment, &[CommittedTransaction]) -> io::Result<()>,
+) -> io::Result<()> {
     if transactions.is_empty() {
         return Err(invalid_input("cannot checkpoint empty active history"));
     }
@@ -319,7 +332,7 @@ where
         let count = encoder.transaction_count();
         let segment = encoder.finish()?;
         parent_hash = segment.terminal_hash;
-        consume(segment)?;
+        consume(segment, &remaining[..count])?;
         start += count;
     }
     Ok(())

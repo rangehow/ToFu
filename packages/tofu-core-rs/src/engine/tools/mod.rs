@@ -229,7 +229,7 @@ pub struct ProductionToolPort {
     pub executable_catalog: Vec<Value>,
     pub wire_visible_names: std::collections::HashSet<String>,
     pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
-    discovery_signatures: crate::tools_catalog::gateway_search::SignatureReceipts,
+    discovery_receipts: crate::tools_catalog::gateway_search::DiscoveryReceipts,
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
     read_files_seen: Arc<Mutex<fs_ops::ReadFileTracker>>,
@@ -348,7 +348,7 @@ impl ProductionToolPort {
             executable_catalog: Vec::new(),
             wire_visible_names: std::collections::HashSet::new(),
             disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
-            discovery_signatures: Default::default(),
+            discovery_receipts: Default::default(),
             ptc_enabled: true,
             enforce_read_before_edit: false,
             read_files_seen: Arc::new(Mutex::new(fs_ops::ReadFileTracker::default())),
@@ -494,7 +494,7 @@ impl ProductionToolPort {
         self.disabled_tools = projection.disabled_rules.iter().cloned().collect();
         self.plan_mode_soft_revoked = projection.plan_mode_soft_revoked.clone();
         self.executable_catalog = projection.executable_catalog.clone();
-        self.discovery_signatures = Default::default();
+        self.discovery_receipts = Default::default();
         self.wire_visible_names = projection.wire_visible_names.clone();
         self.ptc_enabled = projection.ptc_enabled;
         if let Ok(mut guard) = self.disclosed_tools.lock() {
@@ -3942,7 +3942,7 @@ impl ProductionToolPort {
                 execution_gateway: gateway_schema::EXECUTE_NAME,
                 pre_resolved_alias: None,
             };
-            let res = self.discovery_signatures.search(&request);
+            let res = self.discovery_receipts.search(&request);
             if let Some(items) = res.get("items").and_then(Value::as_array) {
                 for item in items {
                     if let Some(name) = item.get("name").and_then(Value::as_str) {

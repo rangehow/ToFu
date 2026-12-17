@@ -1,7 +1,18 @@
 // Use the same dialog host, translations and card registry as an owner chat.
-import { setLanguage, t } from '../../frontend/src/i18n/index.ts';
+import { ensureI18nDomains, setLanguage, t } from '../../frontend/src/i18n/index.ts';
+import { ensureSettingsModalMounted } from '../../frontend/src/features/settings/modal-mount.ts';
+import { filterSettingsTabs } from '../../frontend/src/features/settings/tab-filter.ts';
 import { openMemoryDialog, closeMemoryDialog } from '../../frontend/src/surfaces/memory-dialog/index.ts';
 import { createToolCardPresentation } from '../../frontend/src/conversation/ui/tool-cards/index.ts';
+
+export async function mountSettings(lang) {
+  await setLanguage(lang);
+  await ensureI18nDomains('settings');
+  ensureSettingsModalMounted();
+  const modal = document.getElementById('settingsModal');
+  filterSettingsTabs(modal.querySelector('.settings-tabs'), '');
+  modal.classList.add('open');
+}
 
 export async function mountMemory(lang) {
   await setLanguage(lang);

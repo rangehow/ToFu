@@ -35,7 +35,7 @@ const REQUIRED_PROBES = {
   'command-palette': ['cmd-palette-dialog', 'cmd-palette-active-item'],
   'shortcuts-help': ['sh-dialog', 'sh-title'],
   'resource-hub': ['resource-hub-card', 'resource-hub-search'],
-  settings: ['settings-panel', 'settings-save'],
+  settings: ['settings-panel', 'settings-language', 'settings-save'],
   onboarding: ['onboarding-modal', 'onboarding-skip'],
   'modals-parity': ['memory-modal', 'memory-title', 'modal-primary-btn'],
   'paper-empty': ['paper-search'],
@@ -272,7 +272,8 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   await mkdir(opts.out, { recursive: true });
   const chromium = resolveChromium();
-  const dynamic = opts.scenes.some(scene => scene === 'modals-parity' || scene === 'paper-progress');
+  const dynamic = opts.scenes.some(scene =>
+    ['modals-parity', 'paper-progress', 'settings', 'settings-subpanels'].includes(scene));
   const { server, port: staticPort } = await startStaticServer(dynamic ? await buildSurfaces() : new Map());
   const cdpPort = 9400 + Math.floor(Math.random() * 500);
   const chrome = spawn(chromium, [

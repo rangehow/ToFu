@@ -65,6 +65,7 @@
   'use strict';
   const params = new URLSearchParams(location.search);
   const scene = params.get('scene') || 'shell-welcome';
+  const settingsScene = scene === 'settings' || scene === 'settings-subpanels';
   const theme = params.get('theme') || 'tofu';
   const lang = params.get('lang') || 'zh';
 
@@ -105,14 +106,18 @@
   }
 
   function mountShellBase() {
-    const parsed = new DOMParser().parseFromString(shellHtml, 'text/html');
+    // Like the server, inject General before parsing. Its placeholder lives
+    // inside the inert Settings template, outside the body comment walker.
+    const source = settingsScene
+      ? shellHtml.replace('<!-- SETTINGS_PANEL:general -->', () => generalSettingsHtml) : shellHtml;
+    const parsed = new DOMParser().parseFromString(source, 'text/html');
     parsed.querySelectorAll('script').forEach(s => s.remove());
     document.body.replaceChildren(...parsed.body.childNodes);
     document.body.dataset.workspace = 'chat';
     if (window.innerWidth <= 768) {
       document.getElementById('sidebar')?.classList.add('collapsed');
     }
-    // Insert fragments & settings panels in place of server comment placeholders
+    // Insert shell fragments in place of server comment placeholders.
     const comments = [];
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_COMMENT);
     let node;
@@ -122,10 +127,6 @@
       if (val.includes('APPLICATION_SHELL_FRAGMENT:paper_workspace')) {
         const tmp = document.createElement('div');
         tmp.innerHTML = paperHtml;
-        c.replaceWith(...tmp.childNodes);
-      } else if (val.includes('SETTINGS_PANEL:general')) {
-        const tmp = document.createElement('div');
-        tmp.innerHTML = generalSettingsHtml;
         c.replaceWith(...tmp.childNodes);
       }
     }
@@ -318,29 +319,20 @@
     mountWorldEmptyFixture();
   } else {
     mountShellBase();
+    if (settingsScene) {
+      const { mountSettings } = await import('/designs/ui-lab/surfaces.js');
+      await mountSettings(lang);
+    }
     const isActive = scene === 'shell-active';
     populateConversationBar(isActive);
     if (scene === 'shell-active') {
       mountConversationFixture();
     } else if (scene === 'settings') {
-      const modal = document.getElementById('settingsModal');
-      if (modal) modal.classList.add('open');
-      const firstPane = document.querySelector('#settingsModal .settings-tab-panel, #settingsModal [id^="settingsTab_"]');
-      if (firstPane) {
-        firstPane.classList.add('active');
-        firstPane.style.display = 'block';
-      }
       document.querySelectorAll('#settingsModal .theme-option').forEach(opt => {
         opt.classList.toggle('active', opt.getAttribute('data-theme-value') === theme || opt.dataset.theme === theme);
       });
-      const langSelect = document.getElementById('settingLanguage');
-      if (langSelect) {
-        langSelect.innerHTML = `<option value="${lang}" selected>${lang === 'en' ? 'English' : '简体中文'}</option>`;
-      }
       const autoTitle = document.getElementById('settingAutoGenerateTitle');
       if (autoTitle) autoTitle.checked = true;
-      const hint = document.getElementById('settingsFooterHint');
-      if (hint) hint.textContent = '';
     } else if (scene === 'onboarding') {
       mountOnboardingFixture();
     } else if (scene === 'onboarding-api') {
@@ -377,9 +369,7 @@
       `;
       document.body.appendChild(modal);
     } else if (scene === 'settings-subpanels') {
-      const modal = document.getElementById('settingsModal');
-      if (modal) modal.classList.add('open');
-      const content = modal?.querySelector('.settings-content');
+      const content = document.querySelector('#settingsModal .settings-content');
       if (content) {
         content.innerHTML = `
           <div class="settings-tab-panel active" style="display:block" data-surface="settings-subpanels">
@@ -449,8 +439,6 @@
           </div>
         `;
       }
-      const hint = document.getElementById('settingsFooterHint');
-      if (hint) hint.textContent = '';
     } else if (scene === 'context-cards') {
       populateConversationBar(true);
       const chatInner = document.getElementById('chatInner');
@@ -1138,6 +1126,7 @@
       ['settings-panel', '#settingsModal.open .settings-panel'],
       ['settings-header', '#settingsModal.open .settings-header h3'],
       ['settings-tab-active', '#settingsModal.open .settings-tab.active'],
+      ['settings-language', '#settingsModal.open #settingsTab_general.active #settingLanguage'],
       ['settings-save', '#settingsModal.open .settings-footer .btn-primary'],
       ['settings-cancel', '#settingsModal.open .settings-footer .btn-secondary'],
       ['onboarding-modal', '#onboardingModal .ob-modal'],

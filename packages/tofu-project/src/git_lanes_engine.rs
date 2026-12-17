@@ -678,20 +678,29 @@ fn move_checkout_rust(
     Ok(status == "moved")
 }
 
-fn take_spare_rust(root: &Path, target: &Path, caller_env: &HashMap<String, String>) -> bool {
+fn spare_paths(root: &Path) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(root) else {
-        return false;
+        return Vec::new();
     };
     let mut spares: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.starts_with(SPARE_PREFIX))
-                .unwrap_or(false)
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(SPARE_PREFIX))
         })
+        .map(|entry| entry.path())
         .collect();
     spares.sort();
+    spares
+}
+
+fn take_spare_rust(
+    spares: Vec<PathBuf>,
+    target: &Path,
+    caller_env: &HashMap<String, String>,
+) -> bool {
     for spare in spares {
         let moved = match move_checkout_rust(&spare, target, caller_env) {
             Ok(v) => v,
@@ -1207,17 +1216,21 @@ where
         .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
     let slug = lanes_branch_slug(branch);
 
-    // Short critical section: shared branch check, spare claim, and worktree
-    // admin registration without populating working-tree files.
+    let duplicate = || {
+        lane_err(format!(
+            "branch {branch} already exists; continue it with `tofu-project-cli lanes-restore {branch}` or choose another name"
+        ))
+    };
+    // A fresh worktree's -b checks the ref atomically. Only the spare path
+    // needs an advance check before moving an existing checkout.
     let (target, recycled) = {
         let _admin = lock_admin();
-        if !branch_tip(top_p, branch, caller_env).is_empty() {
-            return Err(lane_err(format!(
-                "branch {branch} already exists; continue it with `tofu-project-cli lanes-restore {branch}` or choose another name"
-            )));
+        let spares = spare_paths(root_p);
+        if !spares.is_empty() && !branch_tip(top_p, branch, caller_env).is_empty() {
+            return Err(duplicate());
         }
         let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
-        let recycled = take_spare_rust(root_p, &target, caller_env);
+        let recycled = take_spare_rust(spares, &target, caller_env);
         if recycled {
             lanes_git(
                 top_p,
@@ -1240,7 +1253,7 @@ where
             )?;
         } else {
             let target_s = target.to_string_lossy().into_owned();
-            lanes_git(
+            if let Err(error) = lanes_git(
                 top_p,
                 &[
                     "worktree",
@@ -1257,7 +1270,14 @@ where
                 "",
                 None,
                 true,
-            )?;
+            ) {
+                drop(_admin);
+                return Err(if branch_tip(top_p, branch, caller_env).is_empty() {
+                    error
+                } else {
+                    duplicate()
+                });
+            }
         }
         (target, recycled)
     };
@@ -1360,7 +1380,7 @@ pub fn lanes_restore(
         .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
     let slug = lanes_branch_slug(branch);
     let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
-    if take_spare_rust(root_p, &target, caller_env) {
+    if take_spare_rust(spare_paths(root_p), &target, caller_env) {
         lanes_git(
             &target,
             &["checkout", "-q", branch],
@@ -3579,6 +3599,62 @@ mod tests {
     }
 
     #[test]
+    fn writer_identity_requires_registration_and_preserves_unusual_paths() {
+        let fixture = TempDirGuard::new("writer-id-").unwrap();
+        let repo = fixture.path().join("repository");
+        let lane = fixture.path().join(if cfg!(unix) {
+            "linked\ncheckout"
+        } else {
+            "linked checkout"
+        });
+        let copy = fixture.path().join("copy");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&copy).unwrap();
+        let run = |args: &[&str]| {
+            lanes_git(&repo, args, &HashMap::new(), &[], "", None, true)
+                .unwrap()
+                .stdout_str()
+        };
+        run(&["init", "-b", "main"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        run(&[
+            "worktree",
+            "add",
+            "--detach",
+            "--",
+            lane.to_str().unwrap(),
+            "HEAD",
+        ]);
+        let writer = integration_writer(&repo, &lane).unwrap();
+        assert_eq!(writer.checkout, fs::canonicalize(&lane).unwrap());
+        assert_eq!(writer.head, run(&["rev-parse", "HEAD"]).trim());
+        assert!(integration_writer(&repo, &repo).is_err());
+        fs::copy(lane.join(".git"), copy.join(".git")).unwrap();
+        assert!(integration_writer(&repo, &copy).is_err());
+    }
+
+    #[test]
+    #[ignore = "read-only performance probe from a linked development worktree"]
+    fn bench_integration_writer() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (project, _) = resolve_repository(checkout, &HashMap::new()).unwrap();
+        let start = Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(integration_writer(&project, checkout).unwrap());
+        }
+        eprintln!("integration writer x20 {:?}", start.elapsed());
+    }
+
+    #[test]
     fn concurrent_lanes_create_and_remove_with_admin_lock_populate_and_clean_cleanly() {
         let fixture = TempDirGuard::new("lanes-concurrent-admin-lock-").unwrap();
         let repo = fixture.path().join("repo");
@@ -3640,6 +3716,13 @@ mod tests {
                 .collect()
         });
         assert_eq!(created.len(), 6);
+        let refuse_duplicate = |branch: &str| {
+            let before = fs::read_dir(&lane_root).unwrap().count();
+            let err = lanes_create(&top_s, branch, None, &root_s, &env).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            assert_eq!(fs::read_dir(&lane_root).unwrap().count(), before);
+        };
+        refuse_duplicate(&created[0].0);
 
         // Fan out 6 parallel worktree removals (all merged into main since ahead == 0).
         let parents = vec![root_s.clone()];
@@ -3680,6 +3763,8 @@ mod tests {
                 .is_some_and(|name| name.starts_with(".tofu-removing-"))
         });
         assert!(!stray_removing);
+        // Refusing an existing branch must not claim the spare.
+        refuse_duplicate("main");
         // A follow-up creation recycles the retained spare worktree cleanly.
         let recycled =
             lanes_create_with_admin_lock(&top_s, "dag/1/recycled", None, &root_s, &env, || {

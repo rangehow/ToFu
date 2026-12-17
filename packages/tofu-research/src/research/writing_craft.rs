@@ -896,6 +896,37 @@ pub fn audit_manuscript_depth(
     })
 }
 
+/// Surface assertions that require external checks when inheriting a manuscript.
+/// Keep these reminders out of the draft rejection and number-provenance gates.
+pub fn evidence_review_advice(latex: &str) -> Vec<&'static str> {
+    static DATES: OnceLock<Regex> = OnceLock::new();
+    static ATTESTATION: OnceLock<Regex> = OnceLock::new();
+    let prose = prose_only_view(latex);
+    let dates = DATES.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:post[-‐‑–\s]+(?:training[-\s]+)?cut[-\s]?off\s+(?:documents?|articles?|facts?|data(?:sets?)?|knowledge|questions?|wikipedia)",
+            r"|(?:created|published|appeared|written|released)\s+after\s+(?:the\s+)?(?:model(?:'s|’s)?\s+)?(?:pre[-\s]?)?training\s+cut[-\s]?offs?)\b",
+            r"|(?:模型)?(?:预)?训练截止(?:日期|时间|日)?(?:之|以)?后"
+        )).expect("temporal data claim")
+    });
+    let attestation = ATTESTATION.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:human\s+)?authors\s+(?:have\s+)?(?:independently\s+)?(?:verified|checked|validated|designed|ran)\s+(?:every|all)\s+",
+            r"|(?:verified|checked|validated)\s+(?:every|all)\s+(?:reported\s+)?(?:statistics?|numbers?|results?)\b",
+            r"|(?:all|every)\s+(?:reported\s+)?(?:statistics?|numbers?|results?)\s+(?:was|were)\s+(?:manually|independently)\s+verified\b)",
+            r"|(?:所有|全部)(?:结果|统计量|实验|数值)均?由作者(?:逐项|独立|人工)?(?:核验|检查|验证|完成|设计)"
+        )).expect("author attestation")
+    });
+    let mut advice = Vec::new();
+    if dates.is_match(&prose) {
+        advice.push("Check the time claim against the original content and model cutoff. Resolve each redirect, match the target and revision IDs, and separate publication from crawl or edit dates. Report unresolved cases and rerun the comparison on verified records. A recent document can contain older facts.");
+    }
+    if attestation.is_match(&prose) {
+        advice.push("Seek author confirmation of universal verification or contribution claims for this revision. Distinguish human checks from automated checks and disclose the work actually performed.");
+    }
+    advice
+}
+
 /// Editorial advice only. Scale may itself be the contribution.
 pub fn title_scope_advice(main_tex: &str) -> Option<&'static str> {
     let tex = strip_tex_comments_only(main_tex);
@@ -932,7 +963,7 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Make the mechanism reproducible. Define inputs, outputs and notation, then work through the simplest revealing case before generalizing. Show exactly which operation changes relative to the strongest alternative and what is lost if it is removed. Use equations where they sharpen the explanation. State assumptions and cost. Include a theorem only when you can justify it."
         }
         "experiments" => {
-            "Organize paragraphs by the question answered. Give the matched comparison, measured effect and uncertainty where available. Explain what a distinguishing ablation rules out and what it leaves unresolved. Report reversals, null results, budget mismatches and missing controls. Discuss the tradeoff at the actual measured cost. For each supplied plot, name the pattern and its boundary. Cite only available labels. Never recite each table cell or turn correlation into a causal explanation."
+            "Organize paragraphs by the question answered. Give the matched comparison, measured effect and uncertainty where available. Name the denominator and the unit that repeats across seeds. Check whether the ranking survives a matched sweep. Explain what a distinguishing ablation rules out and what remains unresolved. Report reversals, null results, budget mismatches and missing controls. For temporal novelty, distinguish source publication from redirect creation, edits and retrieval. State any unresolved exposure. Discuss the tradeoff at the actual measured cost. For each supplied plot, name the pattern and its boundary. Cite only available labels. Never recite each table cell or turn correlation into a causal explanation."
         }
         "limitations" | "limitation" => {
             if crate::research::venue::venue_is_acl_family(venue) {
@@ -948,7 +979,8 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
         }
         "ethics" | "ethics_statement" | "ethical_considerations" => {
             "Ethics Statement / Ethical Considerations (unnumbered \\section*{Ethics Statement} placed after Limitations and before References; exempt from ACL/ARR page limit; target 100–220 words):\n\
-             - Address data licensing/privacy, potential dual-use or misuse risks, demographic/language coverage biases, and annotator/compute transparency concretely (aligning with the ARR Responsible NLP Checklist)."
+             - Address data licensing/privacy, potential dual-use or misuse risks, demographic/language coverage biases, and annotator/compute transparency concretely (aligning with the ARR Responsible NLP Checklist).\n\
+             - Require author confirmation before attributing work or checks to people. Revisit inherited disclosures after new experiments or AI assistance. Distinguish existing human annotations from new collection."
         }
         "conclusion" => {
             "Conclusion (target length: 160–260 words in 1–2 tight paragraphs):\n\
@@ -1077,6 +1109,36 @@ mod tests {
     fn lint_ignores_comments_and_math_mode() {
         let txt = "% TODO: remove rich tapestry in comment\nWe evaluate $\\text{TODO}_1$ with exact precision.";
         assert!(lint_academic_prose("method", txt).is_empty());
+    }
+
+    #[test]
+    fn evidence_review_distinguishes_claims_from_tex_metadata() {
+        let notes = evidence_review_advice(
+            r"Post-cutoff documents
+            created after model training cutoffs. Human authors designed all experiments
+            and verified every reported statistic.",
+        );
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].contains("redirect"));
+        assert!(notes[1].contains("author confirmation"));
+        assert!(evidence_review_advice(
+            r"% post-cutoff data
+            \label{sec:post-cutoff-data}
+            $post-cutoff$ The cutoff for the classifier is fixed.
+            We cannot establish when the target first appeared."
+        )
+        .is_empty());
+        assert!(
+            evidence_review_advice("We test claims of contamination in existing corpora.")
+                .is_empty()
+        );
+        assert_eq!(
+            evidence_review_advice("所有结果均由作者逐项核验。数据均来自模型训练截止日期之后。")
+                .len(),
+            2
+        );
+        assert!(section_writing_blueprint("experiments", "ACL").contains("redirect"));
+        assert!(section_writing_blueprint("ethics", "ACL").contains("author confirmation"));
     }
 
     #[test]

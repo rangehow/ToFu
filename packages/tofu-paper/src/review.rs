@@ -930,6 +930,7 @@ State the question, the closest alternative explanation, the decisive observatio
 Identify what readers can do or conclude differently.
 ## Weaknesses
 One bullet per concern. Give a section, table or short exact passage, the unsupported inference and what would settle it. Keep validity problems separate from editorial suggestions.
+For empirical comparisons, check the denominator, repeated units across seeds and whether the ranking depends on a shared tuning choice. For temporal novelty claims, distinguish original content dates from a redirect, revision or download date. Ask what rules out prior exposure. A revised contribution or verification statement needs author confirmation. Raise these issues only where relevant and distinguish missing evidence from an observed error.
 ## Revision plan
 Make the first line a short actionable change most likely to affect the decision. Explain it on the next line. State a falsifiable acceptance check for each change and which earlier result must remain intact. Address the strongest matched control and a boundary case before polish.
 ## Opening
@@ -1914,6 +1915,17 @@ pub fn extract_review_values(review_body: &str, title: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manuscript_review_checks_evidence_again_after_revision() {
+        for (venue, lang) in [("acl", "zh"), ("iclr", "en")] {
+            let prompt = manuscript_review_prompt(venue, lang);
+            assert!(prompt.contains("redirect"));
+            assert!(prompt.contains("author confirmation"));
+            assert!(prompt.contains("denominator"));
+            assert!(prompt.contains("You have no tools"));
+        }
+    }
 
     #[test]
     fn arr_excludes_impossible_and_ambiguous_scores() {

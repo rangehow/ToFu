@@ -43,6 +43,21 @@ Report whether the effect persists outside a previously sampled prefix.
 Changing the accelerator or model creates another comparison and cannot
 fill an unmeasured cell of the original study.
 
+**Problem.** An imported draft can inherit a guarantee that the new evidence
+does not establish. For example, the creation date of a redirect can be years
+later than the creation of the article that supplies the training text.
+
+**Decision.** Paper Studio checks inline and split TeX prose for explicit
+temporal novelty and blanket author attestations in English and Chinese.
+These are review reminders. A textual match cannot establish contamination
+or human approval. The section writer and simulated reviewer also ask for
+the unit of comparison and evidence that a ranking survives matched tuning.
+Verify document ID, pinned revision, original publication and relevant model
+cutoff separately. Count unresolved records, rerun the comparison on the
+verified subset and distinguish new documents from new facts. Reconfirm
+human work and automated work for the current version with the authors.
+Automatic rejection or silent deletion would suppress supported statements.
+
 When auditing an existing TeX project, check an included table fragment's
 label in its enclosing table or table* in the section sources. A labelled
 float elsewhere cannot vouch for an unlabelled occurrence. The prose

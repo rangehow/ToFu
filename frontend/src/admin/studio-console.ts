@@ -548,7 +548,7 @@ export function mountStudioAdminConsole(
       receipts(data.issued, 'CNY'), receipts(data.issued, 'USD'),
       ['有效授权', String(data.stats.active_pro + data.stats.active_lab + data.stats.active_enterprise),
         `Pro ${data.stats.active_pro} · Lab ${data.stats.active_lab} · 企业 ${data.stats.active_enterprise}`],
-      ['累计签发 / 已吊销', `${data.stats.total_issued} / $${data.stats.revoked_count}`, '含试用与未售授权'],
+      ['累计签发 / 已吊销', `${data.stats.total_issued} / ${data.stats.revoked_count}`, '含试用与未售授权'],
     ];
     for (const [label, val, sub] of kpis) {
       const box = el('div', 'sc-kpi');

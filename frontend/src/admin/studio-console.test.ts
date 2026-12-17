@@ -180,6 +180,7 @@ describe('merchant fulfillment', () => {
     const kpis = root.querySelector('.sc-kpi-grid')!.textContent;
     expect(kpis).toContain('¥199.00');
     expect(kpis).toContain('¥190.00');
+    expect(kpis).toContain('3 / 1');
     expect(kpis).toContain('$99.00');
     expect(kpis).not.toContain('ARR');
   });

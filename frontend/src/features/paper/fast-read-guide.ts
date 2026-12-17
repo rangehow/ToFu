@@ -13,7 +13,7 @@
  */
 import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
-import { createButton } from '../../ui';
+import { createButton, createDisclosureSummary } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
 import {
   fetchProjectPaperSourceText,
@@ -318,7 +318,7 @@ function renderAssessment(
   const current: Record<string, number> = {};
   const grid = el('div', 'pfr-assessment-grid', panel);
   const detail = el('details', 'pfr-assessment-detail', panel);
-  el('summary', '', detail).textContent = t('paper.assess.reason');
+  detail.append(createDisclosureSummary(detail.ownerDocument, t('paper.assess.reason')));
   for (const axis of Object.keys(labels) as ReviewAxis[]) {
     const row = review.axes[axis];
     if (!row) continue;

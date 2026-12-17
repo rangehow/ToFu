@@ -218,6 +218,20 @@ impl LifecycleManager {
         Self::remember_replacement_data_directory(s, &launch_data_dir);
         let lease = self.wait_for_stopped_sidecar_release_at(&launch_data_dir);
         if self.storage_lease_blocks_worker(&lease) {
+            let environment = match &prepared {
+                Some(prepared) => Ok(prepared.environment.clone()),
+                None => self.worker_environment(&Self::server_env_for_recovery(s), self.port(s)),
+            };
+            let selection = environment.and_then(|mut environment| {
+                self.prepare_storage_selection(
+                    &mut environment,
+                    Self::storage_selection_for_recovery(s),
+                )
+            });
+            match selection {
+                Ok(selection) => Self::remember_replacement_storage_selection(s, &selection),
+                Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
+            }
             Self::remember_blocked_replacement(s, source, &lease, prepared, explicit);
             let maintenance = self.defer_for_storage_lease(s, &lease, "");
             return merge(
@@ -755,6 +769,18 @@ impl LifecycleManager {
             }
         };
         let mut preparation_environment = runtime.apply(&composition.environment);
+        let storage_selection =
+            match self.prepare_storage_selection(&mut preparation_environment, None) {
+                Ok(selection) => selection,
+                Err(error) => {
+                    return self.refuse_restart(
+                        &mut self.lock(),
+                        "storage selection",
+                        &error,
+                        Object::new(),
+                    )
+                }
+            };
         let server = runtime.server.clone();
         let server_prepared = Instant::now();
         self.record_restart_preparation("validating", started);
@@ -949,6 +975,7 @@ impl LifecycleManager {
             verified.duration_since(frontend_prepared).as_secs_f64(),
             persisted.duration_since(verified).as_secs_f64(),
         );
+        let outgoing_data_dir = self.worker_data_directory(&s);
         let target_data_dir = persistent_data_path(&self.project, &prepared.environment);
         let drain = match self.prepare_restart_drain(&s, &target_data_dir) {
             Ok(drain) => drain,
@@ -996,6 +1023,8 @@ impl LifecycleManager {
         }
         Self::set_server_environment(&mut s, project_environment.unwrap_or_default(), &forwarded);
         self.refresh_port(&mut s);
+        Self::remember_replacement_data_directory(&mut s, &target_data_dir);
+        Self::remember_replacement_storage_selection(&mut s, &storage_selection);
         // The commit point.
         let stop_started = Instant::now();
         let stopped = self.stop_locked(&mut s, source, true, drain);
@@ -1021,7 +1050,7 @@ impl LifecycleManager {
             "restart drain: {:.1}s (worker shutdown)",
             stop_finished.duration_since(stop_started).as_secs_f64()
         );
-        self.wait_for_stopped_sidecar_release(&s);
+        self.wait_for_stopped_sidecar_release_at(&outgoing_data_dir);
         Self::clear_failure_budget(&mut s);
         let args = s.state.get("serverArgs").cloned().unwrap_or(json!([]));
         let env = s.state.get("serverEnv").cloned().unwrap_or(json!({}));

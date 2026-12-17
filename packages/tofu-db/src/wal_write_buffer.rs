@@ -12,7 +12,7 @@ pub(super) struct WriteBuffer {
     pub capacity: usize,
     pub retained_bytes: usize,
     pub peak_bytes: usize,
-    pub pending: VecDeque<WriteFrame>,
+    pub pending: PendingWrites,
     pub queued_frames: u64,
     pub written_frames: u64,
     pub written_batches: u64,
@@ -23,20 +23,28 @@ pub(super) struct WriteBuffer {
     #[cfg(test)]
     pub refuse_next_for_test: bool,
 }
-pub(super) struct WriteFrame {
+/// A chunk owns one frame or a complete durability group. Capture the
+/// totals with the queue so no per-entry counters or second scan are needed.
+#[derive(Default, Debug)]
+pub(super) struct PendingWrites {
+    pub chunks: VecDeque<QueuedWrite>,
+    pub frame_count: usize,
+    pub bytes: usize,
+}
+pub(super) struct QueuedWrite {
     pub offset: u64,
     pub bytes: Vec<u8>,
 }
-impl std::fmt::Debug for WriteFrame {
+impl std::fmt::Debug for QueuedWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WriteFrame")
+        f.debug_struct("QueuedWrite")
             .field("offset", &self.offset)
             .field("bytes", &self.bytes.len())
             .finish()
     }
 }
 impl WriteBuffer {
-    pub fn queue(&mut self, offset: u64, parts: &[&[u8]]) -> io::Result<bool> {
+    pub fn queue(&mut self, offset: u64, parts: &[IoSlice<'_>], frames: usize) -> io::Result<bool> {
         let bytes = parts
             .iter()
             .try_fold(0usize, |n, p| n.checked_add(p.len()))
@@ -47,7 +55,7 @@ impl WriteBuffer {
             })?;
         #[cfg(test)]
         if std::mem::take(&mut self.refuse_next_for_test) {
-            self.synchronous_fallbacks += 1;
+            self.synchronous_fallbacks += frames as u64;
             return Ok(false);
         }
         // A nonzero budget enables copying and sizes nothing else: a frame
@@ -55,31 +63,29 @@ impl WriteBuffer {
         // write by the authority holder, and on FUSE that write waits for the
         // inode lock behind the worker's fdatasync (2026-11-13 06:04:53).
         if self.capacity == 0 {
-            self.synchronous_fallbacks += 1;
+            self.synchronous_fallbacks += frames as u64;
             return Ok(false);
         }
         let mut owned = Vec::new();
-        if owned.try_reserve_exact(bytes).is_err() {
-            self.synchronous_fallbacks += 1;
+        if self.pending.chunks.try_reserve(1).is_err() || owned.try_reserve_exact(bytes).is_err() {
+            self.synchronous_fallbacks += frames as u64;
             return Ok(false);
         }
         for part in parts {
             owned.extend_from_slice(part);
         }
-        if self.pending.try_reserve(1).is_err() {
-            self.synchronous_fallbacks += 1;
-            return Ok(false);
-        }
-        self.pending.push_back(WriteFrame {
+        self.pending.chunks.push_back(QueuedWrite {
             offset,
             bytes: owned,
         });
+        self.pending.frame_count += frames;
+        self.pending.bytes += bytes;
         self.retained_bytes += bytes;
         self.peak_bytes = self.peak_bytes.max(self.retained_bytes);
-        self.queued_frames += 1;
+        self.queued_frames += frames as u64;
         Ok(true)
     }
-    pub fn take(&mut self) -> VecDeque<WriteFrame> {
+    pub fn take(&mut self) -> PendingWrites {
         std::mem::take(&mut self.pending)
     }
     pub fn release_counts(
@@ -105,7 +111,7 @@ impl WriteBuffer {
 /// original offset.
 pub(super) fn write_frames(
     file: &mut dyn VfsFile,
-    frames: &VecDeque<WriteFrame>,
+    frames: &VecDeque<QueuedWrite>,
 ) -> io::Result<usize> {
     let mut start = 0;
     let mut batches = 0;

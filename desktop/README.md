@@ -12,7 +12,7 @@ built web UI. Every install is a peer node that joins servers by pairing
 
 Requirements: Rust (with the workspace toolchain), Node 22.12+, `npm`, `make`,
 and the platform packaging tools (`dpkg-deb` on Debian/Ubuntu, `hdiutil` on
-macOS, PowerShell 5.1+ with `Compress-Archive` on Windows). On Windows, build
+macOS, PowerShell 5.1+ with .NET `ZipFile` on Windows). On Windows, build
 and package from Git Bash (MSYS2 or Cygwin) so the POSIX packaging scripts can
 run; the native payload is still a normal Windows `.exe` tree.
 
@@ -47,9 +47,9 @@ packaging path verifies the built frontend bundle with
 - `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the
   desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`). Native Windows
   builds use `Tofu.exe` and the `.exe` payload names.
-- `bin/` (and `target/release/` compatibility links): `tofu`, `tofu-manager`,
+- `bin/` (with `target/release/` compatibility links on Unix) contains `tofu`, `tofu-manager`,
   `tofu-server`, `tofu-db`, `tofu-sql-authority`, `tofu-overleaf-mcp`,
-  `tofu-node`, plus multicall aliases `tofu-engine`, `tofu-mcp-host`, and
+  `tofu-node`, `tofu-fabric`, plus multicall aliases `tofu-engine`, `tofu-mcp-host`, and
   `tofu-project-cli` (hardlinked to `tofu-server` with automatic copy fallback).
 - `static/` — the built browser application (pruned to files referenced by
   `static/vite/manifest.json` and digest-verified).
@@ -58,6 +58,13 @@ packaging path verifies the built frontend bundle with
   `release_signing_public_v1.json`), `VERSION`, and `.tofu-prebuilt`.
 - `install.sh` and `tofu.desktop` on Linux; `README-Windows.txt` and
   `Create-Tofu-Shortcut.ps1` on Windows.
+
+For a local resource center check, run `./bin/tofu fabric self-check </dev/null`
+from the extracted runtime root (on macOS, `Tofu.app/Contents/Resources`).
+On Windows, extract the entire ZIP, run `.\Tofu.exe --help` once to create
+the aliases, then run `'{}' | .\bin\tofu.exe fabric self-check` in PowerShell.
+Check for `"ok":true` and `resource-center` in the result. Pairing and access
+to a second device require a separate connection test.
 
 `Tofu` starts the application's `tofu-manager` on loopback, asks it to start
 the worker (storage, engine and resident services), opens the default browser

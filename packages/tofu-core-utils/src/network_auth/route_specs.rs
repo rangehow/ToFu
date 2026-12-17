@@ -6,7 +6,10 @@ use std::net::IpAddr;
 use std::path::Path;
 
 use serde_json::Value;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use url::Url;
+
+use crate::json_store::read_regular_nofollow_bounded;
 
 use super::{host_matches_bypass, inject_proxy_credential, is_subscription_host, is_valid_pool_id};
 
@@ -380,8 +383,9 @@ impl NetworkRoutePolicy {
 }
 
 pub(super) fn read_settings(config_dir: &Path) -> Result<Value, RoutePolicyError> {
-    let bytes = std::fs::read(config_dir.join("server_config.json"))
-        .map_err(|_| RoutePolicyError::SettingsUnavailable)?;
+    let bytes =
+        read_regular_nofollow_bounded(&config_dir.join("server_config.json"), MAX_FRAME_BODY_BYTES)
+            .map_err(|_| RoutePolicyError::SettingsUnavailable)?;
     serde_json::from_slice(&bytes).map_err(|_| RoutePolicyError::InvalidSettings)
 }
 
@@ -522,5 +526,40 @@ mod tests {
             .resolve_proxy(&Url::parse("http://[::ffff:1.1.1.1]:8080/health").unwrap())
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn read_settings_rejects_oversized_symlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("server_config.json");
+        let mut oversized = b"{}".to_vec();
+        oversized.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        std::fs::write(&cfg_path, &oversized).unwrap();
+        assert_eq!(
+            read_settings(dir.path()),
+            Err(RoutePolicyError::SettingsUnavailable)
+        );
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            std::fs::write(&real, "{}").unwrap();
+            std::fs::remove_file(&cfg_path).unwrap();
+            std::os::unix::fs::symlink(&real, &cfg_path).unwrap();
+            assert_eq!(
+                read_settings(dir.path()),
+                Err(RoutePolicyError::SettingsUnavailable)
+            );
+
+            std::fs::remove_file(&cfg_path).unwrap();
+            crate::json_store::test_make_fifo(&cfg_path);
+            let dir_path = dir.path().to_path_buf();
+            let result = crate::json_store::test_run_nonblocking(
+                &cfg_path,
+                "route_specs::read_settings",
+                move || read_settings(&dir_path),
+            );
+            assert_eq!(result, Err(RoutePolicyError::SettingsUnavailable));
+        }
     }
 }

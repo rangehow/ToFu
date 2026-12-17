@@ -348,6 +348,7 @@ export type ReasoningControls = {
   "can_disable": boolean | null;
   "availability"?: "available" | "no_route";
   "default_depth"?: string | null;
+  "persistent"?: boolean;
   "restoration"?: {
   "fallback": "default";
   "replacements": {

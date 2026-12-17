@@ -73,6 +73,7 @@ pub(crate) struct ResponsesTranslator {
     reasoning: ReasoningReconciler,
     encrypted_reasoning_items: Vec<Value>,
     encrypted_reasoning_keys: HashSet<String>,
+    pub(super) persistent_output: Option<Value>,
     pub response_id: Option<String>,
 }
 
@@ -661,6 +662,27 @@ impl ResponsesTranslator {
             if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                 self.record_encrypted_reasoning_item(item);
             }
+        }
+        // A stateless continuation must replay response.output verbatim, not
+        // only the encrypted reasoning: the deadline may appear just once.
+        if self.tc_count > 0
+            && (response
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(|t| t["type"] == "clock"))
+                || output.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some(
+                            "reasoning_deadline"
+                                | "current_time_reminder"
+                                | "clock_call"
+                                | "clock_call_output"
+                        )
+                    )
+                }))
+        {
+            self.persistent_output = response.get("output").cloned();
         }
         let raw_usage = response
             .get("usage")

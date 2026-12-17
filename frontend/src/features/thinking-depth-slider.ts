@@ -42,6 +42,8 @@ export function createThinkingDepthSlider(ports: {
     paintedRung(committed, selectable, defaultDepth, restoration)));
   let position = 2;
   let enabled = false;
+  let canPersist = false;
+  let persistent = false;
   let drag: {
     input: HTMLInputElement; pointerId: number; cancelled: boolean;
     left: number; span: number; grabOffset: number; coordinateDriven: boolean;
@@ -75,6 +77,23 @@ export function createThinkingDepthSlider(ports: {
     for (const control of controls()) {
       const input = control.querySelector<HTMLInputElement>('input[type="range"]');
       if (!input) continue;
+      let toggle = control.querySelector<HTMLButtonElement>('[data-depth-persistent]');
+      if (canPersist && !toggle) {
+        toggle = ports.document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'depth-persistent';
+        toggle.dataset.depthPersistent = '';
+        toggle.append(ports.document.createElement('span'), ports.document.createElement('small'));
+        control.append(toggle);
+      }
+      if (toggle) {
+        toggle.hidden = !canPersist;
+        toggle.setAttribute('aria-pressed', String(persistent));
+        const title = ports.translate('mobile.persistent');
+        const hint = ports.translate('mobile.persistentHint');
+        if (toggle.firstElementChild?.textContent !== title) toggle.firstElementChild!.textContent = title;
+        if (toggle.lastElementChild?.textContent !== hint) toggle.lastElementChild!.textContent = hint;
+      }
       const valueEl = control.querySelector<HTMLElement>('[data-depth-value]');
       let note = control.querySelector<HTMLElement>('[data-depth-notice]');
       if (!note) {
@@ -95,7 +114,7 @@ export function createThinkingDepthSlider(ports: {
         }
         Array.from(dots.children).forEach((dot, index) => dot.toggleAttribute('data-default', index === defaultIndex));
       }
-      const visibleValue = available ? display : `${display} — ${ports.translate('mobile.depthUnavailable')}`;
+      const visibleValue = persistent ? THINKING_DEPTH_LABELS.persistent : available ? display : `${display} — ${ports.translate('mobile.depthUnavailable')}`;
       if (valueEl && valueEl.textContent !== visibleValue) valueEl.textContent = visibleValue;
       input.max = String(Math.max(0, levels.length - 1));
       control.dataset.depthAvailable = String(available);
@@ -104,7 +123,7 @@ export function createThinkingDepthSlider(ports: {
       // Fractional pointer position drives the native thumb, fill and the
       // rounded effort label together; native input events keep their value.
       if (input !== source && input.value !== String(position)) input.value = String(position);
-      if (input.disabled === enabled) input.disabled = !enabled;
+      input.disabled = persistent || !enabled;
       if (input.getAttribute('aria-valuetext') !== label) input.setAttribute('aria-valuetext', label);
       control.style.setProperty('--depth-fraction', String(position / maxIndex()));
     }
@@ -118,7 +137,7 @@ export function createThinkingDepthSlider(ports: {
   }
   function begin(event: PointerEvent) {
     const input = target(event);
-    if (!input || !enabled || event.button !== 0 || event.isPrimary === false) return;
+    if (!input || persistent || !enabled || event.button !== 0 || event.isPrimary === false) return;
     if (drag && !drag.cancelled) return;
 
     input.focus({ preventScroll: true });
@@ -155,7 +174,7 @@ export function createThinkingDepthSlider(ports: {
   }
   function preview(event: Event) {
     const input = target(event);
-    if (!input || !enabled) return;
+    if (!input || persistent || !enabled) return;
     if (dragging(event) && drag?.coordinateDriven) {
       // Touch engines may also emit a native input after pointermove. Keep
       // the captured position authoritative for both native thumb and fill.
@@ -179,7 +198,7 @@ export function createThinkingDepthSlider(ports: {
     const value = active && !cancelled && input === active.input ? position : Number(input.value);
     drag = null;
     if (active) releaseCapture(active.input, active.pointerId);
-    if (cancelled || !enabled) { paint(committedIndex()); return; }
+    if (cancelled || persistent || !enabled) { paint(committedIndex()); return; }
     const depth = depthAt(value);
     if (!selectable.includes(depth) || depth === committed) { paint(committedIndex()); return; }
     committed = depth;
@@ -223,6 +242,13 @@ export function createThinkingDepthSlider(ports: {
       restore();
     }
   }
+  function togglePersistent(event: MouseEvent) {
+    if (!canPersist || !(event.target as Element)?.closest?.('[data-depth-persistent]')) return;
+    persistent = !persistent;
+    restore();
+    ports.commit(persistent ? 'persistent' : committed);
+  }
+  ports.document.addEventListener('click', togglePersistent);
   ports.document.defaultView?.addEventListener('tofu:language-change', localize);
   ports.document.defaultView?.addEventListener('blur', cancel);
   ports.document.addEventListener('pointerdown', begin);
@@ -239,17 +265,26 @@ export function createThinkingDepthSlider(ports: {
   return {
     sync(depth: string | null | undefined, capable: boolean | DepthOptions) {
       const legacy = typeof capable === 'boolean';
-      const nextCommitted = legacy ? displayThinkingDepth(depth) : depth || 'default';
+      const nextCanPersist = !legacy && capable.persistent === true;
+      const nextPersistent = nextCanPersist && depth === 'persistent';
+      // Keep the prior fixed choice only for a live toggle on the same ladder.
+      // Reloading a saved Persistent turn uses the route default on switch-off.
+      const unchangedMode = persistent === nextPersistent && canPersist === nextCanPersist;
       defaultDepth = legacy ? undefined : capable.defaultDepth;
       notice = legacy ? '' : capable.notice ?? '';
       const offered = legacy ? THINKING_DEPTH_LEVELS : [...new Set(capable.levels)];
       const nextSelectable = selectableLevels(offered);
+      const sameLadder = selectable.length === nextSelectable.length
+        && selectable.every((value, index) => value === nextSelectable[index]);
+      const nextCommitted = depth === 'persistent'
+        ? nextPersistent && persistent && sameLadder ? committed : 'default'
+        : legacy ? displayThinkingDepth(depth) : depth || 'default';
+      canPersist = nextCanPersist;
+      persistent = nextPersistent;
       const nextEnabled = legacy ? capable : capable.available !== false && nextSelectable.length > 1;
       // Background toolbar refreshes often re-project identical state. They
       // must not cancel pointer capture or snap an in-progress gesture back.
-      const unchanged = committed === nextCommitted && enabled === nextEnabled
-        && selectable.length === nextSelectable.length
-        && selectable.every((value, index) => value === nextSelectable[index]);
+      const unchanged = unchangedMode && sameLadder && committed === nextCommitted && enabled === nextEnabled;
       if (unchanged && drag && !drag.cancelled) return;
       if (drag) drag.cancelled = true;
       releaseCapture(drag?.input ?? null, drag?.pointerId ?? -1);
@@ -286,6 +321,7 @@ export function createThinkingDepthSlider(ports: {
       paint(committedIndex());
       ports.document.defaultView?.removeEventListener('tofu:language-change', localize);
       ports.document.defaultView?.removeEventListener('blur', cancel);
+      ports.document.removeEventListener('click', togglePersistent);
       ports.document.removeEventListener('pointerdown', begin);
 
       ports.document.removeEventListener('pointermove', move);

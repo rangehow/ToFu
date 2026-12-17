@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "Gérer et rechercher des sources locales",
   "mobile.low": "Bas",
   "mobile.lowest": "Minimum",
+  "mobile.persistent": "Raisonnement persistant",
+  "mobile.persistentHint": "Jusqu’à 24 h. Peut augmenter la consommation.",
   "mobile.max": "Max",
   "mobile.medium": "Moyen",
   "mobile.modeChatDesc": "Polyvalent, par défaut",

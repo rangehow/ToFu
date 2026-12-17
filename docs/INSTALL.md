@@ -148,7 +148,8 @@ Runtime healthcheck also uses the reported server port by default. An explicit
 configuration for filesystem diagnostics. With the supervisor offline, the
 commands resolve paths from the local project and environment.
 Storage diagnostics use the running server's health response and inspect
-authority files on disk. SQL Sidecar health is reported when a serving
+authority files on disk. The CLI can list a `tofu-sql-authority` executable
+beside `tofu` without starting it. SQL Sidecar health is reported when a serving
 SQLite or PostgreSQL instance supplies it.
 
 `--prebuilt-only` fails instead of building when no bundle exists for this

@@ -1196,9 +1196,13 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::write(canonical.join("data/tofu.db"), b"unrelated SQLite").unwrap();
     let sql_bin = canonical.join("target/release/tofu-sql-authority");
     fs::create_dir_all(sql_bin.parent().unwrap()).unwrap();
+    // Dispatch prefers executable siblings. Keep Cargo's other build products
+    // out of the inventory and exercise the installed pair in this fixture.
+    let cli = sql_bin.with_file_name("tofu");
+    copy_executable_fixture(Path::new(tofu_bin()), &cli);
     write_executable_fixture(
         &sql_bin,
-        "#!/bin/sh\nprintf 'started' > \"$3/data/sql-authority-status-started\"\n",
+        "#!/bin/sh\nprintf 'started' > \"${0%/*}/../../data/sql-authority-status-started\"\n",
         0o700,
     );
     let managed_data_for_status = managed_data.clone();
@@ -1245,7 +1249,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     fs::write(managed_data.join(".storage-sidecar.lock"), b"").unwrap();
 
     // 1. `tofu doctor --json`
-    let out = Command::new(tofu_bin())
+    let out = Command::new(&cli)
         .args([
             "doctor",
             "--project",
@@ -1321,7 +1325,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
     );
 
     // 2. `tofu ctl health --json` against healthy server -> exit 0
-    let out = Command::new(tofu_bin())
+    let out = Command::new(&cli)
         .args([
             "ctl",
             "health",
@@ -1356,7 +1360,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
         )
     });
     let (_socket, closed) = offline_port();
-    let out = Command::new(tofu_bin())
+    let out = Command::new(&cli)
         .args([
             "ctl",
             "health",

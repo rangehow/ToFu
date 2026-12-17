@@ -958,8 +958,8 @@ pub fn sqlite_snapshot_status_for_backend(
     })
 }
 
-/// Probe native Rust storage authority (`tofu-sql-authority status` + TofuDB/SQLite files).
-/// Never imports or shells out to Python `lib.storage_authority_sql`.
+/// Inspect local storage files and locate the SQL authority without running it.
+/// Only the serving worker can supply live SQL health.
 pub fn storage_authority_probe(project: &Path, storage_data_dir: &Path) -> Value {
     let tofudb_dir = storage_data_dir.join("tofudb-authority");
     let tofudb_present = tofudb_dir.join("CONTROL").is_file();

@@ -124,6 +124,11 @@ Mounted surfaces pass their container's `ownerDocument` so controls remain in
 that DOM realm (including embedded views and isolated test documents); styling
 and native keyboard behavior are identical.
 
+For a native `<details>` control, use `createDisclosureSummary(doc, label)`
+in DOM code. Static summary markup uses the shared `ui-disclosure` class
+described in `frontend/src/ui/disclosure.ts`. The subscription ledger and
+blocked client downloads follow the same open and closed indicators.
+
 Shared buttons honor native `hidden`: author display rules must not restore
 invisible retry/reload actions to layout or the keyboard focus order.
 | Control | Markup / factory | Status |

@@ -334,7 +334,18 @@ fn acknowledgement_publishes_the_newest_covered_root_and_releases_its_pins() {
         .unwrap();
     let view = writer.enable_published_queries().unwrap();
     put(&mut writer, b"first");
+    assert!(
+        matches!(writer.begin_read(7, 11), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    );
     barrier.write_for_test(vfs.as_ref()).unwrap();
+    assert_eq!(
+        writer
+            .begin_read(7, 11)
+            .unwrap()
+            .get(&writer, &key(11))
+            .unwrap(),
+        Some(b"first".to_vec())
+    );
     assert_eq!(
         get(&view.try_build().unwrap().unwrap()),
         Some(b"first".to_vec())

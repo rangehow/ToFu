@@ -7,7 +7,7 @@
  */
 import './surface.css';
 import { formatShortcut, isMacPlatform } from '../../core/platform-shortcut';
-import { t, _i18nLang, type Translator } from '../../i18n';
+import { _applyI18n, t, _i18nLang, type Translator } from '../../i18n';
 import { defineSurface, type SurfaceHandle } from '../runtime';
 import {
   renderCommandPaletteView,
@@ -463,8 +463,18 @@ export function collectDefaultCommands(
     });
   }
 
-  // Settings tabs directly discovered from #settingsModal DOM
-  const settingsTabs = Array.from(doc.querySelectorAll<HTMLButtonElement>('#settingsModal .settings-tab[data-tab]'));
+  // Settings tabs directly discovered from #settingsModal DOM (or its inert
+  // lazy-mount <template> before the first open).
+  let settingsTabs = Array.from(doc.querySelectorAll<HTMLButtonElement>('#settingsModal .settings-tab[data-tab]'));
+  if (!settingsTabs.length) {
+    const template = doc.getElementById('settingsModalTemplate');
+    if (template && 'content' in template) {
+      const content = (template as HTMLTemplateElement).content;
+      const nav = content.querySelector('.settings-tabs');
+      if (nav && !options.translate) _applyI18n(nav);
+      settingsTabs = Array.from(content.querySelectorAll<HTMLButtonElement>('.settings-tab[data-tab]'));
+    }
+  }
   for (const tabBtn of settingsTabs) {
     const tabId = tabBtn.dataset.tab;
     const label = (tabBtn.textContent || '').trim();

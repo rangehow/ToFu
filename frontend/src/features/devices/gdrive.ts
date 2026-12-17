@@ -9,6 +9,7 @@
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
+import { appendDriveQuota, driveList, drivePreview, driveSearch } from './drive-view';
 import { el } from './dom';
 
 export interface GdriveStatus {
@@ -71,16 +72,6 @@ function defaultRedirectUri(): string {
     ? origin + window.location.pathname.replace(/\/(?:index\.html)?$/, '')
     : 'http://localhost:15000';
   return `${base}/api/v4/resources/gdrive/oauth/callback`;
-}
-
-function formatBytes(bytes: number): string {
-  const gib = 1024 ** 3;
-  const mib = 1024 ** 2;
-  if (bytes >= 1024 * gib) return `${(bytes / (1024 * gib)).toFixed(2)} TiB`;
-  if (bytes >= gib) return `${(bytes / gib).toFixed(1)} GiB`;
-  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} B`;
 }
 
 export function openGdrive(
@@ -407,51 +398,16 @@ export function openGdrive(
     banner.append(dot, copy);
     wrap.append(banner);
 
-    // Real storage quota meter
-    if (typeof info.storage_usage_bytes === 'number' && typeof info.storage_limit_bytes === 'number' && info.storage_limit_bytes > 0) {
-      const ratio = Math.min(1, Math.max(0, info.storage_usage_bytes / info.storage_limit_bytes));
-      const pct = Math.round(ratio * 100);
-      const meterBlock = el('div', 'rh-meter-block');
-      const head = el('div', 'rh-meter-block__head');
-      head.append(
-        el('span', '', t('devicesPage.gdrive.storageQuota')),
-        el('strong', '', `${formatBytes(info.storage_usage_bytes)} / ${formatBytes(info.storage_limit_bytes)} (${pct}%)`),
-      );
-      const bar = el('div', 'rh-meter');
-      const fill = el('div', pct >= 85 ? 'rh-meter__fill rh-meter__fill--warn' : 'rh-meter__fill');
-      fill.style.width = `${pct}%`;
-      bar.append(fill);
-      meterBlock.append(head, bar);
-      wrap.append(meterBlock);
-    }
+    appendDriveQuota(wrap, t('devicesPage.gdrive.storageQuota'), info.storage_usage_bytes, info.storage_limit_bytes);
 
     // Live file browser + search
     const browserSection = el('div', 'rh-colab__section');
     browserSection.append(el('h3', 'rh-colab__section-title', t('devicesPage.gdrive.filesTitle')));
 
-    const barRow = el('div', 'rh-gdrive__toolbar');
-    const searchInput = document.createElement('input');
-    searchInput.type = 'search';
-    searchInput.className = 'rh-colab__input rh-gdrive__search';
-    searchInput.placeholder = t('devicesPage.gdrive.searchPlaceholder');
-    searchInput.value = searchQuery;
-    searchInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        searchQuery = searchInput.value;
-        void loadFiles();
-      }
-    });
-    searchInput.addEventListener('input', () => { searchQuery = searchInput.value; });
-    const searchBtn = createButton({
-      label: t('devicesPage.gdrive.searchBtn'),
-      variant: 'secondary',
-      size: 'sm',
-      disabled: filesLoading,
-      onClick: () => { void loadFiles(); },
-    });
-    barRow.append(searchInput, searchBtn);
-    browserSection.append(barRow);
+    browserSection.append(driveSearch(
+      t('devicesPage.gdrive.searchPlaceholder'), searchQuery, filesLoading,
+      value => { searchQuery = value; }, loadFiles,
+    ));
 
     if (folderStack.length > 1 && !searchQuery.trim()) {
       const crumbs = el('div', 'rh-gdrive__crumbs');
@@ -471,24 +427,9 @@ export function openGdrive(
       browserSection.append(crumbs);
     }
 
-    if (filesLoading) {
-      const spin = el('div', 'devices-loading ui-row');
-      spin.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }), el('span', '', t('devicesPage.loading')));
-      browserSection.append(spin);
-    } else if (!files.length) {
-      browserSection.append(el('p', 'devices-muted', t('devicesPage.gdrive.noFiles')));
-    } else {
-      const list = el('div', 'rh-gdrive__list');
-      for (const entry of files) {
-        const row = el('div', 'rh-gdrive__row');
-        const infoBox = el('div', 'rh-gdrive__info');
-        infoBox.append(
-          el('strong', 'rh-gdrive__name', `${entry.is_folder ? '📁' : '📄'} ${entry.name}`),
-          el('span', 'devices-muted', entry.is_folder
-            ? t('devicesPage.gdrive.folderLabel')
-            : [entry.size_bytes ? formatBytes(entry.size_bytes) : '', entry.mime_type].filter(Boolean).join(' · ')),
-        );
-        const rowBtns = el('div', 'rh-colab__actions');
+    browserSection.append(driveList(
+      files, filesLoading, entry => entry.mime_type,
+      (entry, rowBtns) => {
         if (entry.is_folder) {
           rowBtns.append(createButton({
             label: t('devicesPage.gdrive.openFolder'),
@@ -522,34 +463,10 @@ export function openGdrive(
             },
           }));
         }
-        row.append(infoBox, rowBtns);
-        list.append(row);
-      }
-      browserSection.append(list);
-    }
-
+      },
+    ));
     if (preview) {
-      const preCard = el('div', 'rh-gdrive__preview');
-      const preHead = el('div', 'rh-gdrive__preview-head');
-      preHead.append(
-        el('strong', '', preview.file.name),
-        createButton({
-          label: t('common.close'),
-          variant: 'ghost',
-          size: 'sm',
-          onClick: () => { preview = null; render(); },
-        }),
-      );
-      preCard.append(preHead);
-      if (preview.binary) {
-        preCard.append(el('p', 'devices-muted', `${t('devicesPage.gdrive.binaryPreview')} (${formatBytes(preview.size_bytes)})`));
-      } else {
-        const pre = document.createElement('pre');
-        pre.className = 'rh-gdrive__preview-code';
-        pre.textContent = preview.content || '';
-        preCard.append(pre);
-      }
-      browserSection.append(preCard);
+      browserSection.append(drivePreview(preview, () => { preview = null; render(); }));
     }
 
     wrap.append(browserSection);

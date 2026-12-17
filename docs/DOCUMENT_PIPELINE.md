@@ -1,5 +1,32 @@
 # Document writing pipeline
 
+## Reader-facing choices in the resident job
+
+An arbitrary positive novelty flag used to suffice. The job now reconstructs
+each comparison from a unique index into the retrieved set. A positive
+comparison needs the prior operation, shared assumption, proposed change
+and a literal span from that work's summary or a survey passage identifying
+the work. Bibliography-only candidates need survey evidence. An unresolved
+closest comparison stops the run even when a more distant paper differs.
+Reviewers still need to check the choice of neighbor and the meaning of the
+quoted passage.
+
+The opening can follow a shared input down two mechanisms, show a measured
+bar comparison, or explain why the argument should start in prose.
+See [six examples](CCFA_CORPUS_ANALYSIS.md#opening-design-in-six-recent-award-papers).
+The outline and renderer use the same visual validation. The single-column
+comparison uses TeX's measured branch heights and line width. The float
+enters the queue before the introduction, whose draft and revisions must
+reference it. The actual `overview_page` comes from the selected build's
+labels and is available to the presentation reviewer and status query.
+Venue float rules determine physical placement. Unexplained, unrenderable
+or missing planned visuals block delivery. The blind comparison receives
+neither the writing guidance nor the reviewer checklist.
+
+In Paper Studio, give `paper_figure` a `paradigm_contrast` spec with
+`label: "fig:overview"` and `wide: false` for the same column layout. Use
+identical input wording on both paths so the renderer can share one node.
+
 ## Evidence and revision identity in the resident paper job
 
 A model could quote a number from a different experiment, invent a source or
@@ -12,6 +39,8 @@ reference result IDs, including for null findings and refutations. The engine
 reconstructs the supporting text and checks the claim's numeric tokens against
 those quotes. This checks provenance. Reviewers still judge causal interpretation,
 scope, whether a quotation is representative and whether evidence is sufficient.
+The quote must start and end on complete numeric tokens at the same occurrence.
+A second mention of the truncated value elsewhere cannot certify the quote.
 
 Weak and unsupported ideas require a comparison, a metric and an observation
 that would falsify the hypothesis. Only the limitations context receives these
@@ -19,6 +48,29 @@ as open experiments. Call `research_document` with just the returned `task_id`
 to read the current stage, errors, evidence and `experiment_requests` from the
 owner's existing record, including when the evidence stage fails. This operation
 does not launch work. A proposed experiment requires a separate protocol decision.
+
+### Evidence through revision
+
+Replacing the evidence table on retry could erase a refutation or promote a
+hypothesis without an experiment. The writer now receives only the fields it
+can repair. A patch can replace failed result links or supply a missing
+experiment design. The engine freezes claim text, strength, order and all
+accepted rows. An invalid patch leaves the original audit intact. A table
+containing only open questions remains available for inspection and stops
+before writing. Delivery replays the checks over findings and requests.
+
+A single pool of numbers across the paper allowed a survey result to validate
+an experimental score. The same section selection now drives authoring,
+revision and delivery. Abstracts and conclusions use exact numeric tokens
+from linked result excerpts. Related work uses surveyed excerpts. Experiment
+sections and generated empirical visuals draw on the supplied results, so
+an author can still report secondary measurements. Bibliography years are
+accepted literally and excluded from arithmetic. Each scope parses its
+numeric sources on demand and computes derived statistics only after a direct
+match fails. This identifies candidate sources, while reviewers must still
+check which model, dataset and experimental condition each value describes.
+
+### Revision identity
 
 A review rollback used to replace only the section list, leaving the later PDF
 and reports in place. Each draft now renders under its section digest within
@@ -31,6 +83,21 @@ invented wins. A blocking layout finding remaining after repair stops rendering.
 Qualitative comparison figures reflow into stacked responses in narrow columns
 using the actual TeX line width. Shrinking a full-width graphic also shrank
 the labels. The visual fixture compiles both arrangements.
+
+Previously the export copied the entire figures directory, so a stale file
+could enter the bundle and a changed chart could differ from the reviewed
+PDF. Generation now rejects filename collisions and failed writes. The render
+receipt binds each generated TeX figure to its SHA-256 digest. Delivery reads
+only the named sources, checks their bytes and derives the manifest inventory
+from the files being published. Older renders with figures need a fresh render
+to supply these digests. An explicitly empty figure list needs no new proof.
+
+The engine stages the manuscript, figures, bibliography, simulated review and
+manifest in a temporary directory under the same task. One directory rename
+makes the complete set visible. If the worker exits after publication and
+before saving the run record, a retry accepts identical files. A conflict
+leaves the published files untouched. This protects visibility during a
+running system's failures, without claiming power-loss durability.
 
 > **Status (2026-12-15): ACL main-conference publication-grade pure-Rust Paper Studio,
 > 12-archetype pure-vector visual engine, quantitative PDF/PNG visual self-audit, and
@@ -133,7 +200,7 @@ reviewer persona and rubric, and which audits apply; it never forks the graph.
 
 | # | Stage | Persisted artifact (`<workdir>/artifacts/`) | Gate (machine check) |
 |---|---|---|---|
-| 1 | intake | `01-intake.json/.md`: brief, template kit provenance (landing page, archive URL, commit, SHA-256, year, page limit, anonymity rule), owner directives, rule ids, existing-draft snapshot | required brief fields; no field outside the brief schema (see "Brief fields"); `role` ∈ revise/final/rebuttal/camera_ready, `final` and `camera_ready` only with a draft; `paper_type`, `track` and the role's stage have a published venue limit; `source` is the draft main; judge model ≠ writer model; page limit ≤ the venue's body limit; previous version exists; **paper.official-template**: the brief's venue/`venue_year`/track/stage resolves to a pinned edition (else refused: not pinned, not released, superseded; a `template_draft_on` draft is never submission-ready and refuses `final`/`camera_ready`), the archive fetched in this run matches its pinned sha256; **paper.template-freshness**: the venue's pages and archive still say what the pin records |
+| 1 | intake | `01-intake.json/.md`: brief, template kit provenance (landing page, archive URL, commit, SHA-256, year, page limit, anonymity rule), owner directives, rule ids, existing-draft snapshot | required brief fields; no field outside the brief schema (see "Brief fields"); `role` ∈ revise/final/rebuttal/camera_ready, `final` and `camera_ready` only with a draft; `paper_type`, `track` and the role's stage have a published venue limit; `source` is the draft main; self-review recorded when the model IDs match; page limit ≤ the venue's body limit; previous version exists; **paper.official-template**: the brief's venue/`venue_year`/track/stage resolves to a pinned edition (else refused: not pinned, not released, superseded; a `template_draft_on` draft is never submission-ready and refuses `final`/`camera_ready`), the archive fetched in this run matches its pinned sha256; **paper.template-freshness**: the venue's pages and archive still say what the pin records |
 | 2 | dossier | `02-dossier.json/.md`: facts with status/source, figures, bibliography, facts awaiting the owner | every fact sourced; local sources exist and contain every number the fact states; confirmed facts name the owner statement; figures exist, labelled, captioned; resume: first-author counts only from accepted papers |
 | 3 | evidence | `03-evidence.json/.md`, `experiment_requests.json`: claim → evidence → strength table; each cited source file is sent as its cited span, never whole | a row per claim; no-evidence claims rated `none`; every weak/none claim has a structured experiment request to the project lead; at least one claim supported |
 | 4 | novelty | `04-novelty.json/.md`: retrieved 2025–2026 candidates, positioning table, related-work BibTeX | a literature source answered; ≥1 retrieved 2025–2026 work positioned; each row has what-they-do / what-we-add, `delta_clear`, and cites a strong/moderate contribution |
@@ -952,140 +1019,46 @@ references in a sibling build).
 
 ## Model choice and provenance
 
-The brief names `writer_model` and `judge_model` per run, and `run
---writer-model M` overrides the writer for that run (recorded in the brief, so
-checkpoints bind to it). A brief without `writer_model` uses the documented
-routing default (`docs/MODEL_REGISTRATION.md`); the pipeline refuses if that
-default is the judge. Every model call is appended to
-`artifacts/models.json` (stage call, role, requested model, model the
-provider reported). A call answered by any other model than the one requested
-fails the stage, so nothing switches silently. The manifest carries the full
-list, and `status <workdir>` prints it.
+The resident `research_document` tool uses the current model as the writer.
+Omit `judge_model` or name the writer again to review in fresh calls with
+that model. The judge inherits an explicit `writer_provider_id` preference
+when its model matches and no `judge_provider_id` was given. A distinct
+judge can still be requested. Empty model names fail intake. Document calls
+disable cross-model fallback. Provider preference permits the same model on
+other deployments. The manifest records requested model IDs. This does
+not establish upstream identity or independent scientific review.
 
-The Claude routes refuse frontier-LLM research content with
-`finish_reason: content_filter`. Another assignment showed this is bound to
-history and content, not to the prompt. The stage then fails with that reason
-and the instruction to name a writer from another model family. Rerunning
-with `--writer-model` resumes from the failed stage.
+For a Muse Ember 1.1 run select that model in the conversation, request
+`writer_provider_id: "opencode_go"` for the OpenCode Go preference and omit
+`judge_model`. Status, simulated review and delivery disclose self-review.
+The two presentation orders, revision selection, evidence and build checks
+are the same for either choice. See [model routing](MODEL_REGISTRATION.md).
+If the provider rejects the model with a structured regional restriction,
+the job reports `research_document_provider_region_unavailable`. A catalog
+entry alone does not establish availability on the selected deployment.
 
-## CLI
+## Running the native workflow
 
-`scripts/` is the only command-line entry point; it is a
-thin wrapper over `packages/tofu-research/src/research/` and holds no stage or gate logic.
-`run` also uses the shared `packages/tofu-media-studio/` preflight and
-outcome taxonomy; `tex-check` uses `packages/tofu-paper/`. Run it from the Tofu
-checkout with `.venv/bin/python3`; the script puts the checkout first on
-`sys.path`.
+1. Use `produce_research` with parsed seeds or a discovery target. Read the
+   source excerpts behind the proposed gap and its counterevidence. Preserve
+   the accepted idea, the strongest alternative and the distinguishing test.
+2. Use `research_workspace` to inspect the protocol, resources and comparison
+   plan. Only Foundry actions execute the confirmed experiment. Keep the
+   original observations and uncertainty alongside negative results.
+3. Pass `title`, `direction`, `idea`, `survey_md`, `sources_text` (measured
+   results), `references_bib` and `page_limit` to `research_document`.
+   Supply `venue` and `venue_year` for a pinned edition. Include stable
+   identifiers in the survey so offline comparisons remain checkable.
+   Give `required_arms` for the promised controls. Choose the optional
+   judge as described above.
+4. Poll with just `task_id`. On failure read the stage errors and open
+   experiment requests. Resolve missing evidence at its source. Never
+   treat a proposed experiment as a result. Inspect the compiled opening
+   and cited visual at the reported page, the selected draft, review,
+   bibliography and receipt before using the delivered paper.
 
-| Command | What it does | Exit |
-|---|---|---|
-| `run <paper_dir> [--draft main.tex] [--writer-model M] [--workdir DIR] [--owner-user-id N] [--endpoint URL] [--portfolio-policy NAME]` | Runs the eleven-stage pipeline through the shared deliverable-launcher preflight. The default workdir is `<paper_dir>/.pipeline`; model calls go to the running Tofu server endpoint; the outcome is also written to `<workdir>/launch_result.json` | 0 delivered, 2 stage gate refused or measured `timeout`/`harness_error`, 1 setup/preflight or an unreachable network route/model endpoint |
-| `status <workdir>` | Lists `artifacts/NN-<stage>.json` and the model behind every call in `artifacts/models.json` | 0; 1 when the workdir does not exist |
-| `rules <doc-type>` | Prints every rule for `paper`, `resume` or `longform`, with its kind, stage and origin | 0 |
-| `venues` | Prints every registry edition: status, page limits, anonymity rule, archive and page-limit source | 0 |
-| `check-venue <edition\|venue> [--workdir DIR]` | Fetches the pinned official kit and compiles its official sample with the edition's engine. An edition id is canonical (`icml-2027`); a bare venue name is accepted only when it names exactly one pinned edition | 0 clean, 2 the sample did not compile or the edition was refused |
-| `provenance <workdir>` | Read-only provenance gate over a past run's applied edits and revised/rendered text. The workdir must sit under its paper directory (the default `<paper_dir>/.pipeline` does), because dossier result files resolve from there | 0 sourced, 2 unsourced |
-| `tex-check <main.tex> --log <build/main.log>` | The built-paper layout gate for papers built outside the build service: source length rows plus one row per overfull box and TeX error | 0 clean, 2 any error or warning row |
-| `conformance <paper_dir> --venue V [--year Y] [--track T] [--paper-type P] [--stage S] [--main main.tex] [--identities "Name One,Name Two"] [--portfolio-policy NAME] [--json]` | Runs the template conformance gate on a scratch copy and prints every row | 0 every row passes and the paper is submission-ready, 2 otherwise |
-| `venue-freshness [edition …]` | Re-fetches each edition's archive and quoted rules; no arguments checks every catalogue edition | 0 only when every checked edition is `current`, 2 otherwise |
-| `venue-pin <archive URL> --sample <sample.tex> [--kit-dir D] [--suffix .sty] [--workdir DIR]` | Measures a new pin: archive sha256, kit file hashes, the sample's measured layout and anonymous sample lines. It does not edit `venue_templates.json` | 0 |
-
-`venues` is a registry listing, not a buildability guarantee: `check-venue`
-and `run` refuse a non-pinned edition. `venue-freshness` with no arguments
-checks unpinned and unverified editions too, so it is expected to exit 2 while
-the catalogue contains them; name the editions you need for a green check.
-`provenance` is read-only and never writes the paper. `check-venue` and
-`venue-pin` download official archives; `conformance` and `run` re-check
-freshness. None of these commands edits the paper's sources. A download or
-network failure is exit 1 for `run`, `check-venue` and `venue-pin`;
-`conformance` reports the freshness row as `unverifiable` and exits 2, and
-`venue-freshness` reports `unverifiable` and exits 2.
-
-## Runbook for a project lead
-
-From your paper directory (the one holding `main.tex`), with the running Tofu
-server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
-
-1. **Check the venue once:**
-   `cd $TOFU && .venv/bin/python3 scripts/ check-venue icml-2027`.
-   Exit 0 means the pinned official kit compiles here. Exit 2 prints the TeX
-   errors, usually a missing TeX Live package (`tlmgr install <name>`).
-2. **Write `document_brief.json`** in the paper directory:
-   ```json
-   {"type": "paper", "venue": "icml", "venue_year": 2027, "title": "…", "authors": "Anonymous",
-    "topic": "search phrase for the closest 2025-2026 work",
-    "novelty_queries": ["optional extra phrases"],
-    "audience": "ICML reviewers", "goal": "what the paper must convince them of",
-    "voice": "confident, precise, no hedging", "lang": "en",
-    "writer_model": "gpt-6.1-sol", "judge_model": "gpt-5.5",
-    "project_lead": "who runs requested experiments",
-    "draft": {"main": "main.tex", "pdf": "main.pdf"},
-    "output_dir": "pipeline_out"}
-   ```
-   `page_limit` is optional (the venue's limit applies; a smaller value is
-   allowed). Keep `judge_model: gpt-5.5`, the calibrated reviewer.
-
-   **Brief fields.** Required: `type`, `title`, `audience`, `goal`, `voice`,
-   `lang`, `judge_model`, `output_dir`; papers also `venue`, `project_lead`,
-   `topic`. Optional: `writer_model`, `page_limit`, `previous_pdf`, `draft`
-   (`main`, `pdf`), `role` (`revise` default; `final`: copy edits and
-   layout-only render repair; `rebuttal`: revision under the venue's rebuttal
-   limit; `camera_ready`: as `final`, under the camera-ready limit),
-   `paper_type` (ACL `long`/`short`), `track` (NeurIPS `main`/`eandd`),
-   `source` (the draft main file, checked),
-   `venue_year` (required for every year-addressed venue; picks the pinned
-   edition), `template_draft_on` (an earlier edition to draft on while the
-   target year is not released; never submission-ready), `novelty_queries`,
-   `authors`; non-paper types `template_dir`, `main_template`, `engine`,
-   resumes `variant`. Intake refuses any other field rather than ignoring it.
-3. **Optional `dossier.json`, built from your results:** facts the paper may
-   state beyond the draft (`id`, `kind` claim/contribution/result,
-   `text` with the numbers, `status: sourced`, `source.path` → the result file
-   that contains every number). The dossier gate checks each number against
-   its file. Without a dossier, the draft is the only evidence.
-4. **Run:**
-   `cd $TOFU && .venv/bin/python3 scripts/ run <paper_dir> --draft main.tex`
-5. **Read the exit code:**
-
-   | Exit | Meaning | What to do |
-   |---|---|---|
-   | 0 | Delivered to `<paper_dir>/<output_dir>/`: PDF, `source/`, `revision.patch`, `manifest.json`, the evidence/novelty/review/blind/render reports, `models.json` | Review `revision.patch`, apply it to your draft if you agree, and send `experiment_requests.json` to whoever runs experiments |
-   | 2 | A stage gate refused. The stage, its errors and `<paper_dir>/.pipeline/artifacts/` are printed | `evidence`: answer the experiment requests. `novelty`: sharpen the delta. `render`: fix the cited overfull box, page overrun or unreferenced figure. `blind`: the judge preferred your draft, or had no preference (one win each, often position bias); read `10-blind.md` for both orders' scores. Writer `content_filter`: rerun with `--writer-model` from another family. Then rerun; unchanged stages resume |
-   | 2 | `timeout` or `harness_error` (printed with the outcome record) | A harness error is a defect: report it with `<workdir>/launch_result.json` |
-   | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or an unreachable network route or model endpoint during the run | The CLI prints `setup error:` lines (a deliverable launch also records failed `preflight` rows in `<workdir>/launch_result.json`); fix and rerun |
-6. `scripts/ status <paper_dir>/.pipeline` lists the stage
-   artifacts and the model behind every call.
-
-## Running it on a paper (any project)
-
-A Worker in another project runs the pipeline on its own paper directory; it
-needs read/write access to that directory only. Load the
-`document-pipeline` skill, or:
-
-1. In the paper directory, write `document_brief.json`:
-   `type` (`paper`), `venue` (one of `scripts/ venues`), `title`, `authors`, `topic`,
-   optional `novelty_queries`, `audience`, `goal`, `voice`, `lang`,
-   optional `page_limit` (body pages), `writer_model`, `judge_model` (a different
-   model), `project_lead` (who receives experiment requests), `previous_pdf`
-   (the current draft, for the blind A/B) and `output_dir`.
-2. Write `dossier.json`: `facts` (`id`, `kind` ∈ claim/contribution/result/
-   background, `text`, `status` ∈ confirmed/sourced/unconfirmed, `source`
-   `{path|url|owner}`, `evidence` = ids of result facts or figure labels),
-   `figures` (`label` `fig:…`, `file`, `caption`, `supports`) and `bib`
-   (BibTeX file).
-3. Run, from the Tofu checkout, with TeX Live (latexmk; pgfplots/inconsolata
-   when the paper uses them) and poppler on `PATH`:
-   `.venv/bin/python3 scripts/ run <paper_dir>`.
-   Exit 0 = delivered to `<paper_dir>/<output_dir>/`; exit 2 = a gate refused,
-   with the stage, errors and artifact folder printed. Fix the input (or answer
-   the experiment requests) and rerun; unchanged stages resume.
-4. `scripts/ status <workdir>` lists the stage artifacts.
-
-The sample paper `packages/tofu-research/` is a complete,
-synthetic example of both input files. Its figure and blind-A/B baseline PDF
-are compiled, not committed: materialize a runnable copy with
-`.venv/bin/python3 tests/ <target_dir>`
-(add `--draft` for the existing-draft variant).
+[The project skill](../.agents/skills/document-pipeline/SKILL.md) documents
+the interactive studio and the fixed resident job.
 
 ## Alternatives considered
 

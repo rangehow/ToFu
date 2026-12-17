@@ -54,6 +54,37 @@ tests run in the ordinary unit suite. Full native/SQLite, actual-volume and
 process-crash receipts remain explicit verification work; no new background
 benchmark service or automatic production restart is introduced.
 
+## Embedded binary keys
+
+The [cross-engine fixture](../packages/tofu-engine-e2e/tests/embedded_kv.rs)
+compares ordered KV operations inside one Rust process. It uses the same
+encoded BLOB primary keys, 128-byte values and disposable filesystem for
+both engines. SQLite uses a `WITHOUT ROWID` table, cached or prepared
+statements, WAL and `synchronous=FULL`. Native writes use strict WAL
+acknowledgements. Each engine batches 128 inserts per transaction.
+The test checks both durability settings, reopens both stores and compares
+every result with the same generated data. The SQLite dependency is confined
+to the cross-stack test crate.
+
+```sh
+cargo test --release --locked --offline -p tofu-engine-e2e --test embedded_kv -- --include-ignored --test-threads=1 --nocapture
+```
+
+The ordinary parity test uses 128 rows. The manual measurement runs six
+alternating legs on 8,192 rows and prints the native source digest, SQLite
+version, volume and elapsed nanoseconds. Omit the first of eleven read
+windows per leg for warm measurements. Each point window interleaves hits
+and misses over a permutation of 16,384 keys, returning owned bytes on hits.
+The ordered scans visit all 8,192 entries with borrowed keys and values.
+`native.transaction` separately measures 128-row owned pages with conflict
+tracking. Overlay materialization and SQLite WAL checkpointing do different
+work and are timed separately from insert, close, reopen and first read.
+
+This is a local single-reader comparison. It excludes the application
+protocol, remote volumes, full-text search, concurrent writers, large
+histories and crash recovery. Use the charter gates for service-level and
+cross-volume conclusions.
+
 ## Loose-block length reuse
 
 Problem: loose-block reads validated handle length, then RealFile queried the

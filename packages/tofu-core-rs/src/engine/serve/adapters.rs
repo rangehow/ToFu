@@ -46,6 +46,7 @@ pub struct LiveProjection {
     pub(super) state: Mutex<ProjectionAccumulator>,
 }
 
+#[derive(Clone)]
 pub(super) struct ProjectionAccumulator {
     content: String,
     thinking: String,
@@ -100,7 +101,7 @@ struct RecordedStatusSpan {
     round_num: Option<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct TurnTimingRecorder {
     first_round_start_offset_ms: Option<u64>,
     first_activity_offset_ms: Option<u64>,
@@ -999,23 +1000,79 @@ impl LiveProjection {
     }
 }
 
-impl StorageProjection for LiveProjection {
-    fn sync_revision(&self, revision: u64) {
-        self.next_revision.store(revision, Ordering::SeqCst);
-        let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let guard = &mut *guard_lock;
-        guard.projection_initialized = false;
-        guard.delta_touched_text = false;
-    }
+enum PendingProjectionDelta {
+    /// Zero-clone candidate state for small `delta` appends and projection-no-op
+    /// lifecycle events applied over an already-initialized projection.
+    TextAndCounters {
+        appended_content: String,
+        appended_thinking: String,
+        next_sequence: u64,
+        next_revision: u64,
+        timing: Box<TurnTimingRecorder>,
+    },
+    /// Full candidate accumulator snapshot for structural mutations, resets,
+    /// `round_usage`, initial projection construction, or terminal settlement.
+    Full {
+        accumulator: Box<ProjectionAccumulator>,
+        next_sequence: u64,
+        next_revision: u64,
+    },
+}
 
-    fn prepare(
-        &self,
+fn is_projection_noop_event(event_type_str: Option<&str>) -> bool {
+    !matches!(
+        event_type_str,
+        Some(
+            "delta"
+                | "delta_reset"
+                | "retry_reset"
+                | "tool_start"
+                | "tool_progress"
+                | "tool_result"
+                | "tool_complete"
+                | "tool_compacted"
+                | "stdin_request"
+                | "stdin_resolved"
+                | "human_guidance_request"
+                | "tool_effect"
+                | "program_start"
+                | "program_progress"
+                | "program_output"
+                | "round_usage"
+        )
+    )
+}
+
+fn is_fast_text_or_noop_event(event: &Value) -> bool {
+    let event_type_str = event.get("type").and_then(Value::as_str);
+    if event_type_str == Some("delta") {
+        let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+        let thinking_chunk = event.get("thinking").and_then(Value::as_str).unwrap_or("");
+        content_chunk.len().saturating_add(thinking_chunk.len())
+            <= tofu_contracts::storage_protocol::MAX_TURN_PROJECTION_TEXT_APPEND_BYTES
+    } else {
+        is_projection_noop_event(event_type_str)
+    }
+}
+
+fn take_seq_rev(next_sequence: &mut u64, next_revision: &mut u64) -> (u64, u64) {
+    let seq = *next_sequence;
+    *next_sequence = seq.wrapping_add(1);
+    let base_revision = *next_revision;
+    *next_revision = base_revision.wrapping_add(1);
+    (seq, base_revision)
+}
+
+impl LiveProjection {
+    fn apply_event(
+        planner: bool,
+        guard: &mut ProjectionAccumulator,
+        next_sequence: &mut u64,
+        next_revision: &mut u64,
         identity: &StorageIdentity,
         event: &Value,
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
-        let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let guard = &mut *guard_lock;
         let event_type_str = event.get("type").and_then(Value::as_str);
         let event_offset_ms = guard.started_instant.elapsed().as_millis() as u64;
         let timing_model = guard
@@ -1061,8 +1118,7 @@ impl StorageProjection for LiveProjection {
                             "value": thinking_chunk,
                         }));
                     }
-                    let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-                    let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                    let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
                     return Ok(PreparedTurnEvent {
                         projection: Map::new(),
                         patch_operations: Some(ops),
@@ -1085,29 +1141,8 @@ impl StorageProjection for LiveProjection {
             // `round_end`, `approval_required`, `model_fallback`, `compaction`,
             // `compaction_done`, etc.) emit an empty patch so TofuDB hits its
             // witness / text_tail fast path without decoding the checkpoint.
-            if !matches!(
-                event_type_str,
-                Some(
-                    "delta"
-                        | "delta_reset"
-                        | "retry_reset"
-                        | "tool_start"
-                        | "tool_progress"
-                        | "tool_result"
-                        | "tool_complete"
-                        | "tool_compacted"
-                        | "stdin_request"
-                        | "stdin_resolved"
-                        | "human_guidance_request"
-                        | "tool_effect"
-                        | "program_start"
-                        | "program_progress"
-                        | "program_output"
-                        | "round_usage"
-                )
-            ) {
-                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+            if is_projection_noop_event(event_type_str) {
+                let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
                 let mut event_payload = Map::new();
                 event_payload.insert("updateKind".into(), event["type"].clone());
                 if let Some(phase_value) = derive_live_phase_for_event(
@@ -1157,8 +1192,7 @@ impl StorageProjection for LiveProjection {
                     );
                     guard.delta_touched_text = false;
                 }
-                let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-                let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+                let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
                 let event_payload =
                     Map::from_iter([("updateKind".to_owned(), event["type"].clone())]);
                 let mut patch_ops = vec![json!({
@@ -1907,11 +1941,15 @@ impl StorageProjection for LiveProjection {
                             .is_none_or(|current| current == task)
                         {
                             guard.file_task.get_or_insert_with(|| task.to_owned());
-                            let creation = event["toolContent"].as_str().and_then(|result| {
-                                tofu_project::modifications_cmd_core::settled_creation_status(
-                                    reference, result,
-                                )
-                            });
+                            let creation = event
+                                .get("creationReceipt")
+                                .or_else(|| event.get("toolContent"))
+                                .and_then(Value::as_str)
+                                .and_then(|result| {
+                                    tofu_project::modifications_cmd_core::settled_creation_status(
+                                        reference, result,
+                                    )
+                                });
                             if creation.is_some() {
                                 guard.file_undo_exclusive = false;
                             }
@@ -2221,8 +2259,7 @@ impl StorageProjection for LiveProjection {
             if touched_round.is_some() || text_reset {
                 apply_incremental_segment_ops(guard, touched_round, text_reset, &mut ops);
             }
-            let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-            let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+            let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
             let mut event_payload = Map::new();
             event_payload.insert("updateKind".into(), event["type"].clone());
             if let Some(phase_value) = derive_live_phase_for_event(
@@ -2248,8 +2285,7 @@ impl StorageProjection for LiveProjection {
             });
         }
 
-        let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-        let base_revision = self.next_revision.fetch_add(1, Ordering::SeqCst);
+        let (seq, base_revision) = take_seq_rev(next_sequence, next_revision);
         let terminal_status =
             terminal.map(
                 |summary| match summary.get("status").and_then(Value::as_str) {
@@ -2403,7 +2439,7 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
-            if self.planner && status == "completed" && finish_reason == "stop" {
+            if planner && status == "completed" && finish_reason == "stop" {
                 if let Some(plan) = tofu_core_utils::turn_contracts::proposed_plan_document(
                     None,
                     true,
@@ -2539,6 +2575,234 @@ impl StorageProjection for LiveProjection {
             sequence: seq,
             now_ms: now_unix_ms(),
         })
+    }
+
+    pub fn current_sequence_and_revision(&self) -> (u64, u64) {
+        let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            self.next_sequence.load(Ordering::SeqCst),
+            self.next_revision.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl StorageProjection for LiveProjection {
+    fn sync_revision(&self, revision: u64) {
+        let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.next_revision.store(revision, Ordering::SeqCst);
+        let guard = &mut *guard_lock;
+        guard.projection_initialized = false;
+        guard.delta_touched_text = false;
+    }
+
+    fn committed_presentation(&self) -> Option<(String, String)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some((guard.content.clone(), guard.thinking.clone()))
+    }
+
+    fn prepare(
+        &self,
+        identity: &StorageIdentity,
+        event: &Value,
+        terminal: Option<&Value>,
+    ) -> Result<PreparedTurnEvent, StoreError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seq = self.next_sequence.load(Ordering::SeqCst);
+        let mut rev = self.next_revision.load(Ordering::SeqCst);
+        let prepared = Self::apply_event(
+            self.planner,
+            &mut guard,
+            &mut seq,
+            &mut rev,
+            identity,
+            event,
+            terminal,
+        )?;
+        self.next_sequence.store(seq, Ordering::SeqCst);
+        self.next_revision.store(rev, Ordering::SeqCst);
+        Ok(prepared)
+    }
+
+    fn prepare_staged(
+        &self,
+        identity: &StorageIdentity,
+        events: &[&Value],
+        terminal: Option<&Value>,
+    ) -> Result<
+        (
+            Vec<PreparedTurnEvent>,
+            Option<Box<dyn std::any::Any + Send>>,
+        ),
+        StoreError,
+    > {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seq = self.next_sequence.load(Ordering::SeqCst);
+        let mut rev = self.next_revision.load(Ordering::SeqCst);
+        if terminal.is_none()
+            && guard.projection_initialized
+            && events.iter().all(|event| is_fast_text_or_noop_event(event))
+        {
+            let mut appended_content = String::new();
+            let mut appended_thinking = String::new();
+            let mut timing = guard.timing.clone();
+            let timing_model = guard
+                .usage
+                .last_model
+                .clone()
+                .or_else(|| guard.model.clone());
+            let mut prepared = Vec::with_capacity(events.len());
+            for event in events {
+                let event_type_str = event.get("type").and_then(Value::as_str);
+                let event_offset_ms = guard.started_instant.elapsed().as_millis() as u64;
+                timing.observe(
+                    event_offset_ms,
+                    event_type_str,
+                    event,
+                    timing_model.as_deref(),
+                );
+                let (event_seq, base_revision) = take_seq_rev(&mut seq, &mut rev);
+                if event_type_str == Some("delta") {
+                    let content_chunk = event.get("content").and_then(Value::as_str).unwrap_or("");
+                    let thinking_chunk =
+                        event.get("thinking").and_then(Value::as_str).unwrap_or("");
+                    let mut ops = Vec::with_capacity(2);
+                    if !content_chunk.is_empty() {
+                        appended_content.push_str(content_chunk);
+                        ops.push(json!({
+                            "op": "append_text",
+                            "path": ["content"],
+                            "value": content_chunk,
+                        }));
+                    }
+                    if !thinking_chunk.is_empty() {
+                        appended_thinking.push_str(thinking_chunk);
+                        ops.push(json!({
+                            "op": "append_text",
+                            "path": ["thinking"],
+                            "value": thinking_chunk,
+                        }));
+                    }
+                    prepared.push(PreparedTurnEvent {
+                        projection: Map::new(),
+                        patch_operations: Some(ops),
+                        segments_stable: false,
+                        base_revision,
+                        status: "running".to_owned(),
+                        settlement: Map::new(),
+                        error: Value::Null,
+                        event_type: "projection_updated".to_owned(),
+                        event_payload: Map::from_iter([
+                            ("updateKind".to_owned(), event["type"].clone()),
+                            ("phase".to_owned(), Value::Null),
+                        ]),
+                        sequence: event_seq,
+                        now_ms: now_unix_ms(),
+                    });
+                } else {
+                    let mut event_payload = Map::new();
+                    event_payload.insert("updateKind".into(), event["type"].clone());
+                    if let Some(phase_value) = derive_live_phase_for_event(
+                        event_type_str,
+                        false,
+                        &guard.tool_rounds,
+                        guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+                    ) {
+                        event_payload.insert("phase".into(), phase_value);
+                    }
+                    prepared.push(PreparedTurnEvent {
+                        projection: Map::new(),
+                        patch_operations: Some(Vec::new()),
+                        segments_stable: false,
+                        base_revision,
+                        status: "running".to_owned(),
+                        settlement: Map::new(),
+                        error: Value::Null,
+                        event_type: "projection_updated".to_owned(),
+                        event_payload,
+                        sequence: event_seq,
+                        now_ms: now_unix_ms(),
+                    });
+                }
+            }
+            let staged: Box<dyn std::any::Any + Send> =
+                Box::new(PendingProjectionDelta::TextAndCounters {
+                    appended_content,
+                    appended_thinking,
+                    next_sequence: seq,
+                    next_revision: rev,
+                    timing: Box::new(timing),
+                });
+            return Ok((prepared, Some(staged)));
+        }
+        let mut candidate = guard.clone();
+        drop(guard);
+        let mut prepared = Vec::with_capacity(events.len());
+        for event in events {
+            prepared.push(Self::apply_event(
+                self.planner,
+                &mut candidate,
+                &mut seq,
+                &mut rev,
+                identity,
+                event,
+                terminal,
+            )?);
+        }
+        let staged: Box<dyn std::any::Any + Send> = Box::new(PendingProjectionDelta::Full {
+            accumulator: Box::new(candidate),
+            next_sequence: seq,
+            next_revision: rev,
+        });
+        Ok((prepared, Some(staged)))
+    }
+
+    fn commit_staged(&self, staged: Box<dyn std::any::Any + Send>, revision_override: Option<u64>) {
+        let Ok(delta) = staged.downcast::<PendingProjectionDelta>() else {
+            return;
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *delta {
+            PendingProjectionDelta::TextAndCounters {
+                appended_content,
+                appended_thinking,
+                next_sequence,
+                next_revision,
+                timing,
+            } => {
+                if !appended_content.is_empty() {
+                    guard.content.push_str(&appended_content);
+                    guard.delta_touched_text = true;
+                }
+                if !appended_thinking.is_empty() {
+                    guard.thinking.push_str(&appended_thinking);
+                    guard.delta_touched_text = true;
+                }
+                guard.timing = *timing;
+                self.next_sequence.store(next_sequence, Ordering::SeqCst);
+                if let Some(rev) = revision_override {
+                    self.next_revision.store(rev, Ordering::SeqCst);
+                    guard.projection_initialized = false;
+                    guard.delta_touched_text = false;
+                } else {
+                    self.next_revision.store(next_revision, Ordering::SeqCst);
+                }
+            }
+            PendingProjectionDelta::Full {
+                mut accumulator,
+                next_sequence,
+                next_revision,
+            } => {
+                self.next_sequence.store(next_sequence, Ordering::SeqCst);
+                if let Some(rev) = revision_override {
+                    self.next_revision.store(rev, Ordering::SeqCst);
+                    accumulator.projection_initialized = false;
+                    accumulator.delta_touched_text = false;
+                } else {
+                    self.next_revision.store(next_revision, Ordering::SeqCst);
+                }
+                *guard = *accumulator;
+            }
+        }
     }
 }
 
@@ -3674,6 +3938,10 @@ impl DurableStore for ResidentDurableStore {
         self.inner.commit_tool_settlement(settlement)
     }
 
+    fn committed_presentation(&self) -> Option<(String, String)> {
+        self.inner.committed_presentation()
+    }
+
     fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
         self.inner.save_checkpoint(checkpoint)
     }
@@ -3797,6 +4065,7 @@ pub(super) type ResidentStreamingProvider = ResilientStreamingProvider<Arc<HttpS
 
 pub(super) struct HeartbeatGuard {
     pub(super) done: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) _cancel_wake: super::super::cancel::CancelGuard,
     pub(super) thread: Option<JoinHandle<()>>,
 }
 
@@ -3818,27 +4087,40 @@ impl HeartbeatGuard {
         shutdown: Option<Arc<AtomicBool>>,
     ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_done = Arc::clone(&done);
+        let cancel_wake = cancel.on_cancel(move || {
+            let (lock, cv) = &*wake_done;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
+        });
         let done_clone = Arc::clone(&done);
         let thread = thread::spawn(move || {
             let mut seq: u64 = 1;
             let interval = Duration::from_millis(HEARTBEAT_INTERVAL_MS);
             let (lock, cv) = &*done_clone;
             loop {
+                let is_shutdown = || {
+                    shutdown
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                };
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard {
+                if *guard || cancel.is_cancelled() {
+                    break;
+                }
+                if is_shutdown() {
+                    drop(guard);
+                    cancel.cancel("server_shutdown");
                     break;
                 }
                 let (guard, _) = cv
                     .wait_timeout(guard, interval)
                     .unwrap_or_else(|e| e.into_inner());
-                if *guard {
+                if *guard || cancel.is_cancelled() {
                     break;
                 }
                 drop(guard);
-                if shutdown
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
-                {
+                if is_shutdown() {
                     cancel.cancel("server_shutdown");
                     break;
                 }
@@ -3872,6 +4154,7 @@ impl HeartbeatGuard {
         });
         Self {
             done,
+            _cancel_wake: cancel_wake,
             thread: Some(thread),
         }
     }
@@ -5126,6 +5409,168 @@ mod checkpoint_projection_tests {
         assert!(
             silent_texts.is_empty(),
             "bare [SILENT] must not emit visible text: {silent_texts:?}"
+        );
+    }
+
+    #[test]
+    fn live_projection_staged_commit_is_transactional_and_rolls_back_on_drop() {
+        let projection = LiveProjection::new(5, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            attempt_id: "att".into(),
+        };
+
+        // 1. Initial full-projection event: uncommitted stage leaves state untouched.
+        let ev1 = json!({"type": "delta", "content": "Hello", "thinking": "t1"});
+        let (_, staged1) = projection.prepare_staged(&identity, &[&ev1], None).unwrap();
+        assert_eq!(
+            projection.committed_presentation(),
+            Some((String::new(), String::new()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (1, 5));
+        drop(staged1);
+        assert_eq!(
+            projection.committed_presentation(),
+            Some((String::new(), String::new()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (1, 5));
+
+        // 2. Re-stage and commit -> state advances.
+        let (prep1, staged1) = projection.prepare_staged(&identity, &[&ev1], None).unwrap();
+        assert_eq!(prep1[0].sequence, 1);
+        assert_eq!(prep1[0].base_revision, 5);
+        projection.commit_staged(staged1.unwrap(), None);
+        assert_eq!(
+            projection.committed_presentation(),
+            Some(("Hello".to_owned(), "t1".to_owned()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (2, 6));
+
+        // 3. Fast-path `TextAndCounters` delta: dropped on failed command leaves committed lanes intact.
+        let ev2 = json!({"type": "delta", "content": " uncommitted", "thinking": "t2"});
+        let (prep2, staged2) = projection.prepare_staged(&identity, &[&ev2], None).unwrap();
+        assert!(prep2[0].patch_operations.is_some());
+        assert_eq!(prep2[0].sequence, 2);
+        assert_eq!(prep2[0].base_revision, 6);
+        assert_eq!(
+            projection.committed_presentation(),
+            Some(("Hello".to_owned(), "t1".to_owned()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (2, 6));
+        drop(staged2);
+
+        // 4. Subsequent stage with `revision_override` (e.g. after stale rebase / ExactMatch)
+        //    reuses sequence 2 and commits cleanly with overridden revision.
+        let ev3 = json!({"type": "delta", "content": " world"});
+        let (prep3, staged3) = projection.prepare_staged(&identity, &[&ev3], None).unwrap();
+        assert_eq!(prep3[0].sequence, 2);
+        assert_eq!(prep3[0].base_revision, 6);
+        projection.commit_staged(staged3.unwrap(), Some(42));
+        assert_eq!(
+            projection.committed_presentation(),
+            Some(("Hello world".to_owned(), "t1".to_owned()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (3, 42));
+
+        // 5. Structural `delta_reset` dropped before commit must not wipe committed lanes.
+        let reset = json!({"type": "delta_reset", "roundNum": 1, "discard": true});
+        let (_, staged_reset) = projection
+            .prepare_staged(&identity, &[&reset], None)
+            .unwrap();
+        drop(staged_reset);
+        assert_eq!(
+            projection.committed_presentation(),
+            Some(("Hello world".to_owned(), "t1".to_owned()))
+        );
+        assert_eq!(projection.current_sequence_and_revision(), (3, 42));
+    }
+
+    #[test]
+    fn live_projection_reads_write_file_creation_receipt_without_polluting_tool_content() {
+        let projection = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+        let identity = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv".into(),
+            task_id: "task-w".into(),
+            turn_id: "turn-w".into(),
+            attempt_id: "att-w".into(),
+        };
+        let reference = json!({
+            "kind": "project_file_write",
+            "taskId": "task-w",
+            "changeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "path": "notes/new.txt",
+            "basePath": "/ws",
+        });
+        let receipt = tofu_project::modifications_cmd_core::created_file_receipt(
+            &reference,
+            "Wrote notes/new.txt",
+        )
+        .to_string();
+        let ev = json!({
+            "type": "tool_effect",
+            "roundNum": 1,
+            "toolCallId": "c1",
+            "toolName": "write_file",
+            "executionEffect": {
+                "state": "returned",
+                "scope": "attempt",
+                "recovery": "reconcile",
+                "operationId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "reconciliation": reference,
+            },
+            "toolContent": "Wrote notes/new.txt",
+            "creationReceipt": receipt,
+            "isError": false,
+        });
+        let prep = projection.prepare(&identity, &ev, None).unwrap();
+        assert_eq!(
+            prep.projection["fileChanges"]["files"][0]["path"],
+            json!("notes/new.txt")
+        );
+        assert_eq!(
+            prep.projection["fileChanges"]["files"][0]["action"],
+            json!("created")
+        );
+        assert_eq!(
+            prep.projection["toolRounds"][0]["toolContent"],
+            json!("Wrote notes/new.txt")
+        );
+    }
+
+    #[test]
+    fn heartbeat_guard_exits_immediately_when_cancel_fires() {
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let client = Arc::new(
+            tofu_storage_client::StorageV2Client::new(tofu_storage_client::ClientConfig::new(
+                "127.0.0.1",
+                1,
+                SECRET,
+                1,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        let cancel = CancelToken::new();
+        let guard = HeartbeatGuard::start(
+            client,
+            "task-hb".into(),
+            WorkerClaim {
+                worker_id: "w1".into(),
+                fencing_token: 1,
+            },
+            cancel.clone(),
+        );
+        let started = std::time::Instant::now();
+        cancel.cancel("server_shutdown");
+        drop(guard);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "HeartbeatGuard must wake immediately on cancel instead of waiting HEARTBEAT_INTERVAL_MS: {:?}",
+            started.elapsed()
         );
     }
 }

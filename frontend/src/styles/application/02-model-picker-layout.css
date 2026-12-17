@@ -1179,6 +1179,13 @@
   }
 }
 
+@media (min-width: 769px) {
+  #presetWrapper,
+  #presetToggle {
+    min-width: min(100%, 120px);
+  }
+}
+
 @media (pointer: coarse) and (min-width: 769px) {
   #presetToggle {
     flex-shrink: 0;

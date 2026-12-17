@@ -102,6 +102,7 @@ impl Server {
         // Read what the image this process replaced wrote down before it exec'd:
         // a reload's attribution must survive the reload that created us.
         let reload_journal = ReloadJournal::load(&config.source_root);
+        let _ = fingerprint::refresh_checkout_source_fingerprint(&config.source_root);
         Ok(Arc::new(Server {
             config,
             managers,
@@ -187,12 +188,19 @@ impl Server {
                 // whatever that path holds now, so this reply can say out loud
                 // that the file at its own path is no longer what it runs.
                 let identity = crate::self_image::SelfIdentity::live();
+                let checkout_source_fingerprint =
+                    fingerprint::cached_checkout_source_fingerprint(&self.config.source_root);
+                let source_stale = checkout_source_fingerprint
+                    .as_deref()
+                    .is_some_and(|checkout| checkout != self.source_fingerprint);
                 (
                     200,
                     json!({
                         "ok": true, "version": SUPERVISOR_VERSION, "protocolVersion": SUPERVISOR_PROTOCOL_VERSION,
                         "managerPid": std::process::id(), "projects": self.config.allowlist,
                         "sourceFingerprint": self.source_fingerprint,
+                        "checkoutSourceFingerprint": checkout_source_fingerprint,
+                        "sourceStale": source_stale,
                         "sourceProjectPath": self.config.source_root.to_string_lossy(),
                         "startedAt": self.started_at, "implementation": "rust",
                         "binarySha256": self.binary_sha256,

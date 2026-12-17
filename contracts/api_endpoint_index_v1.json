@@ -2859,7 +2859,7 @@
       "tags": [
         "capabilities"
       ],
-      "scope": "",
+      "scope": "admin",
       "public": false,
       "requiredScopes": [
         "admin"
@@ -17011,7 +17011,7 @@
       "tags": [
         "capabilities"
       ],
-      "scope": "",
+      "scope": "admin",
       "public": false,
       "requiredScopes": [
         "admin"
@@ -17032,7 +17032,7 @@
       "tags": [
         "capabilities"
       ],
-      "scope": "",
+      "scope": "admin",
       "public": false,
       "requiredScopes": [
         "admin"

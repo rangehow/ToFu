@@ -288,7 +288,15 @@ fn invoked_as_manager(argv0: &str) -> bool {
 
 /// Top-level `tofu` CLI dispatcher.
 pub fn run(args: &[String]) -> i32 {
+    // Deduplicated prebuilt bundles (Windows portable ZIPs) store each unique
+    // binary once and record multicall aliases in `bin/hardlinks.tsv`. Run this
+    // before dispatch (including `--help`/`--version`) so `Tofu.exe --help` and
+    // installer preflights leave `bin/*.exe` ready for every sibling consumer.
+    let hardlink_err = desktop_launcher::ensure_bundle_hardlinks_for_current_exe().err();
     if args.first().is_some_and(|argv0| invoked_as_manager(argv0)) {
+        if let Some(err) = hardlink_err {
+            eprintln!("[tofu] warning: {err}");
+        }
         return manager_cmd::run(args, &args[1..]);
     }
     if args
@@ -306,6 +314,9 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(rest) = rest {
             return desktop_launcher::run(rest);
         }
+    }
+    if let Some(err) = hardlink_err {
+        eprintln!("[tofu] warning: {err}");
     }
     let Some(command) = args.get(1).map(String::as_str) else {
         print_top_usage();

@@ -62,6 +62,13 @@ retains the current lifecycle and the pending execution identities.
 
 ## Verification and tradeoffs
 
+In a coalesced head update, acknowledging a transition returns ownership of
+both the working snapshot and its effects to the leader. The follower drops
+both references in the apply scope before sending success or rejection.
+Waiting for the end of the match arm let another executor wake and attempt
+exclusive ownership too early. This ordering keeps the leader's zero-copy
+handoff without polling or copying the snapshot.
+
 Use an ordinary session for local tasks that share one context. Use the native
 DAG for independent work with concrete dependencies. Run deterministic checks
 before requesting evidence review. Use independent review for data, references

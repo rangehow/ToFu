@@ -1,1512 +1,374 @@
 //! Artifacts, slides, motion video, knowledge studio, search, and media routes.
 
-use super::RouteRegistration;
-use crate::generated_api_v1::Transport;
+use super::{route, v4, Access::Authenticated, Access::Require, Owner, RouteRegistration};
+
+const ARTIFACTS_WITH_RESPONSE_SURFACES: Owner =
+    owner!("routes/artifacts", "routes/response_surfaces");
+const UPLOADS: Owner = owner!("routes/uploads", "routes/media_document_upload");
+const ARTIFACTS: Owner = owner!("routes/artifacts");
+const AUDIO: Owner = owner!("routes/audio");
+const KNOWLEDGE: Owner = owner!(
+    "routes/knowledge",
+    "routes/knowledge_batch_upload",
+    "routes/knowledge_reindex"
+);
+const MEDIA: Owner = owner!("routes/media", "routes/media_document_upload");
+const MEDIA_GENERATIONS: Owner = owner!("routes/media_generations");
+const MOTION: Owner = owner!("routes/motion", "routes/motion/cinema_api");
+const MOTION_CINEMA_API: Owner = owner!("routes/motion/cinema_api");
+const TASKS: Owner = owner!("routes/tasks", "routes/tasks/archive_and_trace");
+const SLIDES: Owner = owner!("routes/slides");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/artifacts/{artifact_id}/download"),
-        rule: "/api/artifacts/<artifact_id>/download",
-        operation_id: Some("artifacts_api_download_artifact_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Download an owned immutable artifact",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "api_download_artifact",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-            "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/artifacts/{artifact_id}/export"),
-        rule: "/api/artifacts/<artifact_id>/export",
-        operation_id: Some("artifacts_api_export_artifact_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "artifacts.api_export_artifact",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "api_export_artifact",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-            "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/artifacts/{artifact_id}/raw"),
-        rule: "/api/artifacts/<artifact_id>/raw",
-        operation_id: Some("artifacts_api_get_artifact_raw_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "artifacts.api_get_artifact_raw",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "api_get_artifact_raw",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-            "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/artifacts/{artifact_id}/view"),
-        rule: "/api/artifacts/<artifact_id>/view",
-        operation_id: Some("artifacts_api_get_artifact_view_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "artifacts.api_get_artifact_view",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "api_get_artifact_view",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-            "packages/tofu-front-rs/host/src/routes/response_surfaces.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/images/{filename}"),
-        rule: "/api/images/<filename>",
-        operation_id: Some("upload_serve_image_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "upload.serve_image",
-        tags: &["legacy"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
-        handler: "serve_image",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/uploads.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/images/upload"),
-        rule: "/api/images/upload",
-        operation_id: Some("upload_upload_image_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "upload.upload_image",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
-        handler: "upload_image",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/uploads.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts"),
-        rule: "/api/v4/artifacts",
-        operation_id: Some("api_v1_artifacts_v4_list_artifacts_v1_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List artifacts",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "list_artifacts_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/artifacts/{artifact_id}"),
-        rule: "/api/v4/artifacts/<artifact_id>",
-        operation_id: Some("api_v1_artifacts_v4_delete_artifact_v1_8_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Soft-delete an artifact",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "delete_artifact_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts/{artifact_id}"),
-        rule: "/api/v4/artifacts/<artifact_id>",
-        operation_id: Some("api_v1_artifacts_v4_get_artifact_v1_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get artifact metadata",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "get_artifact_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts/{artifact_id}/pages"),
-        rule: "/api/v4/artifacts/<artifact_id>/pages",
-        operation_id: Some("api_v1_artifacts_v4_presentation_pages_v1_5_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Page count and geometry of a published .pptx attachment",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "presentation_pages_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts/{artifact_id}/pages/{index}"),
-        rule: "/api/v4/artifacts/<artifact_id>/pages/<int:index>",
-        operation_id: Some("api_v1_artifacts_v4_presentation_page_v1_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Render one page of a published .pptx attachment with its link boxes",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "presentation_page_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/artifacts/{artifact_id}/pin"),
-        rule: "/api/v4/artifacts/<artifact_id>/pin",
-        operation_id: Some("api_v1_artifacts_v4_toggle_pin_v1_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Set/clear the pin flag",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "toggle_pin_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts/{artifact_id}/review"),
-        rule: "/api/v4/artifacts/<artifact_id>/review",
-        operation_id: Some("api_v1_artifacts_v4_read_artifact_review_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read version-bound artifact owner review",
-        tags: &["artifacts"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "read_artifact_review_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/artifacts/{artifact_id}/review"),
-        rule: "/api/v4/artifacts/<artifact_id>/review",
-        operation_id: Some("api_v1_artifacts_v4_update_artifact_review_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Save requirements or an owner review of one artifact version",
-        tags: &["artifacts"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "update_artifact_review_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/artifacts/{artifact_id}/versions"),
-        rule: "/api/v4/artifacts/<artifact_id>/versions",
-        operation_id: Some("api_v1_artifacts_v4_list_versions_v1_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get the version chain for an artifact",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "list_versions_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/artifacts/scan"),
-        rule: "/api/v4/artifacts/scan",
-        operation_id: Some("api_v1_artifacts_v4_scan_conv_v1_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Re-scan a conversation's messages for inline artifacts",
-        tags: &["artifacts"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/artifacts.rs",
-        handler: "scan_conv_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/artifacts.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/audio/capabilities"),
-        rule: "/api/v4/audio/capabilities",
-        operation_id: Some("api_v1_audio_v4_audio_capabilities_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Voice-input availability",
-        tags: &["audio"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
-        handler: "audio_capabilities_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/audio.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/audio/transcribe"),
-        rule: "/api/v4/audio/transcribe",
-        operation_id: Some("api_v1_audio_v4_transcribe_audio_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Transcribe an audio blob to text",
-        tags: &["audio"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/audio.rs",
-        handler: "transcribe_audio_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/audio.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/images/generate"),
-        rule: "/api/v4/images/generate",
-        operation_id: Some("api_v1_uploads_v4_generate_image_route_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_uploads_v4.generate_image_route_0",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
-        handler: "generate_image_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/uploads.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/images/models"),
-        rule: "/api/v4/images/models",
-        operation_id: Some("api_v1_uploads_v4_list_image_models_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_uploads_v4.list_image_models_1",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/uploads.rs",
-        handler: "list_image_models",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/uploads.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/knowledge"),
-        rule: "/api/v4/knowledge",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_status_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Local knowledge-base status",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_status_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/knowledge/activity"),
-        rule: "/api/v4/knowledge/activity",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_activity_v1_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Local knowledge background activity",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_activity_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/knowledge/assets/{asset_id}"),
-        rule: "/api/v4/knowledge/assets/<asset_id>",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_asset_v1_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Read an authenticated knowledge image asset",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_asset_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/knowledge/documents"),
-        rule: "/api/v4/knowledge/documents",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_upload_v1_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Upload and index local knowledge documents",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_upload_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/knowledge/documents/{document_id}"),
-        rule: "/api/v4/knowledge/documents/<document_id>",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_delete_v1_8_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete one local knowledge document",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_delete_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/knowledge/documents/{document_id}/content"),
-        rule: "/api/v4/knowledge/documents/<document_id>/content",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_content_v1_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect parsed local knowledge content",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_content_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/knowledge/documents/{document_id}/reindex"),
-        rule: "/api/v4/knowledge/documents/<document_id>/reindex",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_reindex_v1_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Re-parse and reindex one local document",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_reindex_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/knowledge/search"),
-        rule: "/api/v4/knowledge/search",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_search_v1_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Preview the local knowledge index",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_search_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/knowledge/settings"),
-        rule: "/api/v4/knowledge/settings",
-        operation_id: Some("api_v1_knowledge_v4_knowledge_settings_v1_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Enable or disable local knowledge retrieval",
-        tags: &["knowledge"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-        handler: "knowledge_settings_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/knowledge.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_batch_upload.rs",
-            "packages/tofu-front-rs/host/src/routes/knowledge_reindex.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/media/attachments"),
-        rule: "/api/v4/media/attachments",
-        operation_id: Some("api_v1_media_v4_upload_media_attachment_v1_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Upload and index one chat document attachment",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
-        handler: "upload_media_attachment_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/media.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/media/attachments/{attachment_id}"),
-        rule: "/api/v4/media/attachments/<attachment_id>",
-        operation_id: Some("api_v1_media_v4_delete_media_attachment_v1_4_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete an attachment original and derived evidence",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
-        handler: "delete_media_attachment_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/media.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/attachments/{attachment_id}"),
-        rule: "/api/v4/media/attachments/<attachment_id>",
-        operation_id: Some("api_v1_media_v4_media_attachment_v1_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read canonical chat attachment metadata",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
-        handler: "media_attachment_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/media.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/attachments/{attachment_id}/source"),
-        rule: "/api/v4/media/attachments/<attachment_id>/source",
-        operation_id: Some("api_v1_media_v4_media_attachment_source_v1_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Stream an attachment original",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
-        handler: "media_attachment_source_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/media.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/media/attachments/archive"),
-        rule: "/api/v4/media/attachments/archive",
-        operation_id: Some("api_v1_media_v4_store_archive_attachment_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Store a dropped chat archive verbatim in a managed workspace",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media.rs",
-        handler: "store_archive_attachment_v1",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/media.rs",
-            "packages/tofu-front-rs/host/src/routes/media_document_upload.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/capabilities"),
-        rule: "/api/v4/media/capabilities",
-        operation_id: Some("api_v1_media_v4_media_capabilities_v1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List owner-scoped multimodal generation capabilities unlocked by bound subscriptions and credentials",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "media_capabilities_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/generations"),
-        rule: "/api/v4/media/generations",
-        operation_id: Some("api_v1_media_v4_list_media_generations_v1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List owner-scoped multimodal generation jobs and persisted assets",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "list_media_generations_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/media/generations"),
-        rule: "/api/v4/media/generations",
-        operation_id: Some("api_v1_media_v4_create_media_generation_v1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create a unified multimodal generation job (image, video, music, or speech)",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "create_media_generation_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/generations/{generation_id}"),
-        rule: "/api/v4/media/generations/<generation_id>",
-        operation_id: Some("api_v1_media_v4_get_media_generation_v1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get a persisted multimodal generation job and its assets",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "get_media_generation_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/media/generations/{generation_id}/cancel"),
-        rule: "/api/v4/media/generations/<generation_id>/cancel",
-        operation_id: Some("api_v1_media_v4_cancel_media_generation_v1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Cancel an active multimodal generation job",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "cancel_media_generation_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/media/assets/{asset_id}"),
-        rule: "/api/v4/media/assets/<asset_id>",
-        operation_id: Some("api_v1_media_v4_get_media_asset_v1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Stream or download an owner-scoped generated media asset",
-        tags: &["media"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/media_generations.rs",
-        handler: "get_media_asset_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/media_generations.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/audio-contract"),
-        rule: "/api/v4/motion/audio-contract",
-        operation_id: Some("api_v1_motion_v4_motion_audio_contract_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get the motion audio-plan contract and example",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "motion_audio_contract",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/cinema/approve-quote"),
-        rule: "/api/v4/motion/cinema/approve-quote",
-        operation_id: Some("api_v1_motion_v4_cinema_approve_quote_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Sign and persist owner approval for a Cinema Director cost quote",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_approve_quote",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/cinema/file"),
-        rule: "/api/v4/motion/cinema/file",
-        operation_id: Some("api_v1_motion_v4_cinema_file_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Serve an owner-confined deliverable artifact (image, video, audio, PPTX, PDF)",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_file",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/cinema/slides/manifest"),
-        rule: "/api/v4/motion/cinema/slides/manifest",
-        operation_id: Some("api_v1_motion_v4_cinema_slides_manifest_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary:
-            "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_slides_manifest",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/cinema/slides/page-html"),
-        rule: "/api/v4/motion/cinema/slides/page-html",
-        operation_id: Some("api_v1_motion_v4_cinema_slides_page_html_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_slides_page_html",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/cinema/slides/patch"),
-        rule: "/api/v4/motion/cinema/slides/patch",
-        operation_id: Some("api_v1_motion_v4_cinema_slides_patch_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary:
-            "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_slides_patch",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/cinema/slides/to-video"),
-        rule: "/api/v4/motion/cinema/slides/to-video",
-        operation_id: Some("api_v1_motion_v4_cinema_slides_to_video_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_slides_to_video",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/cinema/video/subtitles"),
-        rule: "/api/v4/motion/cinema/video/subtitles",
-        operation_id: Some("api_v1_motion_v4_cinema_video_subtitles_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect structured subtitle cues and narrated-deck segment metadata for a workspace video",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_video_subtitles_get",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/cinema/video/subtitles"),
-        rule: "/api/v4/motion/cinema/video/subtitles",
-        operation_id: Some("api_v1_motion_v4_cinema_video_subtitles_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update video subtitle cues and optionally re-dub changed segments with cached slide reuse",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_video_subtitles_post",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/cinema/taste"),
-        rule: "/api/v4/motion/cinema/taste",
-        operation_id: Some("api_v1_motion_v4_cinema_taste_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Persist Cinema Director candidate ratings and compute taste summary",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_taste",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/cinema/workspace"),
-        rule: "/api/v4/motion/cinema/workspace",
-        operation_id: Some("api_v1_motion_v4_cinema_workspace_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect Cinema Director workspace state, stages, spend and artifacts",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        handler: "cinema_workspace",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/shot-recipes"),
-        rule: "/api/v4/motion/shot-recipes",
-        operation_id: Some("api_v1_motion_v4_motion_shot_recipes_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List structured motion-video shot recipes",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "motion_shot_recipes",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/status"),
-        rule: "/api/v4/motion/status",
-        operation_id: Some("api_v1_motion_v4_motion_status_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Motion-video environment probe",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "motion_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos"),
-        rule: "/api/v4/motion/videos",
-        operation_id: Some("api_v1_motion_v4_start_motion_task_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start (or join) a motion-video task",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "start_motion_task",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/videos/{task_id}/file"),
-        rule: "/api/v4/motion/videos/<task_id>/file",
-        operation_id: Some("api_v1_motion_v4_serve_motion_file_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_motion_v4.serve_motion_file_6",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "serve_motion_file",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/videos/{task_id}/scenes"),
-        rule: "/api/v4/motion/videos/<task_id>/scenes",
-        operation_id: Some("api_v1_motion_v4_list_motion_scenes_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List a video job's scenes",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "list_motion_scenes",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/edit"),
-        rule: "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/edit",
-        operation_id: Some("api_v1_motion_v4_edit_scene_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Rewrite one scene from a user instruction and re-assemble",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "edit_scene",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/file"),
-        rule: "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/file",
-        operation_id: Some("api_v1_motion_v4_serve_scene_file_8_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_motion_v4.serve_scene_file_8",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "serve_scene_file",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/regen"),
-        rule: "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/regen",
-        operation_id: Some("api_v1_motion_v4_regen_scene_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Re-render one scene and re-assemble the final video",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "regen_scene",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/revert"),
-        rule: "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/revert",
-        operation_id: Some("api_v1_motion_v4_revert_scene_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Restore one scene to a composition snapshot version",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "revert_scene",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos/{task_id}/subtitle-style"),
-        rule: "/api/v4/motion/videos/<task_id>/subtitle-style",
-        operation_id: Some("api_v1_motion_v4_set_subtitle_style_route_12_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Pin a subtitle style and re-burn/re-mux the video",
-        tags: &["motion"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/motion.rs",
-        handler: "set_subtitle_style_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/motion.rs",
-            "packages/tofu-front-rs/host/src/routes/motion/cinema_api.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/motion/videos/abort/{task_id}"),
-        rule: "/api/v4/motion/videos/abort/<task_id>",
-        operation_id: Some("api_v1_motion_v4__abort_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Abort motion-video task",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._abort",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/motion/videos/poll/{task_id}"),
-        rule: "/api/v4/motion/videos/poll/<task_id>",
-        operation_id: Some("api_v1_motion_v4__poll_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll motion-video task events",
-        tags: &["tasks"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/tasks.rs",
-        handler: "register_task_routes.<locals>._poll",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/tasks.rs",
-            "packages/tofu-front-rs/host/src/routes/tasks/archive_and_trace.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/{task_id}/file"),
-        rule: "/api/v4/slides/<task_id>/file",
-        operation_id: Some("api_v1_slides_v4_serve_deck_file_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_slides_v4.serve_deck_file_0",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "serve_deck_file",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/{task_id}/pages/{n}.html"),
-        rule: "/api/v4/slides/<task_id>/pages/<int:n>.html",
-        operation_id: Some("api_v1_slides_v4_serve_page_html_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_slides_v4.serve_page_html_2",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "serve_page_html",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/{task_id}/pages/{n}.png"),
-        rule: "/api/v4/slides/<task_id>/pages/<int:n>.png",
-        operation_id: Some("api_v1_slides_v4_serve_page_preview_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "api_v1_slides_v4.serve_page_preview_1",
-        tags: &["v4"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "serve_page_preview",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/{task_id}/pages/{n}/elements"),
-        rule: "/api/v4/slides/<task_id>/pages/<int:n>/elements",
-        operation_id: Some("api_v1_slides_v4_list_page_elements_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_slides_v4.list_page_elements_3",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "list_page_elements",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/slides/{task_id}/pages/{n}/patch"),
-        rule: "/api/v4/slides/<task_id>/pages/<int:n>/patch",
-        operation_id: Some("api_v1_slides_v4_patch_page_route_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_slides_v4.patch_page_route_4",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "patch_page_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/slides/import-template"),
-        rule: "/api/v4/slides/import-template",
-        operation_id: Some("api_v1_slides_v4_import_template_route_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_slides_v4.import_template_route_5",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "import_template_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/manifest"),
-        rule: "/api/v4/slides/manifest",
-        operation_id: Some("api_v1_slides_v4_manifest_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary:
-            "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
-        tags: &["slides"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "slides_manifest",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/slides/page-html"),
-        rule: "/api/v4/slides/page-html",
-        operation_id: Some("api_v1_slides_v4_page_html_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
-        tags: &["slides"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "slides_page_html",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/slides/patch"),
-        rule: "/api/v4/slides/patch",
-        operation_id: Some("api_v1_slides_v4_patch_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary:
-            "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
-        tags: &["slides"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "slides_patch",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/slides/to-video"),
-        rule: "/api/v4/slides/to-video",
-        operation_id: Some("api_v1_slides_v4_to_video_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM",
-        tags: &["slides"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/slides.rs",
-        handler: "slides_to_video",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/slides.rs"],
-    },
+    route("GET", "/api/artifacts/<artifact_id>/download", Authenticated)
+        .operation("artifacts_api_download_artifact_get")
+        .openapi_path("/api/artifacts/{artifact_id}/download")
+        .describe(&["artifacts"], "Download an owned immutable artifact")
+        .raw_success()
+        .handler(ARTIFACTS_WITH_RESPONSE_SURFACES, "api_download_artifact"),
+    route("GET", "/api/artifacts/<artifact_id>/export", Authenticated)
+        .operation("artifacts_api_export_artifact_get")
+        .openapi_path("/api/artifacts/{artifact_id}/export")
+        .describe(&["legacy"], "artifacts.api_export_artifact")
+        .raw_success()
+        .handler(ARTIFACTS_WITH_RESPONSE_SURFACES, "api_export_artifact"),
+    route("GET", "/api/artifacts/<artifact_id>/raw", Authenticated)
+        .operation("artifacts_api_get_artifact_raw_get")
+        .openapi_path("/api/artifacts/{artifact_id}/raw")
+        .describe(&["legacy"], "artifacts.api_get_artifact_raw")
+        .raw_success()
+        .handler(ARTIFACTS_WITH_RESPONSE_SURFACES, "api_get_artifact_raw"),
+    route("GET", "/api/artifacts/<artifact_id>/view", Authenticated)
+        .operation("artifacts_api_get_artifact_view_get")
+        .openapi_path("/api/artifacts/{artifact_id}/view")
+        .describe(&["legacy"], "artifacts.api_get_artifact_view")
+        .raw_success()
+        .handler(ARTIFACTS_WITH_RESPONSE_SURFACES, "api_get_artifact_view"),
+    route("GET", "/api/images/<filename>", Authenticated)
+        .operation("upload_serve_image_get")
+        .openapi_path("/api/images/{filename}")
+        .describe(&["legacy"], "upload.serve_image")
+        .raw_success()
+        .handler(UPLOADS, "serve_image"),
+    route("POST", "/api/images/upload", Authenticated)
+        .operation("upload_upload_image_post")
+        .describe(&["legacy"], "upload.upload_image")
+        .undocumented()
+        .handler(UPLOADS, "upload_image"),
+    v4("GET", "/api/v4/artifacts", Authenticated)
+        .operation("api_v1_artifacts_v4_list_artifacts_v1_2_get")
+        .describe(&["artifacts"], "List artifacts")
+        .handler(ARTIFACTS, "list_artifacts_v1"),
+    v4("DELETE", "/api/v4/artifacts/<artifact_id>", Authenticated)
+        .operation("api_v1_artifacts_v4_delete_artifact_v1_8_delete")
+        .openapi_path("/api/v4/artifacts/{artifact_id}")
+        .describe(&["artifacts"], "Soft-delete an artifact")
+        .handler(ARTIFACTS, "delete_artifact_v1"),
+    v4("GET", "/api/v4/artifacts/<artifact_id>", Authenticated)
+        .operation("api_v1_artifacts_v4_get_artifact_v1_3_get")
+        .openapi_path("/api/v4/artifacts/{artifact_id}")
+        .describe(&["artifacts"], "Get artifact metadata")
+        .handler(ARTIFACTS, "get_artifact_v1"),
+    v4("GET", "/api/v4/artifacts/<artifact_id>/pages", Authenticated)
+        .operation("api_v1_artifacts_v4_presentation_pages_v1_5_get")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/pages")
+        .describe(&["artifacts"], "Page count and geometry of a published .pptx attachment")
+        .handler(ARTIFACTS, "presentation_pages_v1"),
+    v4("GET", "/api/v4/artifacts/<artifact_id>/pages/<int:index>", Authenticated)
+        .operation("api_v1_artifacts_v4_presentation_page_v1_6_get")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/pages/{index}")
+        .describe(&["artifacts"], "Render one page of a published .pptx attachment with its link boxes")
+        .handler(ARTIFACTS, "presentation_page_v1"),
+    v4("POST", "/api/v4/artifacts/<artifact_id>/pin", Authenticated)
+        .operation("api_v1_artifacts_v4_toggle_pin_v1_7_post")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/pin")
+        .describe(&["artifacts"], "Set/clear the pin flag")
+        .handler(ARTIFACTS, "toggle_pin_v1"),
+    v4("GET", "/api/v4/artifacts/<artifact_id>/review", Require(&["chat"]))
+        .operation("api_v1_artifacts_v4_read_artifact_review_v1_0_get")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/review")
+        .describe(&["artifacts"], "Read version-bound artifact owner review")
+        .handler(ARTIFACTS, "read_artifact_review_v1"),
+    v4("POST", "/api/v4/artifacts/<artifact_id>/review", Require(&["chat"]))
+        .operation("api_v1_artifacts_v4_update_artifact_review_v1_1_post")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/review")
+        .describe(&["artifacts"], "Save requirements or an owner review of one artifact version")
+        .handler(ARTIFACTS, "update_artifact_review_v1"),
+    v4("GET", "/api/v4/artifacts/<artifact_id>/versions", Authenticated)
+        .operation("api_v1_artifacts_v4_list_versions_v1_4_get")
+        .openapi_path("/api/v4/artifacts/{artifact_id}/versions")
+        .describe(&["artifacts"], "Get the version chain for an artifact")
+        .handler(ARTIFACTS, "list_versions_v1"),
+    v4("POST", "/api/v4/artifacts/scan", Authenticated)
+        .operation("api_v1_artifacts_v4_scan_conv_v1_9_post")
+        .describe(&["artifacts"], "Re-scan a conversation's messages for inline artifacts")
+        .handler(ARTIFACTS, "scan_conv_v1"),
+    v4("GET", "/api/v4/audio/capabilities", Require(&["chat"]))
+        .operation("api_v1_audio_v4_audio_capabilities_v1_0_get")
+        .describe(&["audio"], "Voice-input availability")
+        .handler(AUDIO, "audio_capabilities_v1"),
+    v4("POST", "/api/v4/audio/transcribe", Require(&["chat"]))
+        .operation("api_v1_audio_v4_transcribe_audio_v1_1_post")
+        .describe(&["audio"], "Transcribe an audio blob to text")
+        .handler(AUDIO, "transcribe_audio_v1"),
+    v4("POST", "/api/v4/images/generate", Authenticated)
+        .operation("api_v1_uploads_v4_generate_image_route_0_post")
+        .describe(&["v4"], "api_v1_uploads_v4.generate_image_route_0")
+        .undocumented()
+        .handler(UPLOADS, "generate_image_route"),
+    v4("GET", "/api/v4/images/models", Authenticated)
+        .operation("api_v1_uploads_v4_list_image_models_1_get")
+        .describe(&["v4"], "api_v1_uploads_v4.list_image_models_1")
+        .undocumented()
+        .handler(UPLOADS, "list_image_models"),
+    v4("GET", "/api/v4/knowledge", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_status_v1_0_get")
+        .describe(&["knowledge"], "Local knowledge-base status")
+        .handler(KNOWLEDGE, "knowledge_status_v1"),
+    v4("GET", "/api/v4/knowledge/activity", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_activity_v1_1_get")
+        .describe(&["knowledge"], "Local knowledge background activity")
+        .handler(KNOWLEDGE, "knowledge_activity_v1"),
+    v4("GET", "/api/v4/knowledge/assets/<asset_id>", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_asset_v1_4_get")
+        .openapi_path("/api/v4/knowledge/assets/{asset_id}")
+        .describe(&["knowledge"], "Read an authenticated knowledge image asset")
+        .raw_success()
+        .handler(KNOWLEDGE, "knowledge_asset_v1"),
+    v4("POST", "/api/v4/knowledge/documents", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_upload_v1_5_post")
+        .describe(&["knowledge"], "Upload and index local knowledge documents")
+        .handler(KNOWLEDGE, "knowledge_upload_v1"),
+    v4("DELETE", "/api/v4/knowledge/documents/<document_id>", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_delete_v1_8_delete")
+        .openapi_path("/api/v4/knowledge/documents/{document_id}")
+        .describe(&["knowledge"], "Delete one local knowledge document")
+        .handler(KNOWLEDGE, "knowledge_delete_v1"),
+    v4("GET", "/api/v4/knowledge/documents/<document_id>/content", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_content_v1_6_get")
+        .openapi_path("/api/v4/knowledge/documents/{document_id}/content")
+        .describe(&["knowledge"], "Inspect parsed local knowledge content")
+        .handler(KNOWLEDGE, "knowledge_content_v1"),
+    v4("POST", "/api/v4/knowledge/documents/<document_id>/reindex", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_reindex_v1_7_post")
+        .openapi_path("/api/v4/knowledge/documents/{document_id}/reindex")
+        .describe(&["knowledge"], "Re-parse and reindex one local document")
+        .handler(KNOWLEDGE, "knowledge_reindex_v1"),
+    v4("POST", "/api/v4/knowledge/search", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_search_v1_3_post")
+        .describe(&["knowledge"], "Preview the local knowledge index")
+        .handler(KNOWLEDGE, "knowledge_search_v1"),
+    v4("POST", "/api/v4/knowledge/settings", Authenticated)
+        .operation("api_v1_knowledge_v4_knowledge_settings_v1_2_post")
+        .describe(&["knowledge"], "Enable or disable local knowledge retrieval")
+        .handler(KNOWLEDGE, "knowledge_settings_v1"),
+    v4("POST", "/api/v4/media/attachments", Authenticated)
+        .operation("api_v1_media_v4_upload_media_attachment_v1_0_post")
+        .describe(&["media"], "Upload and index one chat document attachment")
+        .handler(MEDIA, "upload_media_attachment_v1"),
+    v4("DELETE", "/api/v4/media/attachments/<attachment_id>", Authenticated)
+        .operation("api_v1_media_v4_delete_media_attachment_v1_4_delete")
+        .openapi_path("/api/v4/media/attachments/{attachment_id}")
+        .describe(&["media"], "Delete an attachment original and derived evidence")
+        .handler(MEDIA, "delete_media_attachment_v1"),
+    v4("GET", "/api/v4/media/attachments/<attachment_id>", Authenticated)
+        .operation("api_v1_media_v4_media_attachment_v1_2_get")
+        .openapi_path("/api/v4/media/attachments/{attachment_id}")
+        .describe(&["media"], "Read canonical chat attachment metadata")
+        .handler(MEDIA, "media_attachment_v1"),
+    v4("GET", "/api/v4/media/attachments/<attachment_id>/source", Authenticated)
+        .operation("api_v1_media_v4_media_attachment_source_v1_3_get")
+        .openapi_path("/api/v4/media/attachments/{attachment_id}/source")
+        .describe(&["media"], "Stream an attachment original")
+        .raw_success()
+        .handler(MEDIA, "media_attachment_source_v1"),
+    v4("POST", "/api/v4/media/attachments/archive", Authenticated)
+        .operation("api_v1_media_v4_store_archive_attachment_v1_1_post")
+        .describe(&["media"], "Store a dropped chat archive verbatim in a managed workspace")
+        .handler(MEDIA, "store_archive_attachment_v1"),
+    v4("GET", "/api/v4/media/capabilities", Authenticated)
+        .operation("api_v1_media_v4_media_capabilities_v1_get")
+        .describe(&["media"], "List owner-scoped multimodal generation capabilities unlocked by bound subscriptions and credentials")
+        .handler(MEDIA_GENERATIONS, "media_capabilities_v1"),
+    v4("GET", "/api/v4/media/generations", Authenticated)
+        .operation("api_v1_media_v4_list_media_generations_v1_get")
+        .describe(&["media"], "List owner-scoped multimodal generation jobs and persisted assets")
+        .handler(MEDIA_GENERATIONS, "list_media_generations_v1"),
+    v4("POST", "/api/v4/media/generations", Authenticated)
+        .operation("api_v1_media_v4_create_media_generation_v1_post")
+        .describe(&["media"], "Create a unified multimodal generation job (image, video, music, or speech)")
+        .handler(MEDIA_GENERATIONS, "create_media_generation_v1"),
+    v4("GET", "/api/v4/media/generations/<generation_id>", Authenticated)
+        .operation("api_v1_media_v4_get_media_generation_v1_get")
+        .openapi_path("/api/v4/media/generations/{generation_id}")
+        .describe(&["media"], "Get a persisted multimodal generation job and its assets")
+        .handler(MEDIA_GENERATIONS, "get_media_generation_v1"),
+    v4("POST", "/api/v4/media/generations/<generation_id>/cancel", Authenticated)
+        .operation("api_v1_media_v4_cancel_media_generation_v1_post")
+        .openapi_path("/api/v4/media/generations/{generation_id}/cancel")
+        .describe(&["media"], "Cancel an active multimodal generation job")
+        .handler(MEDIA_GENERATIONS, "cancel_media_generation_v1"),
+    v4("GET", "/api/v4/media/assets/<asset_id>", Authenticated)
+        .operation("api_v1_media_v4_get_media_asset_v1_get")
+        .openapi_path("/api/v4/media/assets/{asset_id}")
+        .describe(&["media"], "Stream or download an owner-scoped generated media asset")
+        .raw_success()
+        .handler(MEDIA_GENERATIONS, "get_media_asset_v1"),
+    v4("GET", "/api/v4/motion/audio-contract", Authenticated)
+        .operation("api_v1_motion_v4_motion_audio_contract_2_get")
+        .describe(&["motion"], "Get the motion audio-plan contract and example")
+        .handler(MOTION, "motion_audio_contract"),
+    v4("POST", "/api/v4/motion/cinema/approve-quote", Authenticated)
+        .operation("api_v1_motion_v4_cinema_approve_quote_post")
+        .describe(&["motion"], "Sign and persist owner approval for a Cinema Director cost quote")
+        .handler(MOTION_CINEMA_API, "cinema_approve_quote"),
+    v4("GET", "/api/v4/motion/cinema/file", Authenticated)
+        .operation("api_v1_motion_v4_cinema_file_get")
+        .describe(&["motion"], "Serve an owner-confined deliverable artifact (image, video, audio, PPTX, PDF)")
+        .raw_success()
+        .handler(MOTION_CINEMA_API, "cinema_file"),
+    v4("GET", "/api/v4/motion/cinema/slides/manifest", Authenticated)
+        .operation("api_v1_motion_v4_cinema_slides_manifest_get")
+        .describe(&["motion"], "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets")
+        .handler(MOTION_CINEMA_API, "cinema_slides_manifest"),
+    route("GET", "/api/v4/motion/cinema/slides/page-html", Authenticated)
+        .operation("api_v1_motion_v4_cinema_slides_page_html_get")
+        .describe(&["motion"], "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview")
+        .raw_success()
+        .handler(MOTION_CINEMA_API, "cinema_slides_page_html"),
+    v4("POST", "/api/v4/motion/cinema/slides/patch", Authenticated)
+        .operation("api_v1_motion_v4_cinema_slides_patch_post")
+        .describe(&["motion"], "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export")
+        .handler(MOTION_CINEMA_API, "cinema_slides_patch"),
+    v4("POST", "/api/v4/motion/cinema/slides/to-video", Authenticated)
+        .operation("api_v1_motion_v4_cinema_slides_to_video_post")
+        .describe(&["motion"], "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM")
+        .handler(MOTION_CINEMA_API, "cinema_slides_to_video"),
+    v4("GET", "/api/v4/motion/cinema/video/subtitles", Authenticated)
+        .operation("api_v1_motion_v4_cinema_video_subtitles_get")
+        .describe(&["motion"], "Inspect structured subtitle cues and narrated-deck segment metadata for a workspace video")
+        .handler(MOTION_CINEMA_API, "cinema_video_subtitles_get"),
+    v4("POST", "/api/v4/motion/cinema/video/subtitles", Authenticated)
+        .operation("api_v1_motion_v4_cinema_video_subtitles_post")
+        .describe(&["motion"], "Update video subtitle cues and optionally re-dub changed segments with cached slide reuse")
+        .handler(MOTION_CINEMA_API, "cinema_video_subtitles_post"),
+    v4("POST", "/api/v4/motion/cinema/taste", Authenticated)
+        .operation("api_v1_motion_v4_cinema_taste_post")
+        .describe(&["motion"], "Persist Cinema Director candidate ratings and compute taste summary")
+        .handler(MOTION_CINEMA_API, "cinema_taste"),
+    v4("GET", "/api/v4/motion/cinema/workspace", Authenticated)
+        .operation("api_v1_motion_v4_cinema_workspace_get")
+        .describe(&["motion"], "Inspect Cinema Director workspace state, stages, spend and artifacts")
+        .handler(MOTION_CINEMA_API, "cinema_workspace"),
+    v4("GET", "/api/v4/motion/shot-recipes", Authenticated)
+        .operation("api_v1_motion_v4_motion_shot_recipes_1_get")
+        .describe(&["motion"], "List structured motion-video shot recipes")
+        .handler(MOTION, "motion_shot_recipes"),
+    v4("GET", "/api/v4/motion/status", Authenticated)
+        .operation("api_v1_motion_v4_motion_status_0_get")
+        .describe(&["motion"], "Motion-video environment probe")
+        .handler(MOTION, "motion_status"),
+    v4("POST", "/api/v4/motion/videos", Authenticated)
+        .operation("api_v1_motion_v4_start_motion_task_3_post")
+        .describe(&["motion"], "Start (or join) a motion-video task")
+        .handler(MOTION, "start_motion_task"),
+    v4("GET", "/api/v4/motion/videos/<task_id>/file", Authenticated)
+        .operation("api_v1_motion_v4_serve_motion_file_6_get")
+        .openapi_path("/api/v4/motion/videos/{task_id}/file")
+        .describe(&["v4"], "api_v1_motion_v4.serve_motion_file_6")
+        .raw_success()
+        .handler(MOTION, "serve_motion_file"),
+    v4("GET", "/api/v4/motion/videos/<task_id>/scenes", Authenticated)
+        .operation("api_v1_motion_v4_list_motion_scenes_7_get")
+        .openapi_path("/api/v4/motion/videos/{task_id}/scenes")
+        .describe(&["motion"], "List a video job's scenes")
+        .handler(MOTION, "list_motion_scenes"),
+    v4("POST", "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/edit", Authenticated)
+        .operation("api_v1_motion_v4_edit_scene_10_post")
+        .openapi_path("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/edit")
+        .describe(&["motion"], "Rewrite one scene from a user instruction and re-assemble")
+        .handler(MOTION, "edit_scene"),
+    v4("GET", "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/file", Authenticated)
+        .operation("api_v1_motion_v4_serve_scene_file_8_get")
+        .openapi_path("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/file")
+        .describe(&["v4"], "api_v1_motion_v4.serve_scene_file_8")
+        .raw_success()
+        .handler(MOTION, "serve_scene_file"),
+    v4("POST", "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/regen", Authenticated)
+        .operation("api_v1_motion_v4_regen_scene_9_post")
+        .openapi_path("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/regen")
+        .describe(&["motion"], "Re-render one scene and re-assemble the final video")
+        .handler(MOTION, "regen_scene"),
+    v4("POST", "/api/v4/motion/videos/<task_id>/scenes/<scene_id>/revert", Authenticated)
+        .operation("api_v1_motion_v4_revert_scene_11_post")
+        .openapi_path("/api/v4/motion/videos/{task_id}/scenes/{scene_id}/revert")
+        .describe(&["motion"], "Restore one scene to a composition snapshot version")
+        .handler(MOTION, "revert_scene"),
+    v4("POST", "/api/v4/motion/videos/<task_id>/subtitle-style", Authenticated)
+        .operation("api_v1_motion_v4_set_subtitle_style_route_12_post")
+        .openapi_path("/api/v4/motion/videos/{task_id}/subtitle-style")
+        .describe(&["motion"], "Pin a subtitle style and re-burn/re-mux the video")
+        .handler(MOTION, "set_subtitle_style_route"),
+    v4("POST", "/api/v4/motion/videos/abort/<task_id>", Authenticated)
+        .operation("api_v1_motion_v4__abort_5_post")
+        .openapi_path("/api/v4/motion/videos/abort/{task_id}")
+        .describe(&["tasks"], "Abort motion-video task")
+        .handler(TASKS, "register_task_routes.<locals>._abort"),
+    v4("GET", "/api/v4/motion/videos/poll/<task_id>", Authenticated)
+        .operation("api_v1_motion_v4__poll_4_get")
+        .openapi_path("/api/v4/motion/videos/poll/{task_id}")
+        .describe(&["tasks"], "Poll motion-video task events")
+        .handler(TASKS, "register_task_routes.<locals>._poll"),
+    v4("GET", "/api/v4/slides/<task_id>/file", Authenticated)
+        .operation("api_v1_slides_v4_serve_deck_file_0_get")
+        .openapi_path("/api/v4/slides/{task_id}/file")
+        .describe(&["v4"], "api_v1_slides_v4.serve_deck_file_0")
+        .raw_success()
+        .handler(SLIDES, "serve_deck_file"),
+    v4("GET", "/api/v4/slides/<task_id>/pages/<int:n>.html", Authenticated)
+        .operation("api_v1_slides_v4_serve_page_html_2_get")
+        .openapi_path("/api/v4/slides/{task_id}/pages/{n}.html")
+        .describe(&["v4"], "api_v1_slides_v4.serve_page_html_2")
+        .undocumented()
+        .handler(SLIDES, "serve_page_html"),
+    v4("GET", "/api/v4/slides/<task_id>/pages/<int:n>.png", Authenticated)
+        .operation("api_v1_slides_v4_serve_page_preview_1_get")
+        .openapi_path("/api/v4/slides/{task_id}/pages/{n}.png")
+        .describe(&["v4"], "api_v1_slides_v4.serve_page_preview_1")
+        .raw_success()
+        .handler(SLIDES, "serve_page_preview"),
+    v4("GET", "/api/v4/slides/<task_id>/pages/<int:n>/elements", Authenticated)
+        .operation("api_v1_slides_v4_list_page_elements_3_get")
+        .openapi_path("/api/v4/slides/{task_id}/pages/{n}/elements")
+        .describe(&["v4"], "api_v1_slides_v4.list_page_elements_3")
+        .undocumented()
+        .handler(SLIDES, "list_page_elements"),
+    v4("POST", "/api/v4/slides/<task_id>/pages/<int:n>/patch", Authenticated)
+        .operation("api_v1_slides_v4_patch_page_route_4_post")
+        .openapi_path("/api/v4/slides/{task_id}/pages/{n}/patch")
+        .describe(&["v4"], "api_v1_slides_v4.patch_page_route_4")
+        .undocumented()
+        .handler(SLIDES, "patch_page_route"),
+    v4("POST", "/api/v4/slides/import-template", Authenticated)
+        .operation("api_v1_slides_v4_import_template_route_5_post")
+        .describe(&["v4"], "api_v1_slides_v4.import_template_route_5")
+        .undocumented()
+        .handler(SLIDES, "import_template_route"),
+    v4("GET", "/api/v4/slides/manifest", Authenticated)
+        .operation("api_v1_slides_v4_manifest_get")
+        .describe(&["slides"], "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets")
+        .handler(SLIDES, "slides_manifest"),
+    route("GET", "/api/v4/slides/page-html", Authenticated)
+        .operation("api_v1_slides_v4_page_html_get")
+        .describe(&["slides"], "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview")
+        .raw_success()
+        .handler(SLIDES, "slides_page_html"),
+    v4("POST", "/api/v4/slides/patch", Authenticated)
+        .operation("api_v1_slides_v4_patch_post")
+        .describe(&["slides"], "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export")
+        .handler(SLIDES, "slides_patch"),
+    v4("POST", "/api/v4/slides/to-video", Authenticated)
+        .operation("api_v1_slides_v4_to_video_post")
+        .describe(&["slides"], "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM")
+        .handler(SLIDES, "slides_to_video"),
 ];

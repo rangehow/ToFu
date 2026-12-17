@@ -5,6 +5,266 @@ use serde_json::{json, Map, Value};
 
 pub const CREDENTIAL_SOURCE_UNAVAILABLE: &str = "credential_source_unavailable";
 
+/// Native Gemini outbound wire protocol identifiers accepted by both
+/// `tofu_core_rs::engine::provider_routing::ProviderDialect::parse` and
+/// `tofu_front_host::routes::conversations_ext::turn_submit`.
+pub const GEMINI_WIRE_PROTOCOLS: &[&str] = &[
+    "gemini",
+    "google",
+    "google_gemini",
+    "gemini_native",
+    "vertex_gemini",
+];
+
+/// Canonical native outbound wire protocols accepted for candidate compilation
+/// in `turn_submit` (kept in sync with `ProviderDialect::parse`).
+pub const SUPPORTED_NATIVE_WIRE_PROTOCOLS: &[&str] = &[
+    "openai",
+    "openai_chat",
+    "openai_responses",
+    "anthropic",
+    "anthropic_messages",
+    "gemini",
+    "google",
+    "google_gemini",
+    "gemini_native",
+    "vertex_gemini",
+    "local",
+    "local_serve",
+];
+
+/// Normalized view of a JSON-encoded upstream provider HTTP error envelope.
+///
+/// Single authority shared by `tofu-model-routing`, `tofu-core-rs`, and
+/// `tofu-front-host`. Handles top-level `{"error": {...}}` or flat JSON
+/// objects, Gemini streaming array wrappers `[{"error": {...}}]`, and
+/// nested/stringified JSON inside `error.message`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProviderErrorEnvelope {
+    pub status: Option<String>,
+    pub code: Option<String>,
+    pub err_type: Option<String>,
+    pub message: Option<String>,
+    pub details: Vec<Value>,
+    pub raw_error_obj: Map<String, Value>,
+    layers: Vec<Map<String, Value>>,
+}
+
+impl ProviderErrorEnvelope {
+    /// All outer-to-inner JSON object layers inspected while extracting this
+    /// envelope (both wrapper roots and nested `error` objects).
+    pub fn error_objects(&self) -> &[Map<String, Value>] {
+        &self.layers
+    }
+
+    /// Returns `true` when any structured `code`, `error_code`, `type`, or
+    /// `status` field across the envelope layers matches one of `needles`
+    /// (case-insensitively; callers pass lowercase needles).
+    pub fn has_any_code(&self, needles: &[&str]) -> bool {
+        let matches = |raw: &str| {
+            let lower = raw.trim().to_ascii_lowercase();
+            needles.iter().any(|needle| *needle == lower)
+        };
+        if [
+            self.code.as_deref(),
+            self.err_type.as_deref(),
+            self.status.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(matches)
+        {
+            return true;
+        }
+        self.layers.iter().any(|obj| {
+            ["code", "type", "error_code", "status"]
+                .into_iter()
+                .filter_map(|key| obj.get(key).and_then(Value::as_str))
+                .any(matches)
+        })
+    }
+}
+
+fn envelope_root_and_error(
+    val: &Value,
+) -> Option<(&Map<String, Value>, Option<&Map<String, Value>>)> {
+    let root = match val {
+        Value::Object(map) => map,
+        Value::Array(arr) => arr.first()?.as_object()?,
+        _ => return None,
+    };
+    Some((root, root.get("error").and_then(Value::as_object)))
+}
+
+fn non_empty_trimmed(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_layer_code(obj: &Map<String, Value>) -> Option<(String, bool)> {
+    for key in ["code", "error_code"] {
+        if let Some(s) = non_empty_trimmed(obj, key) {
+            let is_symbolic = s.bytes().any(|b| !b.is_ascii_digit());
+            return Some((s, is_symbolic));
+        }
+    }
+    for key in ["code", "error_code"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(n) = val.as_i64() {
+                return Some((n.to_string(), false));
+            }
+            if let Some(n) = val.as_u64() {
+                return Some((n.to_string(), false));
+            }
+        }
+    }
+    None
+}
+
+fn extract_layer_message(
+    root: &Map<String, Value>,
+    err: Option<&Map<String, Value>>,
+) -> Option<String> {
+    if let Some(err_obj) = err {
+        for key in ["message", "detail", "error_description"] {
+            if let Some(msg) = non_empty_trimmed(err_obj, key) {
+                return Some(msg);
+            }
+        }
+    }
+    for key in ["message", "detail", "error_description", "error"] {
+        if let Some(msg) = non_empty_trimmed(root, key) {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn value_has_nested_envelope_fields(val: &Value) -> bool {
+    envelope_root_and_error(val).is_some_and(|(root, err)| {
+        root.get("error")
+            .is_some_and(|v| v.is_object() || v.is_string())
+            || root.get("message").is_some_and(Value::is_string)
+            || err.is_some()
+    })
+}
+
+/// Parse an upstream provider error body into a normalized
+/// [`ProviderErrorEnvelope`], returning `None` for empty, malformed, or
+/// non-object/non-object-array payloads.
+///
+/// Stringified JSON envelopes embedded inside `error.message` are unwrapped
+/// iteratively until the message stops decoding as an object/array carrying an
+/// `error` or `message` field. Because each unwrapped string is strictly
+/// shorter in bytes than its enclosing JSON encoding, termination is
+/// guaranteed without an arbitrary depth constant.
+pub fn extract_provider_error_envelope(raw: &str) -> Option<ProviderErrorEnvelope> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current_val = serde_json::from_str::<Value>(trimmed).ok()?;
+    envelope_root_and_error(&current_val)?;
+    let mut current_len = trimmed.len();
+    let mut env = ProviderErrorEnvelope::default();
+    let mut code_is_symbolic = false;
+
+    while let Some((root, err)) = envelope_root_and_error(&current_val) {
+        for obj in std::iter::once(root).chain(err) {
+            if let Some(status) = non_empty_trimmed(obj, "status") {
+                env.status = Some(status);
+            }
+            if let Some(err_type) = non_empty_trimmed(obj, "type") {
+                env.err_type = Some(err_type);
+            }
+            if let Some((code, is_symbolic)) = extract_layer_code(obj) {
+                if env.code.is_none() || is_symbolic || !code_is_symbolic {
+                    env.code = Some(code);
+                    code_is_symbolic = is_symbolic;
+                }
+            }
+            if let Some(details) = obj.get("details").and_then(Value::as_array) {
+                env.details.extend(details.iter().cloned());
+            }
+            for (k, v) in obj {
+                if !v.is_null() || !env.raw_error_obj.contains_key(k) {
+                    env.raw_error_obj.insert(k.clone(), v.clone());
+                }
+            }
+            env.layers.push(obj.clone());
+        }
+
+        let Some(msg) = extract_layer_message(root, err) else {
+            break;
+        };
+        env.message = Some(msg.clone());
+        env.raw_error_obj
+            .insert("message".to_owned(), Value::String(msg.clone()));
+
+        let next_trimmed = msg.trim();
+        if next_trimmed.len() >= current_len
+            || !(next_trimmed.starts_with('{') || next_trimmed.starts_with('['))
+        {
+            break;
+        }
+        let Ok(inner_val) = serde_json::from_str::<Value>(next_trimmed) else {
+            break;
+        };
+        if !value_has_nested_envelope_fields(&inner_val) {
+            break;
+        }
+        current_len = next_trimmed.len();
+        current_val = inner_val;
+    }
+
+    Some(env)
+}
+
+fn is_quota_exhausted_code(raw: &str, resource_ex: &mut bool) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "resource_exhausted" {
+        *resource_ex = true;
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "insufficient_quota"
+            | "quota_exhausted"
+            | "quota_exceeded"
+            | "billing_hard_limit_reached"
+            | "usage_limit_reached"
+            | "usage_limit_exceeded"
+            | "token_plan_exhausted"
+            | "allocation_quota_exceeded"
+            | "allocation_quota"
+            | "insufficient_balance"
+            | "insufficient_credits"
+            | "out_of_credits"
+            | "credit_limit_exceeded"
+            | "credit_balance_too_low"
+            | "payment_required"
+            | "plan_limit_reached"
+            | "plan_limit_exceeded"
+            | "daily_limit_exceeded"
+            | "daily_limit_reached"
+            | "weekly_limit_exceeded"
+            | "weekly_limit_reached"
+            | "monthly_limit_exceeded"
+            | "monthly_limit_reached"
+            | "free_tier_exhausted"
+            | "free_quota_exhausted"
+            | "spend_limit_reached"
+            | "spending_limit_reached"
+            | "budget_exceeded"
+            | "account_deactivated"
+            | "billing_not_active"
+            | "arrearage"
+    )
+}
+
 /// Deterministically classify an HTTP error as upstream quota/plan/balance
 /// exhaustion (monthly/weekly/daily/token-plan quota exhausted, free-tier
 /// exhausted, billing hard limit, or depleted credit balance) as opposed to a
@@ -21,67 +281,43 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
     }
     let trimmed = detail.trim();
     let mut is_resource_exhausted_status = false;
-    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-        let check_codes = |obj: &Map<String, Value>, resource_ex: &mut bool| -> bool {
+    let envelope = extract_provider_error_envelope(trimmed);
+    if let Some(ref env) = envelope {
+        for candidate in [
+            env.code.as_deref(),
+            env.err_type.as_deref(),
+            env.status.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_quota_exhausted_code(candidate, &mut is_resource_exhausted_status) {
+                return true;
+            }
+        }
+        for obj in env.error_objects() {
             for key in ["code", "type", "error_code", "status"] {
                 if let Some(raw) = obj.get(key).and_then(Value::as_str) {
-                    let lower = raw.trim().to_ascii_lowercase();
-                    if lower == "resource_exhausted" {
-                        *resource_ex = true;
-                        continue;
-                    }
-                    if matches!(
-                        lower.as_str(),
-                        "insufficient_quota"
-                            | "quota_exhausted"
-                            | "quota_exceeded"
-                            | "billing_hard_limit_reached"
-                            | "usage_limit_reached"
-                            | "usage_limit_exceeded"
-                            | "token_plan_exhausted"
-                            | "allocation_quota_exceeded"
-                            | "allocation_quota"
-                            | "insufficient_balance"
-                            | "insufficient_credits"
-                            | "out_of_credits"
-                            | "credit_limit_exceeded"
-                            | "credit_balance_too_low"
-                            | "payment_required"
-                            | "plan_limit_reached"
-                            | "plan_limit_exceeded"
-                            | "daily_limit_exceeded"
-                            | "daily_limit_reached"
-                            | "weekly_limit_exceeded"
-                            | "weekly_limit_reached"
-                            | "monthly_limit_exceeded"
-                            | "monthly_limit_reached"
-                            | "free_tier_exhausted"
-                            | "free_quota_exhausted"
-                            | "spend_limit_reached"
-                            | "spending_limit_reached"
-                            | "budget_exceeded"
-                            | "account_deactivated"
-                            | "billing_not_active"
-                            | "arrearage"
-                    ) {
+                    if is_quota_exhausted_code(raw, &mut is_resource_exhausted_status) {
                         return true;
                     }
                 }
             }
-            false
-        };
-        if let Some(root) = parsed.as_object() {
-            if check_codes(root, &mut is_resource_exhausted_status) {
-                return true;
-            }
-            if let Some(err) = root.get("error").and_then(Value::as_object) {
-                if check_codes(err, &mut is_resource_exhausted_status) {
-                    return true;
-                }
-            }
         }
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let decoded_msg = envelope
+        .as_ref()
+        .and_then(|env| env.message.as_deref())
+        .unwrap_or("");
+    let lower = if decoded_msg.is_empty() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        format!(
+            "{}\n{}",
+            decoded_msg.to_ascii_lowercase(),
+            trimmed.to_ascii_lowercase()
+        )
+    };
     let has_depletion_word = lower.contains("exhaust")
         || lower.contains("exceed")
         || lower.contains("limit")
@@ -220,7 +456,7 @@ pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
         "达到上限",
     ]
     .iter()
-    .any(|needle| trimmed.contains(needle))
+    .any(|needle| decoded_msg.contains(needle) || trimmed.contains(needle))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -832,5 +1068,83 @@ mod tests {
                 "expected non-quota for ({status}, {body})"
             );
         }
+    }
+
+    #[test]
+    fn provider_error_envelope_unwraps_arrays_double_encoded_and_flat_and_rejects_malformed() {
+        // Double-encoded JSON inside error.message: innermost message wins and outer fields backfill.
+        let double_encoded = r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"{\"error\":{\"message\":\"Your token-plan 1-month quota has been exhausted.\",\"id\":\"req-123\"}}"}}"#;
+        let env = extract_provider_error_envelope(double_encoded).expect("envelope");
+        assert_eq!(
+            env.message.as_deref(),
+            Some("Your token-plan 1-month quota has been exhausted.")
+        );
+        assert_eq!(env.code.as_deref(), Some("insufficient_quota"));
+        assert_eq!(env.err_type.as_deref(), Some("insufficient_quota"));
+
+        // Numeric outer code is overridden by symbolic inner code; symbolic outer survives numeric inner.
+        let inner_symbolic = r#"{"error":{"code":400,"message":"{\"error\":{\"code\":\"model_not_found\",\"message\":\"No such model\"}}"}}"#;
+        let env_sym = extract_provider_error_envelope(inner_symbolic).expect("sym envelope");
+        assert_eq!(env_sym.code.as_deref(), Some("model_not_found"));
+        assert_eq!(env_sym.message.as_deref(), Some("No such model"));
+        assert!(env_sym.has_any_code(&["model_not_found"]));
+
+        let outer_symbolic = r#"{"error":{"code":"insufficient_quota","message":"{\"error\":{\"code\":429,\"message\":\"Out of quota\"}}"}}"#;
+        let env_outer = extract_provider_error_envelope(outer_symbolic).expect("outer envelope");
+        assert_eq!(env_outer.code.as_deref(), Some("insufficient_quota"));
+        assert_eq!(env_outer.message.as_deref(), Some("Out of quota"));
+
+        // Gemini streaming array wrapper with details.
+        let gemini_arr = r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded","details":[{"retryDelay":"42s"}]}}]"#;
+        let env_gem = extract_provider_error_envelope(gemini_arr).expect("gemini envelope");
+        assert_eq!(env_gem.code.as_deref(), Some("429"));
+        assert_eq!(env_gem.status.as_deref(), Some("RESOURCE_EXHAUSTED"));
+        assert_eq!(env_gem.message.as_deref(), Some("Quota exceeded"));
+        assert_eq!(env_gem.details.len(), 1);
+        assert_eq!(env_gem.details[0]["retryDelay"], "42s");
+
+        // Flat object.
+        let flat = r#"{"code":"rate_limit_exceeded","message":"Slow down"}"#;
+        let env_flat = extract_provider_error_envelope(flat).expect("flat envelope");
+        assert_eq!(env_flat.code.as_deref(), Some("rate_limit_exceeded"));
+        assert_eq!(env_flat.message.as_deref(), Some("Slow down"));
+
+        // Non-envelope JSON object string inside message is preserved verbatim.
+        let non_env_msg = r#"{"error":{"message":"{\"foo\":1}"}}"#;
+        let env_plain = extract_provider_error_envelope(non_env_msg).expect("plain envelope");
+        assert_eq!(env_plain.message.as_deref(), Some(r#"{"foo":1}"#));
+
+        // Empty, malformed, primitive, empty array, and non-object array return None.
+        for bad in [
+            "", "   ", "not json", "{broken", "[]", "[123]", "\"str\"", "42", "null",
+        ] {
+            assert!(
+                extract_provider_error_envelope(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_exhaustion_classifier_detects_gemini_array_and_double_encoded_envelopes() {
+        assert!(is_quota_exhausted_http_error(
+            429,
+            r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}]"#
+        ));
+        // Without the literal word "quota", structured RESOURCE_EXHAUSTED must still match.
+        assert!(is_quota_exhausted_http_error(
+            429,
+            r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Limit reached"}}]"#
+        ));
+        // Double-encoded JSON with escaped unicode/code must match.
+        assert!(is_quota_exhausted_http_error(
+            429,
+            r#"{"error":{"message":"{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"\u4f59\u989d\u4e0d\u8db3\"}}"}}"#
+        ));
+        // Gemini array per-minute burst must remain non-quota.
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"GenerateContentInputTokensPerModelPerMinute exceeded"}}]"#
+        ));
     }
 }

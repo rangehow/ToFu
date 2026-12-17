@@ -361,6 +361,13 @@ fn pending_transfer_requires_dead_writer_and_keeps_original_effect_through_repea
     );
     store.writer_dead.store(true, Ordering::Release);
     let transferred = target.handoff("new", &lineage()).unwrap();
+    let mut completed = store.snapshot(7, "target", 1).unwrap().unwrap();
+    completed.as_object_mut().unwrap().remove("tools_pending");
+    completed["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"tool","tool_call_id":"file","content":"publication proved"}));
+    assert_eq!(transferred.complete(&completed), Err(Error::Ineligible));
     let loaded = transferred.load().unwrap().unwrap();
     assert_eq!(loaded["tools_pending"], true);
     assert_eq!(loaded["tool_recovery"], pending["tool_recovery"]);

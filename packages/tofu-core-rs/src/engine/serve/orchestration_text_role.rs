@@ -160,7 +160,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             .map_err(|error| error.code)
     };
 
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         task_id.to_owned(),

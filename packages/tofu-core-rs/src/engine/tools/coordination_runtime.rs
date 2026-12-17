@@ -572,6 +572,10 @@ fn is_turn_in_progress_error(err: &str) -> bool {
         || lower.contains("lane is busy")
 }
 
+fn is_command_id_reused_error(err: &str) -> bool {
+    err.contains("command_id was reused for a different request")
+}
+
 /// Derive a canonical `TurnOrigin` object for backend-injected nonhuman turns
 /// so Lead/Watchdog/Worker wakes never fall back to missing origin (which the
 /// UI previously rendered as an unattributed `Autopilot` user bubble).
@@ -765,21 +769,31 @@ pub(super) fn enqueue_or_steer_live_turn(
                             "images": images,
                             "author": Value::Object(author_obj),
                         });
-                        if let Ok(steered) = client.command(
+                        match client.command(
                             "turn.steer.commit",
                             steer_payload.as_object(),
                             Some(&steer_cmd),
                             None,
                         ) {
-                            return Ok(json!({
-                                "delivery": "steered",
-                                "attempt_id": attempt_id,
-                                "steer": steered,
-                            }));
+                            Ok(steered) => {
+                                return Ok(json!({
+                                    "delivery": "steered",
+                                    "attempt_id": attempt_id,
+                                    "steer": steered,
+                                }));
+                            }
+                            Err(err) if is_command_id_reused_error(&err.diagnostic()) => {
+                                return Ok(json!({
+                                    "delivery": "steered",
+                                    "attempt_id": attempt_id,
+                                    "replayed": true,
+                                }));
+                            }
+                            Err(_) => {}
                         }
                         // The active attempt may have just settled during the race window;
                         // retry creating the live turn once before falling back to queue.
-                        if let Ok(res) = enqueue_live_turn(
+                        match enqueue_live_turn(
                             client,
                             owner,
                             conv_id,
@@ -792,12 +806,21 @@ pub(super) fn enqueue_or_steer_live_turn(
                             true,
                             &format!("{cmd_id}:retry"),
                         ) {
-                            return Ok(json!({
-                                "delivery": "turn",
-                                "turn": res.get("turn").cloned().unwrap_or(Value::Null),
-                                "attempt": res.get("attempt").cloned().unwrap_or(Value::Null),
-                                "raw": res,
-                            }));
+                            Ok(res) => {
+                                return Ok(json!({
+                                    "delivery": "turn",
+                                    "turn": res.get("turn").cloned().unwrap_or(Value::Null),
+                                    "attempt": res.get("attempt").cloned().unwrap_or(Value::Null),
+                                    "raw": res,
+                                }));
+                            }
+                            Err(err) if is_command_id_reused_error(&err) => {
+                                return Ok(json!({
+                                    "delivery": "turn",
+                                    "replayed": true,
+                                }));
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -953,6 +976,8 @@ fn land_targets(doc: &Value) -> Result<LandTargets, String> {
 #[derive(Debug)]
 struct LandOutcome {
     landed: bool,
+    /// `true` when the branch tip is already an ancestor of `HEAD` (nothing to land).
+    already_merged: bool,
     landed_sha: Option<String>,
     branch_tip: String,
     base: String,
@@ -1052,6 +1077,7 @@ fn land_worker_branch(
                 {
                     return Ok(LandOutcome {
                         landed: false,
+                        already_merged: true,
                         landed_sha: None,
                         reason: Some(format!(
                             "branch {branch} has no commits beyond base; nothing to land"
@@ -1128,6 +1154,7 @@ fn interpret_landing_receipt(
                 });
             Ok(LandOutcome {
                 landed: false,
+                already_merged: true,
                 landed_sha: None,
                 reason: Some(reason),
                 note: format!(
@@ -1175,6 +1202,7 @@ fn interpret_landing_receipt(
             }
             Ok(LandOutcome {
                 landed: true,
+                already_merged: false,
                 landed_sha: Some(merged_head.clone()),
                 branch_tip: tip,
                 base,
@@ -1260,6 +1288,7 @@ fn land_worker_branch_detached(
     {
         return Ok(LandOutcome {
             landed: false,
+            already_merged: true,
             landed_sha: None,
             reason: Some(format!(
                 "branch {branch} has no commits beyond base; nothing to land"
@@ -1321,6 +1350,7 @@ fn land_worker_branch_detached(
     }
     Ok(LandOutcome {
         landed: true,
+        already_merged: false,
         landed_sha: Some(merged_head.clone()),
         branch_tip,
         base,
@@ -1390,13 +1420,24 @@ fn cleanup_managed_worker_worktree(
     if !workspace.exists() {
         return json!({"cleaned": false, "reason": "already_absent"});
     }
-    let dirty = worktree_dirty_paths(workspace);
-    if !force_rollback && !dirty.is_empty() {
-        return json!({
-            "cleaned": false,
-            "reason": "dirty_worktree_retained",
-            "dirty_count": dirty.len(),
-        });
+    if !force_rollback {
+        let Ok(raw_status) = git_output(
+            workspace,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        ) else {
+            return json!({
+                "cleaned": false,
+                "reason": "status_probe_failed",
+            });
+        };
+        if !raw_status.is_empty() {
+            let dirty_count = worktree_dirty_paths(workspace).len();
+            return json!({
+                "cleaned": false,
+                "reason": "dirty_worktree_retained",
+                "dirty_count": dirty_count,
+            });
+        }
     }
     let repo_lock = worktree_repo_lock(project_path);
     let staged_dir = workspace.parent().and_then(|parent| {
@@ -1446,6 +1487,70 @@ fn cleanup_managed_worker_worktree(
         "cleaned": removed,
         "branch_deleted": branch_deleted,
     })
+}
+
+/// Fail-closed check: returns `Ok(true)` only when the worker worktree's `HEAD`
+/// (and `branch`, if it still resolves to a commit) are strictly ancestors of
+/// `project_path`'s `HEAD`. Any Git probe error or unmerged commit returns
+/// `Err` / `Ok(false)` so work is never discarded.
+fn worker_worktree_is_merged_into_head(
+    project_path: &Path,
+    workspace: &Path,
+    branch: Option<&str>,
+) -> Result<bool, &'static str> {
+    if !is_git_repo(project_path) || !is_git_repo(workspace) {
+        return Err("not_a_git_repo");
+    }
+    let wt_head = git_output(workspace, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .map_err(|_| "ancestry_probe_failed")?;
+    if !git_is_ancestor(project_path, &wt_head, "HEAD").map_err(|_| "ancestry_probe_failed")? {
+        return Ok(false);
+    }
+    if let Some(b) = branch.filter(|b| !b.trim().is_empty()) {
+        if let Ok(branch_tip) = git_output(
+            project_path,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{b}^{{commit}}"),
+            ],
+        ) {
+            if !git_is_ancestor(project_path, &branch_tip, "HEAD")
+                .map_err(|_| "ancestry_probe_failed")?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Clean up a settled managed worker worktree strictly when it is clean AND
+/// fully merged into `project_path`'s `HEAD` (zero unmerged commits).
+fn cleanup_settled_worker_worktree_if_merged(
+    project_path: &Path,
+    workspace: &Path,
+    branch: Option<&str>,
+    delete_merged_branch: bool,
+) -> Value {
+    if !is_managed_worker_worktree(project_path, workspace) {
+        return json!({"cleaned": false, "reason": "not_managed_worktree"});
+    }
+    if !workspace.exists() {
+        return json!({"cleaned": false, "reason": "already_absent"});
+    }
+    match worker_worktree_is_merged_into_head(project_path, workspace, branch) {
+        Ok(true) => cleanup_managed_worker_worktree(
+            project_path,
+            workspace,
+            branch,
+            delete_merged_branch,
+            false,
+        ),
+        Ok(false) => json!({"cleaned": false, "reason": "unmerged_commits_retained"}),
+        Err(reason) => json!({"cleaned": false, "reason": reason}),
+    }
 }
 
 fn worktree_repo_lock(project_path: &Path) -> Arc<Mutex<()>> {
@@ -2088,55 +2193,32 @@ pub(super) fn tool_delegate_project_work(
             cc.storage.owner_user_id,
             None,
         );
-        let native_units: Vec<_> = units
-            .into_iter()
-            .filter(|u| !u.id.starts_with("opencode:"))
-            .collect();
-        if !native_units.is_empty() {
-            let plan = tofu_resource_fabric::supply::plan_supply(
-                &native_units,
-                effective_wc,
-                charter.strategy,
-                parent_family.as_deref(),
-                &ledger,
-                now_ms,
-            );
-            let extract_model =
-                |unit: &tofu_resource_fabric::supply::SupplyUnit| -> Option<String> {
-                    if let Some(rest) = unit.id.strip_prefix("free_api:") {
-                        rest.split_once(':').map(|(_, m)| m.to_owned())
-                    } else {
-                        unit.id
-                            .rsplit_once(':')
-                            .map(|(_, m)| m.to_owned())
-                            .filter(|m| !m.is_empty() && m != "auto")
-                    }
-                };
-            if matches!(
-                effective_wc,
-                tofu_resource_fabric::supply::WorkClass::BulkFree
-                    | tofu_resource_fabric::supply::WorkClass::LocalPrivate
-                    | tofu_resource_fabric::supply::WorkClass::IndependentReview
-            ) || worker_model == "default"
-            {
-                if let Some(primary_unit) = plan.primary.as_ref() {
-                    if let Some(chosen_model) = extract_model(primary_unit) {
-                        if chosen_model != worker_model {
-                            worker_fallback_model =
-                                (worker_model != "default").then(|| worker_model.clone());
-                            worker_model = chosen_model;
-                            supply_resolution = "supply_plan_tiered_cost_optimal";
-                        }
-                    }
+        let (planned_primary, planned_fallbacks) = select_native_supply_models(
+            &units,
+            effective_wc,
+            charter.strategy,
+            parent_family.as_deref(),
+            &ledger,
+            now_ms,
+        );
+        if matches!(
+            effective_wc,
+            tofu_resource_fabric::supply::WorkClass::BulkFree
+                | tofu_resource_fabric::supply::WorkClass::LocalPrivate
+                | tofu_resource_fabric::supply::WorkClass::IndependentReview
+        ) || worker_model == "default"
+        {
+            if let Some(chosen_model) = planned_primary {
+                if chosen_model != worker_model {
+                    worker_fallback_model =
+                        (worker_model != "default").then(|| worker_model.clone());
+                    worker_model = chosen_model;
+                    supply_resolution = "supply_plan_tiered_cost_optimal";
                 }
             }
-            if worker_fallback_model.is_none() {
-                worker_fallback_model = plan
-                    .fallbacks
-                    .iter()
-                    .filter_map(extract_model)
-                    .find(|m| m != &worker_model);
-            }
+        }
+        if worker_fallback_model.is_none() {
+            worker_fallback_model = planned_fallbacks.into_iter().find(|m| m != &worker_model);
         }
     }
     if worker_fallback_model.is_none() {
@@ -2223,6 +2305,7 @@ pub(super) fn tool_delegate_project_work(
             "created_at": now_iso(),
             "updated_at": now_iso(),
             "created_at_ms": now_ms_parked,
+            "updated_at_ms": now_ms_parked,
         });
         let park_cmd = cc.storage.cmd_id(&format!("delegate-park:{assignment_id}"));
         if let Err(err) = record_put(
@@ -2401,6 +2484,7 @@ pub(super) fn tool_delegate_project_work(
         "assignment_id": assignment_id,
         "worker_conversation_id": worker_conv_id,
         "parent_conversation_id": cc.storage.conversation_id,
+        "parent_task_id": cc.storage.task_id,
         "project_path": project_path,
         "workspace": worker_workspace_str,
         "branch": branch,
@@ -2424,6 +2508,7 @@ pub(super) fn tool_delegate_project_work(
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "created_at_ms": now_ms,
+        "updated_at_ms": now_ms,
     });
     let init_put_cmd = cc
         .storage
@@ -2518,11 +2603,13 @@ pub(super) fn tool_delegate_project_work(
         .to_owned();
 
     let mut assignment_doc = initial_assignment_doc;
+    let running_now_ms = now_unix_ms();
     assignment_doc["status"] = json!("running");
     assignment_doc["turn_id"] = json!(turn_id);
     assignment_doc["attempt_id"] = json!(attempt_id);
     assignment_doc["task_id"] = json!(task_id);
     assignment_doc["updated_at"] = json!(now_iso());
+    assignment_doc["updated_at_ms"] = json!(running_now_ms);
     let put_cmd = cc.storage.cmd_id(&format!("delegate-rec:{assignment_id}"));
     if let Err(err) = record_put(
         cc.storage.client,
@@ -2533,21 +2620,20 @@ pub(super) fn tool_delegate_project_work(
         init_ver,
         &put_cmd,
     ) {
-        // The worker may have already settled and bumped the version; re-read
-        // and only patch missing ids while preserving any terminal status.
+        // The worker may have already settled and bumped the version (or a
+        // concurrent sweep may have prematurely marked the empty-attempt pending
+        // row as `orphaned_no_live_worker`); re-read and merge safely.
         if let Ok(Some((_, mut live_doc, live_ver))) =
             find_assignment(cc.storage.client, cc.storage.owner_user_id, &assignment_id)
         {
-            if !matches!(
-                live_doc["status"].as_str(),
-                Some("completed" | "failed" | "cancelled")
-            ) {
-                live_doc["status"] = json!("running");
-            }
-            live_doc["turn_id"] = json!(turn_id);
-            live_doc["attempt_id"] = json!(attempt_id);
-            live_doc["task_id"] = json!(task_id);
-            live_doc["updated_at"] = json!(now_iso());
+            merge_enqueued_assignment_doc(
+                &mut live_doc,
+                &turn_id,
+                &attempt_id,
+                &task_id,
+                &now_iso(),
+                now_unix_ms(),
+            );
             let _ = record_put(
                 cc.storage.client,
                 cc.storage.owner_user_id,
@@ -2726,14 +2812,859 @@ fn append_completed_prereqs_to_prompt(prompt: &mut String, completed_prereqs: &[
     }
 }
 
+struct AssignmentRow {
+    key: String,
+    doc: Value,
+    version: Option<u64>,
+}
+
+struct AssignmentSnapshot {
+    rows: Vec<AssignmentRow>,
+    index_by_id: HashMap<String, usize>,
+}
+
+impl AssignmentSnapshot {
+    fn from_rows(raw_rows: Vec<(String, Value, Option<u64>)>) -> Self {
+        let mut rows = Vec::with_capacity(raw_rows.len());
+        let mut index_by_id = HashMap::with_capacity(raw_rows.len());
+        for (key, doc, version) in raw_rows {
+            if let Some(id) = doc["assignment_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                index_by_id.insert(id, rows.len());
+            }
+            rows.push(AssignmentRow { key, doc, version });
+        }
+        Self { rows, index_by_id }
+    }
+
+    fn get_by_id(&self, id: &str) -> Option<&AssignmentRow> {
+        self.index_by_id.get(id).and_then(|&i| self.rows.get(i))
+    }
+
+    fn upsert(&mut self, key: String, doc: Value, version: Option<u64>) {
+        let aid = doc["assignment_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref id) = aid {
+            if let Some(&idx) = self.index_by_id.get(id) {
+                if let Some(slot) = self.rows.get_mut(idx) {
+                    slot.key = key;
+                    slot.doc = doc;
+                    slot.version = version;
+                }
+                return;
+            }
+            self.index_by_id.insert(id.clone(), self.rows.len());
+        }
+        self.rows.push(AssignmentRow { key, doc, version });
+    }
+}
+
+fn assignment_dependencies(doc: &Value) -> Vec<String> {
+    doc.get("dependencies")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+enum DepEval {
+    Ready(Vec<Value>),
+    StillWaiting(Vec<String>),
+    Blocked { dep_id: String, reason: String },
+}
+
+enum LaunchClaimOutcome {
+    Launched(Value),
+    Failed,
+    AlreadySubmitted,
+}
+
+fn evaluate_assignment_dependencies(
+    client: &StorageV2Client,
+    owner: u64,
+    snapshot: &mut AssignmentSnapshot,
+    deps: &[String],
+) -> DepEval {
+    let mut prereq_docs = Vec::with_capacity(deps.len());
+    let mut still_waiting = Vec::new();
+    for d in deps {
+        let doc_opt = if let Some(row) = snapshot.get_by_id(d) {
+            Some(row.doc.clone())
+        } else {
+            // Confirm genuine absence via direct lookup (in case a legacy
+            // scan failed or a prerequisite was written after the snapshot).
+            // Fail closed on transient storage errors.
+            match find_assignment(client, owner, d) {
+                Ok(Some((key, found_doc, ver))) => {
+                    snapshot.upsert(key, found_doc.clone(), ver);
+                    Some(found_doc)
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!(
+                        "evaluate_assignment_dependencies: lookup failed for prereq={d}, keeping waiting: {err}"
+                    );
+                    still_waiting.push(d.clone());
+                    continue;
+                }
+            }
+        };
+        match doc_opt {
+            Some(doc) => match doc["status"].as_str().unwrap_or("") {
+                "completed" => prereq_docs.push(doc),
+                st @ ("failed" | "cancelled" | "blocked") => {
+                    return DepEval::Blocked {
+                        dep_id: d.clone(),
+                        reason: st.to_owned(),
+                    };
+                }
+                _ => still_waiting.push(d.clone()),
+            },
+            None => {
+                return DepEval::Blocked {
+                    dep_id: d.clone(),
+                    reason: "missing".to_owned(),
+                };
+            }
+        }
+    }
+    if still_waiting.is_empty() {
+        DepEval::Ready(prereq_docs)
+    } else {
+        DepEval::StillWaiting(still_waiting)
+    }
+}
+
+fn block_dependent_assignment(
+    client: &StorageV2Client,
+    owner: u64,
+    row: &mut AssignmentRow,
+    blocked_by: &str,
+    reason_status: &str,
+) -> bool {
+    let dep_asgn_id = row.doc["assignment_id"]
+        .as_str()
+        .unwrap_or(&row.key)
+        .to_owned();
+    let mut next_doc = row.doc.clone();
+    next_doc["status"] = json!("blocked");
+    next_doc["blocked_by"] = json!(blocked_by);
+    next_doc["error_detail"] = if reason_status == "missing" {
+        json!(format!("Prerequisite assignment `{blocked_by}` is missing"))
+    } else {
+        json!(format!(
+            "Prerequisite assignment `{blocked_by}` ended with status `{reason_status}`"
+        ))
+    };
+    next_doc["updated_at"] = json!(now_iso());
+    next_doc["updated_at_ms"] = json!(now_unix_ms());
+    if let Some(obj) = next_doc.as_object_mut() {
+        obj.remove("pending_launch");
+        obj.remove("waiting_on");
+    }
+    let cmd = format!(
+        "delegate-dep-block:{dep_asgn_id}:{blocked_by}:v{}",
+        row.version.unwrap_or(0)
+    );
+    match record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &row.key,
+        next_doc.clone(),
+        row.version,
+        &cmd,
+    ) {
+        Ok(rec) => {
+            row.doc = next_doc;
+            row.version = rec.get("version").and_then(Value::as_u64);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn persist_dependent_launch_failure(
+    client: &StorageV2Client,
+    owner: u64,
+    row: &mut AssignmentRow,
+    dep_asgn_id: &str,
+    tag: &str,
+    detail: String,
+) {
+    let mut next_doc = row.doc.clone();
+    next_doc["status"] = json!("failed");
+    next_doc["error_detail"] = json!(detail);
+    next_doc["updated_at"] = json!(now_iso());
+    next_doc["updated_at_ms"] = json!(now_unix_ms());
+    if let Some(obj) = next_doc.as_object_mut() {
+        obj.remove("pending_launch");
+        obj.remove("waiting_on");
+    }
+    let cmd = format!(
+        "delegate-dep-{tag}:{dep_asgn_id}:v{}",
+        row.version.unwrap_or(0)
+    );
+    match record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &row.key,
+        next_doc.clone(),
+        row.version,
+        &cmd,
+    ) {
+        Ok(rec) => {
+            row.doc = next_doc;
+            row.version = rec.get("version").and_then(Value::as_u64);
+        }
+        Err(err) => {
+            eprintln!(
+                "persist_dependent_launch_failure: failed updating assignment={dep_asgn_id}: {err}"
+            );
+            row.doc = next_doc;
+        }
+    }
+}
+
+fn launch_claimed_dependent_assignment(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_conv_id: &str,
+    row: &mut AssignmentRow,
+    prereq_docs: &[Value],
+    data_root: &Path,
+) -> LaunchClaimOutcome {
+    let dep_doc = row.doc.clone();
+    let dep_asgn_id = dep_doc["assignment_id"]
+        .as_str()
+        .unwrap_or(&row.key)
+        .to_owned();
+    let pending = &dep_doc["pending_launch"];
+    let project_path = dep_doc["project_path"].as_str().unwrap_or("").to_owned();
+    let worker_conv_id = dep_doc["worker_conversation_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    if worker_conv_id.is_empty() {
+        persist_dependent_launch_failure(
+            client,
+            owner,
+            row,
+            &dep_asgn_id,
+            "launchfail",
+            "Missing worker_conversation_id on dependent assignment".to_owned(),
+        );
+        return LaunchClaimOutcome::Failed;
+    }
+    let objective = pending["objective"]
+        .as_str()
+        .or_else(|| dep_doc["objective"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let context_note = pending["context"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let acceptance = pending["acceptance_criteria"]
+        .as_str()
+        .or_else(|| dep_doc["acceptance_criteria"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = pending["title"]
+        .as_str()
+        .or_else(|| dep_doc["title"].as_str())
+        .unwrap_or(&dep_asgn_id)
+        .to_owned();
+    let role_label = pending["role"]
+        .as_str()
+        .or_else(|| dep_doc["role"].as_str())
+        .unwrap_or("implementer")
+        .to_owned();
+    let read_only = pending["read_only"]
+        .as_bool()
+        .or_else(|| dep_doc["read_only"].as_bool())
+        .unwrap_or(false);
+    let use_worktree = pending["use_worktree"].as_bool().unwrap_or(!read_only);
+    let worker_model = pending["worker_model"]
+        .as_str()
+        .or_else(|| dep_doc["model"].as_str())
+        .unwrap_or("default")
+        .to_owned();
+    let parent_task_id = pending["parent_task_id"].as_str().unwrap_or("");
+    let resource_hints: Vec<String> = pending
+        .get("resource_hints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let project_dir = PathBuf::from(&project_path);
+    let chained_base_ref = single_unlanded_prereq_commit(&project_path, prereq_docs);
+    let (worker_workspace, branch, base_sha) = match prepare_worker_workspace_from_ref(
+        &project_dir,
+        Some(data_root),
+        &dep_asgn_id,
+        use_worktree,
+        read_only,
+        chained_base_ref.as_deref(),
+    ) {
+        Ok(ws) => ws,
+        Err(err) => {
+            persist_dependent_launch_failure(client, owner, row, &dep_asgn_id, "wsfail", err);
+            return LaunchClaimOutcome::Failed;
+        }
+    };
+    let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
+
+    let mut prompt = format!("# Delegated Assignment ({dep_asgn_id})\n\n## Objective\n{objective}");
+    if let Some(ctx_text) = context_note {
+        prompt.push_str(&format!("\n\n## Context\n{ctx_text}"));
+    }
+    if let Some(acc) = acceptance {
+        prompt.push_str(&format!("\n\n## Acceptance & Verification\n{acc}"));
+    }
+    append_completed_prereqs_to_prompt(&mut prompt, prereq_docs);
+    prompt.push_str(&format!(
+        "\n\n## Workspace\n- Working directory: `{worker_workspace_str}`\n- Canonical project: `{project_path}`"
+    ));
+    if let Some(ref b) = branch {
+        prompt.push_str(&format!("\n- Isolated git branch: `{b}`"));
+    }
+    if !resource_hints.is_empty() {
+        prompt.push_str(&format!(
+            "\n\n## Resource Hints from Coordinator\nProactively leverage these attached resources (inspect live details via `resource_brief`): {}",
+            resource_hints.join(", ")
+        ));
+    }
+
+    let launch_now_ms = now_unix_ms();
+    let scope = json!({
+        "owner": owner,
+        "assignmentId": dep_asgn_id,
+        "parentConversationId": parent_conv_id,
+        "parentTaskId": parent_task_id,
+        "projectPath": project_path,
+        "workspace": worker_workspace_str,
+        "branch": branch,
+        "baseCommit": base_sha,
+        "title": title,
+        "role": role_label,
+        "readOnly": read_only,
+        "createdAtMs": launch_now_ms,
+    });
+    let mut worker_cfg = Map::new();
+    worker_cfg.insert("model".into(), json!(worker_model));
+    if let Some(wc) = pending.get("work_class").and_then(Value::as_str) {
+        worker_cfg.insert("workClass".into(), json!(wc));
+    }
+    if !resource_hints.is_empty() {
+        worker_cfg.insert("resourceHints".into(), json!(resource_hints));
+    }
+    let ext_sel = pending
+        .get("external_runtime_selection")
+        .filter(|v| v.is_object())
+        .cloned();
+    if pending["use_opencode"].as_bool() == Some(true) {
+        if let Some(ref sel) = ext_sel {
+            worker_cfg.insert("externalRuntime".into(), sel.clone());
+        }
+        if let Some(nf) = pending.get("native_fallback_model").and_then(Value::as_str) {
+            worker_cfg.insert("nativeFallbackModel".into(), json!(nf));
+        }
+        worker_cfg.insert(
+            "autoFallbackOnFreeFailure".into(),
+            json!(pending["auto_fallback_on_free_failure"]
+                .as_bool()
+                .unwrap_or(true)),
+        );
+        if let Some(fb) = pending
+            .get("opencode_fallback_models")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+        }
+    } else if let Some(ref sel) = ext_sel {
+        worker_cfg.insert("externalRuntime".into(), sel.clone());
+    }
+    worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
+    worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
+    worker_cfg.insert("workspace".into(), json!(worker_workspace_str));
+    worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
+    worker_cfg.insert("codeExecEnabled".into(), json!(!read_only));
+    worker_cfg.insert("workerReadOnly".into(), json!(read_only));
+    worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
+
+    let mut defaults_settings = json!({
+        "model": worker_model,
+        "projectPath": worker_workspace_str,
+        "canonicalProjectPath": project_path,
+        "sessionRole": "task_worker_l2",
+        "workerAssignmentId": dep_asgn_id,
+        "parentConversationId": parent_conv_id,
+        "_coordinatorSource": parent_conv_id,
+        "codeExecEnabled": !read_only,
+        "workerReadOnly": read_only,
+    });
+    if let Some(ref sel) = ext_sel {
+        defaults_settings["externalRuntime"] = sel.clone();
+    }
+    let defaults = json!({
+        "allowCreate": true,
+        "title": title,
+        "createdAt": launch_now_ms,
+        "settings": defaults_settings,
+    });
+
+    let turn_cmd = format!("delegate-dep-turn:{dep_asgn_id}");
+    match enqueue_live_turn(
+        client,
+        owner,
+        &worker_conv_id,
+        &prompt,
+        "virtual_user",
+        worker_cfg,
+        Some(defaults),
+        None,
+        true,
+        false,
+        &turn_cmd,
+    ) {
+        Ok(created) => {
+            let attempt_id = created["attempt"]["attemptId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let turn_id = created["turn"]["turnId"]
+                .as_str()
+                .or_else(|| created["outputTurn"]["turnId"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let task_id = created["attempt"]["taskId"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+
+            let running_now_ms = now_unix_ms();
+            let running_iso = now_iso();
+            let mut next_doc = row.doc.clone();
+            next_doc["status"] = json!("running");
+            next_doc["workspace"] = json!(worker_workspace_str);
+            next_doc["branch"] = json!(branch);
+            next_doc["base_commit"] = json!(base_sha);
+            next_doc["turn_id"] = json!(turn_id);
+            next_doc["attempt_id"] = json!(attempt_id);
+            next_doc["task_id"] = json!(task_id);
+            next_doc["updated_at"] = json!(running_iso);
+            next_doc["updated_at_ms"] = json!(running_now_ms);
+            if let Some(obj) = next_doc.as_object_mut() {
+                obj.remove("pending_launch");
+                obj.remove("waiting_on");
+            }
+            let running_cmd = format!(
+                "delegate-dep-running:{dep_asgn_id}:v{}",
+                row.version.unwrap_or(0)
+            );
+            match record_put(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &row.key,
+                next_doc.clone(),
+                row.version,
+                &running_cmd,
+            ) {
+                Ok(rec) => {
+                    row.doc = next_doc;
+                    row.version = rec.get("version").and_then(Value::as_u64);
+                }
+                Err(_) => {
+                    if let Ok(Some((_, mut live_doc, live_ver))) =
+                        find_assignment(client, owner, &dep_asgn_id)
+                    {
+                        merge_enqueued_assignment_doc(
+                            &mut live_doc,
+                            &turn_id,
+                            &attempt_id,
+                            &task_id,
+                            &running_iso,
+                            running_now_ms,
+                        );
+                        if live_doc["workspace"].as_str().is_none_or(str::is_empty) {
+                            live_doc["workspace"] = json!(worker_workspace_str);
+                            live_doc["branch"] = json!(branch);
+                            live_doc["base_commit"] = json!(base_sha);
+                        }
+                        if let Some(obj) = live_doc.as_object_mut() {
+                            obj.remove("pending_launch");
+                            obj.remove("waiting_on");
+                        }
+                        let merge_cmd = format!(
+                            "delegate-dep-merge:{dep_asgn_id}:v{}",
+                            live_ver.unwrap_or(0)
+                        );
+                        if let Ok(rec) = record_put(
+                            client,
+                            owner,
+                            WORKER_ASSIGNMENT_NAMESPACE,
+                            &row.key,
+                            live_doc.clone(),
+                            live_ver,
+                            &merge_cmd,
+                        ) {
+                            row.doc = live_doc;
+                            row.version = rec.get("version").and_then(Value::as_u64);
+                        }
+                    }
+                }
+            }
+
+            // Initialize optional independent review loop if configured.
+            if let (Some(spec), Some(loop_id)) = (
+                pending.get("review_spec").filter(|v| v.is_object()),
+                pending
+                    .get("review_loop_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                let subject = spec["subject"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&objective);
+                let binding_rev = record_get(
+                    client,
+                    owner,
+                    COORDINATION_BINDING_NAMESPACE,
+                    &binding_key(owner, &project_path),
+                )
+                .ok()
+                .and_then(|r| r.get("version").and_then(Value::as_u64));
+                let loop_record = json!({
+                    "loopId": loop_id,
+                    "owner": owner,
+                    "projectPath": project_path,
+                    "coordinatorId": parent_conv_id,
+                    "tenantId": client.tenant_id(),
+                    "bindingRevision": binding_rev,
+                    "title": title,
+                    "subject": subject,
+                    "reviewers": spec["reviewers"],
+                    "authorAssignmentId": dep_asgn_id,
+                    "rounds": [],
+                    "outcome": Value::Null,
+                    "createdAt": launch_now_ms,
+                    "updatedAt": launch_now_ms,
+                });
+                let loop_key = review_loop_key(owner, &project_path, loop_id);
+                let _ = record_put(
+                    client,
+                    owner,
+                    REVIEW_LOOP_NAMESPACE,
+                    &loop_key,
+                    loop_record,
+                    None,
+                    &format!("review-loop-dep-init:{loop_id}"),
+                );
+            }
+
+            LaunchClaimOutcome::Launched(json!({
+                "assignment_id": dep_asgn_id,
+                "worker_conversation_id": worker_conv_id,
+                "title": title,
+                "branch": branch,
+                "workspace": worker_workspace_str,
+                "turn_id": turn_id,
+            }))
+        }
+        Err(err) if is_command_id_reused_error(&err) => {
+            // A prior process already committed `delegate-dep-turn:{dep_asgn_id}`;
+            // never delete its worktree or falsely mark it failed.
+            eprintln!(
+                "launch_claimed_dependent_assignment: assignment={dep_asgn_id} turn already committed ({turn_cmd}): {err}"
+            );
+            LaunchClaimOutcome::AlreadySubmitted
+        }
+        Err(err) => {
+            let _ = cleanup_managed_worker_worktree(
+                &project_dir,
+                &worker_workspace,
+                branch.as_deref(),
+                false,
+                true,
+            );
+            persist_dependent_launch_failure(
+                client,
+                owner,
+                row,
+                &dep_asgn_id,
+                "launchfail",
+                format!(
+                    "Failed auto-launching dependent worker after prerequisites completed: {err}"
+                ),
+            );
+            LaunchClaimOutcome::Failed
+        }
+    }
+}
+
+fn claim_and_launch_waiting_assignment(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_conv_id: &str,
+    row: &mut AssignmentRow,
+    prereq_docs: &[Value],
+    data_root: &Path,
+) -> Option<LaunchClaimOutcome> {
+    let dep_asgn_id = row.doc["assignment_id"]
+        .as_str()
+        .unwrap_or(&row.key)
+        .to_owned();
+    // Atomically claim the launch with expected_version CAS so concurrent
+    // settlements or sweeps never double-launch the same dependent assignment.
+    let mut claiming_doc = row.doc.clone();
+    claiming_doc["status"] = json!("launching");
+    claiming_doc["updated_at"] = json!(now_iso());
+    claiming_doc["updated_at_ms"] = json!(now_unix_ms());
+    let claim_cmd = format!(
+        "delegate-dep-claim:{dep_asgn_id}:v{}",
+        row.version.unwrap_or(0)
+    );
+    match record_put(
+        client,
+        owner,
+        WORKER_ASSIGNMENT_NAMESPACE,
+        &row.key,
+        claiming_doc.clone(),
+        row.version,
+        &claim_cmd,
+    ) {
+        Ok(rec) => {
+            row.doc = claiming_doc;
+            row.version = rec.get("version").and_then(Value::as_u64);
+        }
+        Err(_) => return None,
+    }
+    Some(launch_claimed_dependent_assignment(
+        client,
+        owner,
+        parent_conv_id,
+        row,
+        prereq_docs,
+        data_root,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_waiting_assignment(
+    client: &StorageV2Client,
+    owner: u64,
+    snapshot: &mut AssignmentSnapshot,
+    idx: usize,
+    data_root: &Path,
+    queue: &mut std::collections::VecDeque<(String, String)>,
+    launched: &mut Vec<Value>,
+    blocked: &mut Vec<Value>,
+) -> bool {
+    let Some((dep_asgn_id, parent_conv_id, deps, existing_waiting_on)) =
+        snapshot.rows.get(idx).and_then(|row| {
+            if row.doc["status"].as_str() != Some("waiting_dependencies") {
+                return None;
+            }
+            let aid = row.doc["assignment_id"]
+                .as_str()
+                .unwrap_or(&row.key)
+                .to_owned();
+            let parent = row.doc["parent_conversation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let deps = assignment_dependencies(&row.doc);
+            let waiting_on: Vec<String> = row
+                .doc
+                .get("waiting_on")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((aid, parent, deps, waiting_on))
+        })
+    else {
+        return false;
+    };
+
+    match evaluate_assignment_dependencies(client, owner, snapshot, &deps) {
+        DepEval::Blocked { dep_id, reason } => {
+            if let Some(row) = snapshot.rows.get_mut(idx) {
+                if block_dependent_assignment(client, owner, row, &dep_id, &reason) {
+                    blocked.push(json!({
+                        "assignment_id": dep_asgn_id,
+                        "blocked_by": dep_id,
+                        "status": "blocked",
+                    }));
+                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
+                    return true;
+                }
+            }
+            false
+        }
+        DepEval::StillWaiting(still_waiting) => {
+            if still_waiting != existing_waiting_on {
+                if let Some(row) = snapshot.rows.get_mut(idx) {
+                    let mut next_doc = row.doc.clone();
+                    next_doc["waiting_on"] = json!(still_waiting);
+                    next_doc["updated_at"] = json!(now_iso());
+                    next_doc["updated_at_ms"] = json!(now_unix_ms());
+                    let cmd = format!(
+                        "delegate-dep-progress:{dep_asgn_id}:v{}",
+                        row.version.unwrap_or(0)
+                    );
+                    if let Ok(rec) = record_put(
+                        client,
+                        owner,
+                        WORKER_ASSIGNMENT_NAMESPACE,
+                        &row.key,
+                        next_doc.clone(),
+                        row.version,
+                        &cmd,
+                    ) {
+                        row.doc = next_doc;
+                        row.version = rec.get("version").and_then(Value::as_u64);
+                    }
+                }
+            }
+            false
+        }
+        DepEval::Ready(prereq_docs) => {
+            let Some(row) = snapshot.rows.get_mut(idx) else {
+                return false;
+            };
+            match claim_and_launch_waiting_assignment(
+                client,
+                owner,
+                &parent_conv_id,
+                row,
+                &prereq_docs,
+                data_root,
+            ) {
+                Some(LaunchClaimOutcome::Launched(entry)) => {
+                    launched.push(entry);
+                    true
+                }
+                Some(LaunchClaimOutcome::Failed) => {
+                    queue.push_back((dep_asgn_id, "failed".to_owned()));
+                    true
+                }
+                Some(LaunchClaimOutcome::AlreadySubmitted) | None => false,
+            }
+        }
+    }
+}
+
+fn propagate_dependent_assignments(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_filter: Option<&str>,
+    snapshot: &mut AssignmentSnapshot,
+    mut queue: std::collections::VecDeque<(String, String)>,
+    data_root: &Path,
+) -> (Vec<Value>, Vec<Value>, usize) {
+    let mut launched = Vec::new();
+    let mut blocked = Vec::new();
+    let mut transitioned = 0usize;
+
+    while let Some((cur_id, cur_status)) = queue.pop_front() {
+        let candidate_indices: Vec<usize> = snapshot
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| {
+                if let Some(want_parent) = parent_filter {
+                    if row.doc["parent_conversation_id"].as_str() != Some(want_parent) {
+                        return None;
+                    }
+                }
+                if row.doc["status"].as_str() != Some("waiting_dependencies") {
+                    return None;
+                }
+                let depends_on_cur = row
+                    .doc
+                    .get("dependencies")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(|d| d == cur_id));
+                depends_on_cur.then_some(idx)
+            })
+            .collect();
+
+        for idx in candidate_indices {
+            if cur_status != "completed" {
+                let Some(row) = snapshot.rows.get_mut(idx) else {
+                    continue;
+                };
+                if row.doc["status"].as_str() != Some("waiting_dependencies") {
+                    continue;
+                }
+                let dep_asgn_id = row.doc["assignment_id"]
+                    .as_str()
+                    .unwrap_or(&row.key)
+                    .to_owned();
+                if block_dependent_assignment(client, owner, row, &cur_id, &cur_status) {
+                    blocked.push(json!({
+                        "assignment_id": dep_asgn_id,
+                        "blocked_by": cur_id,
+                        "status": "blocked",
+                    }));
+                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
+                    transitioned += 1;
+                }
+                continue;
+            }
+            if advance_waiting_assignment(
+                client,
+                owner,
+                snapshot,
+                idx,
+                data_root,
+                &mut queue,
+                &mut launched,
+                &mut blocked,
+            ) {
+                transitioned += 1;
+            }
+        }
+    }
+    (launched, blocked, transitioned)
+}
+
 /// Inspect parked `waiting_dependencies` assignments owned by `parent_conv_id`
 /// whenever a prerequisite `settled_assignment_id` reaches a terminal status.
+/// - Reuses a single `list_owned_assignments` snapshot across the entire BFS
+///   cascade and updates rows in memory as they transition.
 /// - On `"completed"`: atomically CAS-claims ready dependents whose prerequisites
 ///   are all `"completed"`, prepares a fresh worktree (chaining off a single
 ///   unlanded same-repo prerequisite commit when applicable), injects upstream
 ///   evidence, and launches their live Worker Turn automatically.
-/// - On non-`"completed"` (`"failed"` / `"cancelled"` / `"blocked"`): marks
-///   dependents `"blocked"` and cascades through any transitive dependents.
+/// - On non-`"completed"` (`"failed"` / `"cancelled"` / `"blocked"` / missing):
+///   marks dependents `"blocked"` and cascades through any transitive dependents.
 fn release_dependent_assignments(
     client: &StorageV2Client,
     owner: u64,
@@ -2742,498 +3673,28 @@ fn release_dependent_assignments(
     settled_status: &str,
     data_root: &Path,
 ) -> (Vec<Value>, Vec<Value>) {
-    let mut launched = Vec::new();
-    let mut blocked = Vec::new();
-    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::from(
-        [(settled_assignment_id.to_owned(), settled_status.to_owned())],
-    );
-
-    while let Some((cur_id, cur_status)) = queue.pop_front() {
-        let Ok(rows) = list_owned_assignments(client, owner) else {
-            break;
-        };
-        let by_id: HashMap<String, Value> = rows
-            .iter()
-            .filter_map(|(_, doc, _)| {
-                doc["assignment_id"]
-                    .as_str()
-                    .map(|id| (id.to_owned(), doc.clone()))
-            })
-            .collect();
-
-        for (dep_key, dep_doc, dep_ver) in rows {
-            if dep_doc["parent_conversation_id"].as_str() != Some(parent_conv_id) {
-                continue;
-            }
-            if dep_doc["status"].as_str() != Some("waiting_dependencies") {
-                continue;
-            }
-            let deps: Vec<String> = dep_doc
-                .get("dependencies")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !deps.iter().any(|d| d == &cur_id) {
-                continue;
-            }
-            let dep_asgn_id = dep_doc["assignment_id"]
-                .as_str()
-                .unwrap_or(&dep_key)
-                .to_owned();
-
-            if cur_status != "completed" {
-                let mut next_doc = dep_doc.clone();
-                next_doc["status"] = json!("blocked");
-                next_doc["blocked_by"] = json!(cur_id);
-                next_doc["error_detail"] = json!(format!(
-                    "Prerequisite assignment `{cur_id}` ended with status `{cur_status}`"
-                ));
-                next_doc["updated_at"] = json!(now_iso());
-                if let Some(obj) = next_doc.as_object_mut() {
-                    obj.remove("pending_launch");
-                    obj.remove("waiting_on");
-                }
-                let cmd = format!("delegate-dep-block:{dep_asgn_id}:{cur_id}");
-                if record_put(
-                    client,
-                    owner,
-                    WORKER_ASSIGNMENT_NAMESPACE,
-                    &dep_key,
-                    next_doc,
-                    dep_ver,
-                    &cmd,
-                )
-                .is_ok()
-                {
-                    blocked.push(json!({
-                        "assignment_id": dep_asgn_id,
-                        "blocked_by": cur_id,
-                        "status": "blocked",
-                    }));
-                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
-                }
-                continue;
-            }
-
-            // Check whether ALL declared prerequisites of this parked assignment are completed.
-            let mut prereq_docs = Vec::with_capacity(deps.len());
-            let mut still_waiting = Vec::new();
-            let mut failed_dep: Option<(String, String)> = None;
-            for d in &deps {
-                match by_id.get(d) {
-                    Some(doc) => match doc["status"].as_str().unwrap_or("") {
-                        "completed" => prereq_docs.push(doc.clone()),
-                        st @ ("failed" | "cancelled" | "blocked") => {
-                            failed_dep = Some((d.clone(), st.to_owned()));
-                            break;
-                        }
-                        _ => still_waiting.push(d.clone()),
-                    },
-                    None => still_waiting.push(d.clone()),
-                }
-            }
-            if let Some((bad_id, bad_st)) = failed_dep {
-                let mut next_doc = dep_doc.clone();
-                next_doc["status"] = json!("blocked");
-                next_doc["blocked_by"] = json!(bad_id);
-                next_doc["error_detail"] = json!(format!(
-                    "Prerequisite assignment `{bad_id}` ended with status `{bad_st}`"
-                ));
-                next_doc["updated_at"] = json!(now_iso());
-                if let Some(obj) = next_doc.as_object_mut() {
-                    obj.remove("pending_launch");
-                    obj.remove("waiting_on");
-                }
-                let cmd = format!("delegate-dep-block:{dep_asgn_id}:{bad_id}");
-                if record_put(
-                    client,
-                    owner,
-                    WORKER_ASSIGNMENT_NAMESPACE,
-                    &dep_key,
-                    next_doc,
-                    dep_ver,
-                    &cmd,
-                )
-                .is_ok()
-                {
-                    blocked.push(json!({
-                        "assignment_id": dep_asgn_id,
-                        "blocked_by": bad_id,
-                        "status": "blocked",
-                    }));
-                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
-                }
-                continue;
-            }
-            if !still_waiting.is_empty() {
-                // Keep parked, updating `waiting_on` for accurate observability.
-                let mut next_doc = dep_doc.clone();
-                next_doc["waiting_on"] = json!(still_waiting);
-                next_doc["updated_at"] = json!(now_iso());
-                let cmd = format!("delegate-dep-progress:{dep_asgn_id}:{cur_id}");
-                let _ = record_put(
-                    client,
-                    owner,
-                    WORKER_ASSIGNMENT_NAMESPACE,
-                    &dep_key,
-                    next_doc,
-                    dep_ver,
-                    &cmd,
-                );
-                continue;
-            }
-
-            // Atomically claim the launch with expected_version CAS so concurrent
-            // settlements never double-launch the same dependent assignment.
-            let mut claiming_doc = dep_doc.clone();
-            claiming_doc["status"] = json!("launching");
-            claiming_doc["updated_at"] = json!(now_iso());
-            let claim_cmd = format!("delegate-dep-claim:{dep_asgn_id}");
-            let claimed_ver = match record_put(
-                client,
-                owner,
-                WORKER_ASSIGNMENT_NAMESPACE,
-                &dep_key,
-                claiming_doc.clone(),
-                dep_ver,
-                &claim_cmd,
-            ) {
-                Ok(rec) => rec.get("version").and_then(Value::as_u64),
-                Err(_) => continue, // Another settling prerequisite already claimed launch.
-            };
-
-            let pending = &dep_doc["pending_launch"];
-            let project_path = dep_doc["project_path"].as_str().unwrap_or("").to_owned();
-            let worker_conv_id = dep_doc["worker_conversation_id"]
-                .as_str()
-                .unwrap_or("")
-                .to_owned();
-            let objective = pending["objective"]
-                .as_str()
-                .or_else(|| dep_doc["objective"].as_str())
-                .unwrap_or("")
-                .to_owned();
-            let context_note = pending["context"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let acceptance = pending["acceptance_criteria"]
-                .as_str()
-                .or_else(|| dep_doc["acceptance_criteria"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let title = pending["title"]
-                .as_str()
-                .or_else(|| dep_doc["title"].as_str())
-                .unwrap_or(&dep_asgn_id)
-                .to_owned();
-            let role_label = pending["role"]
-                .as_str()
-                .or_else(|| dep_doc["role"].as_str())
-                .unwrap_or("implementer")
-                .to_owned();
-            let read_only = pending["read_only"]
-                .as_bool()
-                .or_else(|| dep_doc["read_only"].as_bool())
-                .unwrap_or(false);
-            let use_worktree = pending["use_worktree"].as_bool().unwrap_or(!read_only);
-            let worker_model = pending["worker_model"]
-                .as_str()
-                .or_else(|| dep_doc["model"].as_str())
-                .unwrap_or("default")
-                .to_owned();
-            let parent_task_id = pending["parent_task_id"].as_str().unwrap_or("");
-            let resource_hints: Vec<String> = pending
-                .get("resource_hints")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let project_dir = PathBuf::from(&project_path);
-            let chained_base_ref = single_unlanded_prereq_commit(&project_path, &prereq_docs);
-            let ws_res = prepare_worker_workspace_from_ref(
-                &project_dir,
-                Some(data_root),
-                &dep_asgn_id,
-                use_worktree,
-                read_only,
-                chained_base_ref.as_deref(),
+    let rows = match list_owned_assignments(client, owner) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!(
+                "release_dependent_assignments: failed listing owned assignments for owner={owner} settled={settled_assignment_id}: {err}"
             );
-            let (worker_workspace, branch, base_sha) = match ws_res {
-                Ok(ws) => ws,
-                Err(err) => {
-                    claiming_doc["status"] = json!("failed");
-                    claiming_doc["error_detail"] = json!(err);
-                    claiming_doc["updated_at"] = json!(now_iso());
-                    if let Some(obj) = claiming_doc.as_object_mut() {
-                        obj.remove("pending_launch");
-                        obj.remove("waiting_on");
-                    }
-                    let _ = record_put(
-                        client,
-                        owner,
-                        WORKER_ASSIGNMENT_NAMESPACE,
-                        &dep_key,
-                        claiming_doc,
-                        claimed_ver,
-                        &format!("delegate-dep-wsfail:{dep_asgn_id}"),
-                    );
-                    queue.push_back((dep_asgn_id, "failed".to_owned()));
-                    continue;
-                }
-            };
-            let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
-
-            let mut prompt =
-                format!("# Delegated Assignment ({dep_asgn_id})\n\n## Objective\n{objective}");
-            if let Some(ctx_text) = context_note {
-                prompt.push_str(&format!("\n\n## Context\n{ctx_text}"));
-            }
-            if let Some(acc) = acceptance {
-                prompt.push_str(&format!("\n\n## Acceptance & Verification\n{acc}"));
-            }
-            append_completed_prereqs_to_prompt(&mut prompt, &prereq_docs);
-            prompt.push_str(&format!(
-                "\n\n## Workspace\n- Working directory: `{worker_workspace_str}`\n- Canonical project: `{project_path}`"
-            ));
-            if let Some(ref b) = branch {
-                prompt.push_str(&format!("\n- Isolated git branch: `{b}`"));
-            }
-            if !resource_hints.is_empty() {
-                prompt.push_str(&format!(
-                    "\n\n## Resource Hints from Coordinator\nProactively leverage these attached resources (inspect live details via `resource_brief`): {}",
-                    resource_hints.join(", ")
-                ));
-            }
-
-            let launch_now_ms = now_unix_ms();
-            let scope = json!({
-                "owner": owner,
-                "assignmentId": dep_asgn_id,
-                "parentConversationId": parent_conv_id,
-                "parentTaskId": parent_task_id,
-                "projectPath": project_path,
-                "workspace": worker_workspace_str,
-                "branch": branch,
-                "baseCommit": base_sha,
-                "title": title,
-                "role": role_label,
-                "readOnly": read_only,
-                "createdAtMs": launch_now_ms,
-            });
-            let mut worker_cfg = Map::new();
-            worker_cfg.insert("model".into(), json!(worker_model));
-            if let Some(wc) = pending.get("work_class").and_then(Value::as_str) {
-                worker_cfg.insert("workClass".into(), json!(wc));
-            }
-            if !resource_hints.is_empty() {
-                worker_cfg.insert("resourceHints".into(), json!(resource_hints));
-            }
-            let ext_sel = pending
-                .get("external_runtime_selection")
-                .filter(|v| v.is_object())
-                .cloned();
-            if pending["use_opencode"].as_bool() == Some(true) {
-                if let Some(ref sel) = ext_sel {
-                    worker_cfg.insert("externalRuntime".into(), sel.clone());
-                }
-                if let Some(nf) = pending.get("native_fallback_model").and_then(Value::as_str) {
-                    worker_cfg.insert("nativeFallbackModel".into(), json!(nf));
-                }
-                worker_cfg.insert(
-                    "autoFallbackOnFreeFailure".into(),
-                    json!(pending["auto_fallback_on_free_failure"]
-                        .as_bool()
-                        .unwrap_or(true)),
-                );
-                if let Some(fb) = pending
-                    .get("opencode_fallback_models")
-                    .and_then(Value::as_array)
-                    .filter(|a| !a.is_empty())
-                {
-                    worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
-                }
-            } else if let Some(ref sel) = ext_sel {
-                worker_cfg.insert("externalRuntime".into(), sel.clone());
-            }
-            worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
-            worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
-            worker_cfg.insert("workspace".into(), json!(worker_workspace_str));
-            worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
-            worker_cfg.insert("codeExecEnabled".into(), json!(!read_only));
-            worker_cfg.insert("workerReadOnly".into(), json!(read_only));
-            worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
-
-            let mut defaults_settings = json!({
-                "model": worker_model,
-                "projectPath": worker_workspace_str,
-                "canonicalProjectPath": project_path,
-                "sessionRole": "task_worker_l2",
-                "workerAssignmentId": dep_asgn_id,
-                "parentConversationId": parent_conv_id,
-                "_coordinatorSource": parent_conv_id,
-                "codeExecEnabled": !read_only,
-                "workerReadOnly": read_only,
-            });
-            if let Some(ref sel) = ext_sel {
-                defaults_settings["externalRuntime"] = sel.clone();
-            }
-            let defaults = json!({
-                "allowCreate": true,
-                "title": title,
-                "createdAt": launch_now_ms,
-                "settings": defaults_settings,
-            });
-
-            let turn_cmd = format!("delegate-dep-turn:{dep_asgn_id}");
-            match enqueue_live_turn(
-                client,
-                owner,
-                &worker_conv_id,
-                &prompt,
-                "virtual_user",
-                worker_cfg,
-                Some(defaults),
-                None,
-                true,
-                false,
-                &turn_cmd,
-            ) {
-                Ok(created) => {
-                    let attempt_id = created["attempt"]["attemptId"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-                    let turn_id = created["turn"]["turnId"]
-                        .as_str()
-                        .or_else(|| created["outputTurn"]["turnId"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let task_id = created["attempt"]["taskId"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned();
-
-                    claiming_doc["status"] = json!("running");
-                    claiming_doc["workspace"] = json!(worker_workspace_str);
-                    claiming_doc["branch"] = json!(branch);
-                    claiming_doc["base_commit"] = json!(base_sha);
-                    claiming_doc["turn_id"] = json!(turn_id);
-                    claiming_doc["attempt_id"] = json!(attempt_id);
-                    claiming_doc["task_id"] = json!(task_id);
-                    claiming_doc["updated_at"] = json!(now_iso());
-                    if let Some(obj) = claiming_doc.as_object_mut() {
-                        obj.remove("pending_launch");
-                        obj.remove("waiting_on");
-                    }
-                    let _ = record_put(
-                        client,
-                        owner,
-                        WORKER_ASSIGNMENT_NAMESPACE,
-                        &dep_key,
-                        claiming_doc,
-                        claimed_ver,
-                        &format!("delegate-dep-running:{dep_asgn_id}"),
-                    );
-
-                    // Initialize optional independent review loop if configured.
-                    if let (Some(spec), Some(loop_id)) = (
-                        pending.get("review_spec").filter(|v| v.is_object()),
-                        pending
-                            .get("review_loop_id")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        let subject = spec["subject"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&objective);
-                        let binding_rev = record_get(
-                            client,
-                            owner,
-                            COORDINATION_BINDING_NAMESPACE,
-                            &binding_key(owner, &project_path),
-                        )
-                        .ok()
-                        .and_then(|row| row.get("version").and_then(Value::as_u64));
-                        let loop_record = json!({
-                            "loopId": loop_id,
-                            "owner": owner,
-                            "projectPath": project_path,
-                            "coordinatorId": parent_conv_id,
-                            "tenantId": client.tenant_id(),
-                            "bindingRevision": binding_rev,
-                            "title": title,
-                            "subject": subject,
-                            "reviewers": spec["reviewers"],
-                            "authorAssignmentId": dep_asgn_id,
-                            "rounds": [],
-                            "outcome": Value::Null,
-                            "createdAt": launch_now_ms,
-                            "updatedAt": launch_now_ms,
-                        });
-                        let loop_key = review_loop_key(owner, &project_path, loop_id);
-                        let _ = record_put(
-                            client,
-                            owner,
-                            REVIEW_LOOP_NAMESPACE,
-                            &loop_key,
-                            loop_record,
-                            None,
-                            &format!("review-loop-dep-init:{loop_id}"),
-                        );
-                    }
-
-                    launched.push(json!({
-                        "assignment_id": dep_asgn_id,
-                        "worker_conversation_id": worker_conv_id,
-                        "title": title,
-                        "branch": branch,
-                        "workspace": worker_workspace_str,
-                        "turn_id": turn_id,
-                    }));
-                }
-                Err(err) => {
-                    let _ = cleanup_managed_worker_worktree(
-                        &project_dir,
-                        &worker_workspace,
-                        branch.as_deref(),
-                        false,
-                        true,
-                    );
-                    claiming_doc["status"] = json!("failed");
-                    claiming_doc["error_detail"] = json!(format!(
-                        "Failed auto-launching dependent worker after prerequisites completed: {err}"
-                    ));
-                    claiming_doc["updated_at"] = json!(now_iso());
-                    if let Some(obj) = claiming_doc.as_object_mut() {
-                        obj.remove("pending_launch");
-                        obj.remove("waiting_on");
-                    }
-                    let _ = record_put(
-                        client,
-                        owner,
-                        WORKER_ASSIGNMENT_NAMESPACE,
-                        &dep_key,
-                        claiming_doc,
-                        claimed_ver,
-                        &format!("delegate-dep-launchfail:{dep_asgn_id}"),
-                    );
-                    queue.push_back((dep_asgn_id, "failed".to_owned()));
-                }
-            }
+            return (Vec::new(), Vec::new());
         }
-    }
+    };
+    let mut snapshot = AssignmentSnapshot::from_rows(rows);
+    let queue = std::collections::VecDeque::from([(
+        settled_assignment_id.to_owned(),
+        settled_status.to_owned(),
+    )]);
+    let (launched, blocked, _) = propagate_dependent_assignments(
+        client,
+        owner,
+        Some(parent_conv_id),
+        &mut snapshot,
+        queue,
+        data_root,
+    );
     (launched, blocked)
 }
 
@@ -3306,142 +3767,150 @@ pub fn record_delegated_worker_restart_handoff(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn settle_delegated_worker_attempt(
-    client: &StorageV2Client,
-    owner: u64,
-    worker_conv_id: &str,
-    worker_attempt_id: Option<&str>,
-    scope: &Value,
-    terminal_status: &str,
-    final_content: &str,
-    error_detail: Option<&str>,
-    data_root: &Path,
-    // The stop that settled this attempt, when a stop of this process is what
-    // cancelled it (`engine::stop_attribution`). Its cause, the restart that
-    // asked for it and whether the attempt was force-settled are written into the
-    // assignment record, so the Worker's own record names why it ended instead of
-    // reading as a bare `cancelled`.
-    stop_attribution: Option<&crate::engine::stop_attribution::StopAttribution>,
-) {
-    let Some(assignment_id) = scope["assignmentId"].as_str() else {
-        return;
-    };
-    let Some(parent_conv_id) = scope["parentConversationId"].as_str() else {
-        return;
-    };
-    let workspace = scope["workspace"].as_str().unwrap_or("");
-    let branch = scope["branch"].as_str();
-    let base_commit = scope["baseCommit"].as_str();
-    let title = scope["title"].as_str().unwrap_or(assignment_id);
+fn worker_wake_command_id(assignment_id: &str, attempt_token: &str, mapped_status: &str) -> String {
+    format!("worker-wake:{assignment_id}:{attempt_token}:{mapped_status}")
+}
 
-    let head_sha = (!workspace.is_empty())
-        .then(|| git_output(Path::new(workspace), &["rev-parse", "HEAD"]).ok())
-        .flatten();
-    let diff_stat = match (workspace.is_empty(), base_commit) {
-        (false, Some(base)) => {
-            git_output(Path::new(workspace), &["diff", "--stat", base, "HEAD"]).ok()
-        }
-        (false, None) => git_output(Path::new(workspace), &["status", "--short"]).ok(),
-        _ => None,
-    };
-
-    let mapped_status = match terminal_status {
-        "done" | "completed" => "completed",
-        "aborted" | "cancelled" => "cancelled",
-        _ => "failed",
-    };
-
-    let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
-    let mut resolved_attempt_key = worker_attempt_id
+fn needs_parent_wake(doc: &Value) -> bool {
+    let status = doc["status"].as_str().unwrap_or("");
+    if !matches!(status, "completed" | "failed" | "cancelled") {
+        return false;
+    }
+    if doc["parent_conversation_id"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return false;
+    }
+    if doc["assignment_id"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return false;
+    }
+    // Only retry rows settled by `settle_delegated_worker_attempt` (which stamps
+    // `settled_attempt_id`), never coordinator-initiated `cancel_project_work`
+    // rows or pre-contract historical records.
+    let Some(settled_attempt) = doc["settled_attempt_id"]
+        .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
-    {
-        cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
-        if resolved_attempt_key.is_none() {
-            resolved_attempt_key = doc
-                .get("attempt_id")
-                .or_else(|| doc.get("turn_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-        }
-        let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
-        // Idempotent terminal settlement fence: if this assignment is already
-        // in the exact terminal status AND this attempt was already notified to
-        // the parent Lead, do not re-emit a duplicate `[Worker Settlement Notice]`.
-        // Never short-circuit when `doc["status"]` is still `"running"` (e.g.
-        // a reworked or re-dispatched assignment)!
-        let current_status = doc.get("status").and_then(Value::as_str);
-        let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
-        let already_notified_attempt = doc
-            .get("parent_notified_attempt_id")
-            .and_then(Value::as_str);
-        if current_status == Some(mapped_status)
-            && already_notified_status == Some(mapped_status)
-            && (already_notified_attempt == Some(attempt_token)
-                || matches!(mapped_status, "completed" | "cancelled"))
+    else {
+        return false;
+    };
+    let notified_status = doc["parent_notified_status"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    let notified_attempt = doc["parent_notified_attempt_id"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    if notified_status != status {
+        return true;
+    }
+    !(notified_attempt == settled_attempt || matches!(status, "completed" | "cancelled"))
+}
+
+struct ParentWakeContext<'a> {
+    assignment_id: &'a str,
+    worker_conv_id: &'a str,
+    parent_conv_id: &'a str,
+    scope_project_path: &'a str,
+    workspace: &'a str,
+    branch: Option<&'a str>,
+    title: &'a str,
+    mapped_status: &'a str,
+    attempt_token: &'a str,
+    head_sha: Option<&'a str>,
+    diff_stat: Option<&'a str>,
+    final_content: &'a str,
+    error_detail: Option<&'a str>,
+    cancellation: Option<&'a str>,
+    auto_launched_deps: &'a [Value],
+    blocked_deps: &'a [Value],
+}
+
+fn mark_parent_notified_cas(
+    client: &StorageV2Client,
+    owner: u64,
+    assignment_id: &str,
+    attempt_token: &str,
+    mapped_status: &str,
+    initial_record: Option<(String, Value, Option<u64>)>,
+) -> Option<(String, Value, Option<u64>)> {
+    let mut current = match initial_record {
+        Some(rec) => rec,
+        None => find_assignment(client, owner, assignment_id)
+            .ok()
+            .flatten()?,
+    };
+    for _ in 0..4u32 {
+        let (key, mut doc, version) = current;
+        if doc.get("status").and_then(Value::as_str) != Some(mapped_status)
+            || doc.get("settled_attempt_id").and_then(Value::as_str) != Some(attempt_token)
         {
-            return;
+            // Assignment moved on (e.g. reworked to a newer attempt); do not overwrite.
+            return Some((key, doc, version));
+        }
+        if doc.get("parent_notified_status").and_then(Value::as_str) == Some(mapped_status)
+            && doc
+                .get("parent_notified_attempt_id")
+                .and_then(Value::as_str)
+                == Some(attempt_token)
+        {
+            return Some((key, doc, version));
         }
         if let Some(obj) = doc.as_object_mut() {
-            obj.entry("owner".to_owned())
-                .or_insert_with(|| json!(owner));
-            obj.insert("status".into(), json!(mapped_status));
-            obj.insert("settled_attempt_id".into(), json!(attempt_token));
             obj.insert("parent_notified_attempt_id".into(), json!(attempt_token));
             obj.insert("parent_notified_status".into(), json!(mapped_status));
             obj.insert("updated_at".into(), json!(now_iso()));
-            obj.insert("completed_at".into(), json!(now_iso()));
-            obj.insert("head_commit".into(), json!(head_sha));
-            obj.insert("diff_stat".into(), json!(diff_stat));
-            let summary: String = final_content.chars().take(4000).collect();
-            obj.insert("final_answer".into(), json!(summary));
-            if let Some(err) = error_detail {
-                obj.insert("error_detail".into(), json!(err));
-            }
-            // The stop that ended this attempt, in the attempt's own record: the
-            // closed-set cause, the restart that asked for it (or the fact that
-            // none was passed) and whether it was force-settled.
-            if let Some(stop) = stop_attribution {
-                obj.insert("cancel_stop".into(), stop.to_json());
-            }
+            obj.insert("updated_at_ms".into(), json!(now_unix_ms()));
         }
-        let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
-        if record_put(
+        let ack_cmd = format!(
+            "worker-wake-ack:{assignment_id}:{attempt_token}:{mapped_status}:v{}",
+            version.unwrap_or(0)
+        );
+        match record_put(
             client,
             owner,
             WORKER_ASSIGNMENT_NAMESPACE,
-            &stored_key,
-            doc,
+            &key,
+            doc.clone(),
             version,
-            &cmd,
-        )
-        .is_err()
-        {
-            // Another concurrent settlement call already won the version CAS on
-            // this assignment record; skip emitting a duplicate parent wake.
-            return;
+            &ack_cmd,
+        ) {
+            Ok(rec) => {
+                let next_ver = rec.get("version").and_then(Value::as_u64);
+                return Some((key, doc, next_ver));
+            }
+            Err(err) if err.contains("database_conflict") => {
+                current = find_assignment(client, owner, assignment_id)
+                    .ok()
+                    .flatten()?;
+            }
+            Err(err) => {
+                eprintln!(
+                    "mark_parent_notified_cas: failed stamping parent_notified_status assignment={assignment_id} status={mapped_status}: {err}"
+                );
+                return None;
+            }
         }
     }
+    None
+}
 
-    let (auto_launched_deps, blocked_deps) = release_dependent_assignments(
-        client,
-        owner,
-        parent_conv_id,
-        assignment_id,
-        mapped_status,
-        data_root,
-    );
-
-    // Build parent Coordinator wake turn carrying the Worker's evidence.
+fn send_and_record_parent_wake(
+    client: &StorageV2Client,
+    owner: u64,
+    data_root: &Path,
+    ctx: &ParentWakeContext<'_>,
+    initial_record: Option<(String, Value, Option<u64>)>,
+) -> Option<(String, Value, Option<u64>)> {
     let parent_model =
-        resolve_conversation_model(client, owner, parent_conv_id, None, Some(data_root))
+        resolve_conversation_model(client, owner, ctx.parent_conv_id, None, Some(data_root))
             .unwrap_or_else(|| "default".to_owned());
-    let parent_doc = read_conversation_doc(client, owner, parent_conv_id, false).ok();
+    let parent_doc = read_conversation_doc(client, owner, ctx.parent_conv_id, false).ok();
     let parent_project = parent_doc
         .as_ref()
         .and_then(|d| {
@@ -3451,7 +3920,7 @@ pub fn settle_delegated_worker_attempt(
         .and_then(|s| s.get("projectPath"))
         .and_then(Value::as_str)
         .map(normalize_project_path)
-        .unwrap_or_else(|| scope["projectPath"].as_str().unwrap_or("").to_owned());
+        .unwrap_or_else(|| ctx.scope_project_path.to_owned());
 
     let role = if parent_project == router_home_path(data_root, owner) {
         "global_router_l0"
@@ -3506,34 +3975,40 @@ pub fn settle_delegated_worker_attempt(
         }
     }
 
-    let excerpt: String = final_content.chars().take(3000).collect();
+    let excerpt: String = ctx.final_content.chars().take(3000).collect();
     let mut notice = format!(
-        "[Worker Settlement Notice · assignment_id={assignment_id} · worker={worker_conv_id} · status={mapped_status}]\n\
+        "[Worker Settlement Notice · assignment_id={aid} · worker={worker} · status={status}]\n\
          Title: {title}\n\
-         Workspace: {workspace}"
+         Workspace: {workspace}",
+        aid = ctx.assignment_id,
+        worker = ctx.worker_conv_id,
+        status = ctx.mapped_status,
+        title = ctx.title,
+        workspace = ctx.workspace,
     );
-    if let Some(b) = branch {
+    if let Some(b) = ctx.branch {
         notice.push_str(&format!("\nBranch: {b}"));
     }
-    if let Some(ref sha) = head_sha {
+    if let Some(sha) = ctx.head_sha {
         notice.push_str(&format!("\nHEAD commit: {sha}"));
     }
-    if let Some(ref ds) = diff_stat {
+    if let Some(ds) = ctx.diff_stat {
         if !ds.is_empty() {
             notice.push_str(&format!("\nDiff stat:\n{ds}"));
         }
     }
-    if let Some(err) = error_detail {
+    if let Some(err) = ctx.error_detail {
         notice.push_str(&format!("\nError: {err}"));
     }
-    if let Some(cancellation) = cancellation.as_deref() {
+    if let Some(cancellation) = ctx.cancellation {
         notice.push_str(&format!("\nCancellation: {cancellation}"));
     }
     if !excerpt.is_empty() {
         notice.push_str(&format!("\n\nWorker final output:\n{excerpt}"));
     }
-    if !auto_launched_deps.is_empty() {
-        let lines: Vec<String> = auto_launched_deps
+    if !ctx.auto_launched_deps.is_empty() {
+        let lines: Vec<String> = ctx
+            .auto_launched_deps
             .iter()
             .map(|item| {
                 format!(
@@ -3549,15 +4024,16 @@ pub fn settle_delegated_worker_attempt(
             lines.join("\n")
         ));
     }
-    if !blocked_deps.is_empty() {
-        let lines: Vec<String> = blocked_deps
+    if !ctx.blocked_deps.is_empty() {
+        let lines: Vec<String> = ctx
+            .blocked_deps
             .iter()
             .map(|item| {
                 format!(
                     "- {} (blocked by prerequisite `{}` = `{}`)",
                     item["assignment_id"].as_str().unwrap_or(""),
-                    assignment_id,
-                    mapped_status
+                    ctx.assignment_id,
+                    ctx.mapped_status
                 )
             })
             .collect();
@@ -3568,26 +4044,25 @@ pub fn settle_delegated_worker_attempt(
     }
     if role == "global_router_l0" {
         notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update board state (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board crisp while preserving 100% of durable task history), fan out ALL ready independent follow-up/recovery tasks in parallel in ONE turn (`ResourceClass::Unlimited`, picking cost-optimal `work_class`: `bulk_free` for inspection/search, `standard_coding`/`deep_reasoning` for complex implementation, `independent_review` for review), or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
-    } else if mapped_status != "completed" {
+    } else if ctx.mapped_status != "completed" {
         notice.push_str("\n\nThis Worker ended without completing its deliverable. Immediately reconcile the task board (`update_task_progress` — never leave a dead worker masquerading as in_progress; use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to clear finished/orphaned rows while preserving durable task history), and if live Workers = 0 while ready or orphaned tasks remain, fan out ALL independent ready/recovery tasks in parallel in ONE turn (`delegate_project_work` with explicit `board_task_keys` and cost-optimal `work_class`: `bulk_free` for simple checks/search, `standard_coding`/`deep_reasoning` for complex architecture/coding, `independent_review` for review), or report a verified blocker to the owner (`report_to_user`).");
     } else {
         notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), update the task board (`update_task_progress` — use `prune_terminal: true`, `prune_orphaned_dispatches: true`, or patch-mode `remove_titles` to keep the active board uncluttered while preserving durable task history), fan out ALL remaining ready independent tasks in parallel in ONE turn (`ResourceClass::Unlimited` with explicit `board_task_keys` and cost-optimal `work_class`), or report verified delivery to the owner (`report_to_user` with kind `progress|decision|blocked|delivery`).");
     }
     if !parent_project.is_empty() {
         if let Some(hygiene) =
-            board_hygiene_wake_notice(client, owner, &parent_project, parent_conv_id)
+            board_hygiene_wake_notice(client, owner, &parent_project, ctx.parent_conv_id)
         {
             notice.push_str("\n\n");
             notice.push_str(&hygiene);
         }
     }
 
-    let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
-    let wake_cmd = format!("worker-wake:{assignment_id}:{attempt_token}:{mapped_status}");
-    let _ = enqueue_or_steer_live_turn(
+    let wake_cmd = worker_wake_command_id(ctx.assignment_id, ctx.attempt_token, ctx.mapped_status);
+    let wake_res = enqueue_or_steer_live_turn(
         client,
         owner,
-        parent_conv_id,
+        ctx.parent_conv_id,
         &notice,
         "virtual_user",
         wake_cfg,
@@ -3598,6 +4073,223 @@ pub fn settle_delegated_worker_attempt(
         "peer_msg",
         &wake_cmd,
     );
+    let delivered = match wake_res {
+        Ok(_) => true,
+        // `wake_cmd` is unique per `(assignment_id, attempt_token, mapped_status)`;
+        // a receipt conflict proves an earlier crash/sweep already committed the wake.
+        Err(ref err) if is_command_id_reused_error(err) => true,
+        Err(ref err) => {
+            eprintln!(
+                "send_and_record_parent_wake: parent wake failed assignment={} parent={} cmd={wake_cmd}: {err}",
+                ctx.assignment_id, ctx.parent_conv_id
+            );
+            false
+        }
+    };
+    if !delivered {
+        return None;
+    }
+    mark_parent_notified_cas(
+        client,
+        owner,
+        ctx.assignment_id,
+        ctx.attempt_token,
+        ctx.mapped_status,
+        initial_record,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn settle_delegated_worker_attempt(
+    client: &StorageV2Client,
+    owner: u64,
+    worker_conv_id: &str,
+    worker_attempt_id: Option<&str>,
+    scope: &Value,
+    terminal_status: &str,
+    final_content: &str,
+    error_detail: Option<&str>,
+    data_root: &Path,
+    // The stop that settled this attempt, when a stop of this process is what
+    // cancelled it (`engine::stop_attribution`). Its cause, the restart that
+    // asked for it and whether the attempt was force-settled are written into the
+    // assignment record, so the Worker's own record names why it ended instead of
+    // reading as a bare `cancelled`.
+    stop_attribution: Option<&crate::engine::stop_attribution::StopAttribution>,
+) {
+    let Some(assignment_id) = scope["assignmentId"].as_str() else {
+        return;
+    };
+    let Some(parent_conv_id) = scope["parentConversationId"].as_str() else {
+        return;
+    };
+    let workspace = scope["workspace"].as_str().unwrap_or("");
+    let branch = scope["branch"].as_str();
+    let base_commit = scope["baseCommit"].as_str();
+    let title = scope["title"].as_str().unwrap_or(assignment_id);
+
+    let head_sha = (!workspace.is_empty())
+        .then(|| git_output(Path::new(workspace), &["rev-parse", "HEAD"]).ok())
+        .flatten();
+    let diff_stat = match (workspace.is_empty(), base_commit) {
+        (false, Some(base)) => {
+            git_output(Path::new(workspace), &["diff", "--stat", base, "HEAD"]).ok()
+        }
+        (false, None) => git_output(Path::new(workspace), &["status", "--short"]).ok(),
+        _ => None,
+    };
+
+    let mapped_status = match terminal_status {
+        "done" | "completed" => "completed",
+        "aborted" | "cancelled" => "cancelled",
+        _ => "failed",
+    };
+
+    let mut cancellation: Option<String> = stop_attribution.map(|stop| stop.render());
+    let mut resolved_attempt_key = worker_attempt_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut proj_for_cleanup = scope["projectPath"].as_str().unwrap_or("").to_owned();
+    let mut just_settled = true;
+    let mut settled_record: Option<(String, Value, Option<u64>)> = None;
+
+    if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
+    {
+        if let Some(p) = doc["project_path"].as_str().filter(|s| !s.is_empty()) {
+            proj_for_cleanup = p.to_owned();
+        }
+        cancellation = cancellation.or_else(|| cancellation_attribution(&doc));
+        if resolved_attempt_key.is_none() {
+            resolved_attempt_key = doc
+                .get("attempt_id")
+                .or_else(|| doc.get("turn_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
+        // Idempotent terminal settlement fence: if this assignment is already
+        // in the exact terminal status AND this attempt was already notified to
+        // the parent Lead, do not re-emit a duplicate `[Worker Settlement Notice]`.
+        // Never short-circuit when `doc["status"]` is still `"running"` (e.g.
+        // a reworked or re-dispatched assignment)!
+        let current_status = doc.get("status").and_then(Value::as_str);
+        let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
+        let already_notified_attempt = doc
+            .get("parent_notified_attempt_id")
+            .and_then(Value::as_str);
+        if current_status == Some(mapped_status)
+            && already_notified_status == Some(mapped_status)
+            && (already_notified_attempt == Some(attempt_token)
+                || matches!(mapped_status, "completed" | "cancelled"))
+        {
+            return;
+        }
+        let already_settled_this_attempt = current_status == Some(mapped_status)
+            && doc.get("settled_attempt_id").and_then(Value::as_str) == Some(attempt_token);
+        if already_settled_this_attempt {
+            // Terminal state already persisted, but the prior parent wake failed
+            // or crashed before acknowledgment; retry the idempotent wake below.
+            just_settled = false;
+            settled_record = Some((stored_key, doc, version));
+        } else {
+            let now_ms = now_unix_ms();
+            let now_str = now_iso();
+            if let Some(obj) = doc.as_object_mut() {
+                obj.entry("owner".to_owned())
+                    .or_insert_with(|| json!(owner));
+                obj.insert("status".into(), json!(mapped_status));
+                obj.insert("settled_attempt_id".into(), json!(attempt_token));
+                // Do NOT stamp `parent_notified_*` until `enqueue_or_steer_live_turn`
+                // durably succeeds below; clear any stale markers from prior attempts.
+                obj.remove("parent_notified_attempt_id");
+                obj.remove("parent_notified_status");
+                obj.remove("pending_launch");
+                obj.remove("waiting_on");
+                obj.insert("updated_at".into(), json!(now_str));
+                obj.insert("updated_at_ms".into(), json!(now_ms));
+                obj.insert("completed_at".into(), json!(now_str));
+                obj.insert("head_commit".into(), json!(head_sha));
+                obj.insert("diff_stat".into(), json!(diff_stat));
+                let summary: String = final_content.chars().take(4000).collect();
+                obj.insert("final_answer".into(), json!(summary));
+                if let Some(err) = error_detail {
+                    obj.insert("error_detail".into(), json!(err));
+                }
+                // The stop that ended this attempt, in the attempt's own record: the
+                // closed-set cause, the restart that asked for it (or the fact that
+                // none was passed) and whether it was force-settled.
+                if let Some(stop) = stop_attribution {
+                    obj.insert("cancel_stop".into(), stop.to_json());
+                }
+            }
+            let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
+            let Ok(rec) = record_put(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &stored_key,
+                doc.clone(),
+                version,
+                &cmd,
+            ) else {
+                // Another concurrent settlement call already won the version CAS on
+                // this assignment record; skip emitting a duplicate parent wake.
+                return;
+            };
+            let settled_ver = rec.get("version").and_then(Value::as_u64);
+            settled_record = Some((stored_key, doc, settled_ver));
+        }
+    }
+
+    if just_settled
+        && matches!(mapped_status, "failed" | "cancelled")
+        && !proj_for_cleanup.is_empty()
+        && !workspace.is_empty()
+    {
+        let _ = cleanup_settled_worker_worktree_if_merged(
+            Path::new(&proj_for_cleanup),
+            Path::new(workspace),
+            branch,
+            true,
+        );
+    }
+
+    let (auto_launched_deps, blocked_deps) = if just_settled {
+        release_dependent_assignments(
+            client,
+            owner,
+            parent_conv_id,
+            assignment_id,
+            mapped_status,
+            data_root,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
+    let wake_ctx = ParentWakeContext {
+        assignment_id,
+        worker_conv_id,
+        parent_conv_id,
+        scope_project_path: scope["projectPath"].as_str().unwrap_or(""),
+        workspace,
+        branch,
+        title,
+        mapped_status,
+        attempt_token,
+        head_sha: head_sha.as_deref(),
+        diff_stat: diff_stat.as_deref(),
+        final_content,
+        error_detail,
+        cancellation: cancellation.as_deref(),
+        auto_launched_deps: &auto_launched_deps,
+        blocked_deps: &blocked_deps,
+    };
+    let _ = send_and_record_parent_wake(client, owner, data_root, &wake_ctx, settled_record);
 }
 
 /// Inspect the bound Coordinator's current `project.coordinator.progress.v1`
@@ -3740,16 +4432,219 @@ fn infer_model_family(model_id: &str) -> Option<String> {
     }
 }
 
+fn native_supply_model_id(unit: &tofu_resource_fabric::supply::SupplyUnit) -> Option<String> {
+    if unit.runtime.as_deref() != Some("tofu_native") {
+        return None;
+    }
+    if unit.id.starts_with("opencode:") {
+        return None;
+    }
+    unit.model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "auto")
+        .map(str::to_owned)
+}
+
+fn select_native_supply_models(
+    units: &[tofu_resource_fabric::supply::SupplyUnit],
+    work_class: tofu_resource_fabric::supply::WorkClass,
+    strategy: tofu_resource_fabric::supply::ResourceStrategy,
+    exclude_family: Option<&str>,
+    ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+    now_ms: i64,
+) -> (Option<String>, Vec<String>) {
+    let native_units: Vec<_> = units
+        .iter()
+        .filter(|u| native_supply_model_id(u).is_some())
+        .cloned()
+        .collect();
+    if native_units.is_empty() {
+        return (None, Vec::new());
+    }
+    let plan = tofu_resource_fabric::supply::plan_supply(
+        &native_units,
+        work_class,
+        strategy,
+        exclude_family,
+        ledger,
+        now_ms,
+    );
+    let primary = plan.primary.as_ref().and_then(native_supply_model_id);
+    let fallbacks = plan
+        .fallbacks
+        .iter()
+        .filter_map(native_supply_model_id)
+        .collect();
+    (primary, fallbacks)
+}
+
+fn merge_enqueued_assignment_doc(
+    live_doc: &mut Value,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    updated_at: &str,
+    updated_at_ms: u64,
+) {
+    let live_status = live_doc["status"].as_str();
+    let premature_orphan_kill = live_status == Some("failed")
+        && live_doc["error_detail"].as_str() == Some("orphaned_no_live_worker")
+        && live_doc["attempt_id"].as_str().is_none_or(str::is_empty)
+        && live_doc["settled_attempt_id"]
+            .as_str()
+            .is_none_or(|s| s.is_empty() || s == "initial");
+    if premature_orphan_kill || !matches!(live_status, Some("completed" | "failed" | "cancelled")) {
+        live_doc["status"] = json!("running");
+        if premature_orphan_kill {
+            if let Some(obj) = live_doc.as_object_mut() {
+                obj.remove("error_detail");
+                obj.remove("completed_at");
+                obj.remove("settled_attempt_id");
+                obj.remove("parent_notified_status");
+                obj.remove("parent_notified_attempt_id");
+            }
+        }
+    }
+    if live_doc["turn_id"].as_str().is_none_or(str::is_empty) {
+        live_doc["turn_id"] = json!(turn_id);
+    }
+    if live_doc["attempt_id"].as_str().is_none_or(str::is_empty) {
+        live_doc["attempt_id"] = json!(attempt_id);
+    }
+    if live_doc["task_id"].as_str().is_none_or(str::is_empty) {
+        live_doc["task_id"] = json!(task_id);
+    }
+    live_doc["updated_at"] = json!(updated_at);
+    live_doc["updated_at_ms"] = json!(updated_at_ms);
+}
+
+/// Returns `true` when an assignment in `"pending"` with an empty `attempt_id`
+/// may still be inside its parent's `delegate_project_work` launch window
+/// (parent task/conversation still live, or within `WORKER_LEASE_MS` from
+/// `contracts/durable_worker_runtime_v1.json`, or lacking a timestamp to prove
+/// lease expiry).
+fn is_pending_mid_launch(
+    doc: &Value,
+    parent_conv_id: &str,
+    now_ms: u64,
+    live_tasks: &HashSet<String>,
+    live_convs: &HashSet<String>,
+) -> bool {
+    let parent_task_id = doc["parent_task_id"].as_str().unwrap_or("");
+    let parent_live = if !parent_task_id.is_empty() {
+        live_tasks.contains(parent_task_id)
+    } else {
+        !parent_conv_id.is_empty() && live_convs.contains(parent_conv_id)
+    };
+    if parent_live {
+        return true;
+    }
+    let stamp_ms = doc["updated_at_ms"]
+        .as_u64()
+        .or_else(|| doc["created_at_ms"].as_u64());
+    stamp_ms.is_none_or(|ts| now_ms.saturating_sub(ts) < crate::engine::serve::WORKER_LEASE_MS)
+}
+
+/// Fail-closed check for queued turns on `worker_conv_id`: returns `Err` on any
+/// storage failure or unexpected response shape so callers never mistake an
+/// unavailable queue for an empty one.
+fn has_queued_worker_turns(
+    client: &StorageV2Client,
+    owner: u64,
+    worker_conv_id: &str,
+) -> Result<bool, String> {
+    let raw = client
+        .query(
+            "queue.list",
+            json!({"user_id": owner, "conv_id": worker_conv_id}).as_object(),
+            None,
+            None,
+        )
+        .map_err(|e| e.diagnostic())?;
+    match raw {
+        Value::Array(items) => Ok(!items.is_empty()),
+        Value::Object(obj) => obj
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|items| !items.is_empty())
+            .ok_or_else(|| "unexpected queue.list object shape".to_owned()),
+        other => Err(format!("unexpected queue.list response shape: {other}")),
+    }
+}
+
+fn load_dispatchable_conversation_ids(
+    client: &StorageV2Client,
+    owner: u64,
+    now_ms: u64,
+) -> Result<HashSet<String>, String> {
+    // Protocol cap from `contracts/tofudb_ir_v1.json` (`MAX_DISPATCHABLE_ATTEMPTS_PER_QUERY`).
+    const DISPATCHABLE_PAGE_LIMIT: usize = 32;
+    let raw = client
+        .query(
+            "turn.attempt.dispatchable.list",
+            json!({
+                "created_before_ms": now_ms.saturating_add(1),
+                "limit": DISPATCHABLE_PAGE_LIMIT,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .map_err(|e| e.diagnostic())?;
+    let rows = raw
+        .as_array()
+        .ok_or_else(|| "unexpected turn.attempt.dispatchable.list response shape".to_owned())?;
+    if rows.len() >= DISPATCHABLE_PAGE_LIMIT {
+        return Err("turn.attempt.dispatchable.list reached protocol page cap".to_owned());
+    }
+    let mut convs = HashSet::new();
+    for row in rows {
+        let row_owner = row
+            .get("ownerUserId")
+            .or_else(|| row.get("userId"))
+            .and_then(Value::as_u64);
+        if row_owner != Some(owner) {
+            continue;
+        }
+        if let Some(cid) = row
+            .pointer("/attempt/conversationId")
+            .or_else(|| row.get("conversationId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            convs.insert(cid.to_owned());
+        }
+    }
+    Ok(convs)
+}
+
+fn assignment_scope_from_doc(doc: &Value, assignment_id: &str, parent_conv_id: &str) -> Value {
+    json!({
+        "assignmentId": assignment_id,
+        "parentConversationId": parent_conv_id,
+        "projectPath": doc["project_path"].as_str().unwrap_or(""),
+        "workspace": doc["workspace"].as_str().unwrap_or(""),
+        "branch": doc["branch"],
+        "baseCommit": doc["base_commit"],
+        "title": doc["title"].as_str().unwrap_or(assignment_id),
+    })
+}
+
 /// Deterministic Board <-> Live Worker liveness reconciliation.
 ///
-/// Scans all `project.worker.assignment.v1` records for `owner` whose stored
-/// status is still `"running"` or `"pending"`, cross-checks them against
-/// authoritative live execution (`worker_job.active.list` and in-process
-/// `ActiveTurnRegistry`), and immediately settles any assignment whose worker
-/// attempt terminated or has zero live execution — recording the real failure
-/// reason (`quota_exhausted`, `restarted`, `cancelled`, `completed`, or
-/// `orphaned_no_live_worker`) and event-driven waking the owning project
-/// coordinator to re-dispatch or close. Zero magic timeouts or polling caps.
+/// Scans all owned `project.worker.assignment.v1` records (including legacy
+/// unprefixed `asgn-*` keys via `list_owned_assignments`) in a single snapshot:
+/// 1. Cross-checks `"running"` and `"pending"` records against authoritative
+///    live execution (`worker_job.active.list`, `ActiveTurnRegistry`,
+///    fail-closed `queue.list`, and `turn.attempt.get`). Skips mid-launch
+///    `"pending"` rows with empty `attempt_id` and unbound `"pending"` attempts
+///    awaiting the dispatchable backstop; settles truly orphaned rows.
+/// 2. Re-drives deterministic idempotent parent wakes (`worker-wake:...`) for
+///    terminal assignments whose `parent_notified_status` was not yet stamped.
+/// 3. Advances stranded `"waiting_dependencies"` rows (including blocking on
+///    verified missing prerequisites) and recovers stale `"launching"` rows
+///    past `WORKER_LEASE_MS` whose worker conversation was never created.
 pub fn reconcile_orphaned_delegated_workers(
     client: &StorageV2Client,
     owner: u64,
@@ -3763,8 +4658,8 @@ pub fn reconcile_orphaned_delegated_workers(
         Ok(jobs) => jobs,
         Err(_) => return 0,
     };
-    let mut live_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut live_convs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut live_tasks: HashSet<String> = HashSet::new();
+    let mut live_convs: HashSet<String> = HashSet::new();
     for job in &active_jobs {
         if let Some(tid) = job["taskId"]
             .as_str()
@@ -3802,40 +4697,25 @@ pub fn reconcile_orphaned_delegated_workers(
         }
     }
 
-    let prefix = format!("{owner}:");
-    let mut records: Vec<Value> = Vec::new();
-    let mut after_key: Option<String> = None;
-    loop {
-        let mut q = Map::from_iter([
-            ("namespace".into(), json!(WORKER_ASSIGNMENT_NAMESPACE)),
-            ("prefix".into(), json!(prefix)),
-            ("user_id".into(), json!(owner)),
-            ("limit".into(), json!(200)),
-        ]);
-        if let Some(ref cur) = after_key {
-            q.insert("after_key".into(), json!(cur));
+    let rows = match list_owned_assignments(client, owner) {
+        Ok(rows) => rows,
+        Err(err) => {
+            eprintln!(
+                "reconcile_orphaned_delegated_workers: list_owned_assignments failed for owner={owner}: {err}"
+            );
+            return 0;
         }
-        let Ok(Value::Array(page)) = client.query("record.list", Some(&q), None, None) else {
-            break;
-        };
-        let n = page.len();
-        let last_k = page
-            .last()
-            .and_then(|r| r.get("key").and_then(Value::as_str))
-            .map(str::to_owned);
-        records.extend(page);
-        if n < 200 {
-            break;
-        }
-        match last_k {
-            Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
-            _ => break,
-        }
-    }
-
+    };
+    let mut snapshot = AssignmentSnapshot::from_rows(rows);
+    let now_ms = now_unix_ms();
+    let mut dispatchable_cache: Option<Result<HashSet<String>, String>> = None;
     let mut reconciled = 0usize;
-    for row in records {
-        let Some(doc) = row.get("value").filter(|v| v.is_object()) else {
+    let mut phase1_settled: HashSet<String> = HashSet::new();
+    let row_count = snapshot.rows.len();
+
+    // Phase 1: reconcile `running` and `pending` assignments against live execution.
+    for idx in 0..row_count {
+        let Some(doc) = snapshot.rows.get(idx).map(|r| r.doc.clone()) else {
             continue;
         };
         let status = doc["status"].as_str().unwrap_or("");
@@ -3872,25 +4752,40 @@ pub fn reconcile_orphaned_delegated_workers(
             continue;
         }
 
-        // If `attempt_id` is empty (mid-creation before enqueue), skip unless no queued turn exists.
-        if attempt_id.is_empty() && worker_conv_id.is_empty() {
-            continue;
+        if attempt_id.is_empty() {
+            if worker_conv_id.is_empty() {
+                continue;
+            }
+            if status == "pending"
+                && is_pending_mid_launch(&doc, parent_conv_id, now_ms, &live_tasks, &live_convs)
+            {
+                continue;
+            }
+            let dispatchable = dispatchable_cache
+                .get_or_insert_with(|| load_dispatchable_conversation_ids(client, owner, now_ms));
+            match dispatchable {
+                Ok(convs) if convs.contains(worker_conv_id) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping assignment={assignment_id}; dispatchable check failed: {err}"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+            }
         }
 
-        // Check if worker conversation has a queued turn waiting to drain.
+        // Fail-closed check for a queued turn waiting to drain on `worker_conv_id`.
         if !worker_conv_id.is_empty() {
-            let has_queued = client
-                .query(
-                    "queue.list",
-                    json!({"user_id": owner, "conv_id": worker_conv_id}).as_object(),
-                    None,
-                    None,
-                )
-                .ok()
-                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                .unwrap_or(false);
-            if has_queued {
-                continue;
+            match has_queued_worker_turns(client, owner, worker_conv_id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping assignment={assignment_id} conv={worker_conv_id}; queue.list failed: {err}"
+                    );
+                    continue;
+                }
             }
         }
 
@@ -3909,6 +4804,19 @@ pub fn reconcile_orphaned_delegated_workers(
             ) {
                 Ok(att) if att.is_object() => {
                     let att_st = att["status"].as_str().unwrap_or("");
+                    let att_task_id = att["taskId"]
+                        .as_str()
+                        .or_else(|| att["task_id"].as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !att_task_id.is_empty() && live_tasks.contains(att_task_id) {
+                        continue;
+                    }
+                    // An accepted, unbound `pending` attempt awaits the
+                    // `turn.attempt.dispatchable.list` backstop; do not kill it.
+                    if att_st == "pending" && att_task_id.is_empty() {
+                        continue;
+                    }
                     let err_detail = att
                         .pointer("/error/detail")
                         .or_else(|| att.pointer("/error/message"))
@@ -3946,7 +4854,7 @@ pub fn reconcile_orphaned_delegated_workers(
                         "failed" | "truncated" => {
                             ("failed", Some(classified_reason), String::new())
                         }
-                        // Stored attempt still says pending/running yet 0 live worker jobs exist:
+                        // Stored attempt still says bound-pending/running yet 0 live worker jobs exist:
                         _ => (
                             "failed",
                             Some("orphaned_no_live_worker".to_owned()),
@@ -3954,11 +4862,18 @@ pub fn reconcile_orphaned_delegated_workers(
                         ),
                     }
                 }
-                _ => (
+                Ok(_) => (
                     "failed",
                     Some("orphaned_no_live_worker".to_owned()),
                     String::new(),
                 ),
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping assignment={assignment_id} attempt={attempt_id}; turn.attempt.get failed: {}",
+                        err.diagnostic()
+                    );
+                    continue;
+                }
             }
         } else {
             (
@@ -3968,15 +4883,7 @@ pub fn reconcile_orphaned_delegated_workers(
             )
         };
 
-        let scope = json!({
-            "assignmentId": assignment_id,
-            "parentConversationId": parent_conv_id,
-            "projectPath": doc["project_path"].as_str().unwrap_or(""),
-            "workspace": doc["workspace"].as_str().unwrap_or(""),
-            "branch": doc["branch"],
-            "baseCommit": doc["base_commit"],
-            "title": doc["title"].as_str().unwrap_or(assignment_id),
-        });
+        let scope = assignment_scope_from_doc(&doc, assignment_id, parent_conv_id);
         settle_delegated_worker_attempt(
             client,
             owner,
@@ -3989,7 +4896,322 @@ pub fn reconcile_orphaned_delegated_workers(
             data_root,
             None,
         );
+        phase1_settled.insert(assignment_id.to_owned());
+        if let Ok(Some((k, refreshed_doc, v))) = find_assignment(client, owner, assignment_id) {
+            snapshot.upsert(k, refreshed_doc, v);
+        }
         reconciled += 1;
+    }
+
+    // Phase 2: retry pending idempotent parent wakes for terminal assignments.
+    for idx in 0..snapshot.rows.len() {
+        let Some((key, doc, version)) = snapshot
+            .rows
+            .get(idx)
+            .map(|r| (r.key.clone(), r.doc.clone(), r.version))
+        else {
+            continue;
+        };
+        if !needs_parent_wake(&doc) {
+            continue;
+        }
+        let Some(assignment_id) = doc["assignment_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if phase1_settled.contains(assignment_id) {
+            continue;
+        }
+        let Some(parent_conv_id) = doc["parent_conversation_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(mapped_status) = doc["status"].as_str() else {
+            continue;
+        };
+        let Some(attempt_token) = doc["settled_attempt_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let cancellation = cancellation_attribution(&doc);
+        let wake_ctx = ParentWakeContext {
+            assignment_id,
+            worker_conv_id: doc["worker_conversation_id"].as_str().unwrap_or(""),
+            parent_conv_id,
+            scope_project_path: doc["project_path"].as_str().unwrap_or(""),
+            workspace: doc["workspace"].as_str().unwrap_or(""),
+            branch: doc["branch"].as_str(),
+            title: doc["title"].as_str().unwrap_or(assignment_id),
+            mapped_status,
+            attempt_token,
+            head_sha: doc["head_commit"].as_str().filter(|s| !s.is_empty()),
+            diff_stat: doc["diff_stat"].as_str().filter(|s| !s.is_empty()),
+            final_content: doc["final_answer"].as_str().unwrap_or(""),
+            error_detail: doc["error_detail"].as_str().filter(|s| !s.is_empty()),
+            cancellation: cancellation.as_deref(),
+            auto_launched_deps: &[],
+            blocked_deps: &[],
+        };
+        if let Some((updated_key, updated_doc, updated_ver)) = send_and_record_parent_wake(
+            client,
+            owner,
+            data_root,
+            &wake_ctx,
+            Some((key, doc.clone(), version)),
+        ) {
+            snapshot.upsert(updated_key, updated_doc, updated_ver);
+            reconciled += 1;
+        }
+    }
+
+    // Phase 3: advance stranded `waiting_dependencies` and recover stale `launching` rows.
+    let mut cascade_queue: std::collections::VecDeque<(String, String)> =
+        std::collections::VecDeque::new();
+    let mut sweep_launched = Vec::new();
+    let mut sweep_blocked = Vec::new();
+    let phase3_count = snapshot.rows.len();
+    for idx in 0..phase3_count {
+        let Some(status) = snapshot
+            .rows
+            .get(idx)
+            .and_then(|r| r.doc["status"].as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if status == "waiting_dependencies" {
+            if advance_waiting_assignment(
+                client,
+                owner,
+                &mut snapshot,
+                idx,
+                data_root,
+                &mut cascade_queue,
+                &mut sweep_launched,
+                &mut sweep_blocked,
+            ) {
+                reconciled += 1;
+            }
+            continue;
+        }
+        if status != "launching" {
+            continue;
+        }
+        let Some(doc) = snapshot.rows.get(idx).map(|r| r.doc.clone()) else {
+            continue;
+        };
+        let Some(assignment_id) = doc["assignment_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let parent_conv_id = doc["parent_conversation_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let worker_conv_id = doc["worker_conversation_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let attempt_id = doc["attempt_id"].as_str().unwrap_or("");
+        let task_id = doc["task_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if attempt_id.is_empty() {
+                    String::new()
+                } else {
+                    format!("conversation-attempt:{attempt_id}")
+                }
+            });
+        let job_live = (!task_id.is_empty() && live_tasks.contains(&task_id))
+            || (!worker_conv_id.is_empty() && live_convs.contains(&worker_conv_id));
+        if job_live {
+            continue;
+        }
+        let stamp_ms = doc["updated_at_ms"]
+            .as_u64()
+            .or_else(|| doc["created_at_ms"].as_u64());
+        if stamp_ms
+            .is_some_and(|ts| now_ms.saturating_sub(ts) < crate::engine::serve::WORKER_LEASE_MS)
+        {
+            continue;
+        }
+        if !worker_conv_id.is_empty() {
+            match has_queued_worker_turns(client, owner, &worker_conv_id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping launching assignment={assignment_id}; queue.list failed: {err}"
+                    );
+                    continue;
+                }
+            }
+            let dispatchable = dispatchable_cache
+                .get_or_insert_with(|| load_dispatchable_conversation_ids(client, owner, now_ms));
+            match dispatchable {
+                Ok(convs) if convs.contains(&worker_conv_id) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping launching assignment={assignment_id}; dispatchable check failed: {err}"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            match read_conversation_doc(client, owner, &worker_conv_id, false) {
+                Ok(conv_doc) if conv_doc.is_object() => {
+                    // The prior launcher already created `worker_conv_id`, yet 0 live
+                    // jobs/queued turns/dispatchable attempts exist; settle cleanly
+                    // without force-deleting any unmerged worktree.
+                    let scope = assignment_scope_from_doc(&doc, &assignment_id, &parent_conv_id);
+                    settle_delegated_worker_attempt(
+                        client,
+                        owner,
+                        &worker_conv_id,
+                        (!attempt_id.is_empty()).then_some(attempt_id),
+                        &scope,
+                        "failed",
+                        "",
+                        Some("orphaned_no_live_worker"),
+                        data_root,
+                        None,
+                    );
+                    if let Ok(Some((k, refreshed, v))) =
+                        find_assignment(client, owner, &assignment_id)
+                    {
+                        snapshot.upsert(k, refreshed, v);
+                    }
+                    reconciled += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "reconcile_orphaned_delegated_workers: skipping launching assignment={assignment_id}; conversation.get failed: {err}"
+                    );
+                    continue;
+                }
+            }
+        }
+        if worker_conv_id.is_empty() || !doc["pending_launch"].is_object() {
+            let scope = assignment_scope_from_doc(&doc, &assignment_id, &parent_conv_id);
+            settle_delegated_worker_attempt(
+                client,
+                owner,
+                &worker_conv_id,
+                (!attempt_id.is_empty()).then_some(attempt_id),
+                &scope,
+                "failed",
+                "",
+                Some("orphaned_launching_no_payload"),
+                data_root,
+                None,
+            );
+            if let Ok(Some((k, refreshed, v))) = find_assignment(client, owner, &assignment_id) {
+                snapshot.upsert(k, refreshed, v);
+            }
+            reconciled += 1;
+            continue;
+        }
+        let deps = assignment_dependencies(&doc);
+        match evaluate_assignment_dependencies(client, owner, &mut snapshot, &deps) {
+            DepEval::Blocked { dep_id, reason } => {
+                if let Some(row) = snapshot.rows.get_mut(idx) {
+                    if block_dependent_assignment(client, owner, row, &dep_id, &reason) {
+                        cascade_queue.push_back((assignment_id, "blocked".to_owned()));
+                        reconciled += 1;
+                    }
+                }
+            }
+            DepEval::StillWaiting(still_waiting) => {
+                if let Some(row) = snapshot.rows.get_mut(idx) {
+                    let mut next_doc = row.doc.clone();
+                    next_doc["status"] = json!("waiting_dependencies");
+                    next_doc["waiting_on"] = json!(still_waiting);
+                    next_doc["updated_at"] = json!(now_iso());
+                    next_doc["updated_at_ms"] = json!(now_unix_ms());
+                    let cmd = format!(
+                        "delegate-dep-revert:{assignment_id}:v{}",
+                        row.version.unwrap_or(0)
+                    );
+                    if let Ok(rec) = record_put(
+                        client,
+                        owner,
+                        WORKER_ASSIGNMENT_NAMESPACE,
+                        &row.key,
+                        next_doc.clone(),
+                        row.version,
+                        &cmd,
+                    ) {
+                        row.doc = next_doc;
+                        row.version = rec.get("version").and_then(Value::as_u64);
+                        reconciled += 1;
+                    }
+                }
+            }
+            DepEval::Ready(prereq_docs) => {
+                let Some(row) = snapshot.rows.get_mut(idx) else {
+                    continue;
+                };
+                // CAS-bump the `launching` claim version so concurrent sweeps
+                // never double-launch the same recovered assignment.
+                let mut reclaim_doc = row.doc.clone();
+                reclaim_doc["updated_at"] = json!(now_iso());
+                reclaim_doc["updated_at_ms"] = json!(now_unix_ms());
+                let reclaim_cmd = format!(
+                    "delegate-dep-reclaim:{assignment_id}:v{}",
+                    row.version.unwrap_or(0)
+                );
+                let Ok(rec) = record_put(
+                    client,
+                    owner,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &row.key,
+                    reclaim_doc.clone(),
+                    row.version,
+                    &reclaim_cmd,
+                ) else {
+                    continue;
+                };
+                row.doc = reclaim_doc;
+                row.version = rec.get("version").and_then(Value::as_u64);
+                match launch_claimed_dependent_assignment(
+                    client,
+                    owner,
+                    &parent_conv_id,
+                    row,
+                    &prereq_docs,
+                    data_root,
+                ) {
+                    LaunchClaimOutcome::Launched(_) => reconciled += 1,
+                    LaunchClaimOutcome::Failed => {
+                        cascade_queue.push_back((assignment_id, "failed".to_owned()));
+                        reconciled += 1;
+                    }
+                    LaunchClaimOutcome::AlreadySubmitted => {}
+                }
+            }
+        }
+    }
+    if !cascade_queue.is_empty() {
+        let (_, _, cascaded) = propagate_dependent_assignments(
+            client,
+            owner,
+            None,
+            &mut snapshot,
+            cascade_queue,
+            data_root,
+        );
+        reconciled += cascaded;
     }
     reconciled
 }
@@ -4385,6 +5607,7 @@ pub(super) fn tool_dispatch_project_assignment(
                 doc["turn_id"] = json!(new_turn);
             }
             if let Some(obj) = doc.as_object_mut() {
+                obj.remove("settled_attempt_id");
                 obj.remove("parent_notified_status");
                 obj.remove("parent_notified_attempt_id");
             }
@@ -4582,6 +5805,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("pending_launch");
         obj.remove("waiting_on");
+        obj.remove("settled_attempt_id");
     }
     // Additive: the rendered structured reason keeps the existing `cancel_reason`
     // key readable, while `cancel_cause`/`cancel_actor`/`cancel_note` make the
@@ -4592,6 +5816,9 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
     doc["cancel_actor"] = record.actor.to_json();
     doc["cancel_note"] = json!(record.note);
     doc["updated_at"] = json!(now_iso());
+    let proj_for_cleanup = doc["project_path"].as_str().unwrap_or("").to_owned();
+    let ws_for_cleanup = doc["workspace"].as_str().unwrap_or("").to_owned();
+    let branch_for_cleanup = doc["branch"].as_str().map(str::to_owned);
     let _ = record_put(
         cc.storage.client,
         cc.storage.owner_user_id,
@@ -4602,6 +5829,20 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         &cc.storage
             .cmd_id(&format!("cancel-work-rec:{assignment_id}")),
     );
+    let worktree_cleanup = if !was_parked
+        && cancel_res["cancelled_local"].as_u64() == Some(0)
+        && !proj_for_cleanup.is_empty()
+        && !ws_for_cleanup.is_empty()
+    {
+        cleanup_settled_worker_worktree_if_merged(
+            Path::new(&proj_for_cleanup),
+            Path::new(&ws_for_cleanup),
+            branch_for_cleanup.as_deref(),
+            true,
+        )
+    } else {
+        Value::Null
+    };
     let (_, blocked_deps) = if let Some(root) = cc.data_root {
         release_dependent_assignments(
             cc.storage.client,
@@ -4625,6 +5866,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
             "cancel_note": record.note,
             "blocked_dependents": blocked_deps,
             "cancel": cancel_res,
+            "worktree_cleanup": worktree_cleanup,
         })
         .to_string(),
         is_error: false,
@@ -4737,6 +5979,7 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
         }
         "accept" => {
             let mut landed = false;
+            let mut already_merged = false;
             let mut landed_sha = None;
             let mut branch_tip = None;
             let mut land_base = None;
@@ -4805,6 +6048,7 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                             };
                         }
                         landed = outcome.landed;
+                        already_merged = outcome.already_merged;
                         landed_sha = outcome.landed_sha;
                         branch_tip = Some(outcome.branch_tip);
                         land_base = Some(outcome.base);
@@ -4851,18 +6095,31 @@ pub(super) fn tool_review_project_work(cc: &CoordinationContext<'_>, args: &Valu
                     is_error: true,
                 };
             }
-            let worktree_cleanup =
-                if landed && !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
-                    cleanup_managed_worker_worktree(
+            let worktree_cleanup = if !proj_for_cleanup.is_empty() && !workspace_str.is_empty() {
+                let is_already_merged = already_merged
+                    || (!land
+                        && dirty_in_worktree.is_empty()
+                        && matches!(
+                            worker_worktree_is_merged_into_head(
+                                Path::new(&proj_for_cleanup),
+                                Path::new(&workspace_str),
+                                branch_for_cleanup.as_deref(),
+                            ),
+                            Ok(true)
+                        ));
+                if landed || is_already_merged {
+                    cleanup_settled_worker_worktree_if_merged(
                         Path::new(&proj_for_cleanup),
                         Path::new(&workspace_str),
                         branch_for_cleanup.as_deref(),
                         true,
-                        false,
                     )
                 } else {
                     Value::Null
-                };
+                }
+            } else {
+                Value::Null
+            };
             ToolRun::Finished {
                 output: json!({
                     "ok": true,
@@ -7500,6 +8757,7 @@ fn spawn_review_loop_reviewer(
         "created_at": now_iso(),
         "updated_at": now_iso(),
         "created_at_ms": now_ms,
+        "updated_at_ms": now_ms,
     });
     let init_rec = record_put(
         client,
@@ -7541,15 +8799,28 @@ fn spawn_review_loop_reviewer(
         }
     };
 
-    assignment_doc["status"] = json!("running");
-    assignment_doc["turn_id"] = json!(created["turn"]["turnId"]
+    let rev_turn_id = created["turn"]["turnId"]
         .as_str()
         .or_else(|| created["outputTurn"]["turnId"].as_str())
-        .unwrap_or(""));
-    assignment_doc["attempt_id"] = json!(created["attempt"]["attemptId"].as_str().unwrap_or(""));
-    assignment_doc["task_id"] = json!(created["attempt"]["taskId"].as_str().unwrap_or(""));
-    assignment_doc["updated_at"] = json!(now_iso());
-    let _ = record_put(
+        .unwrap_or("")
+        .to_owned();
+    let rev_attempt_id = created["attempt"]["attemptId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let rev_task_id = created["attempt"]["taskId"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let rev_now_iso = now_iso();
+    let rev_now_ms = now_unix_ms();
+    assignment_doc["status"] = json!("running");
+    assignment_doc["turn_id"] = json!(rev_turn_id);
+    assignment_doc["attempt_id"] = json!(rev_attempt_id);
+    assignment_doc["task_id"] = json!(rev_task_id);
+    assignment_doc["updated_at"] = json!(rev_now_iso);
+    assignment_doc["updated_at_ms"] = json!(rev_now_ms);
+    if record_put(
         client,
         owner,
         WORKER_ASSIGNMENT_NAMESPACE,
@@ -7557,7 +8828,31 @@ fn spawn_review_loop_reviewer(
         assignment_doc,
         init_ver,
         &format!("review-rev-run:{loop_id}:r{round_number}:{label}"),
-    );
+    )
+    .is_err()
+    {
+        if let Ok(Some((_, mut live_doc, live_ver))) =
+            find_assignment(client, owner, &assignment_id)
+        {
+            merge_enqueued_assignment_doc(
+                &mut live_doc,
+                &rev_turn_id,
+                &rev_attempt_id,
+                &rev_task_id,
+                &rev_now_iso,
+                rev_now_ms,
+            );
+            let _ = record_put(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &assignment_key,
+                live_doc,
+                live_ver,
+                &format!("review-rev-merge:{loop_id}:r{round_number}:{label}"),
+            );
+        }
+    }
     Ok((assignment_id, worker_conv_id))
 }
 
@@ -8567,6 +9862,91 @@ mod land_worker_branch_tests {
             path.display()
         );
     }
+
+    #[test]
+    fn cleanup_settled_worker_worktree_removes_only_clean_merged_managed_worktrees() {
+        let repo = scratch_repo("cleanup-settled");
+        let dir = repo.path.clone();
+        let wt_root = dir.join("data/worktrees");
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        // 1. Clean merged (no extra commits) -> cleaned and branch deleted.
+        let clean_ws = wt_root.join("asgn-clean-merged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-clean-merged",
+                clean_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let outcome = land_worker_branch(&dir, "worker/asgn-clean-merged", "asgn-clean-merged")
+            .expect("already-merged is Ok");
+        assert!(!outcome.landed);
+        assert!(outcome.already_merged);
+        let cleaned = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &clean_ws,
+            Some("worker/asgn-clean-merged"),
+            true,
+        );
+        assert_eq!(cleaned["cleaned"], json!(true), "{cleaned}");
+        assert_eq!(cleaned["branch_deleted"], json!(true), "{cleaned}");
+        assert!(!clean_ws.exists());
+
+        // 2. Dirty merged -> retained.
+        let dirty_ws = wt_root.join("asgn-dirty-merged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-dirty-merged",
+                dirty_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(dirty_ws.join("wip.txt"), "keep\n").unwrap();
+        let dirty_res = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &dirty_ws,
+            Some("worker/asgn-dirty-merged"),
+            true,
+        );
+        assert_eq!(dirty_res["cleaned"], json!(false), "{dirty_res}");
+        assert_eq!(dirty_res["reason"], json!("dirty_worktree_retained"));
+        assert!(dirty_ws.join("wip.txt").is_file());
+
+        // 3. Clean unmerged -> retained.
+        let unmerged_ws = wt_root.join("asgn-unmerged");
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "worker/asgn-unmerged",
+                unmerged_ws.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(unmerged_ws.join("new.txt"), "commit me\n").unwrap();
+        git(&unmerged_ws, &["add", "new.txt"]);
+        git(&unmerged_ws, &["commit", "-m", "unmerged"]);
+        let unmerged_res = cleanup_settled_worker_worktree_if_merged(
+            &dir,
+            &unmerged_ws,
+            Some("worker/asgn-unmerged"),
+            true,
+        );
+        assert_eq!(unmerged_res["cleaned"], json!(false), "{unmerged_res}");
+        assert_eq!(unmerged_res["reason"], json!("unmerged_commits_retained"));
+        assert!(unmerged_ws.is_dir());
+    }
 }
 
 #[cfg(test)]
@@ -8633,6 +10013,1011 @@ mod dispatch_pairing_tests {
         assert_eq!(
             canonical_nonhuman_origin("Keep advancing.", "autopilot"),
             serde_json::json!({"blockId": "origin", "initiator": "autopilot"})
+        );
+    }
+}
+
+#[cfg(test)]
+mod supply_and_liveness_tests {
+    use std::io::{BufRead, BufReader, PipeWriter, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+
+    use serde_json::{json, Value};
+    use tofu_contracts::storage_protocol::{read_frame, write_frame, Message, Response};
+    use tofu_db::daemon::{serve_supervised, DaemonConfig};
+    use tofu_db::engine::Engine;
+    use tofu_resource_fabric::supply::{
+        ResourceStrategy, SupplyHealthLedger, SupplyTier, SupplyUnit, WorkClass,
+    };
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+    use super::{
+        find_assignment, merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
+        reconcile_orphaned_delegated_workers, record_put, release_dependent_assignments,
+        select_native_supply_models, settle_delegated_worker_attempt, worker_assignment_key,
+        worker_wake_command_id, WORKER_ASSIGNMENT_NAMESPACE,
+    };
+
+    const TENANT_ID: u64 = 1;
+    const OWNER_ID: u64 = 1;
+    const SECRET: &[u8] = b"supply-liveness-test-secret-0123456789";
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("tofu-w10-sl-{label}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct IsolatedDb {
+        _root: ScratchDir,
+        lease: Option<PipeWriter>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+    }
+
+    impl IsolatedDb {
+        fn start(label: &str) -> Self {
+            let root = ScratchDir::new(label);
+            let db_dir = root.0.join("db");
+            drop(Engine::initialize(&db_dir).expect("init db"));
+            let cfg = DaemonConfig::new(&db_dir, OWNER_ID, Some(TENANT_ID), &mut SECRET.to_vec())
+                .expect("daemon config");
+            let (reader, lease) = std::io::pipe().expect("lease pipe");
+            let (ready, mut writer) = std::io::pipe().expect("ready pipe");
+            let worker = thread::spawn(move || {
+                let _ = serve_supervised(cfg, reader, &mut writer);
+            });
+            let mut line = String::new();
+            BufReader::new(ready)
+                .read_line(&mut line)
+                .expect("readiness");
+            let info: Value = serde_json::from_str(&line).expect("readiness json");
+            Self {
+                _root: root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: info["port"].as_u64().expect("port") as u16,
+            }
+        }
+    }
+
+    impl Drop for IsolatedDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    struct FaultProxy {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        fail_op: Arc<Mutex<Option<String>>>,
+        recorded: Arc<Mutex<Vec<(String, Option<String>)>>>,
+        accept_thread: Option<JoinHandle<()>>,
+    }
+
+    impl FaultProxy {
+        fn start(backend_port: u16) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+            let port = listener.local_addr().expect("proxy addr").port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let fail_op: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let recorded: Arc<Mutex<Vec<(String, Option<String>)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let stop_bg = Arc::clone(&stop);
+            let fail_bg = Arc::clone(&fail_op);
+            let rec_bg = Arc::clone(&recorded);
+            let accept_thread = thread::spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let Ok((mut downstream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let fail_conn = Arc::clone(&fail_bg);
+                    let rec_conn = Arc::clone(&rec_bg);
+                    thread::spawn(move || {
+                        let Ok(mut upstream) = TcpStream::connect(("127.0.0.1", backend_port))
+                        else {
+                            return;
+                        };
+                        let _ = downstream.set_nodelay(true);
+                        let _ = upstream.set_nodelay(true);
+                        while let Ok(msg) = read_frame(&mut downstream) {
+                            if let Message::Request(ref req) = msg {
+                                rec_conn
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .push((req.operation.clone(), req.command_id.clone()));
+                                let should_fail = fail_conn
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .as_deref()
+                                    == Some(req.operation.as_str());
+                                if should_fail {
+                                    let err_resp = Message::Response(Response {
+                                        correlation_id: req.correlation_id,
+                                        schema_id: req.schema_id,
+                                        payload: Vec::new(),
+                                        status: 500,
+                                        error_code: Some("injected_fault".into()),
+                                        error_message: Some("injected test fault".into()),
+                                        retryable: false,
+                                    });
+                                    if write_frame(&mut downstream, &err_resp).is_err()
+                                        || downstream.flush().is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if write_frame(&mut upstream, &msg).is_err()
+                                || upstream.flush().is_err()
+                            {
+                                break;
+                            }
+                            loop {
+                                let Ok(resp) = read_frame(&mut upstream) else {
+                                    return;
+                                };
+                                let done =
+                                    !matches!(&resp, Message::ResponseChunk(c) if !c.final_chunk);
+                                if write_frame(&mut downstream, &resp).is_err()
+                                    || downstream.flush().is_err()
+                                {
+                                    return;
+                                }
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            Self {
+                port,
+                stop,
+                fail_op,
+                recorded,
+                accept_thread: Some(accept_thread),
+            }
+        }
+
+        fn client(&self) -> StorageV2Client {
+            let client = StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                self.port,
+                SECRET,
+                OWNER_ID,
+                Some(TENANT_ID),
+            ))
+            .expect("proxy client");
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+
+        fn set_fail_op(&self, op: Option<&str>) {
+            *self.fail_op.lock().unwrap_or_else(|p| p.into_inner()) = op.map(str::to_owned);
+        }
+
+        fn take_recorded(&self) -> Vec<(String, Option<String>)> {
+            std::mem::take(&mut *self.recorded.lock().unwrap_or_else(|p| p.into_inner()))
+        }
+    }
+
+    impl Drop for FaultProxy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("mkdir repo");
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.test"],
+            &["config", "user.name", "Test"],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::fs::write(dir.join("README.md"), "# repo\n").expect("write readme");
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["add", "README.md"])
+            .output()
+            .expect("add");
+        assert!(add.status.success());
+        let commit = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["commit", "-m", "init"])
+            .output()
+            .expect("commit");
+        assert!(commit.status.success());
+    }
+
+    fn create_conv(client: &StorageV2Client, conv_id: &str, project_path: &str, role: &str) {
+        let ts = now_unix_ms();
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": OWNER_ID,
+                    "title": conv_id,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "settings": {
+                        "model": "test-model",
+                        "projectPath": project_path,
+                        "sessionRole": role,
+                    },
+                })
+                .as_object(),
+                Some(&format!("create-conv:{conv_id}")),
+                None,
+            )
+            .expect("create conversation");
+    }
+
+    fn seed_assignment(client: &StorageV2Client, key: &str, doc: Value) {
+        record_put(
+            client,
+            OWNER_ID,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            key,
+            doc,
+            None,
+            &format!("seed:{key}"),
+        )
+        .expect("seed assignment");
+    }
+
+    fn make_unit(
+        id: &str,
+        tier: SupplyTier,
+        runtime: Option<&str>,
+        model_id: Option<&str>,
+    ) -> SupplyUnit {
+        SupplyUnit {
+            id: id.into(),
+            label: id.into(),
+            provider: id.into(),
+            tier,
+            runtime: runtime.map(str::to_owned),
+            model_id: model_id.map(str::to_owned),
+            family: None,
+            local_only: tier == SupplyTier::LocalHosted,
+            enabled: true,
+            resets_at_ms: None,
+            expires_at_ms: None,
+            used_percent: None,
+            unit_cost_usd_per_mtok: None,
+        }
+    }
+
+    #[test]
+    fn native_supply_selection_ignores_local_cli_and_provider_level_units() {
+        let ledger = SupplyHealthLedger::default();
+        let non_native_only = vec![
+            // Even if mis-tagged as LocalHosted + tofu_native, missing model_id must never yield "antigravity".
+            make_unit(
+                "provider:local_cli:antigravity",
+                SupplyTier::LocalHosted,
+                Some("tofu_native"),
+                None,
+            ),
+            make_unit(
+                "provider:local_cli:antigravity",
+                SupplyTier::Subscription,
+                Some("local_cli"),
+                None,
+            ),
+            make_unit(
+                "free_api:local_cli:opencode:minimax-free",
+                SupplyTier::Free,
+                Some("local_cli"),
+                Some("minimax-free"),
+            ),
+            make_unit(
+                "provider:openai",
+                SupplyTier::PaidByo,
+                Some("tofu_native"),
+                None,
+            ),
+            make_unit(
+                "opencode:opencode/minimax-free",
+                SupplyTier::Free,
+                Some("opencode_acp"),
+                Some("opencode/minimax-free"),
+            ),
+            make_unit(
+                "free_api:openrouter:untagged-runtime",
+                SupplyTier::Free,
+                None,
+                Some("untagged-runtime"),
+            ),
+            make_unit(
+                "free_api:openrouter:auto",
+                SupplyTier::Free,
+                Some("tofu_native"),
+                Some("auto"),
+            ),
+        ];
+        assert_eq!(
+            select_native_supply_models(
+                &non_native_only,
+                WorkClass::BulkFree,
+                ResourceStrategy::FreeFirst,
+                None,
+                &ledger,
+                1_000,
+            ),
+            (None, Vec::new())
+        );
+
+        let mut with_native = non_native_only;
+        with_native.push(make_unit(
+            "free_api:openrouter:qwen/qwen3:free",
+            SupplyTier::Free,
+            Some("tofu_native"),
+            Some("qwen/qwen3:free"),
+        ));
+        let (primary, fallbacks) = select_native_supply_models(
+            &with_native,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            1_000,
+        );
+        assert_eq!(primary.as_deref(), Some("qwen/qwen3:free"));
+        assert!(fallbacks.is_empty());
+    }
+
+    #[test]
+    fn merge_enqueued_assignment_doc_recovers_premature_orphan_kill_and_preserves_real_terminal() {
+        let mut killed = json!({
+            "status": "failed",
+            "error_detail": "orphaned_no_live_worker",
+            "attempt_id": "",
+            "turn_id": "",
+            "task_id": "",
+            "settled_attempt_id": "initial",
+            "parent_notified_status": "failed",
+            "parent_notified_attempt_id": "initial",
+            "completed_at": "2026-12-17T00:00:00Z",
+        });
+        merge_enqueued_assignment_doc(
+            &mut killed,
+            "turn-1",
+            "att-1",
+            "conversation-attempt:att-1",
+            "2026-12-17T00:00:01Z",
+            1234,
+        );
+        assert_eq!(killed["status"], json!("running"));
+        assert_eq!(killed["attempt_id"], json!("att-1"));
+        assert_eq!(killed["turn_id"], json!("turn-1"));
+        assert_eq!(killed["task_id"], json!("conversation-attempt:att-1"));
+        assert!(killed.get("error_detail").is_none());
+        assert!(killed.get("settled_attempt_id").is_none());
+        assert!(killed.get("parent_notified_status").is_none());
+        assert!(killed.get("completed_at").is_none());
+
+        let mut real_done = json!({
+            "status": "completed",
+            "attempt_id": "att-1",
+            "turn_id": "",
+            "task_id": "",
+            "settled_attempt_id": "att-1",
+        });
+        merge_enqueued_assignment_doc(
+            &mut real_done,
+            "turn-1",
+            "att-other",
+            "conversation-attempt:att-other",
+            "2026-12-17T00:00:02Z",
+            2345,
+        );
+        assert_eq!(real_done["status"], json!("completed"));
+        assert_eq!(real_done["attempt_id"], json!("att-1"));
+        assert_eq!(real_done["turn_id"], json!("turn-1"));
+    }
+
+    #[test]
+    fn reconcile_skips_mid_launch_pending_unbound_pending_attempt_and_queue_list_error() {
+        let db = IsolatedDb::start("skip-guards");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("skip-guards-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "coord-skip", &proj_str, "project_coordinator_l1");
+        let now = now_unix_ms();
+
+        // 1. Fresh `pending` assignment with non-empty `worker_conversation_id` and empty `attempt_id`.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-mid-fresh"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-mid-fresh",
+                "parent_conversation_id": "coord-skip",
+                "worker_conversation_id": "worker-mid-fresh",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "pending",
+                "attempt_id": "",
+                "task_id": "",
+                "created_at_ms": now,
+                "updated_at_ms": now,
+            }),
+        );
+
+        // 2. `pending` assignment with empty `attempt_id` and omitted timestamps (fail-closed).
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-mid-notime"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-mid-notime",
+                "parent_conversation_id": "coord-skip",
+                "worker_conversation_id": "worker-mid-notime",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "pending",
+                "attempt_id": "",
+                "task_id": "",
+            }),
+        );
+
+        // 3. Accepted unbound `pending` attempt (`dispatch_worker: false` -> `taskId == ""`).
+        let created = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": "worker-unbound",
+                    "user_id": OWNER_ID,
+                    "command_id": "create-unbound-worker",
+                    "lane_id": "main",
+                    "output_actor": "assistant",
+                    "kind": "reply",
+                    "input_actor": "virtual_user",
+                    "input_kind": "input",
+                    "dispatch_worker": false,
+                    "dispatch_mode": tofu_contracts::conversation_dispatch::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+                    "require_new_conversation": true,
+                    "require_lane_idle": false,
+                    "reject_if_human_queued": false,
+                    "input_projection": {"role": "user", "content": "hi", "timestamp": now},
+                    "conversation_defaults": {"allowCreate": true, "title": "unbound", "createdAt": now, "settings": {"model": "test-model"}},
+                    "config": {"model": "test-model"},
+                })
+                .as_object(),
+                Some("create-unbound-worker"),
+                None,
+            )
+            .expect("create unbound pending attempt");
+        let unbound_att = created["attempt"]["attemptId"]
+            .as_str()
+            .expect("unbound attemptId")
+            .to_owned();
+        assert_eq!(created["attempt"]["status"], json!("pending"));
+        assert_eq!(created["attempt"]["taskId"], json!(""));
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-unbound"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-unbound",
+                "parent_conversation_id": "coord-skip",
+                "worker_conversation_id": "worker-unbound",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "running",
+                "attempt_id": unbound_att,
+                "task_id": "",
+            }),
+        );
+
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            0,
+            "mid-launch pending rows and unbound pending attempt must be skipped"
+        );
+        assert_eq!(
+            find_assignment(&client, OWNER_ID, "asgn-mid-fresh")
+                .unwrap()
+                .unwrap()
+                .1["status"],
+            json!("pending")
+        );
+        assert_eq!(
+            find_assignment(&client, OWNER_ID, "asgn-mid-notime")
+                .unwrap()
+                .unwrap()
+                .1["status"],
+            json!("pending")
+        );
+        assert_eq!(
+            find_assignment(&client, OWNER_ID, "asgn-unbound")
+                .unwrap()
+                .unwrap()
+                .1["status"],
+            json!("running")
+        );
+
+        // 4. Dead running assignment skipped when `queue.list` returns Err (fail-closed), then settled once recovered.
+        create_conv(&client, "worker-qfail", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-qfail"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-qfail",
+                "parent_conversation_id": "coord-skip",
+                "worker_conversation_id": "worker-qfail",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "running",
+                "attempt_id": "att-missing-qfail",
+                "task_id": "conversation-attempt:att-missing-qfail",
+            }),
+        );
+        proxy.set_fail_op(Some("queue.list"));
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            0,
+            "queue.list failure must fail closed and skip killing assignment"
+        );
+        assert_eq!(
+            find_assignment(&client, OWNER_ID, "asgn-qfail")
+                .unwrap()
+                .unwrap()
+                .1["status"],
+            json!("running")
+        );
+
+        proxy.set_fail_op(None);
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            1
+        );
+        let settled = find_assignment(&client, OWNER_ID, "asgn-qfail")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(settled["status"], json!("failed"));
+        assert_eq!(settled["error_detail"], json!("orphaned_no_live_worker"));
+
+        // 5. Stale `pending` assignment past `WORKER_LEASE_MS` with dead parent is reaped.
+        let stale_ts = now.saturating_sub(crate::engine::serve::WORKER_LEASE_MS + 10_000);
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-mid-stale"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-mid-stale",
+                "parent_conversation_id": "coord-skip",
+                "parent_task_id": "task-dead-parent",
+                "worker_conversation_id": "worker-mid-stale",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "pending",
+                "attempt_id": "",
+                "task_id": "",
+                "created_at_ms": stale_ts,
+                "updated_at_ms": stale_ts,
+            }),
+        );
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            1
+        );
+        assert_eq!(
+            find_assignment(&client, OWNER_ID, "asgn-mid-stale")
+                .unwrap()
+                .unwrap()
+                .1["status"],
+            json!("failed")
+        );
+    }
+
+    #[test]
+    fn settle_defers_parent_notified_status_until_wake_succeeds_and_sweep_retries_same_cmd() {
+        let db = IsolatedDb::start("wake-retry");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("wake-retry-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "coord-wake", &proj_str, "project_coordinator_l1");
+
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-wake-1"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-wake-1",
+                "parent_conversation_id": "coord-wake",
+                "worker_conversation_id": "worker-wake-1",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "title": "Wake test",
+                "status": "running",
+                "attempt_id": "att-w1",
+            }),
+        );
+        // Coordinator-cancelled row without `settled_attempt_id` must NOT be woken by sweep.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-cancelled-by-coord"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-cancelled-by-coord",
+                "parent_conversation_id": "coord-wake",
+                "worker_conversation_id": "worker-cancelled-by-coord",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "cancelled",
+                "attempt_id": "att-c1",
+            }),
+        );
+
+        let expected_cmd = worker_wake_command_id("asgn-wake-1", "att-w1", "completed");
+        let scope = json!({
+            "assignmentId": "asgn-wake-1",
+            "parentConversationId": "coord-wake",
+            "projectPath": proj_str,
+            "workspace": proj_str,
+            "title": "Wake test",
+        });
+
+        proxy.take_recorded();
+        proxy.set_fail_op(Some("turn.create_pair"));
+        settle_delegated_worker_attempt(
+            &client,
+            OWNER_ID,
+            "worker-wake-1",
+            Some("att-w1"),
+            &scope,
+            "completed",
+            "done",
+            None,
+            &data_root.0,
+            None,
+        );
+        let first_cmds: Vec<Option<String>> = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "turn.create_pair")
+            .map(|(_, cmd)| cmd)
+            .collect();
+        assert_eq!(first_cmds, vec![Some(expected_cmd.clone())]);
+
+        let after_fail = find_assignment(&client, OWNER_ID, "asgn-wake-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(after_fail["status"], json!("completed"));
+        assert_eq!(after_fail["settled_attempt_id"], json!("att-w1"));
+        assert!(
+            after_fail.get("parent_notified_status").is_none(),
+            "parent_notified_status must stay unset when wake fails: {after_fail}"
+        );
+
+        // Once storage recovers, sweep retries with the exact same deterministic wake_cmd.
+        proxy.set_fail_op(None);
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            1
+        );
+        let retry_cmds: Vec<Option<String>> = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "turn.create_pair")
+            .map(|(_, cmd)| cmd)
+            .collect();
+        assert_eq!(retry_cmds, vec![Some(expected_cmd)]);
+
+        let after_ok = find_assignment(&client, OWNER_ID, "asgn-wake-1")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(after_ok["parent_notified_status"], json!("completed"));
+        assert_eq!(after_ok["parent_notified_attempt_id"], json!("att-w1"));
+
+        // Cancelled row without `settled_attempt_id` stayed untouched, and next sweep is a no-op.
+        let cancelled = find_assignment(&client, OWNER_ID, "asgn-cancelled-by-coord")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert!(cancelled.get("parent_notified_status").is_none());
+        assert_eq!(
+            reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None),
+            0
+        );
+    }
+
+    #[test]
+    fn reconcile_converges_waiting_deps_missing_prereq_crashed_launching_and_legacy_key() {
+        let db = IsolatedDb::start("dag-sweep");
+        let proxy = FaultProxy::start(db.port);
+        let client = proxy.client();
+        let data_root = ScratchDir::new("dag-sweep-data");
+        let proj = data_root.0.join("repo");
+        init_repo(&proj);
+        let proj_str = normalize_project_path(&proj.to_string_lossy());
+        create_conv(&client, "coord-dag", &proj_str, "project_coordinator_l1");
+        let now = now_unix_ms();
+        let stale_ts = now.saturating_sub(crate::engine::serve::WORKER_LEASE_MS + 10_000);
+
+        // Completed & already-notified prerequisite.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-prereq-done"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-prereq-done",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-prereq-done",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "completed",
+                "settled_attempt_id": "att-done",
+                "parent_notified_status": "completed",
+                "parent_notified_attempt_id": "att-done",
+            }),
+        );
+
+        // Stranded `waiting_dependencies` whose prerequisite is already completed.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-dep-ready"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-dep-ready",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-dep-ready",
+                "project_path": proj_str,
+                "status": "waiting_dependencies",
+                "dependencies": ["asgn-prereq-done"],
+                "waiting_on": ["asgn-prereq-done"],
+                "pending_launch": {
+                    "objective": "Run ready dependent",
+                    "title": "Ready dep",
+                    "read_only": true,
+                    "use_worktree": false,
+                    "worker_model": "test-model",
+                },
+            }),
+        );
+
+        // Stranded `waiting_dependencies` with missing prerequisite + transitive dependent.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-dep-missing"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-dep-missing",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-dep-missing",
+                "project_path": proj_str,
+                "status": "waiting_dependencies",
+                "dependencies": ["asgn-never-existed"],
+                "waiting_on": ["asgn-never-existed"],
+            }),
+        );
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-dep-transitive"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-dep-transitive",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-dep-transitive",
+                "project_path": proj_str,
+                "status": "waiting_dependencies",
+                "dependencies": ["asgn-dep-missing"],
+                "waiting_on": ["asgn-dep-missing"],
+            }),
+        );
+
+        // Stale crashed `launching` with intact `pending_launch` and no live worker/conversation.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-crashed-launch"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-crashed-launch",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-crashed-launch",
+                "project_path": proj_str,
+                "status": "launching",
+                "dependencies": ["asgn-prereq-done"],
+                "updated_at_ms": stale_ts,
+                "pending_launch": {
+                    "objective": "Recover crashed launch",
+                    "title": "Recovered launch",
+                    "read_only": true,
+                    "use_worktree": false,
+                    "worker_model": "test-model",
+                },
+            }),
+        );
+
+        // Fresh `launching` within `WORKER_LEASE_MS` must NOT be stolen.
+        seed_assignment(
+            &client,
+            &worker_assignment_key(OWNER_ID, "asgn-fresh-launch"),
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-fresh-launch",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-fresh-launch",
+                "project_path": proj_str,
+                "status": "launching",
+                "dependencies": ["asgn-prereq-done"],
+                "updated_at_ms": now,
+                "pending_launch": {
+                    "objective": "In-flight launch",
+                    "title": "Fresh launch",
+                    "read_only": true,
+                    "use_worktree": false,
+                    "worker_model": "test-model",
+                },
+            }),
+        );
+
+        // Legacy unprefixed `asgn-*` key.
+        create_conv(&client, "worker-legacy-dead", &proj_str, "task_worker_l2");
+        seed_assignment(
+            &client,
+            "asgn-legacy-dead",
+            json!({
+                "owner": OWNER_ID,
+                "assignment_id": "asgn-legacy-dead",
+                "parent_conversation_id": "coord-dag",
+                "worker_conversation_id": "worker-legacy-dead",
+                "project_path": proj_str,
+                "workspace": proj_str,
+                "status": "running",
+                "attempt_id": "att-legacy-missing",
+                "task_id": "conversation-attempt:att-legacy-missing",
+            }),
+        );
+
+        let count = reconcile_orphaned_delegated_workers(&client, OWNER_ID, &data_root.0, None);
+        assert_eq!(
+            count, 5,
+            "expected ready+missing+transitive+crashed_launch+legacy"
+        );
+
+        let ready = find_assignment(&client, OWNER_ID, "asgn-dep-ready")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(ready["status"], json!("running"), "{ready}");
+        assert!(ready.get("pending_launch").is_none());
+
+        let missing = find_assignment(&client, OWNER_ID, "asgn-dep-missing")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(missing["status"], json!("blocked"), "{missing}");
+        assert_eq!(missing["blocked_by"], json!("asgn-never-existed"));
+
+        let trans = find_assignment(&client, OWNER_ID, "asgn-dep-transitive")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(trans["status"], json!("blocked"), "{trans}");
+        assert_eq!(trans["blocked_by"], json!("asgn-dep-missing"));
+
+        let crashed = find_assignment(&client, OWNER_ID, "asgn-crashed-launch")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(crashed["status"], json!("running"), "{crashed}");
+        assert!(crashed.get("pending_launch").is_none());
+
+        let fresh = find_assignment(&client, OWNER_ID, "asgn-fresh-launch")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(fresh["status"], json!("launching"), "{fresh}");
+
+        let legacy = find_assignment(&client, OWNER_ID, "asgn-legacy-dead")
+            .unwrap()
+            .unwrap()
+            .1;
+        assert_eq!(legacy["status"], json!("failed"), "{legacy}");
+        assert_eq!(legacy["error_detail"], json!("orphaned_no_live_worker"));
+
+        // Verify `release_dependent_assignments` performs a single snapshot scan across multi-hop BFS.
+        for (aid, dep) in [
+            ("asgn-bfs-1", "asgn-bfs-root"),
+            ("asgn-bfs-2", "asgn-bfs-1"),
+            ("asgn-bfs-3", "asgn-bfs-2"),
+        ] {
+            seed_assignment(
+                &client,
+                &worker_assignment_key(OWNER_ID, aid),
+                json!({
+                    "owner": OWNER_ID,
+                    "assignment_id": aid,
+                    "parent_conversation_id": "coord-dag",
+                    "worker_conversation_id": format!("worker-{aid}"),
+                    "project_path": proj_str,
+                    "status": "waiting_dependencies",
+                    "dependencies": [dep],
+                    "waiting_on": [dep],
+                }),
+            );
+        }
+        proxy.take_recorded();
+        let (_, blocked) = release_dependent_assignments(
+            &client,
+            OWNER_ID,
+            "coord-dag",
+            "asgn-bfs-root",
+            "failed",
+            &data_root.0,
+        );
+        assert_eq!(blocked.len(), 3);
+        let list_calls = proxy
+            .take_recorded()
+            .into_iter()
+            .filter(|(op, _)| op == "record.list")
+            .count();
+        assert_eq!(
+            list_calls, 2,
+            "expected exactly 1 prefixed + 1 legacy record.list call across 3-hop BFS, got {list_calls}"
         );
     }
 }

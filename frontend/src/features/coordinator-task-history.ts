@@ -87,7 +87,9 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
   let details: ReturnType<typeof createDialog> | null = null;
   let reading: AbortController | null = null, readingMore: AbortController | null = null;
   let rows: HistoryRow[] = [], offsets = rowOffsets([], ROW_HEIGHTS), taskPositions: number[] = [];
-  const mounted = new Map<string, { el: HTMLElement; signature: string }>();
+  type TaskShell = ReturnType<typeof taskShell>;
+  type RowView = { el: HTMLElement; reusable?: TaskShell };
+  const mounted = new Map<string, RowView & { signature: string }>();
 
   const root = node('div', 'coordinator-history');
   root.style.setProperty('--coordinator-history-group-height', `${ROW_HEIGHTS.group}px`);
@@ -124,18 +126,13 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     return element;
   }
 
-  function taskRow(task: CoordinatorProgressHistoryTask): HTMLElement {
-    const at = now();
-    const say = (text: string) => displayed(text, task.translation);
+  function taskShell(task: CoordinatorProgressHistoryTask, status: Parameters<typeof coordinatorProgressGlyph>[0], key: string) {
     const row = node('article', 'coordinator-history-task');
     row.dataset.status = task.status;
     if (task.dropped) row.dataset.dropped = 'true';
     const line = node('div', 'coordinator-history-task-line');
-    const status = task.dropped ? 'dropped' : coordinatorTaskStatus(task.status, task.reason, task.blocker);
     const glyph = coordinatorProgressGlyph(status);
-    const title = node('span', 'coordinator-history-task-title', say(task.title));
-    title.id = `coordinator-history-${task.key}`;
-    row.setAttribute('aria-labelledby', title.id);
+    const title = node('span', 'coordinator-history-task-title');
     line.append(glyph, title);
     if (task.onBoard) line.append(badge('board', t('coordinatorHistory.onBoard')));
     if (task.dropped) line.append(badge('dropped', groupLabel('dropped')));
@@ -143,21 +140,42 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     if (status === 'limited') line.append(badge('limit', t('coordinatorProgress.status.limited')));
     if (status === 'cancelled') line.append(badge('cancelled', t('coordinatorProgress.status.cancelled')));
     if (task.status === 'completed') line.append(badge('completed', t('coordinatorProgress.status.completed')));
+    const note = node('div', 'coordinator-history-task-note');
+    const meta = node('div', 'coordinator-history-task-meta');
+    const factsLabel = node('span', 'coordinator-history-task-facts');
+    meta.append(factsLabel);
+    row.append(line, note, meta);
+    return { key, row, title, note, meta, factsLabel };
+  }
+
+  function taskRow(task: CoordinatorProgressHistoryTask, outgoing: Map<string, TaskShell[]>): RowView {
+    const at = now();
+    const say = (text: string) => displayed(text, task.translation);
+    const status = task.dropped ? 'dropped' : coordinatorTaskStatus(task.status, task.reason, task.blocker);
     const reason = task.reason ? say(task.reason) : undefined;
     const progress = task.progress ? say(task.progress) : undefined;
     const explanation = coordinatorTaskExplanation(status, reason, progress, task.blocker);
-    const note = node('div', 'coordinator-history-task-note', explanation);
+    // A disclosure captures the task in a closure. A deadline adds its own
+    // dated badge. Neither can move to a different task.
+    const plain = !task.dropped && !reason && !task.dueOutcome;
+    const key = `${document.documentElement.lang}:${task.status}:${status}:${task.onBoard}`;
+    const shell = (plain && outgoing.get(key)?.pop()) || taskShell(task, status, key);
+    const { row, title, note, meta, factsLabel } = shell;
+    const label = say(task.title);
+    title.textContent = label;
+    title.id = `coordinator-history-${task.key}`;
+    row.setAttribute('aria-labelledby', title.id);
+    note.textContent = explanation ?? '';
     const facts = [t('coordinatorHistory.firstSeen', { time: when(task.firstSeenAt, at) }),
       t(task.onBoard ? 'coordinatorHistory.updated' : 'coordinatorHistory.lastSeen', { time: when(task.onBoard ? task.changedAt : task.lastSeenAt, at) })];
     if (task.formerTitles?.length) facts.push(t('coordinatorHistory.formerTitles', { titles: task.formerTitles.map(say).join(' / ') }));
     // The promise leads the time facts, so it stays visible however narrow the row.
-    const meta = node('div', 'coordinator-history-task-meta');
     if (task.dueOutcome && task.dueAt !== undefined) {
-      meta.append(badge(`due-${task.dueOutcome}`, t(`coordinatorHistory.due.${task.dueOutcome}`, { time: when(task.dueAt, at) })));
+      meta.prepend(badge(`due-${task.dueOutcome}`, t(`coordinatorHistory.due.${task.dueOutcome}`, { time: when(task.dueAt, at) })));
     }
-    meta.append(node('span', 'coordinator-history-task-facts', facts.join(' · ')));
+    factsLabel.textContent = facts.join(' · ');
     // Each line is cut to fit its fixed row; the tooltip keeps every text.
-    row.title = [...new Set([say(task.title), task.title]),
+    row.title = [...new Set([label, task.title]),
       ...(task.formerTitles ?? []).map(former => t('coordinatorHistory.formerTitles', { titles: say(former) })),
       explanation].filter(Boolean).join('\n');
     if (task.dropped || reason) {
@@ -173,8 +191,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
       } });
       meta.append(button);
     }
-    row.append(line, note, meta);
-    return row;
+    return { el: row, reusable: plain ? shell : undefined };
   }
 
   function groupRow(row: Extract<HistoryRow, { kind: 'group' }>): HTMLElement {
@@ -202,6 +219,19 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     if (!alive) return;
     const [first, end] = visibleRange(offsets, viewport.scrollTop, viewport.clientHeight);
     const shown = new Set<string>();
+    for (let index = first; index < end; index++) shown.add(rows[index].id);
+    // Only reuse elements leaving this window. There is no offscreen cache.
+    const outgoing = new Map<string, TaskShell[]>();
+    for (const [id, { el, reusable }] of mounted) {
+      if (shown.has(id)) continue;
+      el.remove();
+      mounted.delete(id);
+      if (reusable) {
+        const group = outgoing.get(reusable.key);
+        if (group) group.push(reusable);
+        else outgoing.set(reusable.key, [reusable]);
+      }
+    }
     const total = String(historyTotal(state.counts, state.filter));
     let previous: Element | null = null;
     for (let index = first; index < end; index++) {
@@ -212,12 +242,11 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
         : rowSignature(row);
       let entry = mounted.get(row.id);
       if (!entry || entry.signature !== signature) {
-        const element = row.kind === 'group' ? groupRow(row) : taskRow(row.task);
-        entry?.el.replaceWith(element);
-        entry = { el: element, signature };
+        const view = row.kind === 'group' ? { el: groupRow(row) } : taskRow(row.task, outgoing);
+        entry?.el.replaceWith(view.el);
+        entry = { ...view, signature };
         mounted.set(row.id, entry);
       }
-      shown.add(row.id);
       const element = entry.el;
       const offset = `translateY(${offsets[index]}px)`;
       if (element.style.transform !== offset) element.style.transform = offset;
@@ -229,9 +258,6 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
       const anchor: Element | null = previous ? previous.nextElementSibling : content.firstElementChild;
       if (anchor !== element) content.insertBefore(element, anchor);
       previous = element;
-    }
-    for (const [id, entry] of mounted) {
-      if (!shown.has(id)) { entry.el.remove(); mounted.delete(id); }
     }
     if (end === rows.length && state.nextCursor && !loading && !loadingMore && !moreFailed) void loadMore();
   }

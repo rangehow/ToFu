@@ -290,6 +290,7 @@ mod linux {
         ino: u64,
         on_wake: Arc<dyn Fn() + Send + Sync>,
         probe: Option<Probe>,
+        awaiting_prompt: bool,
         next_id: u64,
         waiting: Option<StdinWaiter>,
         confirmation: Option<mpsc::Receiver<bool>>,
@@ -318,6 +319,7 @@ mod linux {
                 ino,
                 on_wake,
                 probe: None,
+                awaiting_prompt: false,
                 next_id: 0,
                 waiting: None,
                 confirmation: None,
@@ -327,15 +329,14 @@ mod linux {
         }
 
         pub(in crate::engine::tools) fn is_waiting(&self) -> bool {
-            self.waiting.is_some() || !self.bytes.is_empty()
+            self.awaiting_prompt || self.waiting.is_some() || !self.bytes.is_empty()
         }
 
-        /// True when blocked exclusively on a human stdin response (no pending
-        /// confirmation or buffered write), so the foreground loop can park on
-        /// its condvar with zero polling until `CommandStdinRegistry::respond`
-        /// fires `on_wake`.
-        pub(in crate::engine::tools) fn is_awaiting_human(&self) -> bool {
-            self.waiting.is_some() && self.confirmation.is_none() && self.bytes.is_empty()
+        /// Draining an observed prompt and receiving human input both wake
+        /// the foreground loop directly. Confirmation and writes need polling.
+        pub(in crate::engine::tools) fn can_park(&self) -> bool {
+            self.awaiting_prompt
+                || (self.waiting.is_some() && self.confirmation.is_none() && self.bytes.is_empty())
         }
 
         fn pipe_empty(&self) -> bool {
@@ -416,9 +417,19 @@ mod linux {
                     self.probe.insert(started)
                 }
             };
-            match probe.sample() {
+            let sample = if self.awaiting_prompt {
+                Ok(Some(Reader::Interactive))
+            } else {
+                probe.sample()
+            };
+            match sample {
                 Ok(Some(Reader::StreamConsumer | Reader::Unavailable)) | Err(_) => false,
                 Ok(Some(Reader::Interactive)) if self.pipe_empty() => {
+                    let Some(prompt) = (events.take_prompt)() else {
+                        self.awaiting_prompt = true;
+                        return true;
+                    };
+                    self.awaiting_prompt = false;
                     self.next_id += 1;
                     let digest =
                         Sha256::digest(format!("{}:{}", events.operation_id, self.next_id));
@@ -432,9 +443,10 @@ mod linux {
                     ) else {
                         return false;
                     };
-                    let Some(confirmation) =
-                        (events.publish)("stdin_request", serde_json::json!({"stdinId": id}))
-                    else {
+                    let Some(confirmation) = (events.publish)(
+                        "stdin_request",
+                        serde_json::json!({"stdinId": id, "prompt":prompt}),
+                    ) else {
                         return false;
                     };
                     match confirmation.try_recv() {

@@ -7,6 +7,7 @@ description = "Resident agent execution core: model rounds, tool effects, settle
 publish = false
 
 [dependencies]
+tempfile.workspace = true
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
@@ -60,6 +61,9 @@ tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }
 url.workspace = true
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["event"] }
 
 [dev-dependencies]
 tofu-db = { path = "../tofu-db", default-features = false }

@@ -8,6 +8,11 @@ and PDF validation determine success. PDF, normalized SyncTeX and source
 manifest share one immutable build receipt. Location reads verify those
 artifacts and never recompile or read the changed source tree.
 
+The explicit local build keeps the final TeX label lines in memory for
+pagination checks before the temporary output directory disappears. Reading
+the project tree can yield missing or stale labels. Only successful builds
+return these diagnostics. The auxiliary file stays outside the artifact bundle.
+
 Source scans consume all directory entries incrementally without a private scan quota.
 The copied manifest is checked against both file content and a second inventory
 of file identities and membership; directory signatures also detect additions

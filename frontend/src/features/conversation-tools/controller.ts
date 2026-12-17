@@ -13,6 +13,9 @@ import type { Translator } from '../../i18n';
 import { createLifecycleScope, type LifecycleScope } from '../../lifecycle';
 import type { ToolInventoryItem, ToolInventorySnapshot } from '../settings/tools-inventory';
 
+export type ToolProfile = 'full' | 'coding' | 'minimal';
+export type SelectableToolProfile = 'full' | 'coding';
+
 export interface ObservedConversationTool {
   readonly name: string;
   readonly source: 'called' | 'discovered';
@@ -28,6 +31,9 @@ export interface ConversationToolsPorts {
   readonly restoreAll: () => boolean;
   readonly getObservedTools: () => readonly ObservedConversationTool[];
   readonly onDisabledToolsChanged?: (listener: (rules: readonly string[]) => void) => () => void;
+  readonly getToolProfile?: () => ToolProfile;
+  readonly setToolProfile?: (profile: SelectableToolProfile) => boolean;
+  readonly onToolProfileChanged?: (listener: (profile: ToolProfile) => void) => () => void;
 }
 
 export interface ConversationToolsController {
@@ -173,6 +179,20 @@ export function createConversationToolsController(
     panel.style.width = `${panelW}px`;
     panel.style.left = `${left}px`;
     panel.style.bottom = `${bottom}px`;
+  }
+
+  function renderProfile(panel: HTMLElement): void {
+    const profile: ToolProfile = ports.getToolProfile ? ports.getToolProfile() : 'full';
+    panel.querySelectorAll<HTMLButtonElement>('[data-ct-profile]').forEach((btn) => {
+      const value = btn.dataset.ctProfile;
+      const active = value === profile;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const note = panel.querySelector<HTMLElement>('[data-ct-profile-note]');
+    if (note) {
+      note.hidden = profile === 'full';
+    }
   }
 
   function renderBody(panel: HTMLElement): void {
@@ -350,14 +370,25 @@ export function createConversationToolsController(
     panel.setAttribute('aria-label', t('convTools.title'));
     panel.innerHTML = `
       <div class="ct-header">
-        <div class="ct-header-text">
-          <div class="ct-title-row">
-            <span class="ct-title">${escapeHtmlText(t('convTools.title'))}</span>
-            <span class="ct-prefix-pill" title="${escapeHtmlText(t('convTools.prefixHint'))}">${escapeHtmlText(t('convTools.prefixBadge'))}</span>
+        <div class="ct-header-top">
+          <div class="ct-header-text">
+            <div class="ct-title-row">
+              <span class="ct-title">${escapeHtmlText(t('convTools.title'))}</span>
+              <span class="ct-prefix-pill" title="${escapeHtmlText(t('convTools.prefixHint'))}">${escapeHtmlText(t('convTools.prefixBadge'))}</span>
+            </div>
+            <div class="ct-subtitle">${escapeHtmlText(t('convTools.subtitle'))}</div>
           </div>
-          <div class="ct-subtitle">${escapeHtmlText(t('convTools.subtitle'))}</div>
+          <button type="button" class="ct-restore-all-btn" data-ct-restore-all hidden>${escapeHtmlText(t('convTools.restoreAll'))}</button>
         </div>
-        <button type="button" class="ct-restore-all-btn" data-ct-restore-all hidden>${escapeHtmlText(t('convTools.restoreAll'))}</button>
+        <div class="ct-profile-row">
+          <span class="ct-profile-label" id="convToolsProfileLabel">${escapeHtmlText(t('convTools.profileLabel'))}</span>
+          <div class="ct-profile-segment" role="group" aria-labelledby="convToolsProfileLabel" data-ct-profile-group>
+            <button type="button" class="ct-profile-btn" data-ct-profile="full" aria-pressed="true">${escapeHtmlText(t('convTools.profileFull'))}</button>
+            <button type="button" class="ct-profile-btn" data-ct-profile="coding" aria-pressed="false">${escapeHtmlText(t('convTools.profileCoding'))}</button>
+          </div>
+          <span class="ct-prefix-pill ct-profile-hint-pill" title="${escapeHtmlText(t('convTools.profileHint'))}">${escapeHtmlText(t('convTools.profileNextTurn'))}</span>
+        </div>
+        <div class="ct-subtitle ct-profile-note" data-ct-profile-note hidden>${escapeHtmlText(t('convTools.profileHint'))}</div>
       </div>
       <div class="ct-search-wrap">
         <input type="search" class="ct-search-input" data-ct-search placeholder="${escapeHtmlText(t('convTools.searchPlaceholder'))}" value="${escapeHtmlText(query)}" autocomplete="off" spellcheck="false" />
@@ -378,6 +409,16 @@ export function createConversationToolsController(
     scope.listen(panel, 'click', (raw) => {
       const target = raw.target instanceof Element ? raw.target : null;
       if (!target) return;
+      const profileBtn = target.closest<HTMLButtonElement>('[data-ct-profile]');
+      if (profileBtn) {
+        raw.preventDefault();
+        const next = profileBtn.dataset.ctProfile;
+        if (next === 'full' || next === 'coding') {
+          ports.setToolProfile?.(next);
+          renderProfile(panel);
+        }
+        return;
+      }
       const restoreAllBtn = target.closest('[data-ct-restore-all]');
       if (restoreAllBtn) {
         raw.preventDefault();
@@ -440,7 +481,14 @@ export function createConversationToolsController(
       });
       scope.add(unsub);
     }
+    if (ports.onToolProfileChanged) {
+      const unsub = ports.onToolProfileChanged(() => {
+        if (openState?.panel === panel) renderProfile(panel);
+      });
+      scope.add(unsub);
+    }
 
+    renderProfile(panel);
     renderBody(panel);
     searchInput?.focus({ preventScroll: true });
 

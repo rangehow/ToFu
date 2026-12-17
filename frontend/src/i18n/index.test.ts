@@ -338,3 +338,102 @@ it('recovers via fallback fetch on unexpected cross-domain lookup and reports ge
   await vi.waitFor(() => expect(lookup(i18n.t, 'paper.title')).toBe('论文'));
   expect(warn.mock.calls).toEqual([['[i18n] missing zh:paper.doesNotExist']]);
 });
+
+it('does not poison missing-key tracking on transient lazy-domain fetch failure and retries on online recovery', async () => {
+  let paperOnline = false;
+  let paperFetches = 0;
+  const fetchMock = vi.fn(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/zh.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({ 'mobile.medium': '中' }) };
+    }
+    if (raw.includes('/zh.generated.paper')) {
+      paperFetches += 1;
+      if (!paperOnline) {
+        throw new TypeError('Failed to fetch');
+      }
+      return { ok: true, status: 200, json: async () => ({ 'paper.title': '论文' }) };
+    }
+    throw new Error(`unexpected URL ${raw}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const i18n = await import('./index');
+  await i18n.ready();
+
+  // First lookup triggers fallback fetch (initial + cache reload inside fetchCatalogWithReload), both fail.
+  expect(lookup(i18n.t, 'paper.title')).toBe('paper.title');
+  expect(lookup(i18n.t, 'paper.other')).toBe('paper.other');
+  await vi.waitFor(() => expect(paperFetches).toBe(2));
+  await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+
+  // No spurious [i18n] missing warning for valid keys during transient failure.
+  expect(String(warn.mock.calls[0][0])).toContain('[i18n] domain load failed');
+  expect(String(warn.mock.calls[0][0])).not.toContain('[i18n] missing');
+
+  // Subsequent lookups while still failed must not spin on fetch or spam warnings.
+  expect(lookup(i18n.t, 'paper.title')).toBe('paper.title');
+  expect(lookup(i18n.t, 'paper.title')).toBe('paper.title');
+  await Promise.resolve();
+  expect(paperFetches).toBe(2);
+  expect(warn).toHaveBeenCalledTimes(1);
+
+  // Browser online event clears the failure gate so the next lookup retries and resolves.
+  paperOnline = true;
+  window.dispatchEvent(new Event('online'));
+  expect(lookup(i18n.t, 'paper.title')).toBe('paper.title');
+  expect(lookup(i18n.t, 'paper.actuallyMissing')).toBe('paper.actuallyMissing');
+  await vi.waitFor(() => expect(lookup(i18n.t, 'paper.title')).toBe('论文'));
+  expect(paperFetches).toBe(3);
+
+  // Only the genuinely absent key is reported missing once the domain loaded.
+  const missingCalls = warn.mock.calls.filter(([msg]) => String(msg).startsWith('[i18n] missing'));
+  expect(missingCalls).toEqual([['[i18n] missing zh:paper.actuallyMissing']]);
+});
+
+it('retries a transiently failed lazy domain on explicit ensureI18nDomains and clearFailedI18nDomains', async () => {
+  let settingsOnline = false;
+  let paperOnline = false;
+  let settingsFetches = 0;
+  let paperFetches = 0;
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    const raw = String(url);
+    if (raw.includes('/zh.generated.core')) {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    if (raw.includes('/zh.generated.settings')) {
+      settingsFetches += 1;
+      if (!settingsOnline) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ 'settings.theme': '主题' }) };
+    }
+    if (raw.includes('/zh.generated.paper')) {
+      paperFetches += 1;
+      if (!paperOnline) return { ok: false, status: 503, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ 'paper.title': '论文' }) };
+    }
+    throw new Error(`unexpected URL ${raw}`);
+  }));
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  const i18n = await import('./index');
+  await i18n.ready();
+
+  expect(i18n.clearFailedI18nDomains()).toBe(false);
+  lookup(i18n.t, 'settings.theme');
+  await vi.waitFor(() => expect(settingsFetches).toBe(2));
+
+  // Explicit ensureI18nDomains bypasses the failed-domain suppression immediately.
+  settingsOnline = true;
+  await i18n.ensureI18nDomains('settings');
+  expect(lookup(i18n.t, 'settings.theme')).toBe('主题');
+
+  // Backend recovery clears remaining failed domains via clearFailedI18nDomains().
+  lookup(i18n.t, 'paper.title');
+  await vi.waitFor(() => expect(paperFetches).toBe(2));
+  await vi.waitFor(() => expect(i18n.clearFailedI18nDomains()).toBe(true));
+  expect(i18n.clearFailedI18nDomains()).toBe(false);
+  paperOnline = true;
+  lookup(i18n.t, 'paper.title');
+  await vi.waitFor(() => expect(lookup(i18n.t, 'paper.title')).toBe('论文'));
+});

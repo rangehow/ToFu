@@ -12,7 +12,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::{
-    open_post_stream, request_bytes, sse_channel_response, OpenedStreamResponse,
+    open_post_stream, request_bytes, sse_channel_response, OpenedStreamResponse, OutboundError,
 };
 use crate::routes::llm_live::{
     apply_session_affinity_headers, build_upstream_chat_request_with_options,
@@ -263,6 +263,102 @@ fn chat_messages_to_responses_input_items(messages: &[Value]) -> Vec<Value> {
     items
 }
 
+type UpstreamRequest = (String, Vec<(String, String)>, Vec<u8>);
+type UpstreamFailure = (StatusCode, String);
+
+fn connection_failure(
+    routes: &NativeRoutes,
+    cand: &routing::CompatCandidate,
+    error: OutboundError,
+) -> UpstreamFailure {
+    let (status, kind) = if error.timed_out {
+        (StatusCode::GATEWAY_TIMEOUT, "connect_timeout")
+    } else {
+        (StatusCode::BAD_GATEWAY, "connection_error")
+    };
+    routing::record_candidate_failure(routes, cand, None, kind);
+    (status, error.detail)
+}
+
+fn no_route() -> UpstreamFailure {
+    (
+        StatusCode::BAD_GATEWAY,
+        "All upstream routes failed".to_owned(),
+    )
+}
+
+enum BlockingKind {
+    Completion,
+    Embedding,
+}
+
+/// Try exactly the ranked candidates. Only a complete reply marks a completion route healthy.
+/// Embeddings use the provider JSON directly and have their own request deadline.
+async fn request_blocking_candidate<'a>(
+    routes: &NativeRoutes,
+    candidates: &'a [routing::CompatCandidate],
+    kind: BlockingKind,
+    build: impl Fn(&routing::CompatCandidate) -> UpstreamRequest,
+) -> Result<(&'a routing::CompatCandidate, Value), UpstreamFailure> {
+    let timeout = match kind {
+        BlockingKind::Completion => 180,
+        BlockingKind::Embedding => 60,
+    };
+    let mut last_err = None;
+    for cand in candidates {
+        let (url, headers, body) = build(cand);
+        let response = match request_bytes(
+            "POST",
+            &url,
+            &headers,
+            Some(body),
+            timeout,
+            false,
+            16 * 1024 * 1024,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_err = Some(connection_failure(routes, cand, error));
+                continue;
+            }
+        };
+        let status = response.status;
+        let body = &response.body;
+        if !(200..300).contains(&status) {
+            let error = (
+                map_upstream_status(status),
+                extract_upstream_error_detail(status, body),
+            );
+            if !is_failover_status(status) {
+                return Err(error);
+            }
+            let failure =
+                routing::classify_http_failure_kind(status, &String::from_utf8_lossy(body));
+            routing::record_candidate_failure(routes, cand, Some(i64::from(status)), failure);
+            last_err = Some(error);
+            continue;
+        }
+        let raw = match kind {
+            BlockingKind::Embedding => serde_json::from_slice(body).unwrap_or_else(|_| json!({})),
+            BlockingKind::Completion => {
+                match parse_blocking_completion(&cand.target.protocol, body) {
+                    Ok(raw) => raw,
+                    Err(detail) => {
+                        routing::record_candidate_failure(routes, cand, None, "malformed_response");
+                        last_err = Some((StatusCode::BAD_GATEWAY, detail.to_owned()));
+                        continue;
+                    }
+                }
+            }
+        };
+        routing::record_candidate_success(routes, cand);
+        return Ok((cand, raw));
+    }
+    Err(last_err.unwrap_or_else(no_route))
+}
+
 /// Probe streaming candidates in rank order BEFORE returning HTTP 200 SSE.
 /// Records candidate success/failure into `routes.route_health` identically to
 /// the blocking failover loop so 429/401/402/5xx/connect errors transparently
@@ -271,14 +367,13 @@ async fn open_streaming_candidate_with_failover<F>(
     routes: &NativeRoutes,
     candidates: &[routing::CompatCandidate],
     mut build_req: F,
-) -> Result<(usize, OpenedStreamResponse), (StatusCode, String)>
+) -> Result<(usize, OpenedStreamResponse), UpstreamFailure>
 where
-    F: FnMut(&routing::CompatCandidate) -> (String, Vec<(String, String)>, Vec<u8>),
+    F: FnMut(&routing::CompatCandidate) -> UpstreamRequest,
 {
-    let mut last_err: Option<(StatusCode, String)> = None;
+    let mut last_err = None;
     let mut exhausted_scopes: HashSet<String> = HashSet::new();
     for (idx, cand) in candidates.iter().enumerate() {
-        let has_more = idx + 1 < candidates.len();
         if last_err.is_some()
             && routing::quota_scope_key(cand).is_some_and(|k| exhausted_scopes.contains(&k))
         {
@@ -305,55 +400,44 @@ where
                     }
                 }
                 last_err = Some((map_upstream_status(status), detail));
-                if has_more && is_failover_status(status) {
-                    continue;
+                if !is_failover_status(status) {
+                    break;
                 }
-                break;
             }
-            Err(e) => {
-                routing::record_candidate_failure(
-                    routes,
-                    cand,
-                    None,
-                    if e.timed_out {
-                        "connect_timeout"
-                    } else {
-                        "connection_error"
-                    },
-                );
-                last_err = Some((
-                    if e.timed_out {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
-                    e.detail,
-                ));
-                if has_more {
-                    continue;
-                }
-                break;
-            }
+            Err(error) => last_err = Some(connection_failure(routes, cand, error)),
         }
     }
-    Err(last_err.unwrap_or((
-        StatusCode::BAD_GATEWAY,
-        "All upstream routes failed".to_owned(),
-    )))
+    Err(last_err.unwrap_or_else(no_route))
+}
+
+enum CompatRoute {
+    Models,
+    Chat,
+    Embeddings,
+    Messages,
+    CountTokens,
+    Responses,
+    GetResponse(String),
+    DeleteResponse(String),
+}
+
+fn compat_route(method: &Method, path: &str) -> Option<CompatRoute> {
+    use CompatRoute::*;
+    Some(match (method, path) {
+        (&Method::GET | &Method::HEAD, "/v1/models") => Models,
+        (&Method::POST, "/v1/chat/completions") => Chat,
+        (&Method::POST, "/v1/embeddings") => Embeddings,
+        (&Method::POST, "/v1/messages") => Messages,
+        (&Method::POST, "/v1/messages/count_tokens") => CountTokens,
+        (&Method::POST, "/v1/responses") => Responses,
+        (&Method::GET | &Method::HEAD, _) => GetResponse(parse_responses_item_id(path)?),
+        (&Method::DELETE, _) => DeleteResponse(parse_responses_item_id(path)?),
+        _ => return None,
+    })
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    if *method == Method::POST {
-        return matches!(
-            path,
-            "/v1/chat/completions"
-                | "/v1/embeddings"
-                | "/v1/messages"
-                | "/v1/messages/count_tokens"
-                | "/v1/responses"
-        );
-    }
-    *method == Method::DELETE && parse_responses_item_id(path).is_some()
+    matches!(*method, Method::POST | Method::DELETE) && compat_route(method, path).is_some()
 }
 
 fn openai_error(
@@ -954,32 +1038,44 @@ pub(crate) async fn handle(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    match (method, path) {
-        (&Method::GET | &Method::HEAD, "/v1/models") => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
+    let route = compat_route(method, path)?;
+    let error = match route {
+        CompatRoute::Messages | CompatRoute::CountTokens => anthropic_error,
+        _ => openai_error,
+    };
+    let (Some(ctx), Some(owner_id)) = (principal, require_owner_id(principal)) else {
+        return Some(error(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Authentication required",
+        ));
+    };
+    if !ctx.has_scope("chat") {
+        return Some(error(
+            method,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "Missing required scope: chat",
+        ));
+    }
+    let obj = if *method == Method::POST {
+        match parse_json_body(body, headers, true, false, None) {
+            Ok(obj) => obj,
+            Err(msg) => {
+                return Some(error(
                     method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &msg,
+                ))
             }
+        }
+    } else {
+        Map::new()
+    };
+    match route {
+        CompatRoute::Models => {
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
             payload.insert(
@@ -996,42 +1092,7 @@ pub(crate) async fn handle(
                 &json!({ "object": "list", "data": models }),
             ))
         }
-        (&Method::POST, "/v1/chat/completions") => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => {
-                    return Some(openai_error(
-                        method,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &msg,
-                    ))
-                }
-            };
+        CompatRoute::Chat => {
             let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
                 return Some(openai_error(
                     method,
@@ -1104,11 +1165,12 @@ pub(crate) async fn handle(
                 input_is_anthropic: false,
             };
 
+            let build = |cand: &routing::CompatCandidate| {
+                build_upstream_chat_request_with_options(&cand.target, messages, stream, &opts)
+            };
             if stream {
-                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
-                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts)
-                })
-                .await
+                return match open_streaming_candidate_with_failover(routes, &candidates, build)
+                    .await
                 {
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
@@ -1135,163 +1197,49 @@ pub(crate) async fn handle(
                 };
             }
 
-            let mut last_err: Option<(StatusCode, String)> = None;
-            for (idx, cand) in candidates.iter().enumerate() {
-                let (url, hdrs, req_bytes) =
-                    build_upstream_chat_request_with_options(&cand.target, messages, false, &opts);
-                let has_more = idx + 1 < candidates.len();
-                match request_bytes(
-                    "POST",
-                    &url,
-                    &hdrs,
-                    Some(req_bytes),
-                    180,
+            let (cand, raw) = match request_blocking_candidate(
+                routes,
+                &candidates,
+                BlockingKind::Completion,
+                build,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err((status, detail)) => {
+                    return Some(openai_error(method, status, "upstream_error", &detail))
+                }
+            };
+            let (response_json, total_tokens) = if is_anthropic_protocol(&cand.target.protocol) {
+                anthropic_response_to_openai(&raw, &cand.target.model_id)
+            } else if is_responses_protocol(&cand.target.protocol) {
+                let converted = crate::llm_wire::responses_inbound::responses_response_to_openai(
+                    &raw,
+                    &HashMap::new(),
                     false,
-                    16 * 1024 * 1024,
-                )
-                .await
-                {
-                    Ok(r) if (200..300).contains(&r.status) => {
-                        let raw = match parse_blocking_completion(&cand.target.protocol, &r.body) {
-                            Ok(completion) => completion,
-                            Err(detail) => {
-                                routing::record_candidate_failure(
-                                    routes,
-                                    cand,
-                                    None,
-                                    "malformed_response",
-                                );
-                                last_err = Some((StatusCode::BAD_GATEWAY, detail.to_owned()));
-                                if has_more {
-                                    continue;
-                                }
-                                break;
-                            }
-                        };
-                        routing::record_candidate_success(routes, cand);
-                        let (response_json, total_tokens) =
-                            if is_anthropic_protocol(&cand.target.protocol) {
-                                anthropic_response_to_openai(&raw, &cand.target.model_id)
-                            } else if is_responses_protocol(&cand.target.protocol) {
-                                let converted =
-                                crate::llm_wire::responses_inbound::responses_response_to_openai(
-                                    &raw,
-                                    &HashMap::new(),
-                                    false,
-                                    &HashSet::new(),
-                                );
-                                let total =
-                                    converted["usage"]["total_tokens"].as_u64().unwrap_or(0);
-                                (converted, total)
-                            } else {
-                                let total =
-                                    raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
-                                        raw["usage"]["prompt_tokens"]
-                                            .as_u64()
-                                            .unwrap_or(0)
-                                            .saturating_add(
-                                                raw["usage"]["completion_tokens"]
-                                                    .as_u64()
-                                                    .unwrap_or(0),
-                                            )
-                                    });
-                                (raw, total)
-                            };
-                        routing::record_api_key_usage(
-                            routes.config_dir(),
-                            Arc::clone(&routes.rate_limiter),
-                            ctx.key_id.clone(),
-                            cand.target.model_id.clone(),
-                            total_tokens,
-                        );
-                        return Some(raw_json_response(method, StatusCode::OK, &response_json));
-                    }
-                    Ok(r) => {
-                        let raw_body = String::from_utf8_lossy(&r.body);
-                        let detail = extract_upstream_error_detail(r.status, &r.body);
-                        if is_failover_status(r.status) {
-                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
-                            routing::record_candidate_failure(
-                                routes,
-                                cand,
-                                Some(r.status as i64),
-                                kind,
-                            );
-                        }
-                        last_err = Some((map_upstream_status(r.status), detail));
-                        if has_more && is_failover_status(r.status) {
-                            continue;
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        routing::record_candidate_failure(
-                            routes,
-                            cand,
-                            None,
-                            if e.timed_out {
-                                "connect_timeout"
-                            } else {
-                                "connection_error"
-                            },
-                        );
-                        last_err = Some((
-                            if e.timed_out {
-                                StatusCode::GATEWAY_TIMEOUT
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            },
-                            e.detail,
-                        ));
-                        if has_more {
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            let (status, detail) = last_err.unwrap_or((
-                StatusCode::BAD_GATEWAY,
-                "All upstream routes failed".to_owned(),
-            ));
-            Some(openai_error(method, status, "upstream_error", &detail))
+                    &HashSet::new(),
+                );
+                let total = converted["usage"]["total_tokens"].as_u64().unwrap_or(0);
+                (converted, total)
+            } else {
+                let total = raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
+                    raw["usage"]["prompt_tokens"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_add(raw["usage"]["completion_tokens"].as_u64().unwrap_or(0))
+                });
+                (raw, total)
+            };
+            routing::record_api_key_usage(
+                routes.config_dir(),
+                Arc::clone(&routes.rate_limiter),
+                ctx.key_id.clone(),
+                cand.target.model_id.clone(),
+                total_tokens,
+            );
+            Some(raw_json_response(method, StatusCode::OK, &response_json))
         }
-        (&Method::POST, "/v1/responses") => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => {
-                    return Some(openai_error(
-                        method,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &msg,
-                    ))
-                }
-            };
+        CompatRoute::Responses => {
             let Some(input) = obj.get("input") else {
                 return Some(openai_error(
                     method,
@@ -1435,25 +1383,21 @@ pub(crate) async fn handle(
                 random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
             );
 
+            let build = |cand: &routing::CompatCandidate| {
+                if is_responses_protocol(&cand.target.protocol) {
+                    build_passthrough_responses_request(
+                        &cand.target,
+                        &passthrough_obj,
+                        stream,
+                        headers,
+                    )
+                } else {
+                    build_upstream_chat_request_with_options(&cand.target, &messages, stream, &opts)
+                }
+            };
             if stream {
-                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
-                    if is_responses_protocol(&cand.target.protocol) {
-                        build_passthrough_responses_request(
-                            &cand.target,
-                            &passthrough_obj,
-                            true,
-                            headers,
-                        )
-                    } else {
-                        build_upstream_chat_request_with_options(
-                            &cand.target,
-                            &messages,
-                            true,
-                            &opts,
-                        )
-                    }
-                })
-                .await
+                return match open_streaming_candidate_with_failover(routes, &candidates, build)
+                    .await
                 {
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
@@ -1513,194 +1457,59 @@ pub(crate) async fn handle(
                 };
             }
 
-            let mut last_err: Option<(StatusCode, String)> = None;
-            for (idx, cand) in candidates.iter().enumerate() {
-                let (url, hdrs, req_bytes) = if is_responses_protocol(&cand.target.protocol) {
-                    build_passthrough_responses_request(
-                        &cand.target,
-                        &passthrough_obj,
-                        false,
-                        headers,
-                    )
-                } else {
-                    build_upstream_chat_request_with_options(&cand.target, &messages, false, &opts)
-                };
-                let has_more = idx + 1 < candidates.len();
-                match request_bytes(
-                    "POST",
-                    &url,
-                    &hdrs,
-                    Some(req_bytes),
-                    180,
-                    false,
-                    16 * 1024 * 1024,
-                )
-                .await
-                {
-                    Ok(r) if (200..300).contains(&r.status) => {
-                        let raw = match parse_blocking_completion(&cand.target.protocol, &r.body) {
-                            Ok(v) => v,
-                            Err(detail) => {
-                                routing::record_candidate_failure(
-                                    routes,
-                                    cand,
-                                    None,
-                                    "malformed_response",
-                                );
-                                last_err = Some((StatusCode::BAD_GATEWAY, detail.to_owned()));
-                                if has_more {
-                                    continue;
-                                }
-                                break;
-                            }
-                        };
-                        routing::record_candidate_success(routes, cand);
-                        let (mut response_json, total_tokens) =
-                            if is_responses_protocol(&cand.target.protocol) {
-                                let total =
-                                    raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
-                                        raw["usage"]["input_tokens"]
-                                            .as_u64()
-                                            .unwrap_or(0)
-                                            .saturating_add(
-                                                raw["usage"]["output_tokens"].as_u64().unwrap_or(0),
-                                            )
-                                    });
-                                (raw, total)
-                            } else if is_anthropic_protocol(&cand.target.protocol) {
-                                let (openai_val, _) =
-                                    anthropic_response_to_openai(&raw, &cand.target.model_id);
-                                openai_chat_to_responses_object(
-                                    &openai_val,
-                                    &resp_id,
-                                    &cand.target.model_id,
-                                )
-                            } else {
-                                openai_chat_to_responses_object(
-                                    &raw,
-                                    &resp_id,
-                                    &cand.target.model_id,
-                                )
-                            };
-                        if let Some(ref pid) = prev_response_id {
-                            if let Some(rmap) = response_json.as_object_mut() {
-                                rmap.insert(
-                                    "previous_response_id".into(),
-                                    Value::String(pid.clone()),
-                                );
-                            }
-                        }
-                        if should_store {
-                            let stored_id = response_json
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(&resp_id)
-                                .to_owned();
-                            persist_stored_response(
-                                routes,
-                                owner_id,
-                                &stored_id,
-                                &response_json,
-                                &messages,
-                            )
-                            .await;
-                        }
-                        routing::record_api_key_usage(
-                            routes.config_dir(),
-                            Arc::clone(&routes.rate_limiter),
-                            ctx.key_id.clone(),
-                            cand.target.model_id.clone(),
-                            total_tokens,
-                        );
-                        return Some(raw_json_response(method, StatusCode::OK, &response_json));
-                    }
-                    Ok(r) => {
-                        let raw_body = String::from_utf8_lossy(&r.body);
-                        let detail = extract_upstream_error_detail(r.status, &r.body);
-                        if is_failover_status(r.status) {
-                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
-                            routing::record_candidate_failure(
-                                routes,
-                                cand,
-                                Some(r.status as i64),
-                                kind,
-                            );
-                        }
-                        last_err = Some((map_upstream_status(r.status), detail));
-                        if has_more && is_failover_status(r.status) {
-                            continue;
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        routing::record_candidate_failure(
-                            routes,
-                            cand,
-                            None,
-                            if e.timed_out {
-                                "connect_timeout"
-                            } else {
-                                "connection_error"
-                            },
-                        );
-                        last_err = Some((
-                            if e.timed_out {
-                                StatusCode::GATEWAY_TIMEOUT
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            },
-                            e.detail,
-                        ));
-                        if has_more {
-                            continue;
-                        }
-                        break;
-                    }
+            let (cand, raw) = match request_blocking_candidate(
+                routes,
+                &candidates,
+                BlockingKind::Completion,
+                build,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err((status, detail)) => {
+                    return Some(openai_error(method, status, "upstream_error", &detail))
+                }
+            };
+            let (mut response_json, total_tokens) = if is_responses_protocol(&cand.target.protocol)
+            {
+                let total = raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
+                    raw["usage"]["input_tokens"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_add(raw["usage"]["output_tokens"].as_u64().unwrap_or(0))
+                });
+                (raw, total)
+            } else if is_anthropic_protocol(&cand.target.protocol) {
+                let (openai_val, _) = anthropic_response_to_openai(&raw, &cand.target.model_id);
+                openai_chat_to_responses_object(&openai_val, &resp_id, &cand.target.model_id)
+            } else {
+                openai_chat_to_responses_object(&raw, &resp_id, &cand.target.model_id)
+            };
+            if let Some(ref pid) = prev_response_id {
+                if let Some(rmap) = response_json.as_object_mut() {
+                    rmap.insert("previous_response_id".into(), Value::String(pid.clone()));
                 }
             }
-            let (status, detail) = last_err.unwrap_or((
-                StatusCode::BAD_GATEWAY,
-                "All upstream routes failed".to_owned(),
-            ));
-            Some(openai_error(method, status, "upstream_error", &detail))
+            if should_store {
+                let stored_id = response_json
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&resp_id)
+                    .to_owned();
+                persist_stored_response(routes, owner_id, &stored_id, &response_json, &messages)
+                    .await;
+            }
+            routing::record_api_key_usage(
+                routes.config_dir(),
+                Arc::clone(&routes.rate_limiter),
+                ctx.key_id.clone(),
+                cand.target.model_id.clone(),
+                total_tokens,
+            );
+            Some(raw_json_response(method, StatusCode::OK, &response_json))
         }
-        (&Method::POST, "/v1/embeddings") => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => {
-                    return Some(openai_error(
-                        method,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &msg,
-                    ))
-                }
-            };
+        CompatRoute::Embeddings => {
             if obj.get("input").is_none() {
                 return Some(openai_error(
                     method,
@@ -1734,10 +1543,8 @@ pub(crate) async fn handle(
                     ))
                 }
             };
-            let mut last_err: Option<(StatusCode, String)> = None;
-            for (idx, cand) in candidates.iter().enumerate() {
+            let build = |cand: &routing::CompatCandidate| {
                 let target = &cand.target;
-                let has_more = idx + 1 < candidates.len();
                 let mut req_obj = obj.clone();
                 req_obj.insert("model".to_owned(), Value::String(target.wire_model.clone()));
                 let mut hdrs = vec![("Content-Type".to_owned(), "application/json".to_owned())];
@@ -1761,120 +1568,35 @@ pub(crate) async fn handle(
                 };
                 let req_bytes =
                     serde_json::to_vec(&Value::Object(req_obj)).unwrap_or_else(|_| b"{}".to_vec());
-                match request_bytes(
-                    "POST",
-                    &url,
-                    &hdrs,
-                    Some(req_bytes),
-                    60,
-                    false,
-                    16 * 1024 * 1024,
-                )
-                .await
-                {
-                    Ok(r) if (200..300).contains(&r.status) => {
-                        routing::record_candidate_success(routes, cand);
-                        let raw: Value =
-                            serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
-                        let tokens = raw["usage"]["total_tokens"]
-                            .as_u64()
-                            .or_else(|| raw["usage"]["prompt_tokens"].as_u64())
-                            .unwrap_or(0);
-                        routing::record_api_key_usage(
-                            routes.config_dir(),
-                            Arc::clone(&routes.rate_limiter),
-                            ctx.key_id.clone(),
-                            target.model_id.clone(),
-                            tokens,
-                        );
-                        return Some(raw_json_response(method, StatusCode::OK, &raw));
-                    }
-                    Ok(r) => {
-                        let raw_body = String::from_utf8_lossy(&r.body);
-                        let detail = extract_upstream_error_detail(r.status, &r.body);
-                        if is_failover_status(r.status) {
-                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
-                            routing::record_candidate_failure(
-                                routes,
-                                cand,
-                                Some(r.status as i64),
-                                kind,
-                            );
-                        }
-                        last_err = Some((map_upstream_status(r.status), detail));
-                        if has_more && is_failover_status(r.status) {
-                            continue;
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        routing::record_candidate_failure(
-                            routes,
-                            cand,
-                            None,
-                            if e.timed_out {
-                                "connect_timeout"
-                            } else {
-                                "connection_error"
-                            },
-                        );
-                        last_err = Some((
-                            if e.timed_out {
-                                StatusCode::GATEWAY_TIMEOUT
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            },
-                            e.detail,
-                        ));
-                        if has_more {
-                            continue;
-                        }
-                        break;
-                    }
+                (url, hdrs, req_bytes)
+            };
+            let (cand, raw) = match request_blocking_candidate(
+                routes,
+                &candidates,
+                BlockingKind::Embedding,
+                build,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err((status, detail)) => {
+                    return Some(openai_error(method, status, "upstream_error", &detail))
                 }
-            }
-            let (status, detail) = last_err.unwrap_or((
-                StatusCode::BAD_GATEWAY,
-                "All upstream routes failed".to_owned(),
-            ));
-            Some(openai_error(method, status, "upstream_error", &detail))
+            };
+            let tokens = raw["usage"]["total_tokens"]
+                .as_u64()
+                .or_else(|| raw["usage"]["prompt_tokens"].as_u64())
+                .unwrap_or(0);
+            routing::record_api_key_usage(
+                routes.config_dir(),
+                Arc::clone(&routes.rate_limiter),
+                ctx.key_id.clone(),
+                cand.target.model_id.clone(),
+                tokens,
+            );
+            Some(raw_json_response(method, StatusCode::OK, &raw))
         }
-        (&Method::POST, "/v1/messages/count_tokens") => {
-            let Some(ctx) = principal else {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if require_owner_id(Some(ctx)).is_none() {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            }
-            if !ctx.has_scope("chat") {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => {
-                    return Some(anthropic_error(
-                        method,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &msg,
-                    ))
-                }
-            };
+        CompatRoute::CountTokens => {
             let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
                 return Some(anthropic_error(
                     method,
@@ -1899,42 +1621,7 @@ pub(crate) async fn handle(
                 &json!({ "input_tokens": total }),
             ))
         }
-        (&Method::POST, "/v1/messages") => {
-            let Some(ctx) = principal else {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(anthropic_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let obj = match parse_json_body(body, headers, true, false, None) {
-                Ok(m) => m,
-                Err(msg) => {
-                    return Some(anthropic_error(
-                        method,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &msg,
-                    ))
-                }
-            };
+        CompatRoute::Messages => {
             let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
                 return Some(anthropic_error(
                     method,
@@ -2002,11 +1689,12 @@ pub(crate) async fn handle(
             };
             let msg_id = format!("msg_{}", random_hex(12).unwrap_or_else(|_| "0".to_owned()));
 
+            let build = |cand: &routing::CompatCandidate| {
+                build_upstream_chat_request_with_options(&cand.target, messages, stream, &opts)
+            };
             if stream {
-                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
-                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts)
-                })
-                .await
+                return match open_streaming_candidate_with_failover(routes, &candidates, build)
+                    .await
                 {
                     Ok((chosen_idx, opened)) => {
                         let cand = &candidates[chosen_idx];
@@ -2030,152 +1718,48 @@ pub(crate) async fn handle(
                 };
             }
 
-            let mut last_err: Option<(StatusCode, String)> = None;
-            for (idx, cand) in candidates.iter().enumerate() {
-                let (url, hdrs, req_bytes) =
-                    build_upstream_chat_request_with_options(&cand.target, messages, false, &opts);
-                let has_more = idx + 1 < candidates.len();
-                match request_bytes(
-                    "POST",
-                    &url,
-                    &hdrs,
-                    Some(req_bytes),
-                    180,
-                    false,
-                    16 * 1024 * 1024,
-                )
-                .await
-                {
-                    Ok(r) if (200..300).contains(&r.status) => {
-                        let raw = match parse_blocking_completion(&cand.target.protocol, &r.body) {
-                            Ok(completion) => completion,
-                            Err(detail) => {
-                                routing::record_candidate_failure(
-                                    routes,
-                                    cand,
-                                    None,
-                                    "malformed_response",
-                                );
-                                last_err = Some((StatusCode::BAD_GATEWAY, detail.to_owned()));
-                                if has_more {
-                                    continue;
-                                }
-                                break;
-                            }
-                        };
-                        routing::record_candidate_success(routes, cand);
-                        let (response_json, total_tokens) =
-                            if is_anthropic_protocol(&cand.target.protocol)
-                                && raw.get("content").is_some()
-                            {
-                                let total = raw["usage"]["input_tokens"]
-                                    .as_u64()
-                                    .unwrap_or(0)
-                                    .saturating_add(
-                                        raw["usage"]["output_tokens"].as_u64().unwrap_or(0),
-                                    );
-                                (raw, total)
-                            } else if is_responses_protocol(&cand.target.protocol) {
-                                let openai_val =
-                                crate::llm_wire::responses_inbound::responses_response_to_openai(
-                                    &raw,
-                                    &HashMap::new(),
-                                    false,
-                                    &HashSet::new(),
-                                );
-                                openai_response_to_anthropic(
-                                    &openai_val,
-                                    &msg_id,
-                                    &cand.target.model_id,
-                                )
-                            } else {
-                                openai_response_to_anthropic(&raw, &msg_id, &cand.target.model_id)
-                            };
-                        routing::record_api_key_usage(
-                            routes.config_dir(),
-                            Arc::clone(&routes.rate_limiter),
-                            ctx.key_id.clone(),
-                            cand.target.model_id.clone(),
-                            total_tokens,
-                        );
-                        return Some(raw_json_response(method, StatusCode::OK, &response_json));
-                    }
-                    Ok(r) => {
-                        let raw_body = String::from_utf8_lossy(&r.body);
-                        let detail = extract_upstream_error_detail(r.status, &r.body);
-                        if is_failover_status(r.status) {
-                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
-                            routing::record_candidate_failure(
-                                routes,
-                                cand,
-                                Some(r.status as i64),
-                                kind,
-                            );
-                        }
-                        last_err = Some((map_upstream_status(r.status), detail));
-                        if has_more && is_failover_status(r.status) {
-                            continue;
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        routing::record_candidate_failure(
-                            routes,
-                            cand,
-                            None,
-                            if e.timed_out {
-                                "connect_timeout"
-                            } else {
-                                "connection_error"
-                            },
-                        );
-                        last_err = Some((
-                            if e.timed_out {
-                                StatusCode::GATEWAY_TIMEOUT
-                            } else {
-                                StatusCode::BAD_GATEWAY
-                            },
-                            e.detail,
-                        ));
-                        if has_more {
-                            continue;
-                        }
-                        break;
-                    }
+            let (cand, raw) = match request_blocking_candidate(
+                routes,
+                &candidates,
+                BlockingKind::Completion,
+                build,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err((status, detail)) => {
+                    return Some(anthropic_error(method, status, "api_error", &detail))
                 }
-            }
-            let (status, detail) = last_err.unwrap_or((
-                StatusCode::BAD_GATEWAY,
-                "All upstream routes failed".to_owned(),
-            ));
-            Some(anthropic_error(method, status, "api_error", &detail))
+            };
+            let (response_json, total_tokens) = if is_anthropic_protocol(&cand.target.protocol)
+                && raw.get("content").is_some()
+            {
+                let total = raw["usage"]["input_tokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(raw["usage"]["output_tokens"].as_u64().unwrap_or(0));
+                (raw, total)
+            } else if is_responses_protocol(&cand.target.protocol) {
+                let openai_val = crate::llm_wire::responses_inbound::responses_response_to_openai(
+                    &raw,
+                    &HashMap::new(),
+                    false,
+                    &HashSet::new(),
+                );
+                openai_response_to_anthropic(&openai_val, &msg_id, &cand.target.model_id)
+            } else {
+                openai_response_to_anthropic(&raw, &msg_id, &cand.target.model_id)
+            };
+            routing::record_api_key_usage(
+                routes.config_dir(),
+                Arc::clone(&routes.rate_limiter),
+                ctx.key_id.clone(),
+                cand.target.model_id.clone(),
+                total_tokens,
+            );
+            Some(raw_json_response(method, StatusCode::OK, &response_json))
         }
-        (&Method::GET | &Method::HEAD, _) if parse_responses_item_id(path).is_some() => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let response_id = parse_responses_item_id(path).unwrap_or_default();
+        CompatRoute::GetResponse(response_id) => {
             match load_stored_response(routes, owner_id, &response_id).await {
                 Ok(Some(rec)) => {
                     let resp_obj = rec.get("response").cloned().unwrap_or(Value::Null);
@@ -2195,32 +1779,7 @@ pub(crate) async fn handle(
                 )),
             }
         }
-        (&Method::DELETE, _) if parse_responses_item_id(path).is_some() => {
-            let Some(ctx) = principal else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            let Some(owner_id) = require_owner_id(Some(ctx)) else {
-                return Some(openai_error(
-                    method,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "Authentication required",
-                ));
-            };
-            if !ctx.has_scope("chat") {
-                return Some(openai_error(
-                    method,
-                    StatusCode::FORBIDDEN,
-                    "permission_error",
-                    "Missing required scope: chat",
-                ));
-            }
-            let response_id = parse_responses_item_id(path).unwrap_or_default();
+        CompatRoute::DeleteResponse(response_id) => {
             match load_stored_response(routes, owner_id, &response_id).await {
                 Ok(Some(_)) => {
                     let mut payload = Map::new();
@@ -2272,7 +1831,6 @@ pub(crate) async fn handle(
                 )),
             }
         }
-        _ => None,
     }
 }
 
@@ -2470,6 +2028,140 @@ mod tests {
             owner_user_id: Some(owner_id),
             account_user_id: String::new(),
             tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recognized_routes_check_owner_and_scope_before_parsing_the_body() {
+        let routes = NativeRoutes::with_store(Arc::new(CompatTestStore {
+            doc: Value::Null,
+            records: Mutex::default(),
+        }));
+        let mut denied = chat_ctx(1);
+        denied.scopes.clear();
+        for (method, path) in [
+            (Method::GET, "/v1/models"),
+            (Method::HEAD, "/v1/responses/r1"),
+            (Method::DELETE, "/v1/responses/r1"),
+            (Method::POST, "/v1/chat/completions"),
+            (Method::POST, "/v1/messages"),
+            (Method::POST, "/v1/messages/count_tokens"),
+            (Method::POST, "/v1/embeddings"),
+            (Method::POST, "/v1/responses"),
+        ] {
+            assert_eq!(
+                claims_mutation(&method, path),
+                matches!(method, Method::POST | Method::DELETE)
+            );
+            for (auth, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(&chat_ctx(0)), StatusCode::UNAUTHORIZED),
+                (Some(&denied), StatusCode::FORBIDDEN),
+            ] {
+                let response = handle(
+                    &routes,
+                    &method,
+                    path,
+                    &HeaderMap::new(),
+                    b"{",
+                    auth,
+                    "auth",
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), expected, "{path}");
+                if method != Method::HEAD {
+                    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                    let error: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(error["type"] == "error", path.starts_with("/v1/messages"));
+                }
+            }
+        }
+        for path in ["/v1/unknown", "/v1/responses/a%2Fb"] {
+            assert!(handle(
+                &routes,
+                &Method::DELETE,
+                path,
+                &HeaderMap::new(),
+                &[],
+                None,
+                "unknown"
+            )
+            .await
+            .is_none());
+            assert!(!claims_mutation(&Method::DELETE, path));
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_routes_stop_on_invalid_input_and_retry_incomplete_completions() {
+        for path in [
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/responses",
+            "/v1/embeddings",
+        ] {
+            for status in [422, 200] {
+                let primary = spawn_mock_llm(move |_| {
+                    if status == 200 && path == "/v1/embeddings" {
+                        return (
+                            200,
+                            "application/json",
+                            br#"{"data":[{"embedding":[1.0]}]}"#.to_vec(),
+                        );
+                    }
+                    (
+                        status,
+                        "application/json",
+                        br#"{"error":{"message":"invalid input"}}"#.to_vec(),
+                    )
+                })
+                .await;
+                let backup_hits = Arc::new(AtomicUsize::new(0));
+                let hits = backup_hits.clone();
+                let backup = spawn_mock_llm(move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (200, "application/json", br#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.to_vec())
+                }).await;
+                let mut doc = dual_route_doc(&primary, &backup);
+                if path == "/v1/embeddings" {
+                    doc["models"][0]["capabilities"] = json!(["embedding"]);
+                    for offering in doc["offerings"].as_array_mut().unwrap() {
+                        offering["capabilities"] = json!(["embedding"]);
+                    }
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let routes = NativeRoutes::with_store(Arc::new(CompatTestStore {
+                    doc,
+                    records: Mutex::default(),
+                }))
+                .with_data_dir(tmp.path());
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", "application/json".parse().unwrap());
+                let body = serde_json::to_vec(&json!({
+                    "model": "gpt-test", "input": "hi", "max_tokens": 10,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap();
+                let response = handle(
+                    &routes,
+                    &Method::POST,
+                    path,
+                    &headers,
+                    &body,
+                    Some(&chat_ctx(1)),
+                    "blocking",
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status().as_u16(), status, "{path}");
+                let retry = status == 200 && path != "/v1/embeddings";
+                assert_eq!(
+                    backup_hits.load(Ordering::SeqCst),
+                    usize::from(retry),
+                    "{path} {status}"
+                );
+            }
         }
     }
 

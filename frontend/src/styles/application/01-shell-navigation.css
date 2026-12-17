@@ -258,9 +258,9 @@ html[data-rail] .folder-quickadd{display:none}
 @keyframes statusTagFadeIn{from{opacity:0;transform:translateX(-4px)}to{opacity:1;transform:translateX(0)}}
 /* ── Overlay action buttons (gradient fade) ── */
 .conv-actions{position:absolute;right:0;top:0;bottom:0;display:flex;align-items:center;gap:var(--control-edge-inset);padding:0 var(--space-1-5) 0 var(--space-6);opacity:0;pointer-events:none;transition:opacity 0.15s ease;background:linear-gradient(90deg,transparent 0%,var(--bg-secondary) 40%)}
-.conv-item:hover>.conv-actions{opacity:1;pointer-events:auto;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 40%)}
+.conv-item:hover>.conv-actions,.conv-item:focus-within>.conv-actions{opacity:1;pointer-events:auto;background:linear-gradient(90deg,transparent 0%,var(--bg-hover) 40%)}
 .conv-item.active>.conv-actions{background:linear-gradient(90deg,transparent 0%,var(--bg-active) 40%)}
-.conv-item.active:hover>.conv-actions{opacity:1;pointer-events:auto;background:linear-gradient(90deg,transparent 0%,var(--bg-active) 40%)}
+.conv-item.active:hover>.conv-actions,.conv-item.active:focus-within>.conv-actions{opacity:1;pointer-events:auto;background:linear-gradient(90deg,transparent 0%,var(--bg-active) 40%)}
 .conv-action-btn{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border:none;background:none;color:var(--text-tertiary);cursor:pointer;border-radius:var(--radius-xs);transition:color 0.15s ease,background-color 0.15s ease}
 .conv-action-btn:hover{background:color-mix(in srgb,var(--text-primary) 10%,transparent);color:var(--text-primary)}
 /* conv-pin hover removed — replaced by folders */

@@ -72,6 +72,17 @@ Failed and unconfirmed sends open by default, and the fold stays reader-owned
 across receipt repaints. Type ramp: 15px prose at 1.65, 14px tables, 13px rows
 and evidence, 12px metadata; code/tables at 1.5 line height, 800px measure.
 
+## Registered tool cards
+
+The `research_document` progress card loads on demand. It matches the task
+in a complete response to the request and displays the paper status
+independently of lookup success. A blocked run keeps its gate problems,
+quoted results and proposed experiments visible as distinct groups.
+Quotes are escaped literal text. The comparison, metric and falsifier remain
+under the untested hypothesis. The delivery badge requires a completed stage,
+delivered status and destination without a reported error. Partial snapshots
+retain their normal artifact reader.
+
 ## Reasoning
 
 A readable reasoning summary is shown in the single reply-level disclosure.

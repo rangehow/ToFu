@@ -26,21 +26,24 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-const DEFAULT_SCENES = [
-  'shell-welcome',
-  'shell-active',
-  'agent-harness',
-  'harness-execution',
-  'command-palette',
-  'shortcuts-help',
-  'resource-hub',
-  'settings',
-  'onboarding',
-  'modals-parity',
-  'paper-empty',
-  'world-empty',
-];
-const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'resource-hub', 'settings', 'onboarding']);
+// A screenshot of the shell alone must not count as a dialog or paper audit.
+const REQUIRED_PROBES = {
+  'shell-welcome': ['composer-box'],
+  'shell-active': ['active-reply', 'composer-box'],
+  'agent-harness': ['approval-card', 'guidance-card'],
+  'harness-execution': ['bdiff-block', 'tool-search-name'],
+  'command-palette': ['cmd-palette-dialog', 'cmd-palette-active-item'],
+  'shortcuts-help': ['sh-dialog', 'sh-title'],
+  'resource-hub': ['resource-hub-card', 'resource-hub-search'],
+  settings: ['settings-panel', 'settings-save'],
+  onboarding: ['onboarding-modal', 'onboarding-skip'],
+  'modals-parity': ['memory-modal', 'memory-title', 'modal-primary-btn'],
+  'paper-empty': ['paper-search'],
+  'paper-progress': ['paper-quote', 'paper-falsifier'],
+  'world-empty': ['world-empty'],
+};
+const DEFAULT_SCENES = Object.keys(REQUIRED_PROBES);
+const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'resource-hub', 'settings', 'onboarding', 'modals-parity', 'paper-progress']);
 const DEFAULT_THEMES = ['tofu', 'dark', 'light'];
 
 const CONTENT_TYPES = {
@@ -123,7 +126,27 @@ function resolveChromium() {
   throw new Error('No headless Chromium found. Set TOFU_CHROMIUM or install Playwright chromium_headless_shell.');
 }
 
-function startStaticServer() {
+// Reuse the production TS components. This in-memory build needs neither a
+// running backend nor a previously published frontend bundle.
+async function buildSurfaces() {
+  const { build } = await import('vite');
+  const result = await build({
+    configFile: false,
+    root: ROOT,
+    publicDir: false,
+    logLevel: 'error',
+    build: {
+      write: false,
+      minify: false,
+      lib: { entry: 'designs/ui-lab/surfaces.js', formats: ['es'], fileName: () => 'surfaces.js' },
+    },
+  });
+  return new Map([result].flat().flatMap(({ output }) => output
+    .filter(file => file.type === 'chunk')
+    .map(file => ['designs/ui-lab/' + file.fileName, file.code])));
+}
+
+function startStaticServer(modules) {
   return new Promise((resolve) => {
     const server = http.createServer(async (req, res) => {
       try {
@@ -136,7 +159,7 @@ function startStaticServer() {
           res.end('Forbidden');
           return;
         }
-        const data = await readFile(full);
+        const data = modules.get(rel) ?? await readFile(full);
         const ext = path.extname(full).toLowerCase();
         res.writeHead(200, { 'Content-Type': CONTENT_TYPES[ext] || 'application/octet-stream' });
         res.end(data);
@@ -249,7 +272,8 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   await mkdir(opts.out, { recursive: true });
   const chromium = resolveChromium();
-  const { server, port: staticPort } = await startStaticServer();
+  const dynamic = opts.scenes.some(scene => scene === 'modals-parity' || scene === 'paper-progress');
+  const { server, port: staticPort } = await startStaticServer(dynamic ? await buildSurfaces() : new Map());
   const cdpPort = 9400 + Math.floor(Math.random() * 500);
   const chrome = spawn(chromium, [
     `--remote-debugging-port=${cdpPort}`,
@@ -303,6 +327,15 @@ async function main() {
       await writeFile(pngPath, Buffer.from(data, 'base64'));
 
       const warnings = [...(report.warnings || [])];
+      if (report.scene !== job.scene || report.theme !== job.theme) {
+        throw new Error(`Expected ${slug}, received ${report.scene} / ${report.theme}`);
+      }
+      const visible = new Set(report.elements.map(el => el.name));
+      if (Object.hasOwn(REQUIRED_PROBES, job.scene)) {
+        for (const name of REQUIRED_PROBES[job.scene]) {
+          if (!visible.has(name)) warnings.push(`MISSING_PROBE: ${name}`);
+        }
+      }
       if (report.horizontalOverflow) {
         warnings.push(`HORIZONTAL_OVERFLOW: scrollWidth > ${job.width} (${JSON.stringify(report.overflowNodes?.slice(0, 3))})`);
       }

@@ -259,18 +259,14 @@ fn repair_latex_json_escapes(s: &str) -> String {
 }
 
 fn document_provider_error(outcome: &ProviderOutcome) -> &'static str {
-    if let ProviderOutcome::HttpError {
-        status: 403,
-        detail,
-        ..
-    } = outcome
-    {
-        if serde_json::from_str::<Value>(detail).is_ok_and(|v| v["error"]["type"] == "RegionError")
+    match outcome {
+        ProviderOutcome::HttpError { status, detail, .. }
+            if crate::engine::provider_wire::is_region_restriction(*status, detail) =>
         {
-            return "research_document_provider_region_unavailable";
+            "research_document_provider_region_unavailable"
         }
+        _ => "research_document_provider_failed",
     }
-    "research_document_provider_failed"
 }
 
 impl Session<'_> {
@@ -3930,6 +3926,14 @@ mod tests {
         };
         assert_eq!(
             document_provider_error(&refusal),
+            "research_document_provider_region_unavailable"
+        );
+        assert_eq!(
+            document_provider_error(&ProviderOutcome::HttpError {
+                status: 403,
+                detail: r#"{"error":{"message":"{\"error\":{\"type\":\"RegionError\"}}"}}"#.into(),
+                partial_text: String::new(),
+            }),
             "research_document_provider_region_unavailable"
         );
         assert_eq!(

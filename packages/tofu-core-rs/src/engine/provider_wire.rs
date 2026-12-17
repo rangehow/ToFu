@@ -3418,6 +3418,31 @@ fn generate_route_report_key() -> [u8; 32] {
     key
 }
 
+/// The streaming client and OAuth refresher must consult the same owner policy.
+/// Keep connections and route feedback with the host that owns this binding.
+#[derive(Clone)]
+pub struct OwnerProviderNetwork {
+    pub transport: Arc<HttpStreamingTransport>,
+    pub routes: Arc<OutboundRouteService>,
+}
+
+impl OwnerProviderNetwork {
+    pub fn new(owner_id: u64, config_dir: PathBuf) -> Result<Self, TransportFailure> {
+        if owner_id == 0 {
+            return Err(TransportFailure::Internal(
+                "provider network requires an owner".into(),
+            ));
+        }
+        let routes = build_engine_route_service(owner_id, config_dir)?;
+        let transport =
+            HttpStreamingTransport::new()?.with_route_service(owner_id, Arc::clone(&routes));
+        Ok(Self {
+            transport: Arc::new(transport),
+            routes,
+        })
+    }
+}
+
 /// Build the shared `OutboundRouteService` for `tofu-engine` using the owner's
 /// `server_config.json`, captured proxy environment, vault credentials, and
 /// Mihomo exhaustion healer (`docs/NETWORK.md`).
@@ -8250,6 +8275,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 }
                             }
                             match &report.outcome {
+                                // Do not replay a provider's explicit geographic restriction
+                                // on a sibling credential or hand it to connection recovery.
+                                ProviderOutcome::HttpError { status, detail, .. }
+                                    if is_region_restriction(*status, detail) =>
+                                {
+                                    return (report.outcome, total_attempts);
+                                }
                                 ProviderOutcome::HttpError {
                                     status,
                                     partial_text,
@@ -9037,6 +9069,13 @@ fn fold_system_messages(messages: &[Arc<Message>]) -> Vec<Arc<Message>> {
         rest.insert(0, Arc::new(Message::text(super::types::Role::User, joined)));
     }
     rest
+}
+
+/// Explicit provider denial, distinct from a transient transport or account error.
+pub fn is_region_restriction(status: u16, detail: &str) -> bool {
+    status == 403
+        && tofu_model_routing::health::extract_provider_error_envelope(detail)
+            .is_some_and(|e| e.has_any_code(&["regionerror"]))
 }
 
 pub(super) fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
@@ -10701,6 +10740,15 @@ mod context_overflow_classification_tests {
                 )
             };
 
+        // A provider's explicit model-availability decision is final. An
+        // account change or a connection retry cannot repair this reply.
+        let region =
+            r#"{"type":"error","error":{"type":"RegionError","message":"model unavailable"}}"#;
+        let (out, attempts, first, second) = run_case(403, region, 200, ok_sse);
+        assert_eq!((attempts, first, second), (1, 1, 0));
+        assert!(
+            matches!(out, ProviderOutcome::HttpError {status:403,detail,..} if detail == region)
+        );
         for (label, status, body) in [
             (
                 "404 model_not_found",

@@ -5,6 +5,7 @@
 //!
 //! Mirrors the search & call-normalization half of `packages/tofu-core-rs/src/tools_catalog`.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -628,6 +629,8 @@ fn simplify_optional_ts_type(ty: String) -> String {
 thread_local! {
     pub(crate) static SIGNATURE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static NOTE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DISCLOSURE_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NAME_TOKENIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Compile a tool's parameter schema and description into a TypeScript-style signature.
@@ -712,6 +715,24 @@ fn is_namespace_browse_query_for_ns(qlower: &str, ns_filter: &str) -> bool {
                 | "server"
         ) || (!ns_norm.is_empty() && normalize_mcp_namespace_alias(clean) == ns_norm)
     })
+}
+
+fn matching_catalog_names<'a>(
+    names: &HashSet<String>,
+    catalog: impl Iterator<Item = &'a String>,
+) -> HashSet<String> {
+    if names.is_empty() {
+        return HashSet::new();
+    }
+    let folded: HashSet<_> = names
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    catalog
+        .filter(|name| folded.contains(&name.to_lowercase()))
+        .cloned()
+        .collect()
 }
 
 fn split_describe_names(describe_text: &str) -> indexmap::IndexMap<String, &str> {
@@ -998,12 +1019,15 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
             .unwrap_or_else(|e| e.into_inner())
             .retain(|name, _| indexed_catalog.contains_key(name));
     }
-    let connected_mcp_servers: BTreeSet<String> = indexed_catalog
-        .keys()
-        .filter(|n| !is_gateway_tool_name(n))
-        .map(|n| mcp_server_name(n).to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    // A batch without a namespace has no use for the server inventory.
+    let connected_mcp_servers = LazyCell::new(|| {
+        indexed_catalog
+            .keys()
+            .filter(|n| !is_gateway_tool_name(n))
+            .map(|n| mcp_server_name(n).to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<_>>()
+    });
 
     let ns_of = |name: &str| -> String {
         let explicit = req
@@ -1029,34 +1053,10 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
         }
     }
 
-    let visible_cf: HashSet<String> = req
-        .visible_names
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let visible_name_set: HashSet<String> = indexed_catalog
-        .keys()
-        .filter(|n| visible_cf.contains(&n.to_lowercase()))
-        .cloned()
-        .collect();
-    let disclosed_cf: HashSet<String> = req
-        .disclosed_names
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let disclosed_name_set: HashSet<String> = indexed_catalog
-        .keys()
-        .filter(|n| disclosed_cf.contains(&n.to_lowercase()) && !visible_name_set.contains(*n))
-        .cloned()
-        .collect();
-
-    let name_case: HashMap<String, String> = indexed_catalog
-        .keys()
-        .filter(|n| !is_gateway_tool_name(n))
-        .map(|n| (n.to_lowercase(), n.clone()))
-        .collect();
+    // Batch descriptions use the authorized catalog directly. Only inventory
+    // and ranked discovery need the projection of wire-visible names.
+    let visible_name_set =
+        LazyCell::new(|| matching_catalog_names(req.visible_names, indexed_catalog.keys()));
 
     // Mode 1: Full compact namespace / connected MCP server tool-name inventory.
     // Triggered by `namespace` with empty/wildcard query OR a bare query matching a
@@ -1147,6 +1147,12 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
             return Value::Object(out);
         }
     }
+
+    let name_case: HashMap<String, String> = indexed_catalog
+        .keys()
+        .filter(|n| !is_gateway_tool_name(n))
+        .map(|n| (n.to_lowercase(), n.clone()))
+        .collect();
 
     // Mode 2: Multi-tool batch `describe` (comma-separated or `names: [...]`).
     // Resolves exact or unambiguous short MCP tool names in one single round trip,
@@ -1332,6 +1338,14 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
         }
     }
 
+    #[cfg(test)]
+    DISCLOSURE_INDEX_BUILDS.set(DISCLOSURE_INDEX_BUILDS.get() + 1);
+    let disclosed_name_set = matching_catalog_names(
+        req.disclosed_names,
+        indexed_catalog
+            .keys()
+            .filter(|n| !visible_name_set.contains(*n)),
+    );
     let already_visible_name = exact_lookup_name
         .as_ref()
         .filter(|n| visible_name_set.contains(*n))
@@ -1348,6 +1362,7 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
         tool: &'a Value,
         ns: String,
         terms: Vec<String>,
+        name_concepts: HashSet<String>,
         already_disclosed: bool,
     }
 
@@ -1390,6 +1405,8 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
             .and_then(|f| f.get("description"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        #[cfg(test)]
+        NAME_TOKENIZATIONS.set(NAME_TOKENIZATIONS.get() + 1);
         let name_terms = extract_terms(&name.to_lowercase());
         let desc_terms = extract_terms(&desc.to_lowercase());
         let priv_terms =
@@ -1408,11 +1425,16 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
             terms.extend(priv_terms.iter().cloned());
         }
         terms.extend(prop_terms);
+        let name_concepts = name_terms
+            .into_iter()
+            .filter(|term| term.starts_with('@') && is_name_weighted_concept(term))
+            .collect();
         docs.push(DocEntry {
             name: name.clone(),
             tool,
             ns,
             terms,
+            name_concepts,
             already_disclosed: is_disclosed,
         });
     }
@@ -1575,20 +1597,16 @@ fn search_catalog(req: &SearchRequest<'_>, receipts: Option<&DiscoveryReceipts>)
                 freq as f64 + 1.2 * (0.25 + 0.75 * (doc.terms.len() as f64) / avg_len.max(1.0));
             score += idf * (freq as f64 * 2.2) / denom;
         }
-        let doc_term_set: HashSet<&str> = counts.keys().copied().collect();
-        let concept_hits = qconcepts.intersection(&doc_term_set).count();
+        let concept_hits = qconcepts
+            .iter()
+            .filter(|&&c| counts.contains_key(c))
+            .count();
         score += 1.5 * (concept_hits as f64);
 
         let lname = doc.name.to_lowercase();
-        let name_terms = extract_terms(&lname);
-        let name_concepts: HashSet<&str> = name_terms
-            .iter()
-            .map(String::as_str)
-            .filter(|t| t.starts_with('@'))
-            .collect();
         let weighted_hits = qconcepts
             .iter()
-            .filter(|&&c| name_concepts.contains(c) && is_name_weighted_concept(c))
+            .filter(|&&c| doc.name_concepts.contains(c))
             .count();
         score += 3.0 * (weighted_hits as f64);
 
@@ -2878,6 +2896,61 @@ mod tests {
             assert_eq!(result["error"]["code"], "arguments_schema_too_large");
             assert!(result.get("items").is_none() && result.get("next_cursor").is_none());
         }
+    }
+
+    #[test]
+    fn discovery_prepares_only_inputs_consumed_by_each_query() {
+        let catalog = ["read_row", "list_rows", "find_rows"].map(|name| {
+            json!({
+                "type":"function", "function":{"name":format!("mcp__records__{name}"),
+                "description":"Search records.", "parameters":{"type":"object"}}
+            })
+        });
+        let visible = HashSet::from(["MCP__RECORDS__READ_ROW".to_owned()]);
+        let disclosed = HashSet::from(["MCP__RECORDS__LIST_ROWS".to_owned()]);
+        let empty = Map::new();
+        let receipts = DiscoveryReceipts::default();
+        let search = |query: &str, describe: &str| {
+            receipts.search(&SearchRequest {
+                catalog: &catalog,
+                query,
+                describe,
+                namespace: "",
+                limit: None,
+                cursor: "",
+                detail: "",
+                include_schema: false,
+                namespace_by_name: &empty,
+                search_text_by_name: &empty,
+                contract_documents_by_name: &empty,
+                visible_names: &visible,
+                disclosed_names: &disclosed,
+                execution_gateway: EXECUTE_NAME,
+                pre_resolved_alias: None,
+            })
+        };
+        DISCLOSURE_INDEX_BUILDS.set(0);
+        NAME_TOKENIZATIONS.set(0);
+        let first = search("", "list_rows, find_rows");
+        assert_eq!(first["total"], 2);
+        assert_eq!(search("", "list_rows, find_rows"), first);
+        let inventory = search("records", "");
+        assert_eq!(inventory["tool_names"], json!(["find_rows", "list_rows"]));
+        let prep = DISCLOSURE_INDEX_BUILDS.get();
+        let ranked = search("search records", "");
+        assert_eq!(ranked["items"][0]["name"], "mcp__records__find_rows");
+        assert_eq!(
+            ranked["already_disclosed_matches"],
+            json!(["mcp__records__list_rows"])
+        );
+        assert_eq!(
+            (
+                prep,
+                DISCLOSURE_INDEX_BUILDS.get() - prep,
+                NAME_TOKENIZATIONS.get()
+            ),
+            (0, 1, 2)
+        );
     }
 
     #[test]

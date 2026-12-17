@@ -471,6 +471,8 @@ Search and name resolution borrow the installed executable catalog for the durat
 
 Search drops receipts for absent names and replaces each receipt when its inputs change. Rebinding the lifecycle projection clears the receipts. Program searches do not advance the model's disclosure history.
 
+Each query builds only the lookup tables its mode consumes. Batch descriptions resolve names in the current authorized catalog. Inventory also checks wire visibility. Ranked searches check both visibility and prior disclosure. They tokenize a tool name once per indexed document and reuse its concepts in scoring. Term frequencies, concept weights and tie order stay the same. These indexes last for one request so a later search sees any change in visibility or disclosure even when its description receipts are still valid.
+
 **Alternatives.** Caching a whole response could obscure catalog changes or stale disclosure state. An earlier successful operation cannot answer a new request for live data. Discovery reuse never skips execution or changes how action receipts are retained.
 
 For a multi-action summary the host indexes retained receipts once per

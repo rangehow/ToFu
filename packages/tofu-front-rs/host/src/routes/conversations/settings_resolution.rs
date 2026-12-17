@@ -34,6 +34,17 @@ fn coerce_bool_opt(val: Option<&Value>, default: bool) -> bool {
     }
 }
 
+pub(in crate::routes) fn normalize_tool_profile(raw: Option<&Value>) -> &'static str {
+    let Some(s) = raw.and_then(Value::as_str) else {
+        return "full";
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "minimal_coding" | "minimal-coding" => "minimal",
+        "coding" | "coding_with_search" | "coding-with-search" => "coding",
+        _ => "full",
+    }
+}
+
 fn normalize_external_runtime(raw: Option<&Value>) -> Option<Value> {
     let obj = raw?.as_object()?;
     let runtime = py_truthy_str(obj.get("runtime")).trim().to_owned();
@@ -449,6 +460,17 @@ pub(super) fn resolve_conv_config_map(
     })
     .unwrap_or_default();
     out.insert("disabledTools".to_owned(), Value::Array(disabled_tools));
+    let tool_profile = normalize_tool_profile(if is_active {
+        ov.get("toolProfile")
+            .filter(|v| !v.is_null())
+            .or_else(|| conv.get("toolProfile"))
+    } else {
+        conv.get("toolProfile")
+    });
+    out.insert(
+        "toolProfile".to_owned(),
+        Value::String(tool_profile.to_owned()),
+    );
     out.insert(
         "routing".to_owned(),
         if !preferred_provider_id.is_empty() {
@@ -759,6 +781,15 @@ pub(in crate::routes) fn resolve_conv_settings_map(
         })
         .unwrap_or_default();
     out.insert("disabledTools".to_owned(), Value::Array(disabled_tools));
+    let tool_profile = normalize_tool_profile(
+        conv.get("toolProfile")
+            .filter(|v| !v.is_null())
+            .or_else(|| ov.get("toolProfile")),
+    );
+    out.insert(
+        "toolProfile".to_owned(),
+        Value::String(tool_profile.to_owned()),
+    );
     out.insert("thinkingDepth".to_owned(), thinking_depth);
     out.insert("searchMode".to_owned(), search_mode);
     out.insert(
@@ -1078,4 +1109,93 @@ pub(super) async fn handle_patch_resolved_settings(
     }
     routes.notify_conv_changed(owner_id, conv_id, None, false);
     v4_json_response(method, StatusCode::OK, &json!({}), request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_resolution_normalizes_tool_profile_values_and_defaults_to_full() {
+        assert_eq!(normalize_tool_profile(None), "full");
+        assert_eq!(normalize_tool_profile(Some(&Value::Null)), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!(42))), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!(""))), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!("unknown"))), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!("default"))), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!("FULL"))), "full");
+        assert_eq!(normalize_tool_profile(Some(&json!(" coding "))), "coding");
+        assert_eq!(
+            normalize_tool_profile(Some(&json!("coding-with-search"))),
+            "coding"
+        );
+        assert_eq!(
+            normalize_tool_profile(Some(&json!("coding_with_search"))),
+            "coding"
+        );
+        assert_eq!(normalize_tool_profile(Some(&json!("minimal"))), "minimal");
+        assert_eq!(
+            normalize_tool_profile(Some(&json!("minimal-coding"))),
+            "minimal"
+        );
+        assert_eq!(
+            normalize_tool_profile(Some(&json!("minimal_coding"))),
+            "minimal"
+        );
+    }
+
+    #[test]
+    fn settings_resolution_adopts_and_resolves_tool_profile_across_active_and_saved_maps() {
+        let defaults = Map::new();
+        let empty = Map::new();
+        assert_eq!(
+            resolve_conv_config_map(&empty, &empty, &defaults, true)["toolProfile"],
+            json!("full")
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&empty, &empty)["toolProfile"],
+            json!("full")
+        );
+
+        let mut conv = Map::new();
+        conv.insert("toolProfile".to_owned(), json!("coding"));
+        let mut ov = Map::new();
+        ov.insert("toolProfile".to_owned(), json!("minimal"));
+
+        // Active config prefers explicit override; inactive config reads saved conversation.
+        assert_eq!(
+            resolve_conv_config_map(&conv, &ov, &defaults, true)["toolProfile"],
+            json!("minimal")
+        );
+        assert_eq!(
+            resolve_conv_config_map(&conv, &empty, &defaults, true)["toolProfile"],
+            json!("coding")
+        );
+        assert_eq!(
+            resolve_conv_config_map(&conv, &ov, &defaults, false)["toolProfile"],
+            json!("coding")
+        );
+
+        // Persisted settings prefer conversation value, falling back to override when absent.
+        assert_eq!(
+            resolve_conv_settings_map(&conv, &ov)["toolProfile"],
+            json!("coding")
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&empty, &ov)["toolProfile"],
+            json!("minimal")
+        );
+
+        // Unknown values normalize safely to "full".
+        let mut bogus = Map::new();
+        bogus.insert("toolProfile".to_owned(), json!("unsafe_mode"));
+        assert_eq!(
+            resolve_conv_config_map(&conv, &bogus, &defaults, true)["toolProfile"],
+            json!("full")
+        );
+        assert_eq!(
+            resolve_conv_settings_map(&bogus, &ov)["toolProfile"],
+            json!("full")
+        );
+    }
 }

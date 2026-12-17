@@ -307,9 +307,14 @@ function closureForRole(plan, artifact, workspace) {
 // ── distinctive literals, derived from git history ──────────────────────────
 const TEST_FILE = /(^|\/)tests?\//;
 
-function isCompiledSource(file) {
+function isCompiledSource(file, packageDirs) {
   if (!file.endsWith(".rs")) return false;
   if (TEST_FILE.test(file)) return false;
+  // Cargo builds examples and benchmarks as separate targets. A module
+  // such as src/examples/mod.rs still belongs to the runtime.
+  if (packageDirs.some((dir) =>
+    file.startsWith(`${dir}/examples/`) || file.startsWith(`${dir}/benches/`)
+  )) return false;
   // `src/.../tests.rs`, `..._tests.rs`, and `tests_*.rs` are `#[cfg(test)]`-only modules.
   if (/(^|\/)tests?\.rs$/.test(file)) return false;
   if (/_tests?\.rs$/.test(file)) return false;
@@ -872,7 +877,7 @@ function deriveRoleLiterals(project, dirs, revision, target) {
         file = line.startsWith("+++ ") ? line.slice(4) : file;
         continue;
       }
-      if (!line.startsWith("+") || !file || !isCompiledSource(file)) continue;
+      if (!line.startsWith("+") || !file || !isCompiledSource(file, dirs)) continue;
       if (fileUsed) continue;
       if (line.startsWith("+++")) continue;
       const codeLine = line.slice(1);

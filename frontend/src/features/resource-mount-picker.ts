@@ -5,6 +5,7 @@
  * straight from the conversation composer without leaving chat.
  */
 import { t } from '../i18n';
+import { iconHtml } from '../icons';
 import { createButton, createSpinner, toast } from '../ui';
 import type { DevicesClient } from './devices/client';
 import {
@@ -271,7 +272,10 @@ export function toggleResourceMountPicker(
           info.className = 'resource-mount-popover__info';
           const nameEl = doc.createElement('span');
           nameEl.className = 'resource-mount-popover__name';
-          nameEl.textContent = `${entry.is_folder ? '📁' : '📄'} ${entry.name}`;
+          const iconEl = doc.createElement('span');
+          iconEl.setAttribute('aria-hidden', 'true');
+          iconEl.innerHTML = iconHtml(entry.is_folder ? 'folder' : 'file', 14);
+          nameEl.append(iconEl, ` ${entry.name}`);
           const subEl = doc.createElement('span');
           subEl.className = 'resource-mount-popover__sub';
           subEl.textContent = entry.path;

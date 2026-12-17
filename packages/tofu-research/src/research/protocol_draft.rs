@@ -4,7 +4,7 @@ use crate::{
     error::{ResearchError, ResearchResult},
     json_util::{decode_strict_json, StrictJsonOptions},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 use super::records_action::{draft_messages, finalize_draft_protocol, find_gap};
@@ -115,6 +115,37 @@ impl<'a> ProtocolSource<'a> {
     }
 }
 
+/// Planning view only. The frozen measurement budget is per system for the
+/// entire comparison. Seed count describes coverage, never a cost multiplier.
+pub fn comparison_plan(protocol: &Value) -> Value {
+    use super::observation_audit::{SEED_MAX_ITEMS, SEED_MIN_ITEMS};
+    let seeds = protocol["random_seeds"].as_array().filter(|seeds| {
+        let mut seen = std::collections::HashSet::new();
+        (SEED_MIN_ITEMS..=SEED_MAX_ITEMS).contains(&seeds.len())
+            && seeds
+                .iter()
+                .all(|s| s.as_i64().is_some_and(|n| seen.insert(n)))
+    });
+    let scope = &protocol["measurement_scope"];
+    let unit = scope["budget_unit"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let budget = scope["budget"]
+        .as_f64()
+        .filter(|b| *b > 0.0 && unit.is_some());
+    json!({
+        "baseline":protocol["baseline"],"dataset":protocol["dataset"],"metric":protocol["primary_metric"],
+        "resources":protocol["resources"],"matched_budget":protocol["matched_budget"],
+        "paired_seeds":seeds,"system_seed_pairs":seeds.map(|s| s.len()*2),
+        "budget_unit":unit,"per_system_budget":budget,
+        "comparison_budget":budget.map(|b| b+b).filter(|b| b.is_finite()),
+        "exploration":protocol["exploratory_plan"],"held_out_validation":protocol["validation_plan"],
+        "falsifier":protocol["falsifier"],"stop_conditions":protocol["stop_conditions"],
+        "proposed_followups":protocol["discriminating_experiments"]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +164,49 @@ mod tests {
                 ]
             }
         })
+    }
+
+    #[test]
+    fn protocol_preserves_the_discriminating_control_and_budget_basis() {
+        let mut run = completed();
+        run["result"]["accepted"][0]["distinguishing_ablation"] = json!("disable the merge");
+        run["result"]["accepted"][0]["formal_claim"] = json!("invariant at fixed capacity");
+        let source =
+            ProtocolSource::from_record(&run, "Exact direction", "en", "same", "historic").unwrap();
+        let messages = source.messages();
+        let prompt: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            prompt["idea"]["distinguishing_ablation"],
+            "disable the merge"
+        );
+        assert_eq!(
+            prompt["idea"]["formal_claim"],
+            "invariant at fixed capacity"
+        );
+        let protocol = json!({"baseline":"LRU","dataset":"test","random_seeds":[17,21,23],
+            "measurement_scope":{"budget":60,"budget_unit":"GPU minutes"}});
+        let plan = comparison_plan(&protocol);
+        assert_eq!(plan["paired_seeds"], json!([17, 21, 23]));
+        assert_eq!(plan["system_seed_pairs"], 6);
+        assert_eq!(plan["comparison_budget"], 120.0);
+        assert_eq!(plan["budget_unit"], "GPU minutes");
+        for action in ["experiment", "analyze"] {
+            let messages = super::super::records_action::build_action_messages(
+                action,
+                "cache",
+                "en",
+                &json!({"protocol":protocol}),
+                &Value::Null,
+                &[],
+                None,
+            )
+            .unwrap();
+            let payload: Value =
+                serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["comparison_plan"], plan);
+        }
+        assert!(comparison_plan(&json!({"random_seeds":[1,1]}))["system_seed_pairs"].is_null());
+        assert!(comparison_plan(&json!({}))["comparison_budget"].is_null());
     }
 
     #[test]

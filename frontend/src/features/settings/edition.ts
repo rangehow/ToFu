@@ -1,5 +1,6 @@
 /** Edition Settings projects the local licensing API and owns the license form,
  * plan comparison, licensed device list, export receipts and Lab estimate. */
+import offers from '../../../../contracts/commercial_offers_v1.json';
 import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import {
@@ -213,6 +214,13 @@ export function createEditionPanelController(
       ? 'settings.loading' : 'settings.editionDetailsUnavailable')));
   }
 
+  function inquiry(title: string, details: string): HTMLAnchorElement {
+    const link = node('a', 'ed-plan-note', t('settings.editionContact', { email: offers.contact }));
+    const subject = encodeURIComponent(`ToFu · ${title} · ${currency}`);
+    link.href = `mailto:${offers.contact}?subject=${subject}&body=${encodeURIComponent(details)}`;
+    return link;
+  }
+
   function renderPlans(): void {
     const grid = el('edPlansGrid');
     if (!grid) return;
@@ -268,6 +276,10 @@ export function createEditionPanelController(
             price: money(earlyBird),
           })));
         }
+      }
+      if (plan.tier === 'pro' && current?.commercial_enforced) {
+        const planName = tierName(plan.tier);
+        detail.append(inquiry(planName, [planName, ...Array.from(prices.children, el => el.textContent)].join('\n')));
       }
       card.append(detail, prices);
       grid.append(card);
@@ -392,9 +404,11 @@ export function createEditionPanelController(
     const seats = Number(seatsPicker.value);
     const years = Number(yearsPicker.value);
     const base = currency === 'CNY' ? plan.priceCnyYearly : plan.priceUsdYearly;
-    const perExtra = currency === 'CNY' ? 590 : 89;
-    const discount = years === 3 ? 15 : years === 2 ? 10 : 0;
-    const total = Math.round((base + Math.max(0, seats - plan.seats) * perExtra) * years * (1 - discount / 100));
+    const terms = offers.lab;
+    const annual = seats === terms.departmentSeats ? terms.departmentAnnual[currency]
+      : base + Math.max(0, seats - plan.seats) * terms.extraSeat[currency];
+    const discount = terms.discountPercent[years as 1 | 2 | 3];
+    const total = Math.round(annual * years * (100 - discount) / 100);
     const amount = money(total);
     const caption = t('settings.editionQuoteSummaryLine', {
       seats, years, perSeat: money(Math.round(total / (seats * years * 12))),
@@ -409,6 +423,9 @@ export function createEditionPanelController(
       },
     }, doc);
     copy.dataset.editionCopyQuote = 'true';
+    if (current?.commercial_enforced) {
+      summary.append(inquiry(t('settings.editionQuoteTitle'), `${caption}\n${amount} (${currency})`));
+    }
     host.replaceChildren(summary, copy);
   }
 

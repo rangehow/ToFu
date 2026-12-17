@@ -6,14 +6,13 @@
 //! public API DTO (`IssuerPublicSummary`, `AdminOverview`, `AdminMintResult`).
 //!
 //! Initializing or rotating an issuer key appends its public key to
-//! `<data_dir>/licensing/public_keys.json` so `LicenseStore` immediately trusts
+//! `<data_dir>/licensing/public_keys.json` so an unpinned source host trusts
 //! both current and historical rotated signing keys without requiring server
 //! restarts or manual environment variable edits.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -27,7 +26,33 @@ use crate::licensing::store::{write_json_atomic, LicenseStore, StoreError};
 const ISSUER_KEY_SCHEMA: &str = "tofu.license-issuer-key/v1";
 const ISSUED_REGISTRY_SCHEMA: &str = "tofu.license-issued-registry/v1";
 
-static MINT_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Bound JSON amounts to the exact integer range of the browser and CSV exporter.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Currency {
+    Cny,
+    Usd,
+}
+
+/// Operator record only. Never embed amounts or costs in signed customer payloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Payment {
+    pub currency: Currency,
+    pub amount_minor: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_minor: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentSource {
+    #[default]
+    Manual,
+    Afdian,
+}
 
 #[derive(Debug, Error)]
 pub enum AdminError {
@@ -35,6 +60,8 @@ pub enum AdminError {
     IssuerNotInitialized,
     #[error("invalid mint parameter: {0}")]
     InvalidInput(String),
+    #[error("Order already fulfilled. Search the issued license ledger for the original order.")]
+    DuplicateOrder,
     #[error("cryptographic signing failed: {0}")]
     Crypto(String),
     #[error(transparent)]
@@ -79,6 +106,10 @@ pub struct IssuedLicenseRecord {
     pub order_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment: Option<Payment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_source: Option<PaymentSource>,
     pub token: String,
     pub revoked: bool,
 }
@@ -110,8 +141,13 @@ pub struct AdminOverview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminMintRequest {
+    pub payment: Option<Payment>,
+    #[serde(skip)]
+    pub payment_source: PaymentSource,
     pub tier: CommercialTier,
+    #[serde(default)]
     pub owner_prefix: String,
     pub display_name: Option<String>,
     pub billing_email: Option<String>,
@@ -150,19 +186,20 @@ fn sanitize_slug(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn annual_price_estimate(tier: CommercialTier, seats: u32) -> (u64, u64) {
-    match tier {
-        CommercialTier::SelfHosted | CommercialTier::Community => (0, 0),
-        CommercialTier::Pro => (99, 199),
-        CommercialTier::Lab => {
-            let extra = seats.saturating_sub(25) as u64;
-            (2_900 + extra * 89, 19_800 + extra * 590)
-        }
-        CommercialTier::Enterprise => (8_900, 58_000),
-    }
-}
-
 impl LicenseStore {
+    // A per-instance mutex alone cannot serialize two issuer processes sharing a directory.
+    fn lock_registry(&self) -> Result<fs::File, StoreError> {
+        fs::create_dir_all(self.root_dir())?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root_dir().join("issuer.lock"))?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Ok(file)
+    }
+
     fn issuer_key_file(&self) -> PathBuf {
         self.root_dir().join("issuer_key.json")
     }
@@ -182,42 +219,38 @@ impl LicenseStore {
     }
 
     fn read_issued_records(&self) -> Result<Vec<IssuedLicenseRecord>, StoreError> {
-        let path = self.issued_registry_file();
-        if !path.exists() {
-            return Ok(Vec::new());
+        let raw = match fs::read(self.issued_registry_file()) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let registry: StoredIssuedRegistry = serde_json::from_slice(&raw)?;
+        if registry.schema != ISSUED_REGISTRY_SCHEMA {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Unknown license registry schema",
+            )
+            .into());
         }
-        let raw = fs::read_to_string(&path)?;
-        match serde_json::from_str::<StoredIssuedRegistry>(&raw) {
-            Ok(reg) => Ok(reg.items),
-            Err(_) => Ok(Vec::new()),
-        }
+        Ok(registry.items)
     }
 
-    fn read_revoked_list(&self) -> Vec<String> {
-        let path = self.root_dir().join("revoked.json");
-        if !path.exists() {
-            return Vec::new();
-        }
-        fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-            .unwrap_or_default()
+    fn read_registry_list(&self, file: &str) -> Result<Vec<String>, StoreError> {
+        let raw = match fs::read(self.root_dir().join(file)) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(serde_json::from_slice::<Vec<String>>(&raw)?
             .into_iter()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .collect()
+            .collect())
     }
 
     fn append_trusted_public_key(&self, public_key_b64: &str) -> Result<(), StoreError> {
         let path = self.root_dir().join("public_keys.json");
-        let mut keys: Vec<String> = if path.exists() {
-            fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut keys = self.read_registry_list("public_keys.json")?;
         if !keys.iter().any(|k| k.trim() == public_key_b64) {
             keys.push(public_key_b64.to_owned());
             write_json_atomic(&path, &keys)?;
@@ -234,7 +267,7 @@ impl LicenseStore {
             created_at: k.created_at,
         });
         let trusted_public_keys = self.trusted_public_keys_snapshot();
-        let revoked_ids = self.read_revoked_list();
+        let revoked_ids = self.read_registry_list("revoked.json")?;
         let revoked_set: HashSet<&str> = revoked_ids.iter().map(String::as_str).collect();
 
         let mut issued = self.read_issued_records()?;
@@ -242,9 +275,6 @@ impl LicenseStore {
         let mut active_lab = 0usize;
         let mut active_enterprise = 0usize;
         let mut revoked_count = 0usize;
-        let mut estimated_arr_usd = 0u64;
-        let mut estimated_arr_cny = 0u64;
-
         for item in &mut issued {
             item.revoked = revoked_set.contains(item.license_id.as_str());
             let expired = item
@@ -254,9 +284,6 @@ impl LicenseStore {
             if item.revoked {
                 revoked_count += 1;
             } else if !expired {
-                let (usd, cny) = annual_price_estimate(item.tier, item.seats);
-                estimated_arr_usd = estimated_arr_usd.saturating_add(usd);
-                estimated_arr_cny = estimated_arr_cny.saturating_add(cny);
                 match item.tier {
                     CommercialTier::Pro => active_pro += 1,
                     CommercialTier::Lab => active_lab += 1,
@@ -277,8 +304,9 @@ impl LicenseStore {
             active_lab,
             active_enterprise,
             revoked_count,
-            estimated_arr_usd,
-            estimated_arr_cny,
+            // Legacy wire fields. Issuing a license never establishes recurring revenue.
+            estimated_arr_usd: 0,
+            estimated_arr_cny: 0,
         };
 
         Ok(AdminOverview {
@@ -298,6 +326,7 @@ impl LicenseStore {
         now_unix: u64,
     ) -> Result<IssuerPublicSummary, AdminError> {
         let _lock = self.admin_mutation_lock();
+        let _file_lock = self.lock_registry()?;
         if !rotate {
             if let Some(existing) = self.read_issuer_key()? {
                 self.append_trusted_public_key(&existing.public_key_b64)?;
@@ -360,13 +389,42 @@ impl LicenseStore {
         }
 
         let _lock = self.admin_mutation_lock();
+        let _file_lock = self.lock_registry()?;
         let stored_key = self
             .read_issuer_key()?
             .ok_or(AdminError::IssuerNotInitialized)?;
         let kp = SigningKeypair::from_pkcs8_b64(&stored_key.private_pkcs8_b64)
             .map_err(|e| AdminError::Crypto(e.to_string()))?;
 
-        let grace_days = req.grace_days.unwrap_or(7).min(90);
+        let order_ref = req.order_ref.map(|s| s.trim().to_owned());
+        if order_ref.as_ref().is_some_and(|s| {
+            s.is_empty() || s.chars().count() > 120 || s.chars().any(char::is_control)
+        }) {
+            return Err(AdminError::InvalidInput("invalid order_ref".into()));
+        }
+        if let Some(payment) = &req.payment {
+            if count != 1
+                || order_ref.is_none()
+                || !(1..=MAX_SAFE_INTEGER).contains(&payment.amount_minor)
+                || payment
+                    .cost_minor
+                    .is_some_and(|cost| cost > MAX_SAFE_INTEGER)
+            {
+                return Err(AdminError::InvalidInput(
+                    "a payment needs one license, an order_ref and valid minor units".into(),
+                ));
+            }
+        }
+        if req.grace_days.is_some_and(|days| days > 90) || req.max_devices == Some(0) {
+            return Err(AdminError::InvalidInput(
+                "invalid grace_days or max_devices".into(),
+            ));
+        }
+        let mut existing = self.read_issued_records()?;
+        if order_ref.is_some() && existing.iter().any(|item| item.order_ref == order_ref) {
+            return Err(AdminError::DuplicateOrder);
+        }
+        let grace_days = req.grace_days.unwrap_or(7);
         let expires_at = req
             .days
             .filter(|d| *d > 0)
@@ -376,17 +434,12 @@ impl LicenseStore {
         let prefix = sanitize_slug(&req.owner_prefix, "customer");
         let display_name = clean_opt(req.display_name, 120);
         let billing_email = clean_opt(req.billing_email, 160);
-        let order_ref = clean_opt(req.order_ref, 120);
         let note = clean_opt(req.note, 240);
 
         let mut minted = Vec::with_capacity(count);
         for idx in 1..=count {
-            let seq = MINT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let license_id = if count == 1 {
-                format!("lic_{}_{now_unix}_{seq}", req.tier.as_str())
-            } else {
-                format!("lic_{}_{now_unix}_{seq}_{idx:03}", req.tier.as_str())
-            };
+            let nonce = crate::routes::random_hex(16).map_err(AdminError::Crypto)?;
+            let license_id = format!("lic_{}_{nonce}", req.tier.as_str());
             let owner_user_id = if count == 1 {
                 prefix.clone()
             } else {
@@ -429,12 +482,13 @@ impl LicenseStore {
                 grace_until,
                 order_ref: order_ref.clone(),
                 note: note.clone(),
+                payment: req.payment.clone(),
+                payment_source: req.payment.as_ref().map(|_| req.payment_source),
                 token,
                 revoked: false,
             });
         }
 
-        let mut existing = self.read_issued_records()?;
         existing.extend(minted.iter().cloned());
         let reg = StoredIssuedRegistry {
             schema: ISSUED_REGISTRY_SCHEMA.to_owned(),
@@ -463,7 +517,8 @@ impl LicenseStore {
         }
         {
             let _lock = self.admin_mutation_lock();
-            let mut list = self.read_revoked_list();
+            let _file_lock = self.lock_registry()?;
+            let mut list = self.read_registry_list("revoked.json")?;
             if revoked {
                 if !list.iter().any(|id| id == clean_id) {
                     list.push(clean_id.to_owned());
@@ -500,6 +555,49 @@ mod tests {
     }
 
     #[test]
+    fn paid_order_serializes_across_stores_and_corrupt_registry_blocks_writes() {
+        let dir = temp_dir("order");
+        let store = LicenseStore::new(&dir, vec![]);
+        store.init_issuer_key(false, 100).unwrap();
+        let request: AdminMintRequest = serde_json::from_value(serde_json::json!({
+            "tier":"pro", "days":365, "order_ref":"PAY-1",
+            "payment": {"currency":"USD","amount_minor":9900, "cost_minor":120}
+        }))
+        .unwrap();
+        let other = LicenseStore::new(&dir, vec![]);
+        let (a, b) = std::thread::scope(|scope| {
+            let task = scope.spawn(|| other.admin_mint(request.clone(), 101));
+            (store.admin_mint(request.clone(), 101), task.join().unwrap())
+        });
+        assert!(matches!(
+            (a, b),
+            (Ok(_), Err(AdminError::DuplicateOrder)) | (Err(AdminError::DuplicateOrder), Ok(_))
+        ));
+        let saved = other.admin_overview(102).unwrap();
+        assert_eq!(saved.issued.len(), 1);
+        let item = &saved.issued[0];
+        assert_eq!(item.payment.as_ref().unwrap().amount_minor, 9900);
+        store
+            .admin_set_revoked(&item.license_id, true, 103)
+            .unwrap();
+        assert!(matches!(
+            other.admin_mint(request.clone(), 104),
+            Err(AdminError::DuplicateOrder)
+        ));
+        fs::write(store.root_dir().join("revoked.json"), b"broken").unwrap();
+        assert!(store
+            .admin_set_revoked(&item.license_id, false, 105)
+            .is_err());
+        fs::write(store.issued_registry_file(), b"broken").unwrap();
+        assert!(matches!(
+            store.admin_mint(request, 105),
+            Err(AdminError::Store(_))
+        ));
+        assert_eq!(fs::read(store.issued_registry_file()).unwrap(), b"broken");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn init_key_mint_activate_revoke_and_restore_end_to_end() {
         let dir = temp_dir("e2e");
         let store = LicenseStore::new(&dir, vec![]);
@@ -508,6 +606,8 @@ mod tests {
         let err = store
             .admin_mint(
                 AdminMintRequest {
+                    payment: None,
+                    payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "buyer".to_owned(),
                     display_name: None,
@@ -535,6 +635,8 @@ mod tests {
         let minted = store
             .admin_mint(
                 AdminMintRequest {
+                    payment: None,
+                    payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "earlybird".to_owned(),
                     display_name: Some("Alice".to_owned()),
@@ -552,6 +654,21 @@ mod tests {
             .expect("mint");
         assert_eq!(minted.minted.len(), 2);
 
+        // A commercial installation cannot make a locally generated key authoritative.
+        let unrelated = SigningKeypair::generate().unwrap();
+        let distribution = LicenseStore::new(&dir, vec![unrelated.public_key_b64()]);
+        assert!(matches!(
+            distribution.activate("1", None, &minted.minted[0].token, 1_700_000_030),
+            Err(StoreError::Rejected {
+                status: LicenseStatus::InvalidSignature,
+                ..
+            })
+        ));
+        let official = LicenseStore::new(&dir, vec![k1.public_key_b64.clone()]);
+        assert!(official
+            .activate("1", None, &minted.minted[0].token, 1_700_000_030)
+            .is_ok());
+
         // Customer activates minted token immediately without manual env vars
         let first = &minted.minted[0];
         let activated = store
@@ -560,12 +677,12 @@ mod tests {
         assert_eq!(activated.report.tier, CommercialTier::Pro);
         assert_eq!(activated.report.status, LicenseStatus::Active);
 
-        // Overview counts ARR and never leaks private key
+        // Unpaid inventory creates no revenue and never leaks the private key
         let ov = store.admin_overview(1_700_000_040).expect("overview");
         assert_eq!(ov.stats.total_issued, 2);
         assert_eq!(ov.stats.active_pro, 2);
-        assert_eq!(ov.stats.estimated_arr_usd, 198);
-        assert_eq!(ov.stats.estimated_arr_cny, 398);
+        assert_eq!(ov.stats.estimated_arr_usd, 0);
+        assert_eq!(ov.stats.estimated_arr_cny, 0);
         let serialized = serde_json::to_string(&ov).expect("json");
         assert!(!serialized.contains("private_pkcs8"));
 

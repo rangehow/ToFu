@@ -64,13 +64,14 @@ impl SearchRuntime {
             } else {
                 proxy_str.to_owned()
             };
-            let proxy = Proxy::all(&upgraded).map_err(|e| format!("invalid proxy URL: {e}"))?;
+            let proxy = Proxy::all(&upgraded)
+                .map_err(|e| format!("invalid proxy URL: {}", e.without_url()))?;
             builder = builder.proxy(proxy);
         }
 
         let client = builder
             .build()
-            .map_err(|e| format!("failed to build reqwest client: {e}"))?;
+            .map_err(|e| format!("failed to build reqwest client: {}", e.without_url()))?;
 
         Ok(Self {
             config,
@@ -133,3 +134,30 @@ pub use config::{
     EndpointOverrides, FetchOptions, FetchPageResult, RawHttpResponse, RuntimeConfig,
     SearchHttpTransport, SearchRequest, SearchResponse, DEFAULT_API_UA, DEFAULT_BROWSER_UA,
 };
+
+#[cfg(test)]
+mod proxy_error_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_proxy_error_omits_url_credentials() {
+        for bad in [
+            "http://proxyuser:PROXYSECRET@[::1:8080",
+            "http://proxyuser:PROXYSECRET@proxy.example:99999",
+            "socks5://proxyuser:PROXYSECRET@proxy.example:99999",
+        ] {
+            let cfg = RuntimeConfig {
+                proxy_url: Some(bad.to_owned()),
+                ..RuntimeConfig::default()
+            };
+            let err = match SearchRuntime::new(cfg) {
+                Ok(_) => panic!("expected invalid proxy error for {bad}"),
+                Err(err) => err,
+            };
+            assert!(
+                !err.contains("PROXYSECRET") && !err.contains("proxyuser"),
+                "error leaked proxy credentials for {bad}: {err}"
+            );
+        }
+    }
+}

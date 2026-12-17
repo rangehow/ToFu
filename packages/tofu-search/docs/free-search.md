@@ -745,8 +745,10 @@ introduced.
   for Yahoo Finance.
 - Scope SSRF hostname memoization per fetch call (`verified_host_scope()`) so
   the initial host is resolved once while redirect targets still resolve
-  freshly, and ignore RFC 4380 Teredo (`2001::/32`) only on DNS-resolved
-  hostnames (never literal IPs or private/loopback/RFC-6598/metadata ranges).
+  freshly. *(Superseded 2026-12-17: the earlier RFC 4380 Teredo `2001::/32`
+  exemption on DNS-resolved hostnames was removed; both `rust/src/safety.rs`
+  and `rust/src/fetch_ops.rs` now block Teredo and fail closed on empty
+  resolution across literal and resolved addresses.)*
 - Author structured API & RSS/Atom parsers/formatters in Rust
   (`rust/src/json_lite.rs`, `rust/src/structured.rs`), register 5 keyless
   official API readers (`WikipediaReader`, `StackExchangeReader`,

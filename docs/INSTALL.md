@@ -94,8 +94,8 @@ Cargo and npm resolve from their lockfiles. Offline installation requires their
 cached dependencies and a browser executable.
 
 `--port` explicitly updates the application port. An existing ready application
-is verified on rerun. The lifecycle manager rejects a requested port change
-while the application is running. `--api-key-file` reads a single provider key
+is verified on rerun. The CLI reports a port mismatch if the running worker
+is serving on a different port. `--api-key-file` reads a single provider key
 into the private `.env` file. You can add a key later from **Settings → Providers**.
 Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 
@@ -141,7 +141,11 @@ directory explicitly, the CLI reports a mismatch with the active worker even
 on a repeated `--no-wait` start. With `--wait`, success requires the ready
 worker to report that directory. The JSON error includes
 `requestedWorkerDataDir` and the manager’s reported `workerDataDir` when
-available.
+available. An explicit `--listen`, `--port` or `PORT` also has to match
+the reported worker port. With `--wait`, the CLI verifies the port of the
+ready worker. A mismatch includes `requestedPort` and the reported `port`
+in JSON.
+
 During offline storage maintenance, `--no-wait` returns success once the
 manager queues the start.
 `--wait` keeps polling across maintenance and exits unsuccessfully if its

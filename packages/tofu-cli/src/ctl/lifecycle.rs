@@ -64,48 +64,87 @@ fn start_retry_message(status: &Value) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
-fn verify_start_data_directory(
+fn report_start_target_mismatch(
     config: &CtlConfig,
     status: &mut Value,
-    requested: Option<&Path>,
-    require_report: bool,
-) -> Result<(), i32> {
-    let Some(requested) = requested else {
-        return Ok(());
-    };
-    let reported = status["workerDataDir"]
-        .as_str()
-        .map(Path::new)
-        .filter(|path| path.is_absolute());
-    let message = match reported {
-        Some(reported) => {
-            if reported == requested
-                || tofu_manager::win32::canonical_path(reported)
-                    == tofu_manager::win32::canonical_path(requested)
-            {
-                return Ok(());
-            }
-            format!(
-                "Requested data directory {} differs from the worker's directory {}.",
-                requested.display(),
-                reported.display(),
-            )
-        }
-        None if require_report => format!(
-            "The manager did not report the worker's data directory for the start requested at {}.",
-            requested.display(),
-        ),
-        None => return Ok(()),
-    };
+    requested_field: &str,
+    requested_value: Value,
+    message: &str,
+) {
     if config.json {
         status["ok"] = json!(false);
-        status["requestedWorkerDataDir"] = json!(requested);
+        status[requested_field] = requested_value;
         status["error"] = json!(message);
         println!("{}", python_pretty(status));
     } else {
         eprintln!("{message}");
     }
-    Err(1)
+}
+
+fn verify_start_target(
+    config: &CtlConfig,
+    status: &mut Value,
+    requested_data_dir: Option<&Path>,
+    requested_port: Option<u16>,
+    require_report: bool,
+) -> Result<(), i32> {
+    if let Some(requested) = requested_data_dir {
+        let reported = status["workerDataDir"]
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute());
+        let mismatch = match reported {
+            Some(reported)
+                if reported != requested
+                    && tofu_manager::win32::canonical_path(reported)
+                        != tofu_manager::win32::canonical_path(requested) =>
+            {
+                Some(format!(
+                    "Requested data directory {} differs from the worker's directory {}.",
+                    requested.display(),
+                    reported.display(),
+                ))
+            }
+            None if require_report => Some(format!(
+                "The manager did not report the worker's data directory for the start requested at {}.",
+                requested.display(),
+            )),
+            _ => None,
+        };
+        if let Some(message) = mismatch {
+            report_start_target_mismatch(
+                config,
+                status,
+                "requestedWorkerDataDir",
+                json!(requested),
+                &message,
+            );
+            return Err(1);
+        }
+    }
+
+    if let Some(requested) = requested_port {
+        let mismatch = match doctor::reported_worker_port(status) {
+            Some(reported) if reported != requested => Some(format!(
+                "Requested port {requested} differs from the worker's port {reported}."
+            )),
+            None if require_report => Some(format!(
+                "The manager did not report the worker's port for the start requested on port {requested}."
+            )),
+            _ => None,
+        };
+        if let Some(message) = mismatch {
+            report_start_target_mismatch(
+                config,
+                status,
+                "requestedPort",
+                json!(requested),
+                &message,
+            );
+            return Err(1);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn cmd_start(
@@ -174,6 +213,7 @@ pub(super) fn cmd_start(
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
     let server_env = collect_forwarded_server_env(&project);
+    let requested_port = doctor::requested_server_port(passthrough, &server_env);
     let requested_data_dir = server_env
         .get("TOFU_DATA_DIR")
         .filter(|value| !value.trim().is_empty() && storage_binding.is_none())
@@ -247,10 +287,18 @@ pub(super) fn cmd_start(
 
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
     let wait_for_start = wait_explicit && wait_secs > 0.0;
-    verify_start_data_directory(
+    // A fresh source installation without a port option takes the listener
+    // from the worker it confirmed, because its local PORT can be stale.
+    let requested_port = if storage_binding.is_some() && !already_running {
+        envpolicy::explicit_server_port(passthrough)
+    } else {
+        requested_port
+    };
+    verify_start_target(
         config,
         &mut resp.json,
         requested_data_dir.as_deref(),
+        requested_port,
         already_running && !wait_for_start,
     )?;
 
@@ -264,10 +312,11 @@ pub(super) fn cmd_start(
         || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true));
     let ready = !maintenance && start_is_ready(&final_status);
     if ready && wait_for_start {
-        verify_start_data_directory(
+        verify_start_target(
             config,
             &mut final_status,
             requested_data_dir.as_deref(),
+            requested_port,
             true,
         )?;
     }
@@ -285,37 +334,6 @@ pub(super) fn cmd_start(
         }
     }
     let success = !wait_for_start || ready;
-    if status_is_ready(&final_status) && already_running {
-        if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
-            let actual_port = final_status
-                .get("port")
-                .and_then(Value::as_u64)
-                .and_then(|p| u16::try_from(p).ok());
-            if actual_port.is_some() && actual_port != Some(req_port) {
-                if config.json {
-                    let mut out = final_status.as_object().cloned().unwrap_or_else(Map::new);
-                    out.insert("ok".into(), json!(false));
-                    out.insert("requestedPort".into(), json!(req_port));
-                    out.insert(
-                        "error".into(),
-                        json!(format!(
-                            "already running on port {:?}; requested port {req_port} requires restart",
-                            actual_port
-                        )),
-                    );
-                    println!("{}", python_pretty(&Value::Object(out)));
-                } else {
-                    eprintln!(
-                        "Tofu is already ready at {}, but requested port {req_port} was not applied because start is idempotent.",
-                        service_url(&final_status).unwrap_or_else(|| format!("port {:?}", actual_port))
-                    );
-                    eprintln!("Apply the configuration with a human-approved restart: tofu ctl restart -- --port {req_port}");
-                }
-                return Err(1);
-            }
-        }
-    }
-
     if config.json {
         if let Some(output) = final_status.as_object_mut() {
             if !success {

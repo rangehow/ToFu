@@ -362,8 +362,8 @@ impl HistoryWrites {
             return manifest.store_skipping_present(blocks, present);
         }
         let mut pages = manifest.encode_pages()?;
-        if pages.len() == 1 {
-            let root = self.put(blocks, pages.pop().expect("one manifest page"))?;
+        if let [page] = pages.as_mut_slice() {
+            let root = self.put(blocks, std::mem::take(page))?;
             self.flush(blocks)?;
             return Ok(root);
         }

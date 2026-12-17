@@ -1176,21 +1176,7 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
     const finish = holder.firstElementChild;
     return finish?.classList.contains('message-finish') ? finish.innerHTML : html;
   },
-  renderContextProvenanceHtml,
-  contextProvenanceFacts,
-  renderProvenanceBlockHtml(block) {
-    const value = block.value || {};
-    const passive = { ...value };
-    const awaiting = !value.mcpLoginHint?.phase || value.mcpLoginHint.phase === 'awaiting_approval';
-    if (awaiting) delete passive.mcpLoginHint;
-    if (Array.isArray(passive.preferencesLearned)) {
-      passive.preferencesLearned = passive.preferencesLearned.filter(item => !item.pending);
-      if (!passive.preferencesLearned.length) delete passive.preferencesLearned;
-    }
-    return (awaiting ? renderMcpLoginHintHtml(value.mcpLoginHint) : '')
-      + renderTurnProvenanceHtml(passive)
-      + renderPreferenceLearnedHtml(value.preferencesLearned);
-  },
+  loadProvenancePorts: _loadTurnProvenancePorts,
   resolveMediaUrl(url) {
     return typeof apiUrl === 'function' && String(url || '').startsWith('/')
       ? apiUrl(url) : String(url || '');
@@ -1578,7 +1564,15 @@ function _schedulePostCommitReadPhase() {
   });
 }
 
-const _conversationSurfaceController = createConversationSurfaceController({
+const _conversationSurfaceRenderers = {
+  ..._nativeTurnRenderers,
+  renderPlanDecision(node, decision, context) {
+    _planDecisionBar.activateConversation(context.conversationId);
+    _planDecisionBar.render(node, context.conversationId, decision);
+  },
+};
+
+const _conversationSurfaceController = createConversationSurfaceControllerCore({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
     return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
   },
@@ -1592,13 +1586,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     return document.getElementById('chatInner');
   },
   schedule: createAnimationFrameScheduler(globalThis).schedule,
-  nativeRenderers: {
-    ..._nativeTurnRenderers,
-    renderPlanDecision(node, decision, context) {
-      _planDecisionBar.activateConversation(context.conversationId);
-      _planDecisionBar.render(node, context.conversationId, decision);
-    },
-  },
+  nativeRenderers: _conversationSurfaceRenderers,
   requestInspectorEnabled() {
     return Boolean(
       typeof _featureFlags !== 'undefined' && _featureFlags?.debug_mode,
@@ -1973,7 +1961,11 @@ const _conversationSurfaceController = createConversationSurfaceController({
     }
     runtimeScope.syncConversationDock?.();
   },
-});
+}, (container, options) => createConversationSurfaceEngine(
+  container,
+  options,
+  createConversationSurfaceDesignCore(options, _conversationSurfaceRenderers),
+));
 
 const _conversationTransientTurnOverlay = createTransientTurnOverlay();
 

@@ -111,6 +111,36 @@ export function createLazyClassicConversationRenderers(
     });
   };
 
+  const loadProvenancePorts = ports.loadProvenancePorts;
+  const provenancePortsLoader = loadProvenancePorts
+    ? createLazyLoader<ClassicConversationRendererPorts>(() => (
+      loadProvenancePorts().then((loaded) => ({ ...ports, ...loaded }))
+    ))
+    : null;
+  const runLazyWithProvenance = <T>(
+    node: HTMLElement,
+    loader: ReturnType<typeof createLazyLoader<T>>,
+    apply: (mod: T, resolvedPorts: ClassicConversationRendererPorts) => void,
+  ): void => {
+    if (!provenancePortsLoader) {
+      runLazy(node, loader, (mod) => apply(mod, ports));
+      return;
+    }
+    const readyMod = loader.get();
+    const readyPorts = provenancePortsLoader.get();
+    if (readyMod && readyPorts) {
+      apply(readyMod, readyPorts);
+      return;
+    }
+    const epoch = bumpEpoch(node);
+    void Promise.all([loader.load(), provenancePortsLoader.load()]).then(([mod, resolvedPorts]) => {
+      if (nodeEpochs.get(node) !== epoch || !node.isConnected) return;
+      apply(mod, resolvedPorts);
+    }).catch((error: unknown) => {
+      console.warn('[ConversationRenderers] lazy block renderer failed:', error);
+    });
+  };
+
   return {
     disposeBlock(node) {
       disposeLiveStatusAnimation(node);
@@ -152,13 +182,13 @@ export function createLazyClassicConversationRenderers(
       } else if (block.kind === 'injections') {
         runLazy(node, toolBlocksLoader, (mod) => mod.renderInjectionBlock(node, block, context.turn, ports));
       } else if (block.kind === 'system-note') {
-        runLazy(node, systemNoteBlocksLoader, (mod) => mod.renderSystemNoteBlock(node, block, ports));
+        runLazyWithProvenance(node, systemNoteBlocksLoader, (mod, resolvedPorts) => mod.renderSystemNoteBlock(node, block, resolvedPorts));
       } else if (block.kind === 'system-note-group') {
-        runLazy(node, systemNoteBlocksLoader, (mod) => mod.renderSystemNoteGroupBlock(node, block, ports));
+        runLazyWithProvenance(node, systemNoteBlocksLoader, (mod, resolvedPorts) => mod.renderSystemNoteGroupBlock(node, block, resolvedPorts));
       } else if (block.kind === 'file-changes') {
         runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderFileChangesBlock(node, block, context.turn, ports));
       } else if (block.kind === 'provenance') {
-        runLazy(node, changeReceiptBlocksLoader, (mod) => mod.renderProvenanceBlock(node, block, context.turn, ports));
+        runLazyWithProvenance(node, changeReceiptBlocksLoader, (mod, resolvedPorts) => mod.renderProvenanceBlock(node, block, context.turn, resolvedPorts));
       } else if (block.kind === 'origin') {
         renderOriginBlock(node, block, ports);
       } else if (block.kind === 'context') {

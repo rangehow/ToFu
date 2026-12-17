@@ -1923,7 +1923,21 @@ async fn health_mobile_apk_qr_token_and_remote_access_mobile_link() {
         "APK download token must not access scoped APIs"
     );
 
-    // 5. POST /api/v4/resources/remote-access/mobile-link accepts explicit Tailscale URL
+    // 5. POST /api/v4/resources/remote-access/mobile-link accepts explicit configured Tailscale URL
+    let cfg_resp = send(
+        host.addr,
+        "PUT",
+        "/api/v4/resources/remote-access/config",
+        &[AUTH_ADMIN, JSON_CT],
+        br#"{"provider":"tailscale","custom_public_url":"http://my-mac.tailnet.ts.net:15000"}"#,
+    )
+    .await;
+    assert_eq!(
+        cfg_resp.status,
+        200,
+        "PUT remote-access/config: {}",
+        cfg_resp.text()
+    );
     let mobile_link = send(
         host.addr,
         "POST",

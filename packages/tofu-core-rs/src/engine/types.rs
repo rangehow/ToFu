@@ -60,6 +60,24 @@ impl PartialEq for CachedBase64 {
 
 impl Eq for CachedBase64 {}
 
+/// Provenance of verified media bytes attached to an in-memory [`Message`].
+///
+/// Defaults fail-closed to [`Self::Retained`]. Only crate-internal tool
+/// staging may construct [`Self::EphemeralTool`]; replayed or
+/// checkpoint-restored history always stays a `Reference`, and neither
+/// `MessageImage` nor `MessageVideo` implements `serde::Deserialize`, so
+/// hydration never trusts an `attachmentId` string prefix such as `tool_img_`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::engine) enum VerifiedMediaOrigin {
+    /// Bytes backed by the owner's Knowledge storage; must be re-verified on
+    /// every provider request so Knowledge deletion/revocation is enforced.
+    #[default]
+    Retained,
+    /// Ephemeral bytes staged in-process by a tool during the current turn
+    /// (never persisted in Knowledge); pass through without a Knowledge lookup.
+    EphemeralTool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum MessageImage {
     Reference(ImageReference),
@@ -71,7 +89,14 @@ pub struct VerifiedImage {
     reference: ImageReference,
     mime: &'static str,
     bytes: std::sync::Arc<[u8]>,
+    origin: VerifiedMediaOrigin,
     encoded_data_uri: CachedBase64,
+}
+
+impl VerifiedImage {
+    pub(in crate::engine) fn is_ephemeral_tool(&self) -> bool {
+        self.origin == VerifiedMediaOrigin::EphemeralTool
+    }
 }
 
 impl std::fmt::Debug for MessageImage {
@@ -95,12 +120,34 @@ impl MessageImage {
         mime: &'static str,
         bytes: Vec<u8>,
     ) -> Self {
+        Self::verified_with_origin(reference, mime, bytes, VerifiedMediaOrigin::Retained)
+    }
+
+    pub(in crate::engine) fn verified_ephemeral_tool(
+        reference: ImageReference,
+        mime: &'static str,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self::verified_with_origin(reference, mime, bytes, VerifiedMediaOrigin::EphemeralTool)
+    }
+
+    fn verified_with_origin(
+        reference: ImageReference,
+        mime: &'static str,
+        bytes: Vec<u8>,
+        origin: VerifiedMediaOrigin,
+    ) -> Self {
         Self::Verified(VerifiedImage {
             reference,
             mime,
             bytes: bytes.into(),
+            origin,
             encoded_data_uri: CachedBase64::new(),
         })
+    }
+
+    pub(in crate::engine) fn is_ephemeral_tool(&self) -> bool {
+        matches!(self, Self::Verified(image) if image.is_ephemeral_tool())
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
@@ -135,7 +182,18 @@ pub struct VerifiedVideo {
     reference: VideoReference,
     mime: String,
     bytes: std::sync::Arc<[u8]>,
+    origin: VerifiedMediaOrigin,
     encoded_b64: CachedBase64,
+}
+
+impl VerifiedVideo {
+    pub(in crate::engine) fn is_ephemeral_tool(&self) -> bool {
+        self.origin == VerifiedMediaOrigin::EphemeralTool
+    }
+
+    pub(in crate::engine) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 impl std::fmt::Debug for MessageVideo {
@@ -155,12 +213,35 @@ impl MessageVideo {
     }
 
     pub(super) fn verified(reference: VideoReference, mime: String, bytes: Vec<u8>) -> Self {
+        Self::verified_with_origin(reference, mime, bytes, VerifiedMediaOrigin::Retained)
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine) fn verified_ephemeral_tool(
+        reference: VideoReference,
+        mime: String,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self::verified_with_origin(reference, mime, bytes, VerifiedMediaOrigin::EphemeralTool)
+    }
+
+    fn verified_with_origin(
+        reference: VideoReference,
+        mime: String,
+        bytes: Vec<u8>,
+        origin: VerifiedMediaOrigin,
+    ) -> Self {
         Self::Verified(VerifiedVideo {
             reference,
             mime,
             bytes: bytes.into(),
+            origin,
             encoded_b64: CachedBase64::new(),
         })
+    }
+
+    pub(in crate::engine) fn is_ephemeral_tool(&self) -> bool {
+        matches!(self, Self::Verified(video) if video.is_ephemeral_tool())
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {

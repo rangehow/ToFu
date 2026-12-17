@@ -572,4 +572,118 @@ describe('remote access panel mobile UX', () => {
       .toBe('data:image/png;base64,iVBORw0KGgo=');
     close();
   });
+
+  it('renders Tailscale Serve error state with sanitized enable link and hides unreachable connect QR', async () => {
+    document.documentElement.lang = 'en';
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        runtime: {
+          state: 'error',
+          provider: 'tailscale',
+          public_url: null,
+          public_host: null,
+          started_at_ms: 1000,
+          last_error: 'Tailscale Serve is not enabled on your tailnet.',
+          last_error_code: 'tailscale_serve_not_enabled',
+          serve_enable_url: 'https://login.tailscale.com/f/serve?node=nABC123',
+          egress_mode: 'userspace',
+          recent_logs: [],
+        },
+        tailscale: {
+          installed: true,
+          daemon_installed: true,
+          running: false,
+        },
+        connect: null,
+      })),
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    const hero = document.querySelector<HTMLElement>('.rh-remote__hero');
+    expect(hero?.dataset.state).toBe('error');
+    const card = document.querySelector('.rh-remote__serve-error-card');
+    expect(card).toBeTruthy();
+    expect(card!.textContent).toContain('Tailscale Serve is not enabled on your tailnet.');
+    const link = card!.querySelector<HTMLAnchorElement>('a.rh-remote__serve-enable-link');
+    expect(link).toBeTruthy();
+    expect(link!.getAttribute('href')).toBe('https://login.tailscale.com/f/serve?node=nABC123');
+    expect(link!.getAttribute('target')).toBe('_blank');
+    expect(link!.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(link!.textContent).toContain('Enable Tailscale Serve');
+    expect(document.querySelector('.rh-remote__qr-card')).toBeNull();
+    close();
+    document.body.innerHTML = '';
+
+    // Unsafe/external serve_enable_url is rejected and never rendered as a link.
+    const unsafeClient = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        runtime: {
+          state: 'error',
+          provider: 'tailscale',
+          public_url: null,
+          last_error: 'Tailscale Serve failed.',
+          last_error_code: 'tailscale_serve_failed',
+          serve_enable_url: 'https://evil.example.com/f/serve?node=n1',
+          recent_logs: [],
+        },
+        connect: null,
+      })),
+    } as unknown as DevicesClient;
+
+    const closeUnsafe = openRemoteAccess(unsafeClient, () => {});
+    await settle();
+    expect(document.querySelector('.rh-remote__serve-error-card')).toBeTruthy();
+    expect(document.querySelector('a.rh-remote__serve-enable-link')).toBeNull();
+    closeUnsafe();
+  });
+
+  it('renders Cloudflare 429 direct-fallback timeout as rate-limited error with actionable detail instead of spinning', async () => {
+    document.documentElement.lang = 'en';
+    const detail = 'Cloudflare Quick Tunnel hit HTTP 429 via the outbound proxy, and the direct fallback timed out without connecting. Switch to a Cloudflare Named Tunnel or Tailscale.';
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        config: {
+          provider: 'cloudflare_quick',
+          auto_start: false,
+          cloudflare_protocol: 'http2',
+          custom_public_url: null,
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: 1000,
+        },
+        runtime: {
+          state: 'error',
+          provider: 'cloudflare_quick',
+          public_url: null,
+          public_host: null,
+          started_at_ms: 1000,
+          last_error: detail,
+          last_error_code: 'quick_tunnel_rate_limited',
+          egress_mode: 'direct_fallback',
+          recent_logs: [],
+        },
+        binaries: {
+          cloudflared: { installed: true, path: 'data/bin/cloudflared', auto_install_supported: true },
+          frpc: { installed: false, auto_install_supported: true },
+        },
+        tailscale: { installed: false, running: false },
+        connect: null,
+      })),
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    const hero = document.querySelector<HTMLElement>('.rh-remote__hero');
+    expect(hero?.dataset.state).toBe('rate_limited');
+    const rlCard = document.querySelector('.rh-remote__rate-limit-card');
+    expect(rlCard).toBeTruthy();
+    expect(rlCard!.textContent).toContain('devicesPage.remote.rateLimitExplainAfterDirect');
+    expect(rlCard!.textContent).toContain(detail);
+    expect(rlCard!.textContent).toContain('devicesPage.remote.rateLimitSwitchNamed');
+    expect(rlCard!.textContent).toContain('devicesPage.remote.rateLimitSwitchTailscale');
+    close();
+  });
 });

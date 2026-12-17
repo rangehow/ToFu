@@ -2202,6 +2202,17 @@ impl AuthorityDatabase {
         self.entities.get(&mut transaction.entity, key)
     }
 
+    /// Project a borrowed point value while retaining the transaction's OCC witness.
+    pub fn entity_get_with<T>(
+        &self,
+        transaction: &mut AuthorityTransaction,
+        key: &EntityKey,
+        project: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> io::Result<T> {
+        self.entities
+            .get_with(&mut transaction.entity, key, project)
+    }
+
     pub(crate) fn authorize_entity_namespace_for_owner(
         &self,
         transaction: &mut AuthorityTransaction,
@@ -3305,6 +3316,11 @@ impl AuthorityDatabase {
     #[cfg(test)]
     pub(crate) fn set_overlay_budget_for_test(&mut self, bytes: usize) {
         self.entities.set_overlay_budget_for_test(bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_background_merge_entries_for_test(&self, entries: usize) {
+        self.entities.set_background_merge_entries_for_test(entries);
     }
 
     /// Test switch for the commit-path WAL-pressure merge watermark.

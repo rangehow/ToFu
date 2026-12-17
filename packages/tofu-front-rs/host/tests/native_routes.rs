@@ -3701,6 +3701,17 @@ async fn cloudflare_tunnel_magic_login_link_redeems_into_authenticated_session()
     .await;
     assert_eq!(cred.status, 200);
 
+    let configured = send_with_host(
+        addr,
+        "PUT",
+        "/api/v4/resources/remote-access/config",
+        "127.0.0.1:15000",
+        &[("Content-Type", "application/json")],
+        br#"{"custom_public_url":"https://demo-tunnel.trycloudflare.com"}"#,
+    )
+    .await;
+    assert_eq!(configured.status, 200);
+
     let minted = send_with_host(
         addr,
         "POST",

@@ -257,7 +257,32 @@ button.ps-dd-loading:focus-visible{outline:none;box-shadow:var(--focus-ring)}
 .md-content .katex-display{margin:var(--space-4) 0;overflow-x:auto;overflow-y:hidden;padding:var(--space-2) 0;text-align:center}
 .md-content .katex{font-size:1.08em}
 .math-error{color:var(--error-text);font-size:var(--font-size-sm);font-family:var(--font-mono);background:var(--error-bg);padding:var(--space-0-5) var(--space-1-5);border-radius:4px}
-@media(max-width:1024px) and (pointer:fine){.search-mode-toggle .sm-label{display:none}.submenu-arrow{display:none}.submenu-trigger{padding:var(--space-1) var(--space-2);gap:var(--space-1)}}
+/* Responsive composer toolbar governed by .input-box container width rather than
+   viewport width, so sidebars + the right Conversation Dock (or World chat dock)
+   never crush #presetToggle below its legible floor. Gated to >=769px so the
+   dedicated mobile phone layout in 15-queue-mobile-my-day.css stays intact. */
+@media (min-width:769px){
+  @container composer-box (max-width:880px){
+    .input-actions{gap:var(--space-1-5);padding-inline:var(--space-3)}
+    .input-actions .search-mode-toggle{padding:0 var(--space-2);gap:var(--space-1)}
+    .input-actions .search-mode-toggle .sm-label,
+    .input-actions .submenu-arrow,
+    #presetToggle .ps-provider{display:none}
+    .input-actions .submenu-trigger{padding:var(--space-1) var(--space-2);gap:var(--space-1)}
+  }
+  @container composer-box (max-width:780px){
+    .input-actions{gap:var(--space-1);padding-inline:var(--space-2-5)}
+    .input-actions > .input-group .submenu-label{display:none}
+    .input-actions .submenu-trigger{padding:var(--space-1) var(--space-1-5);gap:var(--space-0-5)}
+    .input-actions .search-mode-toggle{padding:0 var(--space-1-5)}
+  }
+  @container composer-box (max-width:500px){
+    .input-actions{flex-wrap:wrap;row-gap:var(--space-1-5)}
+    .input-actions-scroll{flex:1 1 220px}
+    .input-actions > .input-group{order:2}
+    .input-actions-right{order:3;margin-left:auto}
+  }
+}
 .animation-slideUp{animation:slideUp .3s ease}
 .message-finish{display:flex;align-items:center;gap:var(--space-1-5);flex-wrap:wrap;margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);user-select:none}
 .finish-tag,.token-tag{font-size:10px;font-weight:600;font-family:var(--font-mono);padding:var(--space-0-5) var(--space-2);border-radius:10px;line-height:1.4;white-space:nowrap}

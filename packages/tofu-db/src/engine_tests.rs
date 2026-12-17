@@ -1339,24 +1339,28 @@
         assert_eq!(engine.transaction_snapshot().unwrap().len(), 2);
     }
 
+    fn prepare_fault_shards(vfs: &DeterministicVfs) {
+        // Hashes containing per-authority metadata can land in an existing
+        // shard in one fixture and a fresh shard in another. Fix directory
+        // prerequisites so the targeted sync ordinal is stable.
+        for shard in 0..=u8::MAX {
+            let path = Path::new("/data/blocks").join(format!("{shard:02x}"));
+            match vfs.metadata(&path) {
+                Ok(crate::vfs::FileKind::Directory) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    vfs.create_dir(&path).unwrap()
+                }
+                result => panic!("unexpected fault fixture shard: {result:?}"),
+            }
+        }
+        vfs.sync_directory(Path::new("/data/blocks")).unwrap();
+    }
+
     #[test]
     fn failed_control_publication_requires_reopen_before_more_authority_work() {
         let initialized = || {
             let (vfs, engine) = initialized_simulated_engine();
-            // Hashes containing per-authority metadata can land in an existing
-            // shard in one fixture and a fresh shard in another. Fix directory
-            // prerequisites so the targeted CONTROL-sync ordinal is stable.
-            for shard in 0..=u8::MAX {
-                let path = Path::new("/data/blocks").join(format!("{shard:02x}"));
-                match vfs.metadata(&path) {
-                    Ok(crate::vfs::FileKind::Directory) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        vfs.create_dir(&path).unwrap()
-                    }
-                    result => panic!("unexpected CONTROL fixture shard: {result:?}"),
-                }
-            }
-            vfs.sync_directory(Path::new("/data/blocks")).unwrap();
+            prepare_fault_shards(&vfs);
             vfs.arm_fault(None).unwrap();
             (vfs, engine)
         };

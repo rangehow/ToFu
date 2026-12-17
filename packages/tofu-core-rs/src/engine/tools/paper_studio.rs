@@ -698,10 +698,18 @@ fn run_paper_figure(
 
     let palette = PalettePreset::from_name(args.get("palette").and_then(Value::as_str));
     let (spec_kind, tex_body) = if let Some(spec) = args.get("spec").filter(|v| v.is_object()) {
-        (
-            spec["kind"].as_str().unwrap_or("").to_string(),
-            figures::render_figure_spec_json(spec)?,
-        )
+        let kind = spec["kind"].as_str().unwrap_or("");
+        let tex = if args["label"] == "fig:overview"
+            && args["wide"] == false
+            && matches!(kind, "paradigm_contrast" | "contrast")
+        {
+            let contrast = serde_json::from_value(spec.clone())
+                .map_err(|err| format!("Invalid opening contrast: {err}"))?;
+            figures::render_opening_contrast(&contrast)?
+        } else {
+            figures::render_figure_spec_json(spec)?
+        };
+        (kind.to_owned(), tex)
     } else if let Some(csv) = args
         .get("csv_text")
         .and_then(Value::as_str)
@@ -818,7 +826,8 @@ fn run_paper_figure(
                 .unwrap_or(0)
         ));
         if std::fs::create_dir_all(&tmp_dir).is_ok() {
-            let standalone = figures::wrap_standalone_tex(&tex_body, palette);
+            let target_w_cm = if wide { 16.0 } else { 7.7 };
+            let standalone = figures::wrap_standalone_tex_at_width(&tex_body, palette, target_w_cm);
             let tex_name = format!("{stem}.tex");
             let _ = std::fs::write(tmp_dir.join(&tex_name), standalone);
             let (ok, log) = run_pdflatex_cmd(&tmp_dir, &tex_name, "pdflatex", 2);
@@ -826,7 +835,6 @@ fn run_paper_figure(
             if ok {
                 let pdf = tmp_dir.join(format!("{stem}.pdf"));
                 if let Some(xml) = run_pdftotext_bbox(&pdf) {
-                    let target_w_cm = if wide { 16.0 } else { 7.7 };
                     visual_geometry_audit = document_engine::audit_pdf_visual_geometry(
                         &xml,
                         document_engine::PdfVisualMode::StandaloneFigure {
@@ -1995,6 +2003,27 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overview_at_column_width_reflows_the_shared_input_in_the_interactive_tool() {
+        let ws = std::env::temp_dir().join(format!("paper-column-{}", std::process::id()));
+        std::fs::create_dir(&ws).unwrap();
+        let (out, _) = run_paper_figure(
+            &ws,
+            &json!({"out_path":"figures/overview.tex","label":"fig:overview",
+            "wide":false,"compile_preview":false,"caption":"An explicit contrast.",
+            "spec":{"kind":"paradigm_contrast","prior_title":"Prior","ours_title":"Proposed",
+            "prior_steps":["Same input","Drop"],"ours_steps":["Same input","Pool"],
+            "failure_callout":"Lost mass","invariant_callout":"Preserved mass"}}),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["wide"], false);
+        let tex = std::fs::read_to_string(ws.join("figures/overview.tex")).unwrap();
+        assert_eq!(tex.matches("Same input").count(), 1);
+        assert!(tex.contains(r"\linewidth"));
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 
     #[test]
     fn paper_studio_frame_figure_table_algorithm_compile_and_audit_end_to_end() {

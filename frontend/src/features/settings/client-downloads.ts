@@ -186,7 +186,7 @@ export function stgDownloadLinks(d: DesktopStatus | null, arch: string, target =
       '</strong><span>', escapeHtml(t('settings.desktopWeb')), '</span></div>');
   }
   if (rejected.length) {
-    html.push('<details class="stg-desktop-blocked"><summary>',
+    html.push('<details class="stg-desktop-blocked"><summary class="ui-disclosure">',
       escapeHtml(t('settings.desktopBlocked')), ' (', String(rejected.length), ')</summary>',
       ...rejected.map(r => '<div><code>' + escapeHtml(r.filename || '') + '</code> · ' +
         escapeHtml(t(r.legacy ? 'settings.desktopLegacy' : 'settings.desktopInvalid')) + '</div>'),

@@ -11,7 +11,7 @@
 import { filters, subscriptionLedger, type Fulfillment, type OrderFilter } from './subscriptions';
 import { apiTransport, ApiError } from '../api/transport';
 
-import { createButton, createField } from '../ui';
+import { createButton, createDisclosureSummary, createField } from '../ui';
 import offers from '../../../contracts/commercial_offers_v1.json';
 
 interface Payment {
@@ -938,7 +938,7 @@ export function mountStudioAdminConsole(
           td2.append(el('strong', '', item.display_name || item.owner_user_id));
           if (item.billing_email) td2.append(el('p', 'sc-card-desc', item.billing_email));
           const details = el('details', 'sc-card-desc');
-          details.append(el('summary', '', item.tier.toUpperCase() + ' · ' + item.seats + ' 席'),
+          details.append(createDisclosureSummary(details.ownerDocument, item.tier.toUpperCase() + ' · ' + item.seats + ' 席'),
             el('code', '', item.license_id), el('p', 'sc-card-desc', '签发 ' + fmtDate(item.issued_at)));
           if (item.renewed_from) details.append(el('p', 'sc-card-desc', '续自 ' + item.renewed_from));
           td2.append(details);

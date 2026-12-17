@@ -19,6 +19,9 @@ The design system removes the vacuum instead of policing taste:
   fixed vocabulary — misalignment becomes unrepresentable.
 - **The UI kit** (`30-ui-kit.css` + `frontend/src/ui/`) provides one
   implementation per control, consumed through factories.
+  Native folds use `createDisclosureSummary` in DOM code (license details)
+  or `<summary class="ui-disclosure">` in markup (blocked downloads).
+  The shared chevron follows the native open state.
 - **The gallery** (designs/ui-gallery/ (retired to git history)) makes every control inspectable in
   all three themes at desktop and mobile widths, with structural and
   contrast proofs (`verify`, `capture`).

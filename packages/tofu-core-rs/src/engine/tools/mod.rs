@@ -80,6 +80,7 @@ pub mod web;
 mod web_archive;
 mod web_evidence;
 mod web_records;
+mod workflow;
 #[cfg(unix)]
 mod working_fact_context;
 #[cfg(unix)]
@@ -224,6 +225,7 @@ pub struct ProductionToolPort {
     gateway_child_round_seq: AtomicU64,
     program_round_seq: AtomicU64,
     used_program_call_ids: Mutex<std::collections::HashSet<String>>,
+    workflow: Mutex<workflow::Workflow>,
     pub surface_profile: SurfaceProfile,
     evidence_ledger: Mutex<super::evidence_ledger::TurnEvidenceLedger>,
     pending_tool_evidence: Mutex<HashMap<String, super::evidence_ledger::ToolEvidenceDelta>>,
@@ -341,6 +343,7 @@ impl ProductionToolPort {
             gateway_child_round_seq: AtomicU64::new(8_700_000),
             program_round_seq: AtomicU64::new(8_800_000),
             used_program_call_ids: Mutex::new(std::collections::HashSet::new()),
+            workflow: Mutex::default(),
             surface_profile: SurfaceProfile::Headless,
             evidence_ledger: Mutex::new(super::evidence_ledger::TurnEvidenceLedger::default()),
             pending_tool_evidence: Mutex::new(HashMap::new()),
@@ -4106,6 +4109,7 @@ impl ProductionToolPort {
         publish: Option<&super::ports::ToolEventPublisher>,
         cancel: &CancelToken,
     ) -> ptc_runtime::PtcChildOutcome {
+        let generation = self.workflow_generation();
         let resolved_child_name = self.resolve_gateway_child_tool_name(child_name);
         let child_name = resolved_child_name.as_str();
         let child_round_num = self.gateway_child_round_seq.fetch_add(1, Ordering::SeqCst);
@@ -4363,6 +4367,14 @@ impl ProductionToolPort {
             let _ = Self::emit_live(publish, "tool_complete", Value::Object(comp_obj));
         }
 
+        self.record_child(
+            child_name,
+            child_args,
+            &run,
+            settled_effect.state,
+            generation,
+            cancel,
+        );
         ptc_runtime::PtcChildOutcome {
             call_id: child_call_id,
             name: child_name.to_owned(),
@@ -4594,6 +4606,14 @@ impl ProductionToolPort {
                 children: Mutex<(Vec<String>, Vec<String>)>,
             }
             impl ptc_runtime::PtcHostBridge for PortPtcBridge<'_> {
+                fn workflow(
+                    &self,
+                    method: &str,
+                    args: &[Value],
+                ) -> Result<ptc_runtime::PtcLocalResult, String> {
+                    self.port.query_workflow(method, args, self.cancel)
+                }
+
                 fn is_read_only(&self, tool_name: &str) -> bool {
                     let resolved = self.port.resolve_gateway_child_tool_name(tool_name);
                     self.port.effect_class(&resolved) == EffectClass::ReadOnly
@@ -4686,8 +4706,10 @@ impl ProductionToolPort {
             );
             drop(publish);
             let is_error = outcome.status == "error";
+            let mut payload = outcome.model_payload();
+            self.add_workflow_progress(&mut payload, &outcome.child_calls, cancel);
             return ToolRun::Finished {
-                output: outcome.model_payload().to_string(),
+                output: payload.to_string(),
                 is_error,
             };
         }
@@ -4789,13 +4811,14 @@ impl ProductionToolPort {
                 })
             })
             .collect();
+        let mut payload = json!({
+            "status": if any_error { "partial_error" } else { "ok" },
+            "execution": if run_parallel { "parallel" } else { "sequential" },
+            "results": results,
+        });
+        self.add_workflow_progress(&mut payload, &results, cancel);
         ToolRun::Finished {
-            output: json!({
-                "status": if any_error { "partial_error" } else { "ok" },
-                "execution": if run_parallel { "parallel" } else { "sequential" },
-                "results": results,
-            })
-            .to_string(),
+            output: payload.to_string(),
             is_error: false,
         }
     }

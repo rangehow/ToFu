@@ -434,7 +434,9 @@
             let _ = encode_rotation_segments(&snapshot);
         });
         entered_receiver.recv().expect("real prefix fsync never entered");
-        println!("prefix-fsync-paused");
+        // Serial libtest writes the test name without a trailing newline.
+        // Start the pipe protocol on its own line in both harness modes.
+        println!("\nprefix-fsync-paused");
         std::io::stdout().flush().unwrap();
         engine.commit_transaction(b"successor ACK before kill", &[b"durable successor before kill"]).unwrap();
         assert_eq!(engine.state.active_log_generation, 2);
@@ -462,7 +464,7 @@
         std::fs::create_dir(&directory).unwrap();
         let log = std::fs::File::create(root.path().join("sigkill-child.log")).unwrap();
         let mut child = ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "engine::tests::generation_sigkill_child", "--nocapture"])
+            .args(["--exact", "engine::tests::generation_sigkill_child", "--nocapture", "--test-threads=1"])
             .env("TOFUDB_GENERATION_SIGKILL_CHILD_DIRECTORY", &directory)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped()).stderr(log).spawn().unwrap());

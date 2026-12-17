@@ -1,5 +1,4 @@
-//! Hierarchical survey map/reduce planner (ports `packages/tofu-research/src/research`
-//! pure logic; model dispatch and the derived checkpoint files stay in Python).
+//! Hierarchical survey map/reduce planner. The resident engine dispatches model calls.
 //!
 //! Owns the exact batch boundaries, evidence-card identity, recursive reduction
 //! grouping, model-reply normalization, prompt/cache identity and budget-ledger
@@ -7,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -301,8 +300,76 @@ pub fn reduce_summary(group: &[Value], result: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Append the admitted map rows in corpus order. Missing data means unknown.
+fn comparison_table(matrix: &[Value], summaries: &[Value], zh: bool) -> String {
+    fn cell(value: &Value) -> String {
+        let raw = match value {
+            Value::Null => String::new(),
+            Value::String(s) => s.clone(),
+            _ => value.to_string(),
+        };
+        let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return "—".into();
+        }
+        text.replace('\\', "\\\\")
+            .replace('|', "\\|")
+            .replace('<', "&lt;")
+    }
+    let mut out = String::from(if zh {
+        "\n\n### 同行方法对照（— 表示摘录未提供）\n\n| 论文 | 方法 | 核心机制 | 前提 | 任务与基线 | 预算 | 失效条件 |\n"
+    } else {
+        "\n\n### Peer comparisons (— means unknown from excerpts)\n\n| Paper | Method | Mechanism | Assumptions | Tasks and baselines | Budget | Failure regime |\n"
+    });
+    out.push_str("|---|---|---|---|---|---|---|\n");
+    let mut by_paper = HashMap::<&str, Vec<&Value>>::new();
+    for row in matrix {
+        if let Some(id) = row["paper"].as_str() {
+            by_paper.entry(id).or_default().push(row);
+        }
+    }
+    let mut seen = HashSet::new();
+    for id in summaries
+        .iter()
+        .flat_map(|s| s["paper_ids"].as_array().into_iter().flatten())
+        .chain(matrix.iter().map(|r| &r["paper"]))
+    {
+        let Some(key) = id.as_str().filter(|k| !k.is_empty() && seen.insert(*k)) else {
+            continue;
+        };
+        for row in by_paper
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[&Value::Null])
+        {
+            out.push_str(&format!("| arXiv:{} |", cell(id)));
+            for field in [
+                "method",
+                "core_mechanism",
+                "assumptions",
+                "evaluation_tasks",
+                "budget",
+                "limitation",
+            ] {
+                out.push_str(&format!(" {} |", cell(&row[field])));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Assemble the final survey text and gap map from the model's synthesis reply.
 pub fn finalize(final_result: &Value, matrix: &[Value], summaries: &[Value]) -> (Value, Value) {
+    finalize_for_language(final_result, matrix, summaries, "en")
+}
+
+pub fn finalize_for_language(
+    final_result: &Value,
+    matrix: &[Value],
+    summaries: &[Value],
+    lang: &str,
+) -> (Value, Value) {
     let mut gap_map = final_result
         .get("gap_map")
         .and_then(Value::as_object)
@@ -315,10 +382,15 @@ pub fn finalize(final_result: &Value, matrix: &[Value], summaries: &[Value]) -> 
         "hierarchy_summaries".into(),
         Value::Array(summaries.to_vec()),
     );
-    let survey_md = final_result
+    let mut survey_md = final_result
         .get("survey_md")
         .cloned()
         .unwrap_or_else(|| Value::String(String::new()));
+    if !matrix.is_empty() {
+        if let Value::String(text) = &mut survey_md {
+            text.push_str(&comparison_table(matrix, summaries, lang.starts_with("zh")));
+        }
+    }
     (survey_md, Value::Object(gap_map))
 }
 
@@ -596,6 +668,24 @@ mod tests {
         let out = reduce_summary(&group, &reply("merged"));
         assert_eq!(out["paper_ids"], json!(["a", "b", "c"]));
         assert_eq!(out["summary"], "merged");
+    }
+
+    #[test]
+    fn survey_shows_mechanism_and_missing_comparisons_even_when_synthesis_omits_them() {
+        let matrix = [
+            json!({"paper":"a","method":"Fold","core_mechanism":"merge | reuse","limitation":"cold\nstart","budget":"matched"}),
+        ];
+        let (md, _) = finalize(
+            &json!({"survey_md":"Overview"}),
+            &matrix,
+            &[json!({"paper_ids":["a","b"]})],
+        );
+        let text = md.as_str().unwrap();
+        assert!(text.starts_with("Overview"));
+        assert!(text.contains("merge \\| reuse"));
+        assert!(text.contains("cold start"));
+        assert!(text.contains("matched"));
+        assert!(text.contains("arXiv:b") && text.contains("—"));
     }
 
     #[test]

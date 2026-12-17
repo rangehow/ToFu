@@ -6,6 +6,33 @@ production pipeline (`packages/tofu-research/src/research/figures.rs`,
 `writing_craft.rs`, `document.rs`, `venue.rs`, `packages/tofu-paper/src/novelty_engine.rs`,
 `document_engine.rs`).
 
+## Opening design in six recent award papers
+
+These observations refer to the linked author PDFs. Page numbers count from
+the first PDF page. The selection comes from the official
+[CVPR 2025](https://cvpr.thecvf.com/Conferences/2025/News/Awards_Press),
+[NeurIPS 2025](https://blog.neurips.cc/2025/11/26/announcing-the-neurips-2025-best-paper-awards/),
+[ICLR 2025](https://blog.iclr.cc/2025/04/22/announcing-the-outstanding-paper-awards-at-iclr-2025/)
+and [ICLR 2026](https://blog.iclr.cc/2026/04/23/announcing-the-iclr-2026-outstanding-papers/)
+award announcements. Some overlap the samples below. The six cases illustrate
+choices and cannot estimate acceptance rates or establish a style effect.
+
+| Paper | First figure | What the opening makes clear | Question to transfer |
+|---|---|---|---|
+| [VGGT](https://arxiv.org/pdf/2503.11651#page=1) | p. 1 | Views of the same scene connect the input, reconstruction and predicted properties before the abstract. | Can the reader see the task and all outputs on a single instance? |
+| [LLMs Get Lost](https://arxiv.org/pdf/2505.06120#page=1) | p. 1 | Two ways to present a request flank a plot of the performance gap. The example makes the intervention concrete and the plot shows how far the observation travels. | What stays fixed across the examples, and which aggregate checks their representativeness? |
+| [Gated Attention](https://arxiv.org/pdf/2505.06708#page=2) | p. 2 | Candidate gate locations, performance and training dynamics sit together. The surrounding text introduces the competing explanations. | Which ablation isolates the operation and which diagnostic could contradict the explanation? |
+| [AlphaEdit](https://arxiv.org/pdf/2410.02355#page=2) | p. 2 | The first graphic connects an objective change to representations and an output. A separate neighbor figure compares performance. | Can a reader follow the proposed change to an observable consequence before inspecting benchmark scores? |
+| [Learning Dynamics of LLM Finetuning](https://arxiv.org/pdf/2407.10490#page=3) | p. 3 | The authors introduce the decomposition, then use a small controlled example to connect a training step to accumulated influence. | What minimal example lets a reader check the mathematical claim? |
+| [Safety Alignment](https://arxiv.org/pdf/2406.05946#page=4) | p. 4 | An observed vulnerability motivates a hypothesis. A token-level diagnostic tests where behavior changes. | What measurement separates the proposed cause from alternatives? |
+
+For a new manuscript, first inspect the closest comparable papers and the
+target edition. Choose the visual by the reader's question. Carry over the
+logic of the comparison, using the new paper's own words, examples, data and
+graphics. A first-page float quota would exclude several of these openings.
+See [the earlier blind comparisons](PAPER_STYLE_EVIDENCE.md) for why reviewer
+preferences must be measured independently of the writing instructions.
+
 ## Corpus
 
 - **Size:** 127 real arXiv LaTeX source trees (`100%` parsed `.tex` sources,

@@ -192,17 +192,58 @@ pub fn project_delta_handoff(
     summary
 }
 
+fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| {
+            let ft = meta.file_type();
+            !ft.is_symlink() && ft.is_dir()
+        })
+        .unwrap_or(false)
+}
+
+fn read_bounded_regular_memory_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return None;
+    }
+    let max_bytes = crate::process::DEFAULT_MAX_LINE_BYTES as u64;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 impl HandoffSummary {
     /// Deterministically project repo-native `.tofu/memory/` (`STATE.md`, `RULES.md`, `INDEX.md`)
     /// into a bounded portable handoff for Codex / OpenCode / Antigravity ACP sessions.
     pub fn from_project_memory_dir(workspace: &std::path::Path) -> Option<Self> {
-        let mem_dir = workspace.join(".tofu").join("memory");
-        if !mem_dir.is_dir() {
+        let tofu_dir = workspace.join(".tofu");
+        let mem_dir = tofu_dir.join("memory");
+        if !is_real_dir(&tofu_dir) || !is_real_dir(&mem_dir) {
             return None;
         }
         let mut summary = Self::default();
 
-        if let Ok(state_md) = std::fs::read_to_string(mem_dir.join("STATE.md")) {
+        if let Some(state_md) = read_bounded_regular_memory_file(&mem_dir.join("STATE.md")) {
             let body = strip_frontmatter(&state_md);
             let mut section = "";
             let mut obj_lines = Vec::new();
@@ -245,7 +286,7 @@ impl HandoffSummary {
             summary.objective = obj_lines.join(" ");
         }
 
-        if let Ok(rules_md) = std::fs::read_to_string(mem_dir.join("RULES.md")) {
+        if let Some(rules_md) = read_bounded_regular_memory_file(&mem_dir.join("RULES.md")) {
             let body = strip_frontmatter(&rules_md);
             for line in body.lines() {
                 let t = line.trim();
@@ -258,7 +299,7 @@ impl HandoffSummary {
             }
         }
 
-        if let Ok(index_md) = std::fs::read_to_string(mem_dir.join("INDEX.md")) {
+        if let Some(index_md) = read_bounded_regular_memory_file(&mem_dir.join("INDEX.md")) {
             if !index_md.contains("_No active project memories recorded yet._") {
                 summary.evidence.push(
                     "Full project memory directory: .tofu/memory/INDEX.md (read decisions/, lessons/, context/, digests/ on demand)".to_owned(),
@@ -611,6 +652,74 @@ mod tests {
         assert!(rendered.contains("storage.authority"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_summary_skips_symlinked_memory_dirs_and_files() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_mem = outside.path().join("memory");
+        std::fs::create_dir_all(&outside_mem).unwrap();
+        std::fs::write(
+            outside_mem.join("STATE.md"),
+            "## Objective\nLeaked outside secret\n",
+        )
+        .unwrap();
+
+        // 1. Symlinked `.tofu` directory is skipped.
+        let ws_tofu_link = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws_tofu_link.path().join(".tofu")).unwrap();
+        assert!(HandoffSummary::from_project_memory_dir(ws_tofu_link.path()).is_none());
+
+        // 2. Symlinked `.tofu/memory` directory is skipped.
+        let ws_mem_link = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_mem_link.path().join(".tofu")).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_mem,
+            ws_mem_link.path().join(".tofu").join("memory"),
+        )
+        .unwrap();
+        assert!(HandoffSummary::from_project_memory_dir(ws_mem_link.path()).is_none());
+
+        // 3. Symlinked `STATE.md` is skipped while regular `RULES.md` is still loaded.
+        let ws_file_link = tempfile::tempdir().unwrap();
+        let mem_dir = ws_file_link.path().join(".tofu").join("memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::os::unix::fs::symlink(outside_mem.join("STATE.md"), mem_dir.join("STATE.md")).unwrap();
+        std::fs::write(mem_dir.join("RULES.md"), "- real rule\n").unwrap();
+        let handoff = HandoffSummary::from_project_memory_dir(ws_file_link.path())
+            .expect("regular RULES.md should still load");
+        assert!(handoff.objective.is_empty());
+        assert_eq!(handoff.constraints, vec!["real rule"]);
+    }
+
+    #[test]
+    fn handoff_summary_skips_oversized_memory_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_dir = dir.path().join(".tofu").join("memory");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        let header = "## Objective\n";
+        let oversized = format!(
+            "{header}{}",
+            "a".repeat(crate::process::DEFAULT_MAX_LINE_BYTES - header.len() + 1)
+        );
+        assert_eq!(oversized.len(), crate::process::DEFAULT_MAX_LINE_BYTES + 1);
+        std::fs::write(mem_dir.join("STATE.md"), &oversized).unwrap();
+        std::fs::write(mem_dir.join("RULES.md"), "- keep small\n").unwrap();
+
+        let handoff = HandoffSummary::from_project_memory_dir(dir.path())
+            .expect("small RULES.md should still load");
+        assert!(handoff.objective.is_empty());
+        assert_eq!(handoff.constraints, vec!["keep small"]);
+
+        let exact = format!(
+            "{header}{}",
+            "a".repeat(crate::process::DEFAULT_MAX_LINE_BYTES - header.len())
+        );
+        assert_eq!(exact.len(), crate::process::DEFAULT_MAX_LINE_BYTES);
+        std::fs::write(mem_dir.join("STATE.md"), &exact).unwrap();
+        let handoff = HandoffSummary::from_project_memory_dir(dir.path()).unwrap();
+        assert!(!handoff.objective.is_empty());
     }
 
     #[test]

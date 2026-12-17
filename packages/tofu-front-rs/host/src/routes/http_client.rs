@@ -308,39 +308,6 @@ async fn resolve_managed_proxy_for_url(parsed: &url::Url) -> Option<String> {
     resolve_managed_proxy_in_dir(config_dir, parsed).await
 }
 
-fn resolve_managed_proxy_for_url_sync(parsed: &url::Url) -> Option<String> {
-    if is_loopback_url(parsed) {
-        return None;
-    }
-    let config_dir = std::env::var_os("TOFU_CONFIG_DIR")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("TOFU_DATA_DIR").map(|d| {
-                let p = std::path::PathBuf::from(d);
-                let sub = p.join("config");
-                if sub.is_dir() {
-                    sub
-                } else {
-                    p
-                }
-            })
-        })?;
-    let settings_file = config_dir.join("server_config.json");
-    let stamp = std::fs::metadata(&settings_file)
-        .ok()
-        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
-    if let Some(hit) = cached_managed_proxy(&config_dir, &stamp, parsed) {
-        return hit;
-    }
-    let policy = load_managed_policy(&config_dir)?;
-    let selected = select_managed_proxy(&policy, parsed);
-    let mut guard = managed_policy_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = Some((config_dir, stamp, policy));
-    selected
-}
-
 /// Evict-only retention bound for pooled shared `reqwest::Client` instances
 /// (retains the existing 32-entry bound aligned with `channels/egress.rs`).
 pub(crate) const SHARED_HTTP_CLIENT_POOL_CAPACITY: usize = 32;
@@ -411,7 +378,7 @@ fn shared_reqwest_client_with_proxy(
         .insert_or_get(key, built))
 }
 
-async fn shared_reqwest_client_for_url_async(
+pub(crate) async fn shared_reqwest_client_for_url_async(
     parsed: &url::Url,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, OutboundError> {
@@ -420,22 +387,6 @@ async fn shared_reqwest_client_for_url_async(
         None
     } else {
         resolve_managed_proxy_for_url(parsed).await
-    };
-    shared_reqwest_client_with_proxy(follow_redirects, direct_loopback, proxy)
-}
-
-/// Synchronous wrapper retained for callers outside this module (e.g.
-/// `update_release.rs`); async helpers in this module use
-/// `shared_reqwest_client_for_url_async` and share the same policy cache.
-pub(crate) fn shared_reqwest_client_for_url(
-    parsed: &url::Url,
-    follow_redirects: bool,
-) -> Result<reqwest::Client, OutboundError> {
-    let direct_loopback = is_loopback_url(parsed);
-    let proxy = if direct_loopback {
-        None
-    } else {
-        resolve_managed_proxy_for_url_sync(parsed)
     };
     shared_reqwest_client_with_proxy(follow_redirects, direct_loopback, proxy)
 }

@@ -14,8 +14,13 @@ import {
   fetchProjectPaperOverview,
   type PaperManuscriptOverview,
 } from './project-overview-client';
+import {
+  classifyProjectManuscripts,
+  formatManuscriptDisplay,
+  isInspectableSourceFile,
+} from './project-paper-presenter';
 import { loadPaperProjects } from './library';
-import { loadPaperPdf, syncPageNavUI } from './pdf-viewer';
+import { destroyPaperPdfViewer, loadPaperPdf, syncPageNavUI } from './pdf-viewer';
 
 import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-scheduler';
 type LooseObject = Record<string, any>;
@@ -27,6 +32,14 @@ function globals(): PaperSessionWindow {
 
 let enterGeneration = 0;
 let tabGeneration = 0;
+let handoffGeneration = 0;
+let handoffController: AbortController | null = null;
+
+function cancelActiveProjectHandoff(): void {
+  handoffGeneration += 1;
+  handoffController?.abort();
+  handoffController = null;
+}
 
 function translate(key: I18nKey, fallback: string): string {
   const value = globals().t?.(key);
@@ -112,11 +125,16 @@ export function reusePaperLanding(viewer: HTMLElement): boolean {
 }
 
 export function showProjectSourceOnlyLanding(ms: PaperManuscriptOverview): void {
+  destroyPaperPdfViewer();
+  const state = globals();
+  state._paperTotalPages = 0;
+  state._paperCurrentPage = 0;
   const viewer = document.getElementById('paperPdfViewer');
   if (!viewer) return;
+  const display = formatManuscriptDisplay(ms);
   safeLitRender(
     html`<div class="paper-error" data-project-source-only="true">
-      <h3>${ms.title}</h3>
+      <h3>${display.title}</h3>
       <p>${translate('paper.fastRead.sourceOnlyBanner', 'No compiled PDF yet — inspect the manuscript via the Fast-Read Guide and source viewer.')}</p>
     </div>`,
     viewer,
@@ -126,30 +144,45 @@ export function showProjectSourceOnlyLanding(ms: PaperManuscriptOverview): void 
 
 export async function applyProjectPaperHandoff(handoff: ProjectPaperHandoff): Promise<void> {
   const state = globals();
-  const target = handoff.projectPath || handoff.projectId || '';
+  const target = (handoff.projectPath || handoff.projectId || '').trim();
   if (!target) return;
+
+  cancelActiveProjectHandoff();
+  const generation = handoffGeneration;
+  const controller = new AbortController();
+  handoffController = controller;
 
   const overview = handoff.overview?.is_paper_project
     ? handoff.overview
-    : await fetchProjectPaperOverview(target);
+    : await fetchProjectPaperOverview(target, { signal: controller.signal });
+  if (controller.signal.aborted || generation !== handoffGeneration || !state.paperMode) return;
+  handoffController = null;
   if (!overview || !overview.is_paper_project || !overview.manuscripts.length) return;
-  if (!state.paperMode) return;
+
+  const classified = classifyProjectManuscripts(overview);
+  const preferredId = handoff.manuscriptId && overview.manuscripts.some(m => m.id === handoff.manuscriptId)
+    ? handoff.manuscriptId
+    : classified.defaultManuscript?.id;
+  const validSource = isInspectableSourceFile(handoff.sourceFile) ? handoff.sourceFile : undefined;
 
   const bound = setActiveProjectPaper(overview, {
-    manuscriptId: handoff.manuscriptId,
+    manuscriptId: preferredId,
     guideView: handoff.guideView ?? 'roadmap',
     stepId: handoff.stepId,
-    sourceFile: handoff.sourceFile,
-    line: handoff.line ?? null,
+    sourceFile: validSource,
+    line: validSource ? (handoff.line ?? null) : null,
   });
-  const ms = overview.manuscripts.find(m => m.id === bound.manuscriptId) ?? overview.manuscripts[0];
+  const ms = overview.manuscripts.find(m => m.id === bound.manuscriptId)
+    ?? classified.defaultManuscript
+    ?? overview.manuscripts[0];
   if (!ms) return;
 
+  const display = formatManuscriptDisplay(ms, overview.project_name);
   state._setActivePaperId?.('');
   state._resetAllReportViews?.();
   state._paperPdfUrl = ms.pdf_url || '';
   state._paperPdfFilename = ms.pdf_rel_path || '';
-  state._paperFileName = ms.title;
+  state._paperFileName = display.title;
   state._paperParsedText = buildManuscriptContextText(ms);
   state._paperArxivId = '';
   state._paperQAHistory = [];
@@ -274,6 +307,7 @@ export function exitPaperMode(): void {
   const state = globals();
   enterGeneration += 1;
   tabGeneration += 1;
+  cancelActiveProjectHandoff();
   leavePaperWorkbench();
   void state._saveActivePaperState?.();
   state._teardownReadingTracker?.(true);
@@ -402,6 +436,7 @@ export function installPaperSessionOwner(): void {
   const target = globals();
   target.enterPaperMode = enterPaperMode;
   target._applyProjectPaperHandoff = applyProjectPaperHandoff;
+  target._cancelProjectPaperHandoff = cancelActiveProjectHandoff;
   target._showProjectSourceOnlyLanding = showProjectSourceOnlyLanding;
   target._reusePaperLanding = reusePaperLanding;
   target.exitPaperMode = exitPaperMode;

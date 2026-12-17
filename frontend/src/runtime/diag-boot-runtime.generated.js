@@ -91,6 +91,9 @@ if (typeof resolveBrowserLocalStorage !== 'function') throw new Error('diag-boot
         })));
     };
     bridge.onBootReady = _sendPendingPageCrashes;
+    bridge.noteContext = () => {
+      _pageCrashJournal?.noteContext?.();
+    };
 
     bridge.disposeResponsiveness = () => {
       _disposePageCrashInputs?.();

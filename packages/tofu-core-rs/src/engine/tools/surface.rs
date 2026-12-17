@@ -132,7 +132,7 @@ pub enum ToolProfile {
 impl ToolProfile {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" | "minimal_coding" | "minimal-coding" | "pi" => Some(Self::MinimalCoding),
+            "minimal" | "minimal_coding" | "minimal-coding" => Some(Self::MinimalCoding),
             "coding" | "coding_with_search" | "coding-with-search" => Some(Self::CodingWithSearch),
             "full" | "default" => Some(Self::Full),
             _ => None,
@@ -1842,16 +1842,24 @@ pub fn reconcile_turn_tool_surface_with_deferred(
             .as_str()
             .is_some_and(|n| n.starts_with("mcp__"))
     });
-    // Pure headless MCP workflow sessions (local file + shell coding tools disabled)
-    // should not pollute `search_tools` with unrequested desktop browser bridge,
-    // web fetch/search, or local subagent orchestration tools unless explicitly enabled.
-    let pure_headless_mcp = current_role == SessionRole::Unspecified
-        && SurfaceProfile::resolve(current_role, config).is_headless()
-        && !has_coding_context(config)
+    // Pure MCP workflow sessions (all local file + shell coding tools explicitly
+    // disabled) should not pollute `search_tools` with unrequested desktop browser
+    // bridge, web search/fetch, or local subagent orchestration tools unless
+    // explicitly enabled via canonical config toggles (uniform across Headless
+    // and InteractiveWeb).
+    let pure_mcp_session = current_role == SessionRole::Unspecified
+        && !profile.is_lean_coding()
+        && local_coding_tools_disabled(config)
         && has_mcp;
-    if pure_headless_mcp {
+    if pure_mcp_session {
         let browser_explicit = bool_toggle(config, "browserEnabled", "browser_enabled", false);
-        let web_explicit = bool_toggle(config, "webSearchEnabled", "web_search_enabled", false);
+        let search_mode_present = config
+            .get("searchMode")
+            .or_else(|| config.get("search_mode"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let search_explicit = search_mode_present && super::web::search_enabled(config);
+        let fetch_explicit = bool_toggle(config, "fetchEnabled", "fetch_enabled", false);
         authority_specs.retain(|spec| {
             let Some(name) = spec["function"]["name"].as_str() else {
                 return false;
@@ -1859,7 +1867,13 @@ pub fn reconcile_turn_tool_surface_with_deferred(
             if !browser_explicit && name.starts_with("browser_") {
                 return false;
             }
-            if !web_explicit && matches!(name, "web_search" | "web_fetch") {
+            if !search_explicit && name == "web_search" {
+                return false;
+            }
+            if matches!(name, "web_fetch" | "fetch_url")
+                && (!fetch_explicit
+                    || tool_lifecycle::matching_disabled_rule(name, "", &disabled_rules).is_some())
+            {
                 return false;
             }
             !matches!(
@@ -3379,5 +3393,169 @@ mod tests {
         let wd = compose_system_prompt(SessionRole::Watchdog, &cfg, None, &[]).unwrap();
         assert!(wd.contains("conversations_snapshot"));
         assert!(wd.contains("conversation_watch"));
+    }
+
+    #[test]
+    fn pure_mcp_surface_uses_canonical_web_toggles_and_matches_across_headless_and_web() {
+        let authority = vec![
+            fn_spec(
+                "mcp__github__list_issues",
+                "List issues",
+                json!({"type": "object", "properties": {}}),
+            ),
+            fn_spec(
+                "web_search",
+                "Search web",
+                json!({"type": "object", "properties": {}}),
+            ),
+            fn_spec(
+                "web_fetch",
+                "Fetch URL",
+                json!({"type": "object", "properties": {}}),
+            ),
+            fn_spec(
+                "browser_snapshot",
+                "Browser snapshot",
+                json!({"type": "object", "properties": {}}),
+            ),
+            fn_spec(
+                "todo_list",
+                "List todos",
+                json!({"type": "object", "properties": {}}),
+            ),
+            fn_spec(
+                "spawn_agents",
+                "Spawn agents",
+                json!({"type": "object", "properties": {}}),
+            ),
+        ];
+
+        for surface in ["headless", "interactive_web"] {
+            let mut cfg = Map::new();
+            cfg.insert("presentationSurface".into(), json!(surface));
+            cfg.insert("workspace".into(), json!("/tmp/mcp-only-ws"));
+            cfg.insert(
+                "disabledTools".into(),
+                json!(["read_file", "write_file", "edit_file"]),
+            );
+            cfg.insert("code_exec_enabled".into(), json!(false));
+
+            // Default pure-MCP session strips unrequested browser/web/orchestration tools on BOTH surfaces.
+            let proj = reconcile_turn_tool_surface_with_deferred(
+                authority.clone(),
+                &[],
+                &cfg,
+                1,
+                "conv-pure-mcp",
+                0,
+                None,
+                &[],
+            );
+            let exec: HashSet<&str> = proj
+                .executable_catalog
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .collect();
+            assert!(
+                exec.contains("mcp__github__list_issues"),
+                "{surface}: {exec:?}"
+            );
+            for hidden in [
+                "web_search",
+                "web_fetch",
+                "browser_snapshot",
+                "todo_list",
+                "spawn_agents",
+            ] {
+                assert!(
+                    !exec.contains(hidden),
+                    "{surface} pure MCP session must hide unrequested {hidden}: {exec:?}"
+                );
+            }
+
+            // Canonical `searchMode: "auto"` enables `web_search` without turning on `web_fetch`.
+            let mut with_search = cfg.clone();
+            with_search.insert("searchMode".into(), json!("auto"));
+            let proj_search = reconcile_turn_tool_surface_with_deferred(
+                authority.clone(),
+                &[],
+                &with_search,
+                1,
+                "conv-pure-mcp",
+                0,
+                None,
+                &[],
+            );
+            let exec_search: HashSet<&str> = proj_search
+                .executable_catalog
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .collect();
+            assert!(
+                exec_search.contains("web_search"),
+                "{surface}: {exec_search:?}"
+            );
+            assert!(
+                !exec_search.contains("web_fetch"),
+                "{surface}: {exec_search:?}"
+            );
+
+            // `searchMode: "off"` keeps `web_search` excluded; `fetchEnabled: true` enables `web_fetch` alone;
+            // `browserEnabled: true` enables `browser_snapshot` alone.
+            let mut with_fetch_browser = cfg.clone();
+            with_fetch_browser.insert("searchMode".into(), json!("off"));
+            with_fetch_browser.insert("fetchEnabled".into(), json!(true));
+            with_fetch_browser.insert("browserEnabled".into(), json!(true));
+            let proj_fb = reconcile_turn_tool_surface_with_deferred(
+                authority.clone(),
+                &[],
+                &with_fetch_browser,
+                1,
+                "conv-pure-mcp",
+                0,
+                None,
+                &[],
+            );
+            let exec_fb: HashSet<&str> = proj_fb
+                .executable_catalog
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .collect();
+            assert!(!exec_fb.contains("web_search"), "{surface}: {exec_fb:?}");
+            assert!(exec_fb.contains("web_fetch"), "{surface}: {exec_fb:?}");
+            assert!(
+                exec_fb.contains("browser_snapshot"),
+                "{surface}: {exec_fb:?}"
+            );
+        }
+
+        // Ordinary non-workspace chat with MCP connected (local coding tools NOT disabled)
+        // must keep `web_search` and `web_fetch` available on both surfaces.
+        let mut casual_cfg = Map::new();
+        casual_cfg.insert("presentationSurface".into(), json!("interactive_web"));
+        let casual_proj = reconcile_turn_tool_surface_with_deferred(
+            authority,
+            &[],
+            &casual_cfg,
+            1,
+            "conv-casual-mcp",
+            0,
+            None,
+            &[],
+        );
+        let casual_exec: HashSet<&str> = casual_proj
+            .executable_catalog
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(casual_exec.contains("web_search"), "{casual_exec:?}");
+        assert!(casual_exec.contains("web_fetch"), "{casual_exec:?}");
+
+        // Legacy benchmark-only `"pi"` alias is no longer accepted.
+        assert_eq!(ToolProfile::parse("pi"), None);
+        assert_eq!(
+            ToolProfile::parse("minimal"),
+            Some(ToolProfile::MinimalCoding)
+        );
     }
 }

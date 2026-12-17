@@ -1,71 +1,97 @@
 /**
- * Visual-first Paper-Centric Project Showcase widget.
+ * Paper-Centric Project Showcase widget.
  *
- * Mounted at the top of Project views (`#/world` office panel and Project
- * Coordinator canvas) ONLY when `overview.is_paper_project === true`. Non-paper
- * projects render zero visible DOM (`el.hidden = true`).
+ * Mounted at the top of Project Coordinator (`variant: 'coordinator'`) and
+ * `#/world` office brief (`variant: 'world'`) ONLY when
+ * `overview.is_paper_project === true`. Non-paper projects stay completely
+ * hidden and detached (`el.hidden = true`).
+ *
+ * Layout contract:
+ *  - In `coordinator`, defaults to a calm, single-row collapsible executive
+ *    strip (~48px) aligned with its sibling `.coordinator-progress` bar so chat
+ *    and composer stay unobstructed even at 1280x720. Users can switch papers,
+ *    open the 5-step guide, or launch Paper Mode directly from the strip.
+ *  - When expanded (and by default in `#/world`'s scrollable dossier), renders
+ *    a disciplined multi-paper showcase: distinct real papers as first-class
+ *    peers, grouped same-paper revisions/variants, collapsed auxiliary `.tex`
+ *    files, a compact hero with Page-1 cover preview, and tabbed panels
+ *    (Reading Path / Figures / Checks & Review / Papers).
  */
 import '../../styles/application/03-paper-project-showcase.css';
 import { t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton } from '../../ui';
 import {
-  fetchProjectPaperOverview,
+  fetchProjectPaperOverviewResult,
+  getCachedPaperProjects,
   getCachedPdfThumbnail,
   getCachedProjectPaperOverview,
   renderPdfCoverThumbnail,
   resolvePaperAssetUrl,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
-  type ReadingGuideStep,
 } from './project-overview-client';
-import { openProjectInPaperMode, type ProjectPaperHandoff } from './project-bridge';
+import {
+  getRememberedProjectManuscript,
+  openProjectInPaperMode,
+  setRememberedProjectManuscript,
+  subscribeProjectPaperBridge,
+  type ProjectPaperHandoff,
+} from './project-bridge';
+import {
+  classifyProjectManuscripts,
+  compileStatusLabel,
+  createLazyVisibilityTrigger,
+  createManuscriptPicker,
+  findPaperGroupForManuscript,
+  formatManuscriptDisplay,
+  formatPaperProse,
+  formatQuietStats,
+  formatShortSourceLoc,
+  isInspectableSourceFile,
+  localizedGuideStepTitle,
+  mountVisualAssetPreview,
+  normalizeCheckIssues,
+  presentGuideStep,
+  type ClassifiedProjectManuscripts,
+} from './project-paper-presenter';
+
+export { compileStatusLabel, localizedGuideStepTitle };
+
+export type ShowcaseTab = 'guide' | 'figures' | 'checks' | 'papers';
 
 export interface ProjectPaperShowcaseOptions {
   projectPath: string;
   variant: 'world' | 'coordinator';
   /** When supplied, the showcase attaches itself to the top of this host ONLY
-   * when `overview.is_paper_project === true` and detaches cleanly otherwise so
-   * non-paper projects carry zero extra DOM nodes. */
+   * when `overview.is_paper_project === true` (or while refreshing/reporting an
+   * error for a known paper project) and detaches cleanly otherwise. */
   attachTo?: HTMLElement;
+  /** Override initial expansion state (defaults to `true` in `world`, `false` in `coordinator`). */
+  defaultExpanded?: boolean;
   onOpenPaperMode?: (handoff: ProjectPaperHandoff) => void;
 }
 
 export interface ProjectPaperShowcaseHandle {
   readonly el: HTMLElement;
   setProjectPath(projectPath: string): void;
+  setExpanded(expanded: boolean): void;
   refresh(force?: boolean): void;
   destroy(): void;
 }
 
-const STEP_TITLE_KEYS = {
-  problem_and_claims: 'paper.fastRead.stepProblem',
-  method_and_figures: 'paper.fastRead.stepMethod',
-  results_and_tables: 'paper.fastRead.stepResults',
-  recent_iteration: 'paper.fastRead.stepChanges',
-  open_review_items: 'paper.fastRead.stepReview',
-} as const;
+const expandedByProject = new Map<string, boolean>();
+const MAX_INLINE_PAPER_CARDS = 6;
+const MAX_INLINE_ISSUES = 6;
 
-type StepTitleKey = (typeof STEP_TITLE_KEYS)[keyof typeof STEP_TITLE_KEYS];
-
-export function localizedGuideStepTitle(step: ReadingGuideStep): string {
-  const key = STEP_TITLE_KEYS[step.id as keyof typeof STEP_TITLE_KEYS] as StepTitleKey | undefined;
-  return key ? t(key) : step.title;
+function normalizePathKey(raw: string): string {
+  return raw.trim().replace(/[/\\]+$/, '');
 }
 
-export function compileStatusLabel(ms: PaperManuscriptOverview): string {
-  switch (ms.compile_status) {
-    case 'compiled':
-      return ms.page_count > 0
-        ? t('paper.showcase.statusCompiled', { pages: ms.page_count })
-        : t('paper.showcase.statusCompiledNoPages');
-    case 'building':
-      return t('paper.showcase.statusBuilding');
-    case 'error':
-      return t('paper.showcase.statusError');
-    default:
-      return t('paper.showcase.statusSourceOnly');
-  }
+function isKnownPaperProject(pathKey: string): boolean {
+  const list = getCachedPaperProjects();
+  if (!list) return false;
+  return list.some(p => normalizePathKey(p.project_path) === pathKey || p.project_id === pathKey);
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -74,14 +100,9 @@ function el<K extends keyof HTMLElementTagNameMap>(
   parent?: HTMLElement,
 ): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
-  node.className = className;
+  if (className) node.className = className;
   parent?.append(node);
   return node;
-}
-
-function formatCompactCount(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
 }
 
 export function createProjectPaperShowcase(
@@ -96,91 +117,335 @@ export function createProjectPaperShowcase(
   let alive = true;
   let currentPath = '';
   let selectedManuscriptId = '';
+  let activeTab: ShowcaseTab = 'guide';
+  let papersFilter = '';
   let currentOverview: PaperProjectOverview | null = null;
+  let isLoading = false;
+  let loadError = false;
+  let expanded = options.defaultExpanded ?? (options.variant === 'world');
   let fetchGeneration = 0;
-  let controller: AbortController | null = null;
+  let fetchController: AbortController | null = null;
+  let paintController: AbortController | null = null;
 
   const dispatchOpen = (handoff: ProjectPaperHandoff): void => {
     if (options.onOpenPaperMode) options.onOpenPaperMode(handoff);
     else openProjectInPaperMode(handoff);
   };
 
-  const activeManuscript = (overview: PaperProjectOverview): PaperManuscriptOverview | null => {
-    if (!overview.manuscripts.length) return null;
-    return overview.manuscripts.find(m => m.id === selectedManuscriptId)
-      ?? overview.manuscripts.find(m => m.id === overview.primary_manuscript_id)
-      ?? overview.manuscripts[0];
+  const resetPaintScope = (): AbortSignal => {
+    paintController?.abort();
+    paintController = new AbortController();
+    return paintController.signal;
   };
 
-  function paint(): void {
-    if (!alive) return;
-    const overview = currentOverview;
-    if (!overview || !overview.is_paper_project || !overview.manuscripts.length) {
-      root.hidden = true;
-      root.replaceChildren();
-      if (options.attachTo && root.parentNode === options.attachTo) root.remove();
-      return;
-    }
+  const detach = (): void => {
+    resetPaintScope();
+    root.hidden = true;
+    root.dataset.expanded = 'false';
+    root.replaceChildren();
+    if (options.attachTo && root.parentNode === options.attachTo) root.remove();
+  };
 
-    const ms = activeManuscript(overview);
-    if (!ms) {
-      root.hidden = true;
-      root.replaceChildren();
-      if (options.attachTo && root.parentNode === options.attachTo) root.remove();
-      return;
-    }
-
-    selectedManuscriptId = ms.id;
+  const attach = (): void => {
     root.hidden = false;
     if (options.attachTo && root.parentNode !== options.attachTo) {
       options.attachTo.prepend(root);
     }
-    root.setAttribute('aria-label', `${t('paper.showcase.eyebrow')}: ${ms.title}`);
-    root.replaceChildren();
+  };
 
-    // Top bar: eyebrow + multi-manuscript switcher + refresh button
+  const resolveActiveManuscript = (
+    overview: PaperProjectOverview,
+    classified: ClassifiedProjectManuscripts,
+  ): PaperManuscriptOverview | null => {
+    if (!overview.manuscripts.length) return null;
+    if (selectedManuscriptId) {
+      const explicit = overview.manuscripts.find(m => m.id === selectedManuscriptId);
+      if (explicit) return explicit;
+    }
+    const remembered = getRememberedProjectManuscript(overview.project_id)
+      || getRememberedProjectManuscript(overview.project_path);
+    if (remembered) {
+      const match = overview.manuscripts.find(m => m.id === remembered);
+      if (match) return match;
+    }
+    return classified.defaultManuscript ?? overview.manuscripts[0];
+  };
+
+  const selectManuscript = (overview: PaperProjectOverview, manuscriptId: string): void => {
+    if (selectedManuscriptId === manuscriptId) return;
+    selectedManuscriptId = manuscriptId;
+    setRememberedProjectManuscript(overview, manuscriptId);
+    paint();
+  };
+
+  const setExpanded = (next: boolean): void => {
+    if (expanded === next) return;
+    expanded = next;
+    const key = normalizePathKey(currentPath);
+    if (key && options.defaultExpanded === undefined) {
+      expandedByProject.set(`${options.variant}::${key}`, next);
+    }
+    paint();
+  };
+
+  function makeToggleBtn(isOpen: boolean): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pps-icon-btn pps-toggle-btn';
+    btn.dataset.action = 'toggle-showcase';
+    btn.setAttribute('aria-expanded', String(isOpen));
+    const label = isOpen ? t('paper.showcase.collapse') : t('paper.showcase.expand');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.innerHTML = iconHtml('chevronDown', 14);
+    btn.addEventListener('click', () => setExpanded(!expanded));
+    return btn;
+  }
+
+  function makeRefreshBtn(): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `pps-icon-btn pps-refresh-btn${isLoading ? ' is-spinning' : ''}`;
+    btn.disabled = isLoading;
+    btn.title = t('paper.showcase.refresh');
+    btn.setAttribute('aria-label', t('paper.showcase.refresh'));
+    btn.innerHTML = iconHtml('refresh', 14);
+    btn.addEventListener('click', () => load(true));
+    return btn;
+  }
+
+  function makeHealthPill(ms: PaperManuscriptOverview, showPass: boolean): HTMLElement | null {
+    const pill = document.createElement('span');
+    pill.className = 'pps-metric-pill';
+    if (ms.check_health.open_blocker_count > 0) {
+      pill.dataset.tone = 'bad';
+      pill.textContent = t('paper.showcase.healthBlockers', { count: ms.check_health.open_blocker_count });
+      return pill;
+    }
+    if (ms.check_health.warning_count > 0) {
+      pill.dataset.tone = 'warn';
+      pill.textContent = t('paper.showcase.healthWarnings', { count: ms.check_health.warning_count });
+      return pill;
+    }
+    if (ms.compile_status === 'error') {
+      pill.dataset.tone = 'bad';
+      pill.textContent = t('paper.showcase.statusError');
+      return pill;
+    }
+    if (!showPass) return null;
+    pill.dataset.tone = 'good';
+    pill.textContent = t('paper.showcase.healthPass');
+    return pill;
+  }
+
+  function renderErrorBanner(parent: HTMLElement): void {
+    const bar = el('div', 'pps-error-bar', parent);
+    bar.setAttribute('role', 'status');
+    const msg = el('span', 'pps-error-text', bar);
+    msg.textContent = t('paper.showcase.loadError');
+    bar.append(
+      createButton({
+        label: t('paper.showcase.retry'),
+        size: 'sm',
+        variant: 'ghost',
+        onClick: () => load(true),
+      }),
+    );
+  }
+
+  function renderLoadingStrip(): void {
+    attach();
+    root.dataset.expanded = 'false';
+    root.replaceChildren();
+    const strip = el('div', 'pps-strip pps-strip--skeleton', root);
+    const left = el('div', 'pps-strip-left', strip);
+    const glyph = el('span', 'pps-eyebrow-icon', left);
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.innerHTML = iconHtml('file', 14);
+    el('span', 'pps-eyebrow', left).textContent = t('paper.showcase.eyebrow');
+    el('span', 'pps-skeleton-bar', left).setAttribute('aria-hidden', 'true');
+    const sr = el('span', 'pps-strip-meta', strip);
+    sr.textContent = t('common.loading');
+  }
+
+  function renderCompactStrip(
+    overview: PaperProjectOverview,
+    classified: ClassifiedProjectManuscripts,
+    ms: PaperManuscriptOverview,
+    signal: AbortSignal,
+  ): void {
+    const display = formatManuscriptDisplay(ms, overview.project_name);
+    const strip = el('div', 'pps-strip', root);
+
+    const left = el('div', 'pps-strip-left', strip);
+    const brandBtn = el('button', 'pps-strip-brand', left);
+    brandBtn.type = 'button';
+    brandBtn.title = t('paper.showcase.expand');
+    brandBtn.addEventListener('click', () => setExpanded(true));
+    const glyph = el('span', 'pps-eyebrow-icon', brandBtn);
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.innerHTML = iconHtml('file', 14);
+    el('span', 'pps-eyebrow', brandBtn).textContent = t('paper.showcase.eyebrow');
+
+    if (classified.totalCount > 1) {
+      left.append(
+        createManuscriptPicker({
+          overview,
+          classified,
+          activeId: ms.id,
+          onSelect: id => selectManuscript(overview, id),
+          signal,
+          compact: true,
+          showTitle: true,
+        }),
+      );
+    } else {
+      const titleBtn = el('button', 'pps-strip-title-btn', left);
+      titleBtn.type = 'button';
+      titleBtn.title = display.pathHint ? `${display.title} · ${display.pathHint}` : display.title;
+      titleBtn.addEventListener('click', () => setExpanded(true));
+      const dot = el('span', 'paper-status-dot', titleBtn);
+      dot.dataset.status = ms.compile_status;
+      dot.setAttribute('aria-hidden', 'true');
+      el('span', 'pps-strip-title', titleBtn).textContent = display.title;
+    }
+
+    const meta = el('div', 'pps-strip-meta-group', left);
+    if (ms.venue_hint) {
+      el('span', 'pps-venue-pill', meta).textContent = ms.venue_hint;
+    }
+    if (ms.compile_status === 'compiled' && ms.page_count > 0) {
+      el('span', 'pps-strip-meta', meta).textContent = t('paper.showcase.pagesCount', { count: ms.page_count });
+    } else if (ms.compile_status !== 'compiled') {
+      el('span', 'pps-strip-meta', meta).textContent = compileStatusLabel(ms);
+    }
+    if (ms.pdf_is_stale) {
+      el('span', 'pps-stale-pill', meta).textContent = t('paper.showcase.staleBadge');
+    }
+    const health = makeHealthPill(ms, false);
+    if (health) meta.append(health);
+
+    const actions = el('div', 'pps-strip-actions', strip);
+    const guideBtn = createButton({
+      label: t('paper.showcase.fastReadCta'),
+      size: 'sm',
+      variant: 'ghost',
+      onClick: () => {
+        activeTab = 'guide';
+        setExpanded(true);
+      },
+    });
+    guideBtn.classList.add('pps-strip-guide-btn');
+    actions.append(guideBtn);
+
+    const openBtn = createButton({
+      label: t('paper.showcase.openReader'),
+      size: 'sm',
+      variant: 'primary',
+      onClick: () => {
+        dispatchOpen({
+          projectPath: overview.project_path,
+          projectId: overview.project_id,
+          manuscriptId: ms.id,
+          overview,
+          page: ms.page_count > 0 ? 1 : null,
+          tab: 'overview',
+        });
+      },
+    });
+    openBtn.classList.add('pps-cta-primary');
+    openBtn.dataset.action = 'open-in-paper-mode';
+    actions.append(openBtn, makeToggleBtn(false));
+  }
+
+  function renderExpandedBody(
+    overview: PaperProjectOverview,
+    classified: ClassifiedProjectManuscripts,
+    ms: PaperManuscriptOverview,
+    signal: AbortSignal,
+  ): void {
+    const display = formatManuscriptDisplay(ms, overview.project_name);
+    const activeGroup = findPaperGroupForManuscript(classified, ms.id);
+    const resolvedPdf = resolvePaperAssetUrl(ms.pdf_url);
+    const figureItems = ms.figures.filter(f => f.kind === 'figure');
+    const issues = normalizeCheckIssues(ms.check_health.issues);
+    const hasCatalog = classified.papers.length > 1
+      || classified.orphanRevisions.length > 0
+      || classified.auxiliary.length > 0;
+
+    // Keep activeTab valid if switching to a manuscript without figures
+    if (activeTab === 'figures' && figureItems.length === 0) activeTab = 'guide';
+    if (activeTab === 'papers' && !hasCatalog) activeTab = 'guide';
+
+    // Top bar
     const topBar = el('header', 'pps-topbar', root);
     const topLeft = el('div', 'pps-topbar-left', topBar);
-    const eyebrow = el('span', 'pps-eyebrow', topLeft);
-    eyebrow.textContent = t('paper.showcase.eyebrow');
-    if (ms.venue_hint) {
-      const venue = el('span', 'pps-venue-pill', topLeft);
-      venue.textContent = ms.venue_hint;
+    const glyph = el('span', 'pps-eyebrow-icon', topLeft);
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.innerHTML = iconHtml('file', 14);
+    el('span', 'pps-eyebrow', topLeft).textContent = t('paper.showcase.eyebrow');
+    if (classified.papers.length > 1) {
+      el('span', 'pps-count-pill', topLeft).textContent = t('paper.showcase.papersCount', {
+        count: classified.papers.length,
+      });
     }
+    const topRight = el('div', 'pps-topbar-actions', topBar);
+    topRight.append(makeRefreshBtn(), makeToggleBtn(true));
 
-    if (overview.manuscripts.length > 1) {
-      const switcher = el('div', 'pps-manuscript-switcher', topLeft);
-      switcher.setAttribute('role', 'tablist');
-      for (const cand of overview.manuscripts) {
-        const btn = el('button', 'pps-ms-pill', switcher);
+    // Multi-paper selector rail (distinct real papers only — never 18 squished dots!)
+    if (classified.papers.length > 1 && classified.papers.length <= MAX_INLINE_PAPER_CARDS) {
+      const rail = el('div', 'pps-papers-rail', root);
+      rail.setAttribute('role', 'tablist');
+      rail.setAttribute('aria-label', t('paper.showcase.tabPapers'));
+      for (const group of classified.papers) {
+        const cand = group.primary;
+        const candDisplay = formatManuscriptDisplay(cand, overview.project_name);
+        const isSelected = activeGroup?.primary.id === cand.id;
+        const btn = el('button', 'pps-ms-pill', rail);
         btn.type = 'button';
         btn.setAttribute('role', 'tab');
-        const active = cand.id === ms.id;
-        btn.dataset.active = String(active);
-        btn.setAttribute('aria-selected', String(active));
-        btn.textContent = cand.title;
-        btn.title = cand.main_tex_path || cand.title;
-        btn.addEventListener('click', () => {
-          if (selectedManuscriptId === cand.id) return;
-          selectedManuscriptId = cand.id;
-          paint();
-        });
+        btn.dataset.active = String(isSelected);
+        btn.dataset.manuscriptId = cand.id;
+        btn.setAttribute('aria-selected', String(isSelected));
+        btn.title = candDisplay.pathHint ? `${candDisplay.title} — ${candDisplay.pathHint}` : candDisplay.title;
+
+        const rowTop = el('span', 'pps-ms-pill-top', btn);
+        const dot = el('span', 'paper-status-dot', rowTop);
+        dot.dataset.status = cand.compile_status;
+        dot.setAttribute('aria-hidden', 'true');
+        el('span', 'pps-ms-pill-title', rowTop).textContent = candDisplay.title;
+
+        const metaBits = [
+          cand.venue_hint || '',
+          cand.page_count > 0 ? t('paper.showcase.pagesCount', { count: cand.page_count }) : compileStatusLabel(cand),
+          group.variants.length > 0 ? `+${group.variants.length}` : '',
+        ].filter(Boolean);
+        el('span', 'pps-ms-pill-meta', btn).textContent = metaBits.join(' · ');
+
+        btn.addEventListener('click', () => selectManuscript(overview, cand.id));
       }
+    } else if (classified.papers.length > MAX_INLINE_PAPER_CARDS) {
+      const pickerRow = el('div', 'pps-picker-row', root);
+      pickerRow.append(
+        createManuscriptPicker({
+          overview,
+          classified,
+          activeId: ms.id,
+          onSelect: id => selectManuscript(overview, id),
+          signal,
+          showTitle: true,
+        }),
+      );
     }
 
-    const refreshBtn = el('button', 'pps-refresh-btn', topBar);
-    refreshBtn.type = 'button';
-    refreshBtn.title = t('paper.showcase.refresh');
-    refreshBtn.setAttribute('aria-label', t('paper.showcase.refresh'));
-    refreshBtn.innerHTML = iconHtml('refresh');
-    refreshBtn.addEventListener('click', () => load(true));
+    // Two-column body on wide Coordinator panes (Hero left | Tabs+Panel right)
+    // so even expanded, the showcase stays ~320px tall and leaves chat visible.
+    const body = el('div', 'pps-expanded-body', root);
 
-    // Main visual-first 2-column grid
-    const grid = el('div', 'pps-grid', root);
+    // Compact Hero: Page-1 thumbnail + editorial header + primary CTAs
+    const hero = el('div', 'pps-hero', body);
 
-    // ── Left: Live Page-1 visual cover + status pill + quick figure strip ──
-    const visualCol = el('div', 'pps-visual-col', grid);
-    const coverBtn = el('button', 'pps-cover-card', visualCol);
+    const coverBtn = el('button', 'pps-cover-card', hero);
     coverBtn.type = 'button';
     coverBtn.dataset.status = ms.compile_status;
     coverBtn.title = t('paper.showcase.openInPaperMode');
@@ -196,28 +461,24 @@ export function createProjectPaperShowcase(
     });
 
     const coverStage = el('div', 'pps-cover-stage', coverBtn);
-    const resolvedPdf = resolvePaperAssetUrl(ms.pdf_url);
     const cachedThumb = resolvedPdf ? getCachedPdfThumbnail(resolvedPdf) : null;
-
     if (cachedThumb) {
       const img = el('img', 'pps-cover-img', coverStage);
       img.src = cachedThumb;
       img.alt = t('paper.showcase.coverAlt');
     } else {
-      // Stylized paper page-1 preview while pdf.js renders (or for source-only manuscripts)
       const sheet = el('div', 'pps-cover-sheet', coverStage);
       el('span', 'pps-cover-sheet-badge', sheet).textContent = ms.venue_hint || t('paper.showcase.sourcePreviewBadge');
-      el('strong', 'pps-cover-sheet-title', sheet).textContent = ms.title;
+      el('strong', 'pps-cover-sheet-title', sheet).textContent = display.title;
       if (ms.authors.length) {
         el('span', 'pps-cover-sheet-authors', sheet).textContent = ms.authors.slice(0, 3).join(', ');
       }
       if (ms.abstract_text) {
-        el('p', 'pps-cover-sheet-abstract', sheet).textContent = ms.abstract_text.slice(0, 190);
+        el('p', 'pps-cover-sheet-abstract', sheet).textContent = formatPaperProse(ms.abstract_text).slice(0, 140);
       }
       if (resolvedPdf && ms.compile_status !== 'error') {
-        const token = fetchGeneration;
-        void renderPdfCoverThumbnail(resolvedPdf, 240).then(dataUrl => {
-          if (!alive || token !== fetchGeneration || !dataUrl || !coverStage.isConnected) return;
+        void renderPdfCoverThumbnail(resolvedPdf, 240, signal).then(dataUrl => {
+          if (signal.aborted || !dataUrl || !coverStage.isConnected) return;
           coverStage.replaceChildren();
           const img = el('img', 'pps-cover-img', coverStage);
           img.src = dataUrl;
@@ -226,140 +487,62 @@ export function createProjectPaperShowcase(
       }
     }
 
-    const statusBar = el('div', 'pps-cover-status-bar', coverBtn);
-    const statusPill = el('span', 'pps-status-pill', statusBar);
+    const heroBody = el('div', 'pps-hero-body', hero);
+    const titleEl = el('h3', 'pps-title', heroBody);
+    titleEl.textContent = display.title;
+    titleEl.title = display.pathHint ? `${display.title} — ${display.pathHint}` : display.title;
+
+    const subBits = el('div', 'pps-subtitle', heroBody);
+    const statusPill = el('span', 'pps-status-pill', subBits);
     statusPill.dataset.status = ms.compile_status;
     statusPill.textContent = compileStatusLabel(ms);
+    if (ms.venue_hint) {
+      el('span', 'pps-venue-pill', subBits).textContent = ms.venue_hint;
+    }
     if (ms.pdf_is_stale) {
-      const stalePill = el('span', 'pps-stale-pill', statusBar);
-      stalePill.textContent = t('paper.showcase.staleBadge');
+      el('span', 'pps-stale-pill', subBits).textContent = t('paper.showcase.staleBadge');
+    }
+    if (display.pathHint) {
+      el('span', 'pps-path-hint', subBits).textContent = display.pathHint;
     }
 
-    // Quick figure strip (clickable thumbnails jumping directly to that figure's page!)
-    const stripFigures = ms.figures.filter(f => f.kind === 'figure').slice(0, 4);
-    if (stripFigures.length) {
-      const strip = el('div', 'pps-figure-strip', visualCol);
-      strip.setAttribute('role', 'group');
-      strip.setAttribute('aria-label', t('paper.showcase.figureStripLabel'));
-      for (const fig of stripFigures) {
-        const thumbBtn = el('button', 'pps-fig-thumb', strip);
-        thumbBtn.type = 'button';
-        thumbBtn.title = fig.caption || t('paper.fastRead.figureLabel', { index: fig.index });
-        if (fig.previewable && fig.file_url) {
-          const img = el('img', 'pps-fig-thumb-img', thumbBtn);
-          img.src = resolvePaperAssetUrl(fig.file_url);
-          img.alt = fig.caption || t('paper.fastRead.figureLabel', { index: fig.index });
-          img.loading = 'lazy';
-        } else {
-          el('span', 'pps-fig-thumb-fallback', thumbBtn).textContent = `F${fig.index}`;
-        }
-        el('span', 'pps-fig-thumb-tag', thumbBtn).textContent = fig.page_hint
-          ? `F${fig.index} · P.${fig.page_hint}`
-          : `F${fig.index}`;
-        thumbBtn.addEventListener('click', () => {
-          dispatchOpen({
-            projectPath: overview.project_path,
-            projectId: overview.project_id,
-            manuscriptId: ms.id,
-            overview,
-            page: fig.page_hint,
-            sourceFile: fig.source_file,
-            line: fig.line,
-            guideView: 'figures',
-            tab: 'overview',
-          });
-        });
-      }
-    }
-
-    // ── Right: Vitality header + 5-Step Fastest Path to Read + Primary CTAs ──
-    const infoCol = el('div', 'pps-info-col', grid);
-
-    const headBlock = el('div', 'pps-vitality-head', infoCol);
-    const titleEl = el('h3', 'pps-title', headBlock);
-    titleEl.textContent = ms.title;
-    titleEl.title = ms.title;
     if (ms.authors.length) {
-      const authorsEl = el('p', 'pps-authors', headBlock);
-      authorsEl.textContent = ms.authors.join(', ');
+      el('p', 'pps-authors', heroBody).textContent = ms.authors.join(', ');
     }
 
-    const pills = el('div', 'pps-vitality-pills', headBlock);
-    const addPill = (text: string, tone: 'neutral' | 'good' | 'warn' | 'bad' = 'neutral') => {
-      const pill = el('span', 'pps-metric-pill', pills);
-      pill.dataset.tone = tone;
-      pill.textContent = text;
-    };
-    if (ms.page_count > 0) addPill(t('paper.showcase.pagesCount', { count: ms.page_count }));
-    if (ms.figure_count > 0) addPill(t('paper.showcase.figuresCount', { count: ms.figure_count }));
-    if (ms.table_count > 0) addPill(t('paper.showcase.tablesCount', { count: ms.table_count }));
-    if (ms.citation_count > 0) addPill(t('paper.showcase.citationsCount', { count: ms.citation_count }));
-    if (ms.word_count > 0) addPill(t('paper.showcase.wordsCount', { count: formatCompactCount(ms.word_count) }));
+    // Inline version picker when this paper has sibling revisions/build copies
+    if (activeGroup && activeGroup.variants.length > 0) {
+      const verRow = el('label', 'pps-version-row', heroBody);
+      el('span', 'pps-version-label', verRow).textContent = t('paper.showcase.versionLabel');
+      const select = el('select', 'pps-version-select', verRow);
+      select.setAttribute('aria-label', t('paper.showcase.versionLabel'));
+      for (const variant of [activeGroup.primary, ...activeGroup.variants]) {
+        const opt = document.createElement('option');
+        const vd = formatManuscriptDisplay(variant, overview.project_name);
+        opt.value = variant.id;
+        opt.selected = variant.id === ms.id;
+        opt.textContent = `${vd.variantLabel} · ${compileStatusLabel(variant)}`;
+        select.append(opt);
+      }
+      select.addEventListener('change', () => selectManuscript(overview, select.value));
+    }
 
+    const statsLine = el('div', 'pps-vitality-line', heroBody);
+    const statParts = formatQuietStats(ms);
+    if (statParts.length) {
+      el('span', 'pps-vitality-text', statsLine).textContent = statParts.join(' · ');
+    }
     if (ms.check_health.review_score) {
-      const scoreText = ms.check_health.review_venue
+      const scorePill = el('span', 'pps-metric-pill', statsLine);
+      scorePill.dataset.tone = 'good';
+      scorePill.textContent = ms.check_health.review_venue
         ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`
         : ms.check_health.review_score;
-      addPill(scoreText, 'good');
     }
-    if (ms.check_health.open_blocker_count > 0) {
-      addPill(t('paper.showcase.healthBlockers', { count: ms.check_health.open_blocker_count }), 'bad');
-    } else if (ms.check_health.warning_count > 0) {
-      addPill(t('paper.showcase.healthWarnings', { count: ms.check_health.warning_count }), 'warn');
-    } else {
-      addPill(t('paper.showcase.healthPass'), 'good');
-    }
+    const healthPill = makeHealthPill(ms, true);
+    if (healthPill) statsLine.append(healthPill);
 
-    // 5-Step "Fastest Path to Read" interactive cards
-    const guideBox = el('div', 'pps-guide', infoCol);
-    el('div', 'pps-guide-heading', guideBox).textContent = t('paper.showcase.guideTitle');
-    const stepList = el('ol', 'pps-guide-list', guideBox);
-    for (const step of ms.reading_guide) {
-      const li = el('li', 'pps-guide-item', stepList);
-      const stepBtn = el('button', 'pps-guide-step', li);
-      stepBtn.type = 'button';
-      stepBtn.dataset.stepId = step.id;
-      stepBtn.dataset.status = step.status;
-
-      const num = el('span', 'pps-step-num', stepBtn);
-      num.textContent = String(step.step).padStart(2, '0');
-
-      const stepBody = el('span', 'pps-step-body', stepBtn);
-      const stepTop = el('span', 'pps-step-top', stepBody);
-      el('span', 'pps-step-title', stepTop).textContent = localizedGuideStepTitle(step);
-      if (step.page_hint) {
-        const pageChip = el('span', 'pps-step-jump', stepTop);
-        pageChip.textContent = t('paper.showcase.pageShort', { page: step.page_hint });
-      } else if (step.source_file) {
-        const srcChip = el('span', 'pps-step-jump', stepTop);
-        srcChip.textContent = step.line ? `${step.source_file}:${step.line}` : step.source_file;
-      }
-
-      const snippet = step.summary || step.bullets[0] || '';
-      if (snippet) {
-        el('span', 'pps-step-summary', stepBody).textContent = snippet;
-      }
-
-      stepBtn.addEventListener('click', () => {
-        const guideView = step.id === 'open_review_items' ? 'checks' : 'roadmap';
-        dispatchOpen({
-          projectPath: overview.project_path,
-          projectId: overview.project_id,
-          manuscriptId: ms.id,
-          overview,
-          page: step.page_hint,
-          sectionAnchor: step.section_anchor,
-          sourceFile: step.source_file || undefined,
-          line: step.line,
-          stepId: step.id,
-          guideView,
-          tab: 'overview',
-        });
-      });
-    }
-
-    // Primary & secondary CTAs
-    const actions = el('div', 'pps-actions', infoCol);
+    const actions = el('div', 'pps-actions', heroBody);
     const primaryCta = createButton({
       label: t('paper.showcase.openInPaperMode'),
       size: 'sm',
@@ -387,12 +570,383 @@ export function createProjectPaperShowcase(
       pdfLink.textContent = t('paper.showcase.openPdf');
       pdfLink.dataset.action = 'open-paper-pdf';
     }
+
+    // Tabbed detail body (never dumps guide + figures + 18 files + checks vertically at once)
+    const tabDefs: Array<{ id: ShowcaseTab; label: string; count?: number; tone?: 'warn' | 'bad' }> = [
+      { id: 'guide', label: t('paper.fastRead.subRoadmap'), count: ms.reading_guide.length || undefined },
+    ];
+    if (figureItems.length > 0) {
+      tabDefs.push({ id: 'figures', label: t('paper.fastRead.filterFigures'), count: figureItems.length });
+    }
+    tabDefs.push({
+      id: 'checks',
+      label: t('paper.fastRead.subChecks'),
+      count: issues.length > 0 ? issues.length : undefined,
+      tone: ms.check_health.open_blocker_count > 0 ? 'bad' : ms.check_health.warning_count > 0 ? 'warn' : undefined,
+    });
+    if (hasCatalog) {
+      tabDefs.push({
+        id: 'papers',
+        label: t('paper.showcase.tabPapers'),
+        count: classified.papers.length || undefined,
+      });
+    }
+
+    const detailCol = el('div', 'pps-detail-col', body);
+    const tabBar = el('div', 'pps-tabs', detailCol);
+    tabBar.setAttribute('role', 'tablist');
+    for (const def of tabDefs) {
+      const btn = el('button', 'pps-tab', tabBar);
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.dataset.showcaseTab = def.id;
+      btn.setAttribute('aria-selected', String(activeTab === def.id));
+      btn.append(document.createTextNode(def.label));
+      if (def.count !== undefined) {
+        const badge = el('span', 'pps-tab-count', btn);
+        if (def.tone) badge.dataset.tone = def.tone;
+        badge.textContent = String(def.count);
+      }
+      btn.addEventListener('click', () => {
+        if (activeTab === def.id) return;
+        activeTab = def.id;
+        paint();
+      });
+    }
+
+    const panel = el('div', 'pps-panel', detailCol);
+    panel.setAttribute('role', 'tabpanel');
+
+    if (activeTab === 'guide') {
+      renderGuidePanel(panel, overview, ms);
+    } else if (activeTab === 'figures') {
+      renderFiguresPanel(panel, overview, ms, figureItems, signal);
+    } else if (activeTab === 'checks') {
+      renderChecksPanel(panel, overview, ms, issues);
+    } else {
+      renderPapersCatalogPanel(panel, overview, classified, ms);
+    }
+  }
+
+  function renderGuidePanel(
+    panel: HTMLElement,
+    overview: PaperProjectOverview,
+    ms: PaperManuscriptOverview,
+  ): void {
+    const list = el('ol', 'pps-guide-list', panel);
+    list.setAttribute('aria-label', t('paper.showcase.guideTitle'));
+    for (const step of ms.reading_guide) {
+      const presented = presentGuideStep(step);
+      const li = el('li', 'pps-guide-item', list);
+      const btn = el('button', 'pps-guide-step', li);
+      btn.type = 'button';
+      btn.dataset.stepId = step.id;
+      btn.dataset.status = step.status;
+
+      el('span', 'pps-step-num', btn).textContent = String(step.step).padStart(2, '0');
+      const body = el('span', 'pps-step-body', btn);
+      el('span', 'pps-step-title', body).textContent = localizedGuideStepTitle(step);
+      const snippet = presented.summary || presented.bullets[0] || '';
+      if (snippet) {
+        el('span', 'pps-step-summary', body).textContent = snippet;
+      }
+
+      if (step.page_hint && step.page_hint > 0) {
+        el('span', 'pps-step-jump', btn).textContent = t('paper.showcase.pageShort', { page: step.page_hint });
+      } else if (isInspectableSourceFile(step.source_file)) {
+        const chip = el('span', 'pps-step-jump', btn);
+        chip.textContent = formatShortSourceLoc(step.source_file, step.line);
+        chip.title = step.source_file;
+      }
+
+      btn.addEventListener('click', () => {
+        const guideView = step.id === 'open_review_items' ? 'checks' : 'roadmap';
+        dispatchOpen({
+          projectPath: overview.project_path,
+          projectId: overview.project_id,
+          manuscriptId: ms.id,
+          overview,
+          page: step.page_hint,
+          sectionAnchor: step.section_anchor,
+          sourceFile: isInspectableSourceFile(step.source_file) ? step.source_file : undefined,
+          line: step.line,
+          stepId: step.id,
+          guideView,
+          tab: 'overview',
+        });
+      });
+    }
+  }
+
+  function renderFiguresPanel(
+    panel: HTMLElement,
+    overview: PaperProjectOverview,
+    ms: PaperManuscriptOverview,
+    figures: PaperManuscriptOverview['figures'],
+    signal: AbortSignal,
+  ): void {
+    const strip = el('div', 'pps-figure-strip', panel);
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', t('paper.showcase.figureStripLabel'));
+    const lazy = createLazyVisibilityTrigger(signal);
+
+    for (const fig of figures) {
+      const label = t('paper.fastRead.figureLabel', { index: fig.index });
+      const cleanCaption = formatPaperProse(fig.caption);
+      const thumbBtn = el('button', 'pps-fig-thumb', strip);
+      thumbBtn.type = 'button';
+      thumbBtn.title = cleanCaption || label;
+
+      const stage = el('span', 'pps-fig-thumb-stage', thumbBtn);
+      mountVisualAssetPreview(stage, fig, {
+        label,
+        widthPx: 200,
+        compact: true,
+        signal,
+        imageClassName: 'pps-fig-thumb-img',
+        onObserve: (node, start) => lazy.observe(node, start),
+      });
+
+      const foot = el('span', 'pps-fig-thumb-tag', thumbBtn);
+      foot.textContent = fig.page_hint
+        ? `${label} · ${t('paper.showcase.pageShort', { page: fig.page_hint })}`
+        : label;
+
+      thumbBtn.addEventListener('click', () => {
+        dispatchOpen({
+          projectPath: overview.project_path,
+          projectId: overview.project_id,
+          manuscriptId: ms.id,
+          overview,
+          page: fig.page_hint,
+          sourceFile: isInspectableSourceFile(fig.source_file) ? fig.source_file : undefined,
+          line: fig.line,
+          guideView: 'figures',
+          tab: 'overview',
+        });
+      });
+    }
+  }
+
+  function renderChecksPanel(
+    panel: HTMLElement,
+    overview: PaperProjectOverview,
+    ms: PaperManuscriptOverview,
+    issues: PaperManuscriptOverview['check_health']['issues'],
+  ): void {
+    if (ms.check_health.review_summary) {
+      el('p', 'pps-review-summary', panel).textContent = formatPaperProse(ms.check_health.review_summary);
+    }
+    if (!issues.length) {
+      el('div', 'pps-empty-inline', panel).textContent = t('paper.fastRead.noIssues');
+      return;
+    }
+    const list = el('ul', 'pps-issue-list', panel);
+    for (const issue of issues.slice(0, MAX_INLINE_ISSUES)) {
+      const li = el('li', 'pps-issue-item', list);
+      const btn = el('button', 'pps-issue-btn', li);
+      btn.type = 'button';
+      btn.dataset.severity = issue.severity;
+      const dot = el('span', 'pps-severity-dot', btn);
+      dot.dataset.severity = issue.severity;
+      dot.setAttribute('aria-hidden', 'true');
+      el('span', 'pps-issue-msg', btn).textContent = formatPaperProse(issue.message);
+      const loc = issue.page_hint
+        ? t('paper.showcase.pageShort', { page: issue.page_hint })
+        : isInspectableSourceFile(issue.source_file)
+          ? formatShortSourceLoc(issue.source_file, issue.line)
+          : '';
+      if (loc) el('span', 'pps-step-jump', btn).textContent = loc;
+      btn.addEventListener('click', () => {
+        dispatchOpen({
+          projectPath: overview.project_path,
+          projectId: overview.project_id,
+          manuscriptId: ms.id,
+          overview,
+          page: issue.page_hint,
+          sourceFile: isInspectableSourceFile(issue.source_file) ? issue.source_file : undefined,
+          line: issue.line,
+          guideView: 'checks',
+          tab: 'overview',
+        });
+      });
+    }
+    if (issues.length > MAX_INLINE_ISSUES) {
+      const more = el('button', 'pps-more-link', panel);
+      more.type = 'button';
+      more.textContent = `${t('paper.fastRead.moreItems', { count: issues.length - MAX_INLINE_ISSUES })} · ${t('paper.showcase.openInPaperMode')}`;
+      more.addEventListener('click', () => {
+        dispatchOpen({
+          projectPath: overview.project_path,
+          projectId: overview.project_id,
+          manuscriptId: ms.id,
+          overview,
+          guideView: 'checks',
+          tab: 'overview',
+        });
+      });
+    }
+  }
+
+  function renderPapersCatalogPanel(
+    panel: HTMLElement,
+    overview: PaperProjectOverview,
+    classified: ClassifiedProjectManuscripts,
+    activeMs: PaperManuscriptOverview,
+  ): void {
+    const activeGroup = findPaperGroupForManuscript(classified, activeMs.id);
+    if (classified.papers.length > MAX_INLINE_PAPER_CARDS) {
+      const input = el('input', 'pps-catalog-search', panel);
+      input.type = 'search';
+      input.placeholder = t('paper.showcase.searchPapers');
+      input.value = papersFilter;
+      input.addEventListener('input', () => {
+        papersFilter = input.value;
+        paintRows();
+      });
+    }
+    const body = el('div', 'pps-catalog-body', panel);
+
+    const makeRow = (cand: PaperManuscriptOverview, isSub = false, variantCount = 0): HTMLButtonElement => {
+      const d = formatManuscriptDisplay(cand, overview.project_name);
+      const selected = cand.id === activeMs.id;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `pps-catalog-row${isSub ? ' is-sub' : ''}`;
+      btn.dataset.active = String(selected);
+      btn.dataset.manuscriptId = cand.id;
+      const dot = el('span', 'paper-status-dot', btn);
+      dot.dataset.status = cand.compile_status;
+      dot.setAttribute('aria-hidden', 'true');
+      const text = el('span', 'pps-catalog-text', btn);
+      el('span', 'pps-catalog-title', text).textContent = isSub ? d.variantLabel : d.title;
+      const meta = [
+        cand.venue_hint || '',
+        compileStatusLabel(cand),
+        d.pathHint || '',
+        variantCount > 0 ? `+${variantCount}` : '',
+      ].filter(Boolean).join(' · ');
+      el('span', 'pps-catalog-meta', text).textContent = meta;
+      if (selected) {
+        const check = el('span', 'paper-ms-option-check', btn);
+        check.setAttribute('aria-hidden', 'true');
+        check.innerHTML = iconHtml('check', 14);
+      }
+      btn.addEventListener('click', () => selectManuscript(overview, cand.id));
+      return btn;
+    };
+
+    const paintRows = () => {
+      body.replaceChildren();
+      const q = papersFilter.trim().toLowerCase();
+      const matches = (cand: PaperManuscriptOverview) => {
+        if (!q) return true;
+        const d = formatManuscriptDisplay(cand, overview.project_name);
+        return d.title.toLowerCase().includes(q)
+          || d.pathHint.toLowerCase().includes(q)
+          || (cand.venue_hint || '').toLowerCase().includes(q);
+      };
+
+      const groups = classified.papers.filter(g => matches(g.primary) || g.variants.some(matches));
+      if (groups.length) {
+        const list = el('div', 'pps-catalog-list', body);
+        for (const group of groups) {
+          list.append(makeRow(group.primary, false, group.variants.length));
+          const showVariants = Boolean(q) || (activeGroup?.primary.id === group.primary.id && group.variants.length > 0);
+          if (showVariants) {
+            for (const v of group.variants) {
+              if (!q || matches(v)) list.append(makeRow(v, true));
+            }
+          }
+        }
+      }
+
+      const orphans = classified.orphanRevisions.filter(matches);
+      if (orphans.length) {
+        const details = el('details', 'pps-catalog-disclosure', body);
+        details.open = Boolean(q) || orphans.some(r => r.id === activeMs.id);
+        el('summary', '', details).textContent = `${t('paper.showcase.revisions')} (${orphans.length})`;
+        const list = el('div', 'pps-catalog-list', details);
+        for (const rev of orphans) list.append(makeRow(rev, true));
+      }
+
+      const aux = classified.auxiliary.filter(matches);
+      if (aux.length) {
+        const details = el('details', 'pps-catalog-disclosure', body);
+        details.open = Boolean(q) || aux.some(a => a.id === activeMs.id);
+        el('summary', '', details).textContent = `${t('paper.showcase.otherFiles')} (${aux.length})`;
+        const list = el('div', 'pps-catalog-list', details);
+        for (const item of aux) list.append(makeRow(item, true));
+      }
+
+      if (!groups.length && !orphans.length && !aux.length) {
+        el('div', 'pps-empty-inline', body).textContent = t('paper.fastRead.noMatches');
+      }
+    };
+    paintRows();
+  }
+
+  function paint(): void {
+    if (!alive) return;
+    const key = normalizePathKey(currentPath);
+    const overview = currentOverview;
+
+    if (!overview || !overview.is_paper_project || !overview.manuscripts.length) {
+      if (isLoading && key && isKnownPaperProject(key)) {
+        resetPaintScope();
+        renderLoadingStrip();
+        return;
+      }
+      if (loadError && key && isKnownPaperProject(key)) {
+        resetPaintScope();
+        attach();
+        root.dataset.expanded = 'false';
+        root.replaceChildren();
+        renderErrorBanner(root);
+        return;
+      }
+      detach();
+      return;
+    }
+
+    const classified = classifyProjectManuscripts(overview);
+    const ms = resolveActiveManuscript(overview, classified);
+    if (!ms) {
+      detach();
+      return;
+    }
+
+    const signal = resetPaintScope();
+    selectedManuscriptId = ms.id;
+    const display = formatManuscriptDisplay(ms, overview.project_name);
+
+    attach();
+    root.dataset.expanded = String(expanded);
+    root.setAttribute('aria-label', `${t('paper.showcase.eyebrow')}: ${display.title}`);
+    root.replaceChildren();
+
+    if (loadError) renderErrorBanner(root);
+
+    if (expanded) {
+      renderExpandedBody(overview, classified, ms, signal);
+    } else {
+      renderCompactStrip(overview, classified, ms, signal);
+    }
+  }
+
+  function cancelFetch(): void {
+    fetchGeneration += 1;
+    fetchController?.abort();
+    fetchController = null;
   }
 
   function load(force = false): void {
-    const targetPath = currentPath.trim();
+    const targetPath = normalizePathKey(currentPath);
+    cancelFetch();
     if (!alive || !targetPath) {
       currentOverview = null;
+      isLoading = false;
+      loadError = false;
       paint();
       return;
     }
@@ -401,17 +955,30 @@ export function createProjectPaperShowcase(
       const cached = getCachedProjectPaperOverview(targetPath);
       if (cached) {
         currentOverview = cached;
+        isLoading = false;
+        loadError = false;
         paint();
         return;
       }
     }
 
-    controller?.abort();
-    controller = new AbortController();
-    const token = ++fetchGeneration;
-    void fetchProjectPaperOverview(targetPath, { force, signal: controller.signal }).then(ov => {
-      if (!alive || token !== fetchGeneration) return;
-      currentOverview = ov;
+    const controller = new AbortController();
+    fetchController = controller;
+    const token = fetchGeneration;
+    isLoading = true;
+    loadError = false;
+    paint();
+
+    void fetchProjectPaperOverviewResult(targetPath, { force, signal: controller.signal }).then(result => {
+      if (!alive || token !== fetchGeneration || controller.signal.aborted) return;
+      fetchController = null;
+      isLoading = false;
+      if (result.status === 'ok') {
+        currentOverview = result.data;
+        loadError = false;
+      } else if (result.status === 'error') {
+        loadError = true;
+      }
       paint();
     });
   }
@@ -421,14 +988,34 @@ export function createProjectPaperShowcase(
   };
   window.addEventListener('tofu:language-change', onLanguageChange);
 
+  const unsubscribeBridge = subscribeProjectPaperBridge(() => {
+    if (!alive || !currentOverview?.is_paper_project) return;
+    const remembered = getRememberedProjectManuscript(currentOverview.project_id)
+      || getRememberedProjectManuscript(currentOverview.project_path);
+    if (remembered && remembered !== selectedManuscriptId && currentOverview.manuscripts.some(m => m.id === remembered)) {
+      selectedManuscriptId = remembered;
+      paint();
+    }
+  });
+
   function setProjectPath(projectPath: string): void {
-    const clean = projectPath.trim();
+    const clean = normalizePathKey(projectPath);
     if (clean === currentPath) return;
+    cancelFetch();
     currentPath = clean;
     selectedManuscriptId = '';
+    activeTab = 'guide';
+    papersFilter = '';
+    loadError = false;
+    isLoading = false;
+    expanded = options.defaultExpanded !== undefined
+      ? options.defaultExpanded
+      : (clean && expandedByProject.has(`${options.variant}::${clean}`)
+          ? Boolean(expandedByProject.get(`${options.variant}::${clean}`))
+          : options.variant === 'world');
     currentOverview = clean ? getCachedProjectPaperOverview(clean) : null;
     paint();
-    if (clean) load(false);
+    if (clean && !currentOverview) load(false);
   }
 
   setProjectPath(options.projectPath);
@@ -436,13 +1023,14 @@ export function createProjectPaperShowcase(
   return {
     el: root,
     setProjectPath,
+    setExpanded,
     refresh: (force = true) => load(force),
     destroy() {
       alive = false;
-      fetchGeneration++;
-      controller?.abort();
-      controller = null;
+      cancelFetch();
+      resetPaintScope();
       window.removeEventListener('tofu:language-change', onLanguageChange);
+      unsubscribeBridge();
       root.remove();
     },
   };

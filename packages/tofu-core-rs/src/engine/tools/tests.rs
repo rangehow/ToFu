@@ -3288,3 +3288,99 @@ fn internal_builtin_specs_inline_defs_and_gateway_resolves_short_mcp_names() {
     );
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn production_tool_port_drains_and_discards_read_file_and_pending_images() {
+    let ws = temp_workspace("prod-port-vision");
+    let gif = b"GIF89a\x04\x00\x05\x00\x80\x00\x00\x00\x00\x00\xFF\xFF\xFF\x3B";
+    fs::write(ws.join("icon.gif"), gif).unwrap();
+
+    let port = ProductionToolPort::new(ws.clone(), 1, "t-vision", None, None);
+    let cancel = CancelToken::new();
+
+    // Stage one image in `pending_tool_images` (e.g. MCP/browser/media) and one via `read_file`.
+    port.pending_tool_images.lock().unwrap().push((
+        "browser-shot".into(),
+        media_inspect::build_verified_tool_image("image/gif", gif.to_vec()),
+    ));
+    let ToolRun::Finished {
+        output,
+        is_error: false,
+    } = port.run(
+        &ToolCall {
+            id: "read-img-1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "icon.gif"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("expected read_file to succeed on icon.gif");
+    };
+    assert!(output.contains("image/gif"), "{output}");
+
+    let drained = port.drain_pending_tool_images();
+    assert_eq!(
+        drained.len(),
+        2,
+        "drain_pending_tool_images must drain both pending_tool_images and read_files_seen staged images: {drained:?}"
+    );
+    assert_eq!(drained[0].0, "browser-shot");
+    assert_eq!(drained[1].1.bytes(), Some(gif.as_slice()));
+    assert!(port.drain_pending_tool_images().is_empty());
+
+    // Discard clears both queues cleanly (re-read with fresh call).
+    port.pending_tool_images.lock().unwrap().push((
+        "speculative-shot".into(),
+        media_inspect::build_verified_tool_image("image/gif", gif.to_vec()),
+    ));
+    let _ = port.run(
+        &ToolCall {
+            id: "read-img-2".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "icon.gif"}).to_string(),
+        },
+        &cancel,
+    );
+    port.discard_pending_tool_images();
+    assert!(
+        port.drain_pending_tool_images().is_empty(),
+        "discard_pending_tool_images must clear both pending_tool_images and read_files_seen"
+    );
+
+    // `with_read_vision_enabled(false)` skips staging bytes and clears any prior staged images.
+    let _ = port.run(
+        &ToolCall {
+            id: "read-img-3".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "icon.gif"}).to_string(),
+        },
+        &cancel,
+    );
+    let text_only_port = port.with_read_vision_enabled(false);
+    assert!(
+        text_only_port.drain_pending_tool_images().is_empty(),
+        "disabling read vision must clear any previously staged images"
+    );
+    let ToolRun::Finished {
+        output: text_only_out,
+        is_error: false,
+    } = text_only_port.run(
+        &ToolCall {
+            id: "read-img-4".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "icon.gif"}).to_string(),
+        },
+        &cancel,
+    )
+    else {
+        panic!("expected text-only read_file to succeed on icon.gif");
+    };
+    assert!(
+        text_only_out.contains("does not support vision"),
+        "{text_only_out}"
+    );
+    assert!(text_only_port.drain_pending_tool_images().is_empty());
+
+    let _ = fs::remove_dir_all(&ws);
+}

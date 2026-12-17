@@ -7,12 +7,18 @@ import { createButton, createTabs, type TabsHandle } from '../../ui';
 import { featureRegistry } from '../../feature-registry';
 import { t, type I18nKey } from '../../i18n';
 import { submitTurnIntent } from '../../conversation/application/turn-intent';
-import { renderLibraryPdfQuickNav, renderProjectFastReadGuide } from './fast-read-guide';
+import {
+  disposeProjectFastReadGuide,
+  renderLibraryPdfQuickNav,
+  renderProjectFastReadGuide,
+} from './fast-read-guide';
+import { getActiveProjectManuscript, getActiveProjectPaper } from './project-bridge';
 import {
   buildManuscriptContextText,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
 } from './project-overview-client';
+import { formatManuscriptDisplay } from './project-paper-presenter';
 
 type State = Record<string, any>;
 const state = (): State => featureRegistry as unknown as State;
@@ -86,11 +92,15 @@ export function renderPaperWorkbench(failed = false): void {
   const hasSource = Boolean(shared._paperHash || shared._paperParsedText || shared._paperPdfUrl);
   const fragment = document.createDocumentFragment();
   const applyProjectManuscriptToViewer = (ms: PaperManuscriptOverview) => {
-    shared._paperFileName = ms.title;
+    const projName = getActiveProjectPaper()?.overview.project_name || '';
+    const display = formatManuscriptDisplay(ms, projName);
+    shared._paperFileName = display.title;
     shared._paperPdfUrl = ms.pdf_url || '';
+    shared._paperPdfFilename = ms.pdf_rel_path || '';
     shared._paperTotalPages = ms.page_count || 0;
     shared._paperParsedText = buildManuscriptContextText(ms);
     shared._updatePaperTitles?.();
+    shared._renderPaperLibrary?.();
     if (ms.pdf_url) void shared._loadPaperPdf?.(ms.pdf_url);
     else shared._showProjectSourceOnlyLanding?.(ms);
     renderPaperWorkbench();
@@ -99,7 +109,9 @@ export function renderPaperWorkbench(failed = false): void {
     onRerender: () => renderPaperWorkbench(failed),
     onSwitchManuscript: ms => applyProjectManuscriptToViewer(ms),
     onRefreshed: (ov: PaperProjectOverview) => {
-      const next = ov.manuscripts.find(m => m.id === ov.primary_manuscript_id) ?? ov.manuscripts[0];
+      const next = getActiveProjectManuscript()
+        ?? ov.manuscripts.find(m => m.id === ov.primary_manuscript_id)
+        ?? ov.manuscripts[0];
       if (next) applyProjectManuscriptToViewer(next);
       else renderPaperWorkbench();
     },
@@ -119,7 +131,6 @@ export function renderPaperWorkbench(failed = false): void {
     fragment.append(header);
   }
 
-  const brief = text('section', 'paper-workbench-brief', '');
   const insight = shared._paperXpGet?.(view, '_xpInsight') || view?._xpInsight;
   const thesis = typeof insight?.items?.thesis === 'string' ? insight.items.thesis.trim() : '';
   const report = document.getElementById(String(view?.containerId || 'paperReportContent'));
@@ -127,16 +138,12 @@ export function renderPaperWorkbench(failed = false): void {
   const settled = Boolean(view?.cache && view?.stream?.status !== 'running');
   const article = settled ? report?.querySelector('.paper-report-article') : null;
   const firstParagraph = article?.querySelector('p')?.textContent?.trim() || '';
-  brief.append(text('p', 'paper-workbench-eyebrow', tr('paper.workbenchStartHere')),
-    text('h2', 'paper-workbench-section-title', tr(settled ? 'paper.workbenchTakeaway' : 'paper.workbenchReadFirst')),
-    text('p', 'paper-workbench-abstract', settled && (thesis || firstParagraph)
-      ? (thesis || firstParagraph).slice(0, 900)
-      : tr(failed ? 'paper.workbenchLookupFailed' : 'paper.workbenchReadHint')));
   const controls = text('div', 'ui-row ui-row--wrap', '');
   const paperTitle = String(shared._paperFileName || tr('paper.workbenchNoSource')).replace(/\.pdf$/i, '');
   const toSlidesBtn = createButton({
     label: tr('paper.handoffToSlides'),
     variant: 'secondary',
+    size: projectRendered ? 'sm' : 'md',
     onClick: () => {
       const convId = String(shared.activeConvId || '');
       if (shared.paperMode && typeof shared.exitPaperMode === 'function') {
@@ -160,6 +167,7 @@ export function renderPaperWorkbench(failed = false): void {
   const toMediaBtn = createButton({
     label: tr('paper.handoffToMedia'),
     variant: 'secondary',
+    size: projectRendered ? 'sm' : 'md',
     onClick: () => {
       const payload = {
         modality: 'image' as const,
@@ -180,14 +188,44 @@ export function renderPaperWorkbench(failed = false): void {
     },
   });
   toMediaBtn.dataset.paperHandoff = 'media';
-  controls.append(
-    action('paper.workbenchReadReport', 'report'),
-    action('paper.workbenchAsk', 'qa'),
-    toSlidesBtn,
-    toMediaBtn,
-  );
-  for (const button of controls.querySelectorAll('button')) button.disabled = !hasSource;
-  brief.append(controls); fragment.append(brief);
+
+  if (projectRendered) {
+    // Keep project papers focused on the Fast-Read Guide above: show one
+    // compact companion bar instead of duplicating the standalone landing brief.
+    const companion = text('section', 'pfr-companion-bar', '');
+    companion.append(text('span', 'pfr-companion-label', tr('paper.workbenchStudio')));
+    const compactBtn = (key: I18nKey, tab: string) => createButton({
+      label: tr(key),
+      size: 'sm',
+      variant: 'secondary',
+      onClick: () => open(tab),
+    });
+    controls.append(
+      compactBtn('paper.tabQA', 'qa'),
+      compactBtn('paper.tabReport', 'report'),
+      compactBtn('paper.tabReview', 'review'),
+      toSlidesBtn,
+      toMediaBtn,
+    );
+    for (const button of controls.querySelectorAll('button')) button.disabled = !hasSource;
+    companion.append(controls);
+    fragment.append(companion);
+  } else {
+    const brief = text('section', 'paper-workbench-brief', '');
+    brief.append(text('p', 'paper-workbench-eyebrow', tr('paper.workbenchStartHere')),
+      text('h2', 'paper-workbench-section-title', tr(settled ? 'paper.workbenchTakeaway' : 'paper.workbenchReadFirst')),
+      text('p', 'paper-workbench-abstract', settled && (thesis || firstParagraph)
+        ? (thesis || firstParagraph).slice(0, 900)
+        : tr(failed ? 'paper.workbenchLookupFailed' : 'paper.workbenchReadHint')));
+    controls.append(
+      action('paper.workbenchReadReport', 'report'),
+      action('paper.workbenchAsk', 'qa'),
+      toSlidesBtn,
+      toMediaBtn,
+    );
+    for (const button of controls.querySelectorAll('button')) button.disabled = !hasSource;
+    brief.append(controls); fragment.append(brief);
+  }
 
   if (!projectRendered) {
     renderLibraryPdfQuickNav(fragment, () => renderPaperWorkbench(failed));
@@ -228,27 +266,27 @@ export function renderPaperWorkbench(failed = false): void {
       }); roadmap.append(list);
     }
     fragment.append(roadmap);
-  }
 
-  const studio = text('section', 'paper-workbench-studio', '');
-  const studioHead = text('div', 'paper-workbench-studio-heading', '');
-  studioHead.append(text('h2', 'paper-workbench-section-title', tr('paper.workbenchStudio')),
-    text('p', 'paper-workbench-excerpt', tr('paper.workbenchStudioHint'))); studio.append(studioHead);
-  const grid = text('div', 'paper-workbench-studio-grid', '');
-  const modules: Array<[string, I18nKey, I18nKey]> = [
-    ['podcast', 'paper.tabPodcast', 'paper.workbenchPodcastHint'],
-    ['video', 'paper.tabVideo', 'paper.workbenchVideoHint'],
-    ['fulltext', 'paper.tabFullTranslation', 'paper.fullTranslationHint'],
-    ['review', 'paper.tabReview', 'paper.workbenchReviewHint'],
-  ];
-  modules.forEach(([tab, title, hint]) => {
-    const card = text('article', `paper-workbench-tool paper-workbench-tool-${tab}`, '');
-    card.append(text('span', 'paper-workbench-tool-mark', tab === 'podcast' ? '◖◗' : tab === 'video' ? '▷' : tab === 'fulltext' ? '译' : '✓'),
-      text('h3', 'paper-workbench-tool-title', tr(title)), text('p', 'paper-workbench-excerpt', tr(hint)));
-    if (tab === 'podcast' || tab === 'video') card.append(text('p', 'paper-workbench-tool-status', mediaStatus(tab, String(shared._paperHash || ''))));
-    card.append(createButton({ label: tr('paper.workbenchOpen'), size: 'sm', disabled: !hasSource,
-      onClick: () => open(tab) })); grid.append(card);
-  }); studio.append(grid); fragment.append(studio);
+    const studio = text('section', 'paper-workbench-studio', '');
+    const studioHead = text('div', 'paper-workbench-studio-heading', '');
+    studioHead.append(text('h2', 'paper-workbench-section-title', tr('paper.workbenchStudio')),
+      text('p', 'paper-workbench-excerpt', tr('paper.workbenchStudioHint'))); studio.append(studioHead);
+    const grid = text('div', 'paper-workbench-studio-grid', '');
+    const modules: Array<[string, I18nKey, I18nKey]> = [
+      ['podcast', 'paper.tabPodcast', 'paper.workbenchPodcastHint'],
+      ['video', 'paper.tabVideo', 'paper.workbenchVideoHint'],
+      ['fulltext', 'paper.tabFullTranslation', 'paper.fullTranslationHint'],
+      ['review', 'paper.tabReview', 'paper.workbenchReviewHint'],
+    ];
+    modules.forEach(([tab, title, hint]) => {
+      const card = text('article', `paper-workbench-tool paper-workbench-tool-${tab}`, '');
+      card.append(text('span', 'paper-workbench-tool-mark', tab === 'podcast' ? '◖◗' : tab === 'video' ? '▷' : tab === 'fulltext' ? '译' : '✓'),
+        text('h3', 'paper-workbench-tool-title', tr(title)), text('p', 'paper-workbench-excerpt', tr(hint)));
+      if (tab === 'podcast' || tab === 'video') card.append(text('p', 'paper-workbench-tool-status', mediaStatus(tab, String(shared._paperHash || ''))));
+      card.append(createButton({ label: tr('paper.workbenchOpen'), size: 'sm', disabled: !hasSource,
+        onClick: () => open(tab) })); grid.append(card);
+    }); studio.append(grid); fragment.append(studio);
+  }
   overview.replaceChildren(fragment);
 }
 
@@ -263,4 +301,7 @@ export async function openPaperWorkbench(load: () => Promise<void>): Promise<voi
       && paper === String(state()._activePaperId || '')) renderPaperWorkbench(failed);
 }
 
-export function leavePaperWorkbench(): void { generation += 1; }
+export function leavePaperWorkbench(): void {
+  generation += 1;
+  disposeProjectFastReadGuide();
+}

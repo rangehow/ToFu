@@ -11,11 +11,61 @@ use super::process::{run_command, Bounds};
 use super::{check_cancelled, Cancel, Fault, Outcome};
 use regex::Regex;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const ENGINES: &[&str] = &["pdflatex", "xelatex", "lualatex"];
+
+/// Environment variables that confine kpathsea/TeX/BibTeX file I/O to the
+/// current working tree and disable `\write18` shell execution. Single
+/// authority shared by `prepare_toolchain`, `paper_studio`, and
+/// `research_document`.
+pub const TEX_SANDBOX_ENV: &[(&str, &str)] = &[
+    ("openin_any", "p"),
+    ("openout_any", "p"),
+    ("shell_escape", "f"),
+];
+
+/// CLI flag disabling `\write18` shell execution on TeX engines.
+pub const TEX_NO_SHELL_ESCAPE_FLAG: &str = "-no-shell-escape";
+
+/// Bounded post-kill reap and pipe-drain grace window, matching
+/// `tofu_core_rs::engine::tools::command::REAP_GRACE_MS` (`200 ms`).
+/// (`tofu-paper` sits below `tofu-core-rs` in the workspace DAG.)
+pub const SUBPROCESS_REAP_GRACE: Duration = Duration::from_millis(200);
+
+/// Exit-polling slice mirroring `super::process::WAIT_SLICE` (`20 ms`).
+const SUBPROCESS_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Contract-backed deadline for bounded TeX/BibTeX subprocesses
+/// (`contracts/paper_build_v1.schema.json` `mcp_export_lease_seconds`).
+pub fn tex_compile_timeout() -> Duration {
+    Duration::from_secs(limit("mcp_export_lease_seconds"))
+}
+
+/// Contract-backed deadline for bounded paper helper subprocesses
+/// (`pdftotext`, `pdffonts`, `pdftoppm`, read-only `git`;
+/// `contracts/paper_build_v1.schema.json` `transfer_timeout_seconds`).
+pub fn helper_subprocess_timeout() -> Duration {
+    Duration::from_secs(limit("transfer_timeout_seconds"))
+}
+
+/// Contract-backed per-stream stdout/stderr capture ceiling for bounded paper
+/// subprocesses (`contracts/paper_build_v1.schema.json` `transfer_window_bytes`).
+pub fn subprocess_output_max_bytes() -> usize {
+    usize::try_from(limit("transfer_window_bytes")).unwrap_or(usize::MAX)
+}
+
+/// Contract-backed per-stream ceiling for `pdftotext -bbox-layout` XML, which
+/// emits per-word coordinates across full manuscripts
+/// (`contracts/paper_build_v1.schema.json` `reader_page_canvas_bytes`).
+pub fn bbox_xml_max_bytes() -> usize {
+    usize::try_from(limit("reader_page_canvas_bytes")).unwrap_or(usize::MAX)
+}
 
 /// `latex_layout._FONT_FALLBACKS`.
 const FONT_FALLBACKS: &[(&str, &str)] = &[
@@ -193,10 +243,12 @@ fn environment(workdir: &Path, scratch: &Path) -> Outcome<Vec<(String, String)>>
             text(scratch.join("texmf-config")),
         ),
         ("TEXMFOUTPUT".to_string(), text(scratch.to_path_buf())),
-        ("openin_any".to_string(), "p".to_string()),
-        ("openout_any".to_string(), "p".to_string()),
-        ("shell_escape".to_string(), "f".to_string()),
     ]);
+    envs.extend(
+        TEX_SANDBOX_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+    );
     Ok(envs)
 }
 
@@ -344,6 +396,270 @@ pub(crate) fn prepare_toolchain(
     })
 }
 
+/// Apply [`TEX_SANDBOX_ENV`] (`openin_any=p`, `openout_any=p`, `shell_escape=f`)
+/// to a TeX or BibTeX [`Command`]. When `workdir` is supplied, also pin
+/// `TEXMFOUTPUT` to `workdir` so an inherited value cannot redirect output.
+pub fn apply_tex_sandbox_env<'a>(
+    command: &'a mut Command,
+    workdir: Option<&Path>,
+) -> &'a mut Command {
+    for (key, value) in TEX_SANDBOX_ENV {
+        command.env(key, value);
+    }
+    if let Some(dir) = workdir {
+        command.env("TEXMFOUTPUT", dir);
+    }
+    command
+}
+
+/// Build a sandboxed non-interactive TeX engine command with
+/// `-no-shell-escape`, paranoid kpathsea I/O env vars, `stdin` closed, and
+/// `-- ./<tex_rel>` so the filename cannot be parsed as an option flag or a
+/// TeX control sequence.
+pub fn build_sandboxed_tex_command(engine: &str, workdir: &Path, tex_rel: &str) -> Command {
+    let mut command = Command::new(engine);
+    let target = if tex_rel.starts_with("./") {
+        tex_rel.to_string()
+    } else {
+        format!("./{tex_rel}")
+    };
+    command
+        .args([
+            TEX_NO_SHELL_ESCAPE_FLAG,
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            "--",
+            &target,
+        ])
+        .current_dir(workdir)
+        .stdin(Stdio::null());
+    apply_tex_sandbox_env(&mut command, Some(workdir));
+    command
+}
+
+/// Build a sandboxed `bibtex` command with paranoid kpathsea I/O env vars,
+/// `stdin` closed, and `-- <stem>` so the auxiliary stem cannot be parsed as an
+/// option flag.
+pub fn build_sandboxed_bibtex_command(workdir: &Path, stem: &str) -> Command {
+    let mut command = Command::new("bibtex");
+    command
+        .args(["--", stem])
+        .current_dir(workdir)
+        .stdin(Stdio::null());
+    apply_tex_sandbox_env(&mut command, Some(workdir));
+    command
+}
+
+/// Output returned by [`run_command_bounded`] / [`run_command_bounded_with_grace`].
+#[derive(Debug, Clone)]
+pub struct BoundedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+fn read_pipe_bounded_and_drain<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0_u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    let take = count.min(remaining);
+                    out.extend_from_slice(&buf[..take]);
+                    if count > take {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+struct PipeReaderTask {
+    handle: JoinHandle<()>,
+    rx: mpsc::Receiver<(Vec<u8>, bool)>,
+}
+
+impl PipeReaderTask {
+    fn spawn<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_pipe_bounded_and_drain(reader, max_bytes));
+        });
+        Self { handle, rx }
+    }
+
+    fn join_until(self, deadline: Instant, context: &str, label: &str) -> (Vec<u8>, bool) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let received = if remaining.is_zero() {
+            self.rx.try_recv().map_err(|err| match err {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            })
+        } else {
+            self.rx.recv_timeout(remaining)
+        };
+        match received {
+            Ok(value) => {
+                let _ = self.handle.join();
+                value
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.handle.join();
+                (Vec::new(), true)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "tofu-paper {context}: detached blocked {label} reader after reap grace elapsed"
+                );
+                drop(self.handle);
+                (Vec::new(), true)
+            }
+        }
+    }
+}
+
+fn kill_process_group_if_unix(child_id: u32) {
+    #[cfg(unix)]
+    if let Ok(raw) = i32::try_from(child_id) {
+        if let Some(group) = rustix::process::Pid::from_raw(raw) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child_id;
+}
+
+fn terminate_and_reap(child: &mut Child, reap_grace: Duration, context: &str) {
+    let pid = child.id();
+    kill_process_group_if_unix(pid);
+    let _ = child.kill();
+    let grace_deadline = Instant::now() + reap_grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = grace_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    eprintln!(
+                        "tofu-paper {context}: child pid={pid} did not exit within {}ms after kill; leaving unreaped",
+                        reap_grace.as_millis()
+                    );
+                    return;
+                }
+                std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+/// Execute `command` with concurrent bounded stdout/stderr draining, a hard
+/// wall-clock `timeout`, process-group kill + bounded reap on timeout, and
+/// bounded pipe-reader joins (detaching wedged readers past `reap_grace`).
+///
+/// Preserves whatever `stdin` the caller already configured on `command`.
+pub fn run_command_bounded_with_grace(
+    command: &mut Command,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    reap_grace: Duration,
+    context: &str,
+) -> std::io::Result<BoundedOutput> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|pipe| PipeReaderTask::spawn(pipe, max_stream_bytes));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|pipe| PipeReaderTask::spawn(pipe, max_stream_bytes));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    terminate_and_reap(&mut child, reap_grace, context);
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{context} timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
+            }
+            Err(err) => {
+                terminate_and_reap(&mut child, reap_grace, context);
+                break Err(err);
+            }
+        }
+    };
+
+    let drain_deadline = Instant::now() + reap_grace;
+    match status {
+        Ok(status) => {
+            let (stdout, stdout_truncated) = stdout_task
+                .map(|task| task.join_until(drain_deadline, context, "stdout"))
+                .unwrap_or((Vec::new(), false));
+            let (stderr, stderr_truncated) = stderr_task
+                .map(|task| task.join_until(drain_deadline, context, "stderr"))
+                .unwrap_or((Vec::new(), false));
+            Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            })
+        }
+        Err(err) => {
+            if let Some(task) = stdout_task {
+                let _ = task.join_until(drain_deadline, context, "stdout");
+            }
+            if let Some(task) = stderr_task {
+                let _ = task.join_until(drain_deadline, context, "stderr");
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Convenience wrapper over [`run_command_bounded_with_grace`] using
+/// [`SUBPROCESS_REAP_GRACE`].
+pub fn run_command_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    context: &str,
+) -> std::io::Result<BoundedOutput> {
+    run_command_bounded_with_grace(
+        command,
+        timeout,
+        max_stream_bytes,
+        SUBPROCESS_REAP_GRACE,
+        context,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +733,121 @@ mod tests {
         assert!(unicode_pattern().is_match("\\usepackage{fontspec}"));
         assert!(!unicode_pattern().is_match("\\usepackage{amsmath}"));
         assert_eq!(split_lines("a\r\nb\rc\u{2028}d"), vec!["a", "b", "c", "d"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tex_command_builder_applies_sandbox_flags_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = build_sandboxed_tex_command("pdflatex", dir.path(), "main.tex");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "-no-shell-escape"),
+            "missing -no-shell-escape: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--", "./main.tex"]),
+            "expected '-- ./main.tex': {args:?}"
+        );
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("openin_any"), Some(&Some("p".to_string())));
+        assert_eq!(envs.get("openout_any"), Some(&Some("p".to_string())));
+        assert_eq!(envs.get("shell_escape"), Some(&Some("f".to_string())));
+        assert_eq!(
+            envs.get("TEXMFOUTPUT"),
+            Some(&Some(dir.path().to_string_lossy().into_owned()))
+        );
+
+        let bib = build_sandboxed_bibtex_command(dir.path(), "main");
+        let bib_args: Vec<String> = bib
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(bib_args, vec!["--", "main"]);
+        let bib_envs: std::collections::HashMap<String, Option<String>> = bib
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(bib_envs.get("openin_any"), Some(&Some("p".to_string())));
+        assert_eq!(bib_envs.get("openout_any"), Some(&Some("p".to_string())));
+        assert_eq!(bib_envs.get("shell_escape"), Some(&Some("f".to_string())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_subprocess_kills_hung_child_and_caps_oversized_streams() {
+        use std::time::Instant;
+
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("1");
+        let start = Instant::now();
+        let err = run_command_bounded(&mut slow, Duration::from_millis(50), 1024, "test_slow")
+            .expect_err("hung child must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "hung child was not killed promptly: {:?}",
+            start.elapsed()
+        );
+
+        let cap = 4096usize;
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'a'; \
+             dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'b' >&2",
+        ]);
+        let out = run_command_bounded(&mut chatty, Duration::from_secs(5), cap, "test_chatty")
+            .expect("chatty child must complete without deadlocking");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), cap);
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stderr.len(), cap);
+        assert!(out.stderr_truncated);
+
+        // Exact-cap output is not marked truncated.
+        let mut exact = Command::new("/bin/sh");
+        exact.args(["-c", "head -c 4096 /dev/zero | tr '\\0' 'z'"]);
+        let exact_out =
+            run_command_bounded(&mut exact, Duration::from_secs(5), cap, "test_exact").unwrap();
+        assert!(exact_out.status.success());
+        assert_eq!(exact_out.stdout.len(), cap);
+        assert!(!exact_out.stdout_truncated);
+
+        // A detached descendant keeping stdout open does not wedge the caller past reap_grace.
+        let mut wedged = Command::new("/bin/sh");
+        wedged.args(["-c", "/bin/sleep 1 </dev/null 2>/dev/null &"]);
+        let wedged_start = Instant::now();
+        let wedged_out = run_command_bounded_with_grace(
+            &mut wedged,
+            Duration::from_secs(5),
+            cap,
+            Duration::from_millis(60),
+            "test_wedged",
+        )
+        .expect("wedged reader must detach instead of hanging");
+        assert!(
+            wedged_start.elapsed() < Duration::from_millis(800),
+            "wedged reader exceeded reap grace: {:?}",
+            wedged_start.elapsed()
+        );
+        assert!(wedged_out.status.success());
+        assert!(wedged_out.stdout_truncated);
     }
 }

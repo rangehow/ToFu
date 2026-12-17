@@ -2164,7 +2164,7 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
                 let s2 = reclaim::stats(name);
                 assert_eq!(s2.calls, 3);
-                assert!(s2.forced >= s1.forced + 1);
+                assert!(s2.forced > s1.forced);
                 assert!(reclaim::last_thread_generation() >= t2);
 
                 // EOF retry with unchanged generation performs zero reclaim calls.

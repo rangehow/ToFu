@@ -834,7 +834,11 @@ fn resolve_safe_regular_file(canon_root: &Path, target: &Path) -> Option<(PathBu
 
 fn safe_read_file_inside(canon_root: &Path, target: &Path) -> Option<Vec<u8>> {
     let (resolved, _) = resolve_safe_regular_file(canon_root, target)?;
-    fs::read(&resolved).ok()
+    crate::build_runner::read_regular_nofollow_bounded(
+        &resolved,
+        MAX_SYNCTEX_DECOMPRESSED_BYTES as u64,
+    )
+    .ok()
 }
 
 fn safe_read_file_prefix_inside(
@@ -842,9 +846,9 @@ fn safe_read_file_prefix_inside(
     target: &Path,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    let (resolved, meta) = resolve_safe_regular_file(canon_root, target)?;
-    let file = fs::File::open(&resolved).ok()?;
-    let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let (resolved, _) = resolve_safe_regular_file(canon_root, target)?;
+    let file = crate::build_runner::open_regular_nofollow(&resolved).ok()?;
+    let mut out = Vec::new();
     file.take(max_bytes as u64).read_to_end(&mut out).ok()?;
     Some(out)
 }
@@ -7580,6 +7584,65 @@ Body text that must never be swallowed into the title.
             String::from_utf8_lossy(&hooks.stdout).trim(),
             "/dev/null",
             "run_git_readonly must override core.hooksPath=/dev/null"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_read_file_inside_rejects_symlink_fifo_and_oversized() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+
+        let regular = canon.join("ok.tex");
+        fs::write(&regular, b"hello world").expect("write ok.tex");
+        assert_eq!(
+            safe_read_file_inside(&canon, &regular).as_deref(),
+            Some(&b"hello world"[..])
+        );
+        assert_eq!(
+            safe_read_file_prefix_inside(&canon, &regular, 5).as_deref(),
+            Some(&b"hello"[..])
+        );
+
+        let link = canon.join("link.tex");
+        std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+        assert_eq!(safe_read_file_inside(&canon, &link), None);
+        assert_eq!(safe_read_file_prefix_inside(&canon, &link, 5), None);
+
+        let fifo = canon.join("pipe.tex");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = mpsc::channel();
+        let c1 = canon.clone();
+        let f1 = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send((
+                safe_read_file_inside(&c1, &f1),
+                safe_read_file_prefix_inside(&c1, &f1, 16),
+            ));
+        });
+        let (full, pref) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("safe_read_file_inside blocked on FIFO");
+        let _ = handle.join();
+        assert_eq!(full, None);
+        assert_eq!(pref, None);
+
+        let big = canon.join("oversized.synctex");
+        {
+            let file = fs::File::create(&big).expect("create oversized");
+            file.set_len((MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .expect("set_len oversized");
+        }
+        assert!(
+            safe_read_file_inside(&canon, &big).is_none(),
+            "oversized file must be rejected"
         );
     }
 }

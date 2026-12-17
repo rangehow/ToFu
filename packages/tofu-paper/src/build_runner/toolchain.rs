@@ -320,6 +320,14 @@ pub(crate) fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
+fn read_version_log(path: &Path) -> std::io::Result<String> {
+    let file = super::open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit("toolchain_probe_bytes"))
+        .read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub(crate) fn prepare_toolchain(
     source_root: &Path,
     main_file: &str,
@@ -331,7 +339,11 @@ pub(crate) fn prepare_toolchain(
     let main = source_root.join(main_file);
     let mut engine = requested_engine.to_string();
     if engine == "auto" {
-        let text = String::from_utf8_lossy(&std::fs::read(&main)?).into_owned();
+        let bytes = super::read_regular_nofollow_bounded(
+            &main,
+            crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES as u64,
+        )?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         engine = match program_pattern().captures(&text) {
             Some(hint) => hint[1].to_lowercase(),
             None if unicode_pattern().is_match(&text) => "xelatex".into(),
@@ -374,11 +386,7 @@ pub(crate) fn prepare_toolchain(
     );
     let cannot_start = || Fault::build("toolchain_missing", &format!("Cannot start {engine}"));
     let version = match probe {
-        Ok(0) => {
-            let mut bytes = std::fs::read(&version_log).unwrap_or_default();
-            bytes.truncate(limit("toolchain_probe_bytes") as usize);
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
+        Ok(0) => read_version_log(&version_log).map_err(|_| cannot_start()),
         Ok(_) | Err(Fault::Os(_)) => Err(cannot_start()),
         Err(fault) => Err(fault),
     };
@@ -849,5 +857,119 @@ mod tests {
         );
         assert!(wedged_out.status.success());
         assert!(wedged_out.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_rejects_symlink_fifo_and_truncates_oversized_version_log() {
+        fn finish_within<T: Send + 'static>(
+            label: &str,
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            let value = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{label} blocked past 2s timeout"));
+            let _ = handle.join();
+            value
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cap = limit("toolchain_probe_bytes") as usize;
+
+        // Oversized version_log truncates at toolchain_probe_bytes without error.
+        let big_log = dir.path().join("big-version.log");
+        let mut payload = vec![b'A'; cap];
+        payload.extend_from_slice(b"TAIL-SHOULD-NOT-BE-READ");
+        std::fs::write(&big_log, &payload).unwrap();
+        let text = read_version_log(&big_log).expect("oversized version_log must truncate");
+        assert_eq!(text.len(), cap);
+        assert!(!text.contains("TAIL"));
+
+        let sparse_log = dir.path().join("sparse-version.log");
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&sparse_log).unwrap();
+            file.write_all(b"pdfTeX 3.14\n").unwrap();
+            file.set_len((crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+                .unwrap();
+        }
+        let sparse_text =
+            read_version_log(&sparse_log).expect("sparse oversized version_log must truncate");
+        assert_eq!(sparse_text.len(), cap);
+        assert!(sparse_text.starts_with("pdfTeX 3.14\n"));
+
+        // Symlink and FIFO version_log are rejected without blocking.
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, b"secret-version").unwrap();
+        let link_log = dir.path().join("link-version.log");
+        std::os::unix::fs::symlink(&secret, &link_log).unwrap();
+        assert!(
+            read_version_log(&link_log).is_err(),
+            "symlink version_log must be rejected"
+        );
+
+        let fifo_log = dir.path().join("fifo-version.log");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_log)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_log_clone = fifo_log.clone();
+        assert!(
+            finish_within("read_version_log(fifo)", move || read_version_log(
+                &fifo_log_clone
+            ))
+            .is_err(),
+            "FIFO version_log must be rejected"
+        );
+
+        // prepare_toolchain(engine="auto") rejects symlink and FIFO main.tex.
+        let real_tex = dir.path().join("real.tex");
+        std::fs::write(&real_tex, "% !TEX program = bogus_engine\n").unwrap();
+        let link_tex = dir.path().join("link.tex");
+        std::os::unix::fs::symlink(&real_tex, &link_tex).unwrap();
+        let scratch = dir.path().join("scratch");
+        let sym_err = prepare_toolchain(dir.path(), "link.tex", &scratch, "auto", &|| false)
+            .err()
+            .expect("symlink main.tex must fail");
+        assert!(
+            matches!(sym_err, Fault::Os(_)),
+            "expected Fault::Os for symlink main.tex, got {sym_err:?}"
+        );
+
+        let fifo_tex = dir.path().join("fifo.tex");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_tex)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let root_clone = dir.path().to_path_buf();
+        let scratch_clone = scratch.clone();
+        let fifo_err = finish_within("prepare_toolchain(fifo.tex)", move || {
+            prepare_toolchain(&root_clone, "fifo.tex", &scratch_clone, "auto", &|| false)
+        })
+        .err()
+        .expect("FIFO main.tex must fail");
+        assert!(
+            matches!(fifo_err, Fault::Os(_)),
+            "expected Fault::Os for FIFO main.tex, got {fifo_err:?}"
+        );
+
+        let oversized_tex = dir.path().join("oversized.tex");
+        std::fs::File::create(&oversized_tex)
+            .unwrap()
+            .set_len((crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES + 1) as u64)
+            .unwrap();
+        let over_err = prepare_toolchain(dir.path(), "oversized.tex", &scratch, "auto", &|| false)
+            .err()
+            .expect("oversized main.tex must fail");
+        assert!(
+            matches!(over_err, Fault::Os(_)),
+            "expected Fault::Os for oversized main.tex, got {over_err:?}"
+        );
     }
 }

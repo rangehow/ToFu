@@ -622,6 +622,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         ));
     }
     let binary_sha256 = crate::fingerprint::cached_binary_sha256(&project, &binary)?;
+    crate::native_engine::verify_engine_pin(&binary, environment, &binary_sha256)?;
     let tenant_id = match environment
         .get("TOFUDB_TENANT_ID")
         .map(|value| value.trim())
@@ -637,7 +638,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         // require an explicit tenant even when the owner matches it.
         None => Some(1),
     };
-    Ok(Some(json!({
+    let mut plan = json!({
         "format": crate::execution_plan::PLAN_FORMAT,
         "implementation": "rust",
         "binary": binary.to_string_lossy(),
@@ -650,7 +651,34 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
         "ownerId": owner_id,
         "tenantId": tenant_id,
         "configurationSha256": configuration_sha256(environment),
-    })))
+    });
+    if binary.starts_with(crate::native_engine::managed_engine_root(&project)) {
+        let staged =
+            crate::runtime_binaries::stage_storage_binary(&project, &binary, &binary_sha256)?;
+        plan["deploymentBinary"] = json!(binary);
+        plan["binary"] = json!(staged);
+    }
+    Ok(Some(plan))
+}
+
+/// The final admission check and the actual launch both validate the same
+/// image. A retained host needs no executable until it is replaced.
+pub(crate) fn verify_storage_binary(plan: &Value) -> Result<(), String> {
+    if storage_backend(plan) != "tofudb" || plan.get("binarySha256").is_none() {
+        return Ok(());
+    }
+    let binary = Path::new(plan["binary"].as_str().unwrap_or_default());
+    let expected = plan["binarySha256"].as_str().unwrap_or_default();
+    if !is_executable_file(binary)
+        || crate::win32::canonical_path(binary) != binary
+        || crate::certification::sha256_file(binary).ok().as_deref() != Some(expected)
+    {
+        return Err(format!(
+            "Prepared storage engine changed: {}",
+            binary.display()
+        ));
+    }
+    Ok(())
 }
 
 struct StorageReady {
@@ -1496,6 +1524,9 @@ impl ResidentService {
         }
         if self.host_matches(&record) {
             return Ok(self.result_path());
+        }
+        if self.kind == Kind::Storage {
+            verify_storage_binary(plan).map_err(ServiceError::Failed)?;
         }
         let binary = canonical_executable(Path::new(raw)).ok_or_else(|| {
             ServiceError::Failed(format!(
@@ -2573,6 +2604,7 @@ impl ResidentService {
         if plan.get("binarySha256") == serving.get("binarySha256") {
             return Ok(());
         }
+        verify_storage_binary(plan)?;
         let probe_id = new_service_id().map_err(|error| error.to_string())?;
         let root = std::env::temp_dir().join(format!(
             "tofu-engine-probe-{}-{probe_id}",
@@ -3067,7 +3099,65 @@ mod tests {
             .unwrap()
             .ends_with("data/native-storage-connection.json"));
 
+        // A damaged slot must fail before a probe or live start can run it.
+        let staged = Path::new(plan["binary"].as_str().unwrap());
+        assert_ne!(staged, engine);
+        let replacement = project.join("tampered");
+        write_executable(&replacement, "#!/bin/sh\necho ran > tampered-ran\nexit 1\n");
+        std::fs::rename(replacement, staged).unwrap();
+        let service = ResidentService::new(Kind::Storage, &project);
+        assert!(verify_storage_binary(&plan).is_err());
+        assert!(service
+            .probe_generation(Some(&plan), &env)
+            .unwrap_err()
+            .contains("engine changed"));
+        assert!(service
+            .ensure(&plan, &env)
+            .unwrap_err()
+            .to_string()
+            .contains("engine changed"));
+        assert!(!project.join("tampered-ran").exists());
+        assert!(!service.state_path.exists());
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_launch_uses_the_probed_bytes_after_cargo_replaces_the_engine() {
+        let project = temp_dir("storage-replaced");
+        std::fs::create_dir_all(project.join("data/tofudb-authority")).unwrap();
+        let engine = project.join("target/release/tofu-db");
+        write_executable(
+            &engine,
+            r#"#!/bin/bash
+if [ "$1" = init ]; then exit 0; fi
+exec -a "$0" /bin/bash -c '
+    echo "{\"type\":\"storage.ready\",\"protocol\":2,\"backend\":\"tofudb\",\"port\":12345}"
+    while read -r line; do :; done
+' "$@"
+"#,
+        );
+        let env = Env::from([
+            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into()),
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+        ]);
+        let service = ResidentService::new(Kind::Storage, &project);
+        let plan = prepare_rust_storage_plan(&project, &env).unwrap().unwrap();
+        service.probe_generation(Some(&plan), &env).unwrap();
+
+        let replacement = engine.with_extension("new");
+        write_executable(
+            &replacement,
+            "#!/bin/sh\necho ran > replacement-ran\nexit 1\n",
+        );
+        std::fs::rename(replacement, &engine).unwrap();
+        assert_ne!(sha256_file(&engine).unwrap(), plan["binarySha256"]);
+        let started = service.ensure(&plan, &env);
+        assert!(!project.join("replacement-ran").exists(), "{started:?}");
+        started.unwrap();
+        assert!(service.host_matches(&service.record()));
+        assert_eq!(service.stop(2.0, false).unwrap(), "");
+        std::fs::remove_dir_all(project).unwrap();
     }
 
     #[test]
@@ -3308,7 +3398,7 @@ exec -a "$0" /bin/bash -c '
         let service = ResidentService::new(Kind::Storage, &project);
         let plan = json!({
             "binary": engine.to_string_lossy(),
-            "binarySha256": "a".repeat(64),
+            "binarySha256": sha256_file(&engine).unwrap(),
         });
         service
             .probe_generation(Some(&plan), &Env::new())
@@ -3334,7 +3424,7 @@ exec -a "$0" /bin/bash -c '
         let plan = json!({
             "implementation": "rust",
             "binary": engine.to_string_lossy(),
-            "binarySha256": "a".repeat(64),
+            "binarySha256": sha256_file(&engine).unwrap(),
             "dataDirectory": project.join("authority"),
         });
         let environment = Env::new();

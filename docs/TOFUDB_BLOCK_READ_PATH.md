@@ -79,6 +79,21 @@ before using a slice and verifies the requested block ID afterwards. A
 damaged source invalidates its handle and chunks. Traversal, deduplication
 and recovery probes leave this cache space for foreground reads.
 
+Cold scans verify thousands of small, independently addressed pages. Feeding
+the short block domain and page to BLAKE3 separately left the first chunk
+partially buffered on every page. A history read now fills one allocation
+with the domain followed by the exact requested bytes and hashes that input
+in one call. It strips the domain in place after verification. The payload
+cache charges the allocation's full capacity. This preserves the block ID
+and the packed-source fallback, including reads spanning frame boundaries.
+`history_slice_hash_matches_block_identity_at_chunk_edges` checks the result
+against the ordinary block ID constructor and rejects mismatched IDs.
+
+Reading sibling leaves concurrently was also tested. Adjacent leaves often
+reference the same interleaved source frames, so competing misses repeated
+decompression and increased cache lock contention. The ordered walk remains
+serial, with no speculative page reads past a visitor's stop.
+
 An authority's block store opens through `BlockStore::open_with_vfs`, which
 reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`
 (one `Open` + one 1024-byte `Read`, never walking `blocks/`,

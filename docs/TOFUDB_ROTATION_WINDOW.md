@@ -45,6 +45,39 @@ both durability modes, history compaction and incremental restore. The
 [comparison procedure](STORAGE_PERFORMANCE_CHARTER.md#embedded-binary-keys)
 counts drain, checkpoint, reopen, reads, scan, close and retained bytes.
 
+## Publishing a checkpoint with a lagging CONTROL slot
+
+Problem. Deferred commits can leave the selected slot behind the in-memory
+head. Publishing that head separately before installing a checkpoint required
+two sequential CONTROL barriers, even with all durable witnesses available.
+
+Decision. The installer supplies the exact WAL-covered tip to
+`ControlFile::publish_checkpoint`. It must match the selected generation,
+authority, WAL ownership, old checkpoint and both physical catalogs. Only the
+logical sequence, hash and authority root can advance. The new slot preserves
+that tip and must pass the existing complete-prefix rotation or exact sealed
+predecessor completion checks. An idle or unrelated catalog publication cannot
+use this transition. The fallback slot cache retains the actual older slot.
+Until the final slot reaches stable storage, recovery still has its WALs.
+The WAL barrier, publication failure fence and subsequent retirement barrier
+are unchanged. Ordinary callers of `ControlFile::publish` still cannot combine
+a head advance and rotation.
+
+For a sealed predecessor the terminal hash and sequence cannot change. The
+driver, graceful stop and recovery therefore batch immutable history files
+under the existing materialization budget and finish the manifest before
+reserving CONTROL. The rotation GC window covers these writes through a
+deferred retry. Successor commits remain independent. Installation takes a
+WAL cover of the captured successor head, writes one slot, then reconciles
+newer commits. The published manifest moves into the active catalog without
+cloning its segment list under authority.
+
+Alternatives considered. Publishing CONTROL before finishing the immutable
+files could select an incomplete image after a crash. Requiring another
+control slot solely to describe the already synchronized WAL adds a serial
+write. The deterministic fault matrix includes the immutable file writes,
+renames and the final slot, plus successor recovery after a torn write.
+
 ## Problem
 
 The old driver encoded the covered prefix outside authority, then encoded and
@@ -362,9 +395,9 @@ benchmarks determine product performance; sampled runs explain placement.
 | `rotation_install_wait` | Each catch-up/install authority acquisition |
 | `rotation_window_capture` | Byte accounting and immutable ownership capture under authority |
 | `rotation_window_encode` | Legacy/manual window persistence under authority |
-| `rotation_install_dirty_control` | Flush the original generation's dirty CONTROL |
+| `rotation_install_dirty_control` | Historical counter retained for compatibility. The checkpoint now publishes the covered tip in its final slot. |
 | `rotation_install_window` | Remaining legacy/offline window persistence under authority |
-| `rotation_install_manifest` | History manifest creation |
+| `rotation_install_manifest` | History manifest creation and final batch, inside prefix preparation for a sealed predecessor |
 | `rotation_install_wal` | Legacy complete-prefix successor initialization/open |
 | `rotation_install_control` | Structural CONTROL publication |
 | `rotation_install_release` | State/catalog handoff, pending release, retirement and wake |

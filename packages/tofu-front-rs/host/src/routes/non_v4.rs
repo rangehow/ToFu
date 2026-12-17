@@ -2101,6 +2101,8 @@ pub(crate) async fn handle(
             if *method == Method::GET && query_param(query, "redirect").as_deref() == Some("1") {
                 let mut resp = Response::new(full_body(Bytes::new()));
                 *resp.status_mut() = StatusCode::FOUND;
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 if let Some(url) = started["auth_url"].as_str() {
                     if let Ok(hv) = HeaderValue::from_str(url) {
                         resp.headers_mut().insert(LOCATION, hv);
@@ -3141,5 +3143,38 @@ mod tests {
         // When all remaining entries expire at `now + BROWSER_TRANSFER_TTL`, pruning clears them.
         store.prune_expired(now + BROWSER_TRANSFER_TTL);
         assert!(store.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oauth_login_redirect_sets_no_store_and_preserves_location() {
+        let routes = test_routes();
+        let user = bridge_principal(1, Some("default"));
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/oauth/login",
+            Some("provider=codex&redirect_mode=manual&redirect=1"),
+            &HeaderMap::new(),
+            b"",
+            Some(&user),
+            "req-oauth-redirect",
+        )
+        .await
+        .expect("oauth login route handled");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("location header present");
+        assert!(
+            location.starts_with("https://") && location.contains("state="),
+            "unexpected OAuth redirect location: {location}"
+        );
+        let cache_control = resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(cache_control, Some("no-store"));
     }
 }

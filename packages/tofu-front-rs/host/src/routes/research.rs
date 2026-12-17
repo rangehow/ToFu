@@ -1081,6 +1081,10 @@ pub(crate) async fn handle(
                 .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
             resp.headers_mut()
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+            resp.headers_mut()
+                .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
             resp.headers_mut().insert(
                 CONTENT_DISPOSITION,
                 HeaderValue::from_static("attachment; filename=\"tofu-research-source.zip\""),
@@ -2175,5 +2179,88 @@ pub(crate) async fn handle(
                 request_id,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::Arc;
+
+    struct ResearchZipStore;
+
+    impl ApiStoragePort for ResearchZipStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "research.workspace.get" => Ok(json!({
+                    "workspace": {
+                        "source_files": [
+                            { "path": "main.tex", "content": "\\documentclass{article}\n" }
+                        ]
+                    }
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn manuscript_source_zip_sets_no_store_and_nosniff() {
+        let routes = NativeRoutes::with_store(Arc::new(ResearchZipStore));
+        let auth = AuthContext {
+            key_id: "k-1".to_owned(),
+            name: "user-1".to_owned(),
+            scopes: BTreeSet::from(["research".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/research/manuscript/source.zip",
+            Some("direction=test-direction&lang=en"),
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-research-zip",
+        )
+        .await
+        .expect("research zip route handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
     }
 }

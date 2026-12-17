@@ -4,6 +4,8 @@ use super::*;
 
 // ── GET /api/v4/conversations ─────────────────────────────────────────
 
+const LIST_CACHE_CONTROL: &str = "private, max-age=5";
+
 pub(super) async fn handle_list_conversations(
     routes: &NativeRoutes,
     method: &Method,
@@ -294,11 +296,22 @@ pub(super) async fn handle_list_conversations(
     let (raw_body, etag) = if headers.contains_key(http::header::IF_NONE_MATCH) {
         let etag = sorted_json_sha256_hex(&data_val);
         let gz_tag = format!("{etag}-gz");
-        if if_none_match_matches(headers, &etag, true)
-            || if_none_match_matches(headers, &gz_tag, true)
-        {
+        let matched_tag = if if_none_match_matches(headers, &etag, true) {
+            Some(etag.as_str())
+        } else if if_none_match_matches(headers, &gz_tag, true) {
+            Some(gz_tag.as_str())
+        } else {
+            None
+        };
+        if let Some(matched_tag) = matched_tag {
             let mut response = Response::new(full_body(Bytes::new()));
             *response.status_mut() = StatusCode::NOT_MODIFIED;
+            if let Ok(value) = HeaderValue::from_str(&format!("\"{matched_tag}\"")) {
+                response.headers_mut().insert(ETAG, value);
+            }
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static(LIST_CACHE_CONTROL));
             response.headers_mut().insert(
                 http::header::VARY,
                 HeaderValue::from_static("Accept-Encoding"),
@@ -343,7 +356,7 @@ pub(super) async fn handle_list_conversations(
         method,
         StatusCode::OK,
         body,
-        Some("private, max-age=5"),
+        Some(LIST_CACHE_CONTROL),
         &extra,
     )
 }
@@ -1300,6 +1313,208 @@ pub(super) async fn handle_search_conversations(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, IF_NONE_MATCH, VARY};
+    use http_body_util::BodyExt as _;
+    use std::sync::Arc;
+
+    struct ListStore {
+        docs: Vec<Value>,
+    }
+
+    impl ApiStoragePort for ListStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.list" => Ok(json!({
+                    "items": self.docs,
+                    "total_count": self.docs.len(),
+                    "has_more": false,
+                })),
+                "worker_job.active.list" => Ok(Value::Array(Vec::new())),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn test_auth() -> AuthContext {
+        AuthContext {
+            key_id: "k-1".to_owned(),
+            name: "user-1".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        }
+    }
+
+    fn sample_docs(count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|i| {
+                json!({
+                    "metadata": {
+                        "id": format!("conv-{i:04}"),
+                        "title": format!("Conversation title repeated payload for caching parity #{i}"),
+                        "created_at": 1_790_000_000_000_i64 + i as i64 * 1000,
+                        "updated_at": 1_800_000_000_000_i64 - i as i64 * 1000,
+                        "msg_count": 2,
+                        "rev": 1,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_conversations_304_matches_200_cache_control_and_etag() {
+        let auth = test_auth();
+
+        // Identity (uncompressed) 200 -> 304 parity.
+        let routes = NativeRoutes::with_store(Arc::new(ListStore {
+            docs: sample_docs(1),
+        }));
+        let resp_200 = handle_list_conversations(
+            &routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            None,
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-list-200",
+        )
+        .await;
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert!(resp_200.headers().get(CONTENT_ENCODING).is_none());
+        let cc_200 = resp_200
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .expect("200 cache-control")
+            .to_owned();
+        let etag_200 = resp_200
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("200 etag")
+            .to_owned();
+        assert_eq!(cc_200, "private, max-age=5");
+
+        let mut inm_headers = HeaderMap::new();
+        inm_headers.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag_200).unwrap());
+        let resp_304 = handle_list_conversations(
+            &routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            None,
+            &inm_headers,
+            Some(&auth),
+            "req-list-304",
+        )
+        .await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(cc_200.as_str())
+        );
+        assert_eq!(
+            resp_304.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag_200.as_str())
+        );
+        assert_eq!(
+            resp_304.headers().get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert!(resp_304
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+
+        // Gzipped 200 -> 304 parity preserves the `-gz` validator.
+        let gz_routes = NativeRoutes::with_store(Arc::new(ListStore {
+            docs: sample_docs(20),
+        }));
+        let mut gz_req = HeaderMap::new();
+        gz_req.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let gz_200 = handle_list_conversations(
+            &gz_routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            None,
+            &gz_req,
+            Some(&auth),
+            "req-list-gz-200",
+        )
+        .await;
+        assert_eq!(gz_200.status(), StatusCode::OK);
+        assert_eq!(
+            gz_200
+                .headers()
+                .get(CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag_gz = gz_200
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("200 gz etag")
+            .to_owned();
+        assert!(etag_gz.ends_with("-gz\""), "expected -gz etag: {etag_gz}");
+
+        gz_req.insert(IF_NONE_MATCH, HeaderValue::from_str(&etag_gz).unwrap());
+        let gz_304 = handle_list_conversations(
+            &gz_routes,
+            &Method::GET,
+            "/api/v4/conversations",
+            None,
+            &gz_req,
+            Some(&auth),
+            "req-list-gz-304",
+        )
+        .await;
+        assert_eq!(gz_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            gz_304
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(cc_200.as_str())
+        );
+        assert_eq!(
+            gz_304.headers().get(ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag_gz.as_str())
+        );
+        assert_eq!(
+            gz_304.headers().get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+    }
 }
 
 #[cfg(test)]

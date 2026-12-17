@@ -25,7 +25,7 @@ use crate::routes::{
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
-use http::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
@@ -1957,6 +1957,8 @@ fn plain_text_response(
     );
     resp.headers_mut()
         .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -2356,4 +2358,46 @@ async fn handle_checkout(
         path,
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_response_sets_no_store_cache_control() {
+        let ok_resp = plain_text_response(&Method::POST, StatusCode::OK, "success");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let fail_resp = plain_text_response(&Method::POST, StatusCode::BAD_REQUEST, "fail");
+        assert_eq!(fail_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            fail_resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
 }

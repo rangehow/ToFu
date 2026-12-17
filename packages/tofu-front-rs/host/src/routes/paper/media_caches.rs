@@ -1003,7 +1003,10 @@ pub(super) async fn handle_report_export(
             "<!doctype html><meta charset=\"utf-8\"><title>{}</title>\
              <style>body{{font:16px/1.6 system-ui,sans-serif;max-width:52em;margin:2em auto;padding:0 1em}}\
              pre{{white-space:pre-wrap;word-wrap:break-word}}</style><pre>{escaped}</pre>",
-            export_title.replace('&', "&amp;").replace('<', "&lt;")
+            export_title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
         );
         let len = html.len();
         let body = if *method == Method::HEAD {
@@ -1016,6 +1019,13 @@ pub(super) async fn handle_report_export(
         response.headers_mut().insert(
             CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        response.headers_mut().insert(
+            http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
         );
         response.headers_mut().insert(
             CONTENT_LENGTH,
@@ -1043,6 +1053,8 @@ pub(super) async fn handle_report_export(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/markdown; charset=utf-8")
         .header(CONTENT_LENGTH, content_len.to_string())
+        .header(CACHE_CONTROL, "private, no-store")
+        .header(http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header("X-Request-Id", request_id);
     if let Ok(disp) = HeaderValue::from_str(&format!(
         "attachment; filename=\"paper_report_{safe_slug}.md\""
@@ -1054,4 +1066,127 @@ pub(super) async fn handle_report_export(
             .body(body_stream)
             .unwrap_or_else(|_| v4_internal_error(method, "response error", path, request_id)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct ReportExportStore;
+
+    impl ApiStoragePort for ReportExportStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "paper.report.get" => Ok(json!({ "report": "Summary body a & b < c > d" })),
+                "paper.library.identity" => Ok(json!({ "title": "a & b < c > d" })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn test_principal() -> AuthContext {
+        AuthContext {
+            key_id: "k-1".to_owned(),
+            name: "user-1".to_owned(),
+            scopes: BTreeSet::from(["paper".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn report_export_html_sets_no_store_nosniff_and_escapes_title() {
+        let routes = NativeRoutes::with_store(Arc::new(ReportExportStore));
+        let auth = test_principal();
+        let resp = handle_report_export(
+            &routes,
+            &Method::GET,
+            "/api/v4/paper/report/export",
+            Some("paper_hash=0123456789abcdef&lang=en&format=html"),
+            Some(&auth),
+            "req-report-html",
+        )
+        .await
+        .expect("report export handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).expect("utf-8 html");
+        assert!(
+            body.contains("<title>a &amp; b &lt; c &gt; d</title>"),
+            "unexpected escaped title in html: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_export_markdown_sets_no_store_and_nosniff() {
+        let routes = NativeRoutes::with_store(Arc::new(ReportExportStore));
+        let auth = test_principal();
+        let resp = handle_report_export(
+            &routes,
+            &Method::GET,
+            "/api/v4/paper/report/export",
+            Some("paper_hash=0123456789abcdef&lang=en&format=md"),
+            Some(&auth),
+            "req-report-md",
+        )
+        .await
+        .expect("report export handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/markdown; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
 }

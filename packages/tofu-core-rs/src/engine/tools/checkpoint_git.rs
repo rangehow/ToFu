@@ -2111,8 +2111,9 @@ impl super::super::ports::HarnessHook for TurnShadowCheckpointHook {
         &self,
         _round: u32,
         call: &super::super::types::ToolCall,
+        cancel: &super::super::cancel::CancelToken,
     ) -> super::super::ports::HookDecision {
-        if !is_workspace_mutating_tool(&call.name) {
+        if cancel.is_cancelled() || !is_workspace_mutating_tool(&call.name) {
             return super::super::ports::HookDecision::Continue;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2770,6 +2771,7 @@ mod tests {
 
         let service = ShadowGitCheckpointService::new(Some(store.clone()));
 
+        let cancel = super::super::super::cancel::CancelToken::new();
         // Read-only turn triggers zero checkpoints.
         let ro_hook = TurnShadowCheckpointHook::new(ws.clone(), service.clone(), "turn-ro".into());
         assert_eq!(
@@ -2779,7 +2781,8 @@ mod tests {
                     id: "c0".into(),
                     name: "read_file".into(),
                     arguments: "{}".into(),
-                }
+                },
+                &cancel,
             ),
             HookDecision::Continue
         );
@@ -2796,6 +2799,7 @@ mod tests {
                 name: "edit_file".into(),
                 arguments: "{}".into(),
             },
+            &cancel,
         );
         assert!(hook.was_mutated());
         let baseline = hook.pre_turn_checkpoint().expect("baseline checkpoint");
@@ -2907,5 +2911,43 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn turn_shadow_checkpoint_hook_skips_capture_when_cancelled() {
+        use super::super::super::cancel::CancelToken;
+        use super::super::super::ports::{HarnessHook, HookDecision};
+        use super::super::super::types::ToolCall;
+
+        let ws = make_temp_dir("tofu-ckpt-hook-cancel");
+        let store = make_temp_dir("tofu-ckpt-store-cancel");
+        let _ = fs::remove_dir_all(&store);
+        fs::write(ws.join("hello.txt"), "hello\n").unwrap();
+
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        let hook = TurnShadowCheckpointHook::new(ws.clone(), service.clone(), "turn-cancel".into());
+        let cancel = CancelToken::new();
+        cancel.cancel("user_stop");
+        let decision = hook.before_tool(
+            1,
+            &ToolCall {
+                id: "c1".into(),
+                name: "edit_file".into(),
+                arguments: "{}".into(),
+            },
+            &cancel,
+        );
+        assert_eq!(decision, HookDecision::Continue);
+        assert!(!hook.was_mutated(), "cancelled hook must not flip mutated");
+        assert!(hook.pre_turn_checkpoint().is_none());
+        assert!(hook.finalize_turn(Some("cancelled")).is_none());
+        assert!(service.list_checkpoints(&ws).unwrap().is_empty());
+        assert!(
+            !store.exists(),
+            "cancelled hook must not touch shadow store"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&store);
     }
 }

@@ -423,7 +423,7 @@ pub trait HarnessHook: Send + Sync {
     }
 
     /// Invoked immediately before a tool call enters effect planning/execution.
-    fn before_tool(&self, _round: u32, _call: &ToolCall) -> HookDecision {
+    fn before_tool(&self, _round: u32, _call: &ToolCall, _cancel: &CancelToken) -> HookDecision {
         HookDecision::Continue
     }
 
@@ -437,6 +437,7 @@ pub trait HarnessHook: Send + Sync {
         _call: &ToolCall,
         _result: &str,
         _is_error: bool,
+        _cancel: &CancelToken,
     ) -> Option<String> {
         None
     }

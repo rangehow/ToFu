@@ -1863,8 +1863,8 @@ impl HarnessHook for ShadowGitCheckpointHook {
         false
     }
 
-    fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
-        if !is_workspace_mutating_tool(&call.name) {
+    fn before_tool(&self, _round: u32, call: &ToolCall, cancel: &CancelToken) -> HookDecision {
+        if cancel.is_cancelled() || !is_workspace_mutating_tool(&call.name) {
             return HookDecision::Continue;
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4251,5 +4251,34 @@ done
             !path_b.exists(),
             "scratch dir must be cleaned when last owner drops"
         );
+    }
+
+    #[test]
+    fn shadow_git_checkpoint_hook_skips_capture_when_cancelled() {
+        let ws = temp_workspace("shadow-ckpt-cancel");
+        let store = temp_workspace("shadow-ckpt-cancel-store");
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::write(ws.join("note.txt"), "hello\n").expect("write fixture");
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        let hook = ShadowGitCheckpointHook::new(ws.clone(), service.clone(), "turn-cancel".into());
+        let cancel = CancelToken::new();
+        cancel.cancel("user_stop");
+        let call = ToolCall {
+            id: "c-mut".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"note.txt"}"#.into(),
+        };
+        let decision = hook.before_tool(1, &call, &cancel);
+        let (checkpoint, mutated) = hook.snapshot_state();
+        let store_exists = store.exists();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&store);
+        assert_eq!(decision, HookDecision::Continue);
+        assert!(!mutated, "cancelled hook must not flip mutated");
+        assert!(
+            checkpoint.is_none(),
+            "cancelled hook must not capture baseline"
+        );
+        assert!(!store_exists, "cancelled hook must not touch shadow store");
     }
 }

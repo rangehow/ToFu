@@ -31,6 +31,13 @@ resolved against public scholarly indexes — the manubot model:
    verified/mismatch/not_found/retracted/skipped plus duplicate keys,
    undefined citations and unused entries.
 
+Source checks, frozen builds and paged audits share the LaTeX key scanner in
+`packages/tofu-paper/src/bib_citations.rs`. It reads comma-separated keys
+from starred and capitalized natbib commands such as `\citep*` and `\Citet*`,
+including optional notes split across lines. Diagnostics use the command's
+opening line. The scanner skips comments and standalone macro parameters
+such as `#1` without expanding user macros.
+
 OpenAlex + Crossref were chosen because both are free, keyed, proxy-friendly
 JSON/BibTeX APIs that cover journal articles, preprints and books; OpenAlex
 additionally carries retraction flags and citation counts, and indexes arXiv

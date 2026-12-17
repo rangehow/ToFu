@@ -228,6 +228,155 @@ pub(crate) struct PinnedHost {
     _trust: tempfile::NamedTempFile,
 }
 
+/// Liveness polling cadence matching `tofu-core-rs` `tools::command::COMMAND_POLL_MS`.
+const CHILD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+/// Bounded post-kill reap/drain grace matching `tofu-core-rs` `tools::command::REAP_GRACE_MS`.
+const CHILD_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// POSIX `sockaddr_un.sun_path` capacity including the trailing NUL byte.
+#[cfg(all(unix, target_os = "linux"))]
+const UNIX_SUN_PATH_MAX_BYTES: usize = 108;
+#[cfg(all(unix, not(target_os = "linux")))]
+const UNIX_SUN_PATH_MAX_BYTES: usize = 104;
+/// OpenSSH `%C` expands to a 40-character lowercase SHA-1 hex digest.
+#[cfg(unix)]
+const OPENSSH_CONTROL_HASH_BYTES: usize = 40;
+/// OpenSSH `muxserver_listen` binds `<ControlPath>.<16-random-chars>` before linking.
+#[cfg(unix)]
+const OPENSSH_CONTROL_TEMP_SUFFIX_BYTES: usize = 1 + 16;
+/// Maximum byte length of the ControlMaster directory so `<dir>/<40-hex>.<16-rand>\0`
+/// always fits inside `sockaddr_un.sun_path`.
+#[cfg(unix)]
+const MAX_CONTROL_DIR_BYTES: usize = UNIX_SUN_PATH_MAX_BYTES
+    - 1
+    - 1
+    - OPENSSH_CONTROL_HASH_BYTES
+    - OPENSSH_CONTROL_TEMP_SUFFIX_BYTES;
+
+fn wait_child_reap_bounded(child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + CHILD_REAP_GRACE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
+            }
+        }
+    }
+}
+
+fn read_bounded_and_drain(mut reader: impl std::io::Read, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+                if n > remaining {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn run_ssh_keygen_lookup(
+    program: &std::ffi::OsStr,
+    host_pattern: &str,
+    known_hosts: &str,
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use std::io;
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(["-F", host_pattern, "-f", known_hosts])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        wait_child_reap_bounded(&mut child);
+        return Err(io::Error::other("ssh-keygen stdout pipe unavailable"));
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let _ = tx.send(read_bounded_and_drain(stdout, max_bytes));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    wait_child_reap_bounded(&mut child);
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ssh-keygen lookup timed out",
+                    ));
+                }
+                std::thread::sleep(remaining.min(CHILD_POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                wait_child_reap_bounded(&mut child);
+                break Err(err);
+            }
+        }
+    };
+
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            if rx.recv_timeout(CHILD_REAP_GRACE).is_ok() {
+                let _ = reader.join();
+            }
+            return Err(err);
+        }
+    };
+
+    let (bytes, truncated) = match rx.recv_timeout(CHILD_REAP_GRACE) {
+        Ok(result) => {
+            let _ = reader.join();
+            result
+        }
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ssh-keygen stdout did not close within grace window",
+            ));
+        }
+    };
+    if truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ssh-keygen output exceeded byte limit",
+        ));
+    }
+    match status.code() {
+        // OpenSSH `ssh-keygen -F` exits 0 when a host entry matches and 1 when absent.
+        Some(0 | 1) => Ok(bytes),
+        _ => Err(io::Error::other("ssh-keygen failed reading known_hosts")),
+    }
+}
+
 // Use a file containing only the exact registered key. Strict host checking
 // against the original file alone would also accept its other trusted keys.
 pub(crate) fn pin_host(mut access: SshAccess) -> std::result::Result<PinnedHost, TransportError> {
@@ -237,22 +386,35 @@ pub(crate) fn pin_host(mut access: SshAccess) -> std::result::Result<PinnedHost,
         detail: error.message,
     })?;
     let host = access.host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.starts_with('-') {
+        return Err(TransportError::Refused {
+            detail: "ssh host must not be empty or start with '-'".into(),
+        });
+    }
     let host_pattern = if access.port == 22 {
         host.to_owned()
     } else {
         format!("[{host}]:{}", access.port)
     };
-    let keys = Command::new("ssh-keygen")
-        .args(["-F", &host_pattern, "-f", &access.known_hosts])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| TransportError::Refused {
-            detail: "Could not read the registered SSH trust file".into(),
-        })?;
+    let timeout = std::time::Duration::from_secs(u64::from(
+        access
+            .connect_timeout_s
+            .min(crate::access::default_connect_timeout_s()),
+    ));
+    let keys_stdout = run_ssh_keygen_lookup(
+        std::ffi::OsStr::new("ssh-keygen"),
+        &host_pattern,
+        &access.known_hosts,
+        timeout,
+        crate::workspace_file::HARD_READ_MAX_BYTES,
+    )
+    .map_err(|_| TransportError::Refused {
+        detail: "Could not read the registered SSH trust file".into(),
+    })?;
     let mut pinned = tempfile::NamedTempFile::new().map_err(|_| TransportError::Refused {
         detail: "Could not prepare the SSH trust file".into(),
     })?;
-    let public_keys = String::from_utf8_lossy(&keys.stdout);
+    let public_keys = String::from_utf8_lossy(&keys_stdout);
     if public_keys
         .lines()
         .any(|line| line.starts_with("@revoked "))
@@ -510,6 +672,128 @@ pub fn build_command(access: &SshAccess, op: &RemoteOp) -> Result<SshCommand> {
     fixed_command(access, &script, &args)
 }
 
+#[cfg(unix)]
+fn verify_private_dir(
+    path: &std::path::Path,
+    expected_uid: u32,
+    require_exact_0700: bool,
+) -> std::io::Result<()> {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use std::io;
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let stat = fstat(&fd).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
+    }
+    let bad_mode = if require_exact_0700 {
+        (stat.st_mode & 0o7777) != 0o700
+    } else {
+        (stat.st_mode & 0o077) != 0
+    };
+    if stat.st_uid != expected_uid || bad_mode {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "expected uid {expected_uid} with private mode 0700, found uid {} mode {:04o}",
+                stat.st_uid,
+                stat.st_mode & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &std::path::Path, expected_uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    verify_private_dir(path, expected_uid, false)
+}
+
+#[cfg(unix)]
+fn resolve_ssh_control_dir_with_limit(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &std::path::Path,
+    uid: u32,
+    max_dir_bytes: usize,
+) -> Result<Option<String>> {
+    let mut first_err: Option<FabricError> = None;
+    if let Some(raw) = xdg_runtime_dir.filter(|raw| !raw.is_empty()) {
+        let xdg = std::path::Path::new(raw);
+        if xdg.is_absolute() && verify_private_dir(xdg, uid, true).is_ok() {
+            let candidate = xdg.join("tofu-ssh-ctl");
+            if candidate.as_os_str().as_encoded_bytes().len() <= max_dir_bytes {
+                if let Some(utf8) = candidate.to_str() {
+                    match ensure_private_dir(&candidate, uid) {
+                        Ok(()) => return Ok(Some(utf8.to_owned())),
+                        Err(err) => {
+                            // Never use or chmod an unverified directory (e.g. a legacy 0775
+                            // dir left by an older build under umask 0002 or a symlink); try
+                            // the UID-scoped fallback and retain the error if none succeeds.
+                            first_err = Some(FabricError::new(
+                                codes::PATH_INVALID,
+                                format!(
+                                    "refusing unsafe SSH ControlMaster directory {}: {err}",
+                                    candidate.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let candidate = temp_dir.join(format!("tofu-ssh-ctl-{uid}"));
+    if candidate.as_os_str().as_encoded_bytes().len() > max_dir_bytes {
+        return match first_err {
+            Some(err) => Err(err),
+            None => Ok(None),
+        };
+    }
+    let Some(utf8) = candidate.to_str() else {
+        return match first_err {
+            Some(err) => Err(err),
+            None => Ok(None),
+        };
+    };
+    ensure_private_dir(&candidate, uid).map_err(|err| {
+        first_err.unwrap_or_else(|| {
+            FabricError::new(
+                codes::PATH_INVALID,
+                format!(
+                    "refusing unsafe SSH ControlMaster directory {}: {err}",
+                    candidate.display()
+                ),
+            )
+        })
+    })?;
+    Ok(Some(utf8.to_owned()))
+}
+
+#[cfg(unix)]
+fn resolve_ssh_control_dir_from(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &std::path::Path,
+    uid: u32,
+) -> Result<Option<String>> {
+    resolve_ssh_control_dir_with_limit(xdg_runtime_dir, temp_dir, uid, MAX_CONTROL_DIR_BYTES)
+}
+
 pub(crate) fn fixed_command(
     access: &SshAccess,
     script: &str,
@@ -561,14 +845,21 @@ pub(crate) fn fixed_command(
     {
         let persist_s = access.control_persist_s.unwrap_or(120);
         if persist_s > 0 {
-            let ctl_dir = std::env::temp_dir().join("tofu-ssh-ctl");
-            let _ = std::fs::create_dir_all(&ctl_dir);
-            argv.push("-o".into());
-            argv.push("ControlMaster=auto".into());
-            argv.push("-o".into());
-            argv.push(format!("ControlPersist={persist_s}"));
-            argv.push("-o".into());
-            argv.push(format!("ControlPath={}/%C", ctl_dir.display()));
+            let uid = rustix::process::getuid().as_raw();
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+            let temp_dir = std::env::temp_dir();
+            // Fail closed on verification failure or oversized sun_path by disabling
+            // ControlMaster cleanly (matching `control_persist_s = Some(0)`), never
+            // emitting an unverified ControlPath or letting a shared-host collision DoS ssh.
+            if let Ok(Some(ctl_dir)) = resolve_ssh_control_dir_from(xdg.as_deref(), &temp_dir, uid)
+            {
+                argv.push("-o".into());
+                argv.push("ControlMaster=auto".into());
+                argv.push("-o".into());
+                argv.push(format!("ControlPersist={persist_s}"));
+                argv.push("-o".into());
+                argv.push(format!("ControlPath={ctl_dir}/%C"));
+            }
         }
     }
     argv.push("-p".into());
@@ -1389,5 +1680,310 @@ mod tests {
             crate::discovery::DiscoveryState::Basic
         );
         assert!(manifest.protocol.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_dir_refuses_symlink_and_permissive_mode_and_scopes_to_uid() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let uid = rustix::process::getuid().as_raw();
+        let expected_name = format!("tofu-ssh-ctl-{uid}");
+
+        // Fresh UID-scoped 0700 directory when XDG_RUNTIME_DIR is absent.
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let resolved = resolve_ssh_control_dir_with_limit(None, fresh_tmp.path(), uid, 256)
+            .unwrap()
+            .expect("fresh dir must resolve");
+        let resolved_path = std::path::PathBuf::from(&resolved);
+        assert_eq!(resolved_path, fresh_tmp.path().join(&expected_name));
+        let meta = std::fs::symlink_metadata(&resolved_path).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        // Pre-existing symlink at the ControlMaster dir path fails closed.
+        let sym_tmp = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        symlink(target.path(), sym_tmp.path().join(&expected_name)).unwrap();
+        assert!(
+            resolve_ssh_control_dir_with_limit(None, sym_tmp.path(), uid, 256).is_err(),
+            "symlinked ControlMaster dir must be refused"
+        );
+
+        // Pre-existing 0755 directory fails closed.
+        let open_tmp = tempfile::tempdir().unwrap();
+        let open_dir = open_tmp.path().join(&expected_name);
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            resolve_ssh_control_dir_with_limit(None, open_tmp.path(), uid, 256).is_err(),
+            "0755 ControlMaster dir must be refused"
+        );
+
+        // Regular file at target path fails closed.
+        let file_tmp = tempfile::tempdir().unwrap();
+        std::fs::write(file_tmp.path().join(&expected_name), b"not-a-dir").unwrap();
+        assert!(
+            resolve_ssh_control_dir_with_limit(None, file_tmp.path(), uid, 256).is_err(),
+            "regular file at ControlMaster dir must be refused"
+        );
+
+        // Wrong expected UID fails closed.
+        let other_uid = uid.checked_add(1).unwrap_or(0);
+        let wrong_owner_tmp = tempfile::tempdir().unwrap();
+        let wrong_dir = wrong_owner_tmp
+            .path()
+            .join(format!("tofu-ssh-ctl-{other_uid}"));
+        std::fs::create_dir(&wrong_dir).unwrap();
+        std::fs::set_permissions(&wrong_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            resolve_ssh_control_dir_with_limit(None, wrong_owner_tmp.path(), other_uid, 256)
+                .is_err(),
+            "directory owned by another UID must be refused"
+        );
+
+        // Valid 0700 XDG_RUNTIME_DIR is preferred and creates <xdg>/tofu-ssh-ctl.
+        let xdg_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(xdg_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fallback_tmp = tempfile::tempdir().unwrap();
+        let xdg_resolved = resolve_ssh_control_dir_with_limit(
+            Some(xdg_tmp.path().as_os_str()),
+            fallback_tmp.path(),
+            uid,
+            256,
+        )
+        .unwrap()
+        .expect("xdg dir must resolve");
+        assert_eq!(
+            std::path::PathBuf::from(&xdg_resolved),
+            xdg_tmp.path().join("tofu-ssh-ctl")
+        );
+
+        // Symlink inside valid XDG_RUNTIME_DIR is never used: falls back to a verified
+        // UID-scoped dir when available, and fails closed with Err if no safe fallback fits.
+        let xdg_poison = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(xdg_poison.path(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let xdg_poison_ctl = xdg_poison.path().join("tofu-ssh-ctl");
+        symlink(target.path(), &xdg_poison_ctl).unwrap();
+        assert!(
+            ensure_private_dir(&xdg_poison_ctl, uid).is_err(),
+            "symlinked xdg/tofu-ssh-ctl must fail verification directly"
+        );
+        let from_fb_after_poison = resolve_ssh_control_dir_with_limit(
+            Some(xdg_poison.path().as_os_str()),
+            fallback_tmp.path(),
+            uid,
+            256,
+        )
+        .unwrap()
+        .expect("verified UID-scoped fallback must resolve");
+        assert_eq!(
+            std::path::PathBuf::from(&from_fb_after_poison),
+            fallback_tmp.path().join(&expected_name)
+        );
+        let xdg_poison_len = xdg_poison_ctl.as_os_str().as_encoded_bytes().len();
+        let long_fb = tempfile::tempdir().unwrap();
+        let long_fb_dir = long_fb.path().join("z".repeat(40));
+        std::fs::create_dir(&long_fb_dir).unwrap();
+        assert!(
+            resolve_ssh_control_dir_with_limit(
+                Some(xdg_poison.path().as_os_str()),
+                &long_fb_dir,
+                uid,
+                xdg_poison_len,
+            )
+            .is_err(),
+            "symlinked xdg/tofu-ssh-ctl must fail closed when fallback does not fit"
+        );
+        assert!(
+            resolve_ssh_control_dir_with_limit(
+                Some(xdg_poison.path().as_os_str()),
+                sym_tmp.path(),
+                uid,
+                256,
+            )
+            .is_err(),
+            "symlinked xdg/tofu-ssh-ctl and symlinked fallback must fail closed"
+        );
+
+        // Symlinked or 0755 XDG_RUNTIME_DIR itself is ignored in favor of fallback.
+        let xdg_bad_parent = tempfile::tempdir().unwrap();
+        let xdg_link = xdg_bad_parent.path().join("xdg-link");
+        symlink(xdg_tmp.path(), &xdg_link).unwrap();
+        let fb_after_link = tempfile::tempdir().unwrap();
+        let from_fb = resolve_ssh_control_dir_with_limit(
+            Some(xdg_link.as_os_str()),
+            fb_after_link.path(),
+            uid,
+            256,
+        )
+        .unwrap()
+        .expect("fallback after symlinked XDG must resolve");
+        assert_eq!(
+            std::path::PathBuf::from(&from_fb),
+            fb_after_link.path().join(&expected_name)
+        );
+
+        let xdg_wide = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(xdg_wide.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fb_after_wide = tempfile::tempdir().unwrap();
+        let from_fb2 = resolve_ssh_control_dir_with_limit(
+            Some(xdg_wide.path().as_os_str()),
+            fb_after_wide.path(),
+            uid,
+            256,
+        )
+        .unwrap()
+        .expect("fallback after 0755 XDG must resolve");
+        assert_eq!(
+            std::path::PathBuf::from(&from_fb2),
+            fb_after_wide.path().join(&expected_name)
+        );
+
+        // Relative XDG_RUNTIME_DIR is ignored in favor of fallback.
+        let fb_after_rel = tempfile::tempdir().unwrap();
+        let from_fb3 = resolve_ssh_control_dir_with_limit(
+            Some(std::ffi::OsStr::new("relative/runtime")),
+            fb_after_rel.path(),
+            uid,
+            256,
+        )
+        .unwrap()
+        .expect("fallback after relative XDG must resolve");
+        assert_eq!(
+            std::path::PathBuf::from(&from_fb3),
+            fb_after_rel.path().join(&expected_name)
+        );
+
+        // Exact sun_path directory budget boundary: fits at exact length, disabled at length - 1.
+        let bound_tmp = tempfile::tempdir().unwrap();
+        let bound_candidate = bound_tmp.path().join(&expected_name);
+        let exact_len = bound_candidate.as_os_str().as_encoded_bytes().len();
+        assert_eq!(
+            resolve_ssh_control_dir_with_limit(None, bound_tmp.path(), uid, exact_len - 1).unwrap(),
+            None
+        );
+        assert!(!bound_candidate.exists());
+        assert_eq!(
+            resolve_ssh_control_dir_with_limit(None, bound_tmp.path(), uid, exact_len).unwrap(),
+            Some(bound_candidate.to_string_lossy().into_owned())
+        );
+
+        // Overlong path exceeding POSIX sun_path budget disables ControlMaster cleanly.
+        let deep_tmp = tempfile::tempdir().unwrap();
+        let deep = deep_tmp.path().join("a".repeat(80));
+        std::fs::create_dir(&deep).unwrap();
+        assert_eq!(
+            resolve_ssh_control_dir_from(None, &deep, uid).unwrap(),
+            None,
+            "oversized ControlPath must cleanly disable ControlMaster"
+        );
+        assert!(!deep.join(&expected_name).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_keygen_lookup_is_bounded_in_time_and_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_stub = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        // Hanging stub times out cleanly.
+        let pid_file = dir.path().join("hang.pid");
+        let hang = make_stub(
+            "hang.sh",
+            &format!("echo $$ > '{}'; exec sleep 5", pid_file.display()),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hang_clone = hang.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(run_ssh_keygen_lookup(
+                hang_clone.as_os_str(),
+                "example.com",
+                "/dev/null",
+                Duration::from_millis(80),
+                4096,
+            ));
+        });
+        let res = rx.recv_timeout(Duration::from_millis(900));
+        if res.is_err() {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("kill")
+                        .args(["-9", pid])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let outcome = res.expect("run_ssh_keygen_lookup hung past timeout");
+        let _ = handle.join();
+        assert_eq!(
+            outcome.expect_err("expected timeout error").kind(),
+            std::io::ErrorKind::TimedOut
+        );
+
+        // Chatty stub exceeding max_bytes fails closed instead of buffering unboundedly.
+        let chatty = make_stub(
+            "chatty.sh",
+            "dd if=/dev/zero bs=1024 count=16 2>/dev/null | tr '\\0' 'k'",
+        );
+        let err = run_ssh_keygen_lookup(
+            chatty.as_os_str(),
+            "example.com",
+            "/dev/null",
+            Duration::from_secs(5),
+            4096,
+        )
+        .expect_err("expected oversized output refusal");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Normal stub passes and receives null stdin (cat exits immediately at EOF).
+        let ok_stub = make_stub(
+            "ok.sh",
+            "cat >/dev/null; printf 'example.com ssh-ed25519 AA\\n'",
+        );
+        let out = run_ssh_keygen_lookup(
+            ok_stub.as_os_str(),
+            "example.com",
+            "/dev/null",
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(out, b"example.com ssh-ed25519 AA\n");
+
+        // Exit 1 (host not found) returns empty bytes; exit 2 (error) fails closed.
+        let absent = make_stub("absent.sh", "exit 1");
+        let empty = run_ssh_keygen_lookup(
+            absent.as_os_str(),
+            "example.com",
+            "/dev/null",
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        let broken = make_stub("broken.sh", "exit 2");
+        assert!(run_ssh_keygen_lookup(
+            broken.as_os_str(),
+            "example.com",
+            "/dev/null",
+            Duration::from_secs(5),
+            4096,
+        )
+        .is_err());
     }
 }

@@ -1180,13 +1180,32 @@ pub(super) fn enqueue_or_steer_live_turn(
     }
 }
 
+fn run_git_bounded(
+    program: &str,
+    dir: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new(program);
+    cmd.arg("-C").arg(dir).args(args);
+    let cancel = CancelToken::new();
+    let deadline = Some(std::time::Instant::now() + timeout);
+    super::domain_cli::run_domain_command(&mut cmd, &cancel, deadline).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut {
+            format!("git timed out after {}ms", timeout.as_millis())
+        } else {
+            format!("git spawn failed: {e}")
+        }
+    })
+}
+
 fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git spawn failed: {e}"))?;
+    let out = run_git_bounded(
+        "git",
+        dir,
+        args,
+        super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT,
+    )?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     } else {
@@ -1205,12 +1224,12 @@ fn is_git_repo(dir: &Path) -> bool {
 /// verdict, `Err` when git itself could not answer (that must never read as
 /// "not an ancestor" and silently pass a verification).
 fn git_is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .output()
-        .map_err(|e| format!("git spawn failed: {e}"))?;
+    let out = run_git_bounded(
+        "git",
+        dir,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT,
+    )?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -1677,7 +1696,24 @@ fn is_managed_worker_worktree(project_path: &Path, workspace: &Path) -> bool {
     else {
         return false;
     };
-    name.starts_with("asgn-") && (parent_name == "worktrees" || parent_name == "tofu-worktrees")
+    if !name.starts_with("asgn-") {
+        return false;
+    }
+    if parent_name == "worktrees" {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        parent_name
+            .strip_prefix("tofu-worktrees-")
+            .is_some_and(|raw_uid| {
+                current_unix_uid(&std::env::temp_dir()).is_ok_and(|uid| raw_uid == uid.to_string())
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        parent_name == "tofu-worktrees"
+    }
 }
 
 /// Safely reclaim a clean managed worker worktree (and optionally delete its
@@ -1838,6 +1874,85 @@ fn worktree_repo_lock(project_path: &Path) -> Arc<Mutex<()>> {
     tofu_project::git_lanes_engine::repo_admin_lock(project_path)
 }
 
+#[cfg(unix)]
+fn current_unix_uid(temp_dir: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Ok(meta.uid());
+    }
+    let probe = super::domain_cli::create_private_temp_dir_in(temp_dir, "tofu-uid-")?;
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(probe.path())?;
+    Ok(dir.metadata()?.uid())
+}
+
+#[cfg(unix)]
+fn ensure_private_worktree_fallback_dir(
+    temp_dir: &Path,
+    expected_uid: u32,
+) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+
+    let path = temp_dir.join(format!("tofu-worktrees-{expected_uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "worktree fallback path is not a directory",
+        ));
+    }
+    if meta.uid() != expected_uid || (meta.mode() & 0o077) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "worktree fallback directory {} must be owned by uid {expected_uid} with private mode 0700 (found uid {}, mode {:04o})",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+fn prepare_worktree_fallback_parent() -> std::io::Result<PathBuf> {
+    let temp_dir = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        let uid = current_unix_uid(&temp_dir)?;
+        ensure_private_worktree_fallback_dir(&temp_dir, uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let path = temp_dir.join("tofu-worktrees");
+        match std::fs::DirBuilder::new().create(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "worktree fallback path is not a directory",
+            ));
+        }
+        Ok(path)
+    }
+}
+
 fn prepare_worker_workspace_from_ref(
     project_path: &Path,
     data_root: Option<&Path>,
@@ -1849,18 +1964,26 @@ fn prepare_worker_workspace_from_ref(
     if !use_worktree || !is_git_repo(project_path) {
         return Ok((project_path.to_path_buf(), None, None));
     }
-    let worktree_parent = data_root
-        .map(|r| r.join("worktrees"))
-        .unwrap_or_else(|| std::env::temp_dir().join("tofu-worktrees"));
-    if let Err(err) = std::fs::create_dir_all(&worktree_parent) {
-        if !read_only {
-            return Err(format!(
-                "Cannot create worktree directory {} for writable worker {assignment_id}: {err}",
-                worktree_parent.display()
-            ));
+    let worktree_parent = match data_root {
+        Some(r) => {
+            let dir = r.join("worktrees");
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                if !read_only {
+                    return Err(format!(
+                        "Cannot create worktree directory {} for writable worker {assignment_id}: {err}",
+                        dir.display()
+                    ));
+                }
+                return Ok((project_path.to_path_buf(), None, None));
+            }
+            dir
         }
-        return Ok((project_path.to_path_buf(), None, None));
-    }
+        None => prepare_worktree_fallback_parent().map_err(|err| {
+            format!(
+                "Cannot create private fallback worktree directory for worker {assignment_id}: {err}"
+            )
+        })?,
+    };
     let worktree_dir = worktree_parent.join(assignment_id);
     let branch = format!("worker/{assignment_id}");
     let target_ref = base_ref
@@ -12289,5 +12412,143 @@ mod supply_and_liveness_tests {
             now_ms + 1_000,
         );
         assert_eq!(primary_all_exhausted.as_deref(), Some("model-b:free"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_fallback_refuses_symlink_and_permissive_mode_and_creates_0700() {
+        use super::{ensure_private_worktree_fallback_dir, is_managed_worker_worktree};
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let uid = std::fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .expect("read /proc/self uid");
+        let expected_name = format!("tofu-worktrees-{uid}");
+
+        let fresh_tmp = tempfile::tempdir().unwrap();
+        let created = ensure_private_worktree_fallback_dir(fresh_tmp.path(), uid).unwrap();
+        assert_eq!(created, fresh_tmp.path().join(&expected_name));
+        let meta = std::fs::symlink_metadata(&created).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), uid);
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        let proj = tempfile::tempdir().unwrap();
+        assert!(is_managed_worker_worktree(
+            proj.path(),
+            &created.join("asgn-abc")
+        ));
+
+        let sym_tmp = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        symlink(target.path(), sym_tmp.path().join(&expected_name)).unwrap();
+        assert!(
+            ensure_private_worktree_fallback_dir(sym_tmp.path(), uid).is_err(),
+            "symlinked tofu-worktrees-<uid> must be refused"
+        );
+
+        let open_tmp = tempfile::tempdir().unwrap();
+        let open_dir = open_tmp.path().join(&expected_name);
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_private_worktree_fallback_dir(open_tmp.path(), uid).is_err(),
+            "0755 tofu-worktrees-<uid> must be refused"
+        );
+
+        let file_tmp = tempfile::tempdir().unwrap();
+        std::fs::write(file_tmp.path().join(&expected_name), b"file").unwrap();
+        assert!(
+            ensure_private_worktree_fallback_dir(file_tmp.path(), uid).is_err(),
+            "regular file at tofu-worktrees-<uid> must be refused"
+        );
+
+        let other_uid = uid.checked_add(1).unwrap_or(0);
+        let wrong_tmp = tempfile::tempdir().unwrap();
+        let wrong_dir = wrong_tmp.path().join(format!("tofu-worktrees-{other_uid}"));
+        std::fs::create_dir(&wrong_dir).unwrap();
+        std::fs::set_permissions(&wrong_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            ensure_private_worktree_fallback_dir(wrong_tmp.path(), other_uid).is_err(),
+            "directory owned by another UID must be refused"
+        );
+        assert!(!is_managed_worker_worktree(
+            proj.path(),
+            &wrong_dir.join("asgn-abc")
+        ));
+        assert!(!is_managed_worker_worktree(
+            proj.path(),
+            &fresh_tmp.path().join("tofu-worktrees").join("asgn-abc")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_bounded_times_out_on_hanging_stub() {
+        use super::run_git_bounded;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("git.pid");
+        let stub = dir.path().join("fake-git.sh");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'; exec sleep 5\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stub_str = stub.to_string_lossy().into_owned();
+        let work_dir = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(run_git_bounded(
+                &stub_str,
+                &work_dir,
+                &["status"],
+                Duration::from_millis(80),
+            ));
+        });
+        let res = rx.recv_timeout(Duration::from_millis(900));
+        if res.is_err() {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let _ = Command::new("kill")
+                        .args(["-9", pid])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let outcome = res.expect("run_git_bounded hung past timeout");
+        let _ = handle.join();
+        let err = outcome.expect_err("expected timeout error");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        // Chatty stub stdout is capped at PIPE_CAPTURE_MAX_BYTES and stdin is /dev/null.
+        let chatty = dir.path().join("chatty-git.sh");
+        std::fs::write(
+            &chatty,
+            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=4096 count=200 2>/dev/null | tr '\\0' 'g'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&chatty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = run_git_bounded(
+            &chatty.to_string_lossy(),
+            dir.path(),
+            &["status"],
+            Duration::from_secs(5),
+        )
+        .expect("chatty stub completes");
+        assert_eq!(
+            out.stdout.len(),
+            crate::engine::tools::command_background::PIPE_CAPTURE_MAX_BYTES
+        );
     }
 }

@@ -610,6 +610,10 @@ fn run_extract_command_stdout(
     Some(bytes)
 }
 
+fn create_headless_spa_profile_dir() -> std::io::Result<tempfile::TempDir> {
+    crate::engine::tools::domain_cli::create_private_temp_dir("tofu-headless-spa-")
+}
+
 /// Isolated Headless Chromium fallback reader for JS-rendered SPA pages when
 /// no browser extension is attached. Never runs on loopback/private URLs.
 pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> Option<String> {
@@ -625,15 +629,7 @@ pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> O
         return None;
     }
     let bin = find_headless_chromium_binary()?;
-    let tmp_profile = std::env::temp_dir().join(format!(
-        "tofu-headless-spa-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = std::fs::create_dir_all(&tmp_profile);
+    let tmp_profile = create_headless_spa_profile_dir().ok()?;
     let mut cmd = std::process::Command::new(bin);
     cmd.args([
         "--headless=new",
@@ -644,7 +640,7 @@ pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> O
         "--virtual-time-budget=4000",
         "--dump-dom",
     ])
-    .arg(format!("--user-data-dir={}", tmp_profile.display()))
+    .arg(format!("--user-data-dir={}", tmp_profile.path().display()))
     .arg(url);
     let bytes = run_extract_command_stdout(
         &mut cmd,
@@ -653,9 +649,8 @@ pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> O
         4 * 1024 * 1024,
         cancel,
         "web_extract_chromium",
-    );
-    let _ = std::fs::remove_dir_all(&tmp_profile);
-    let bytes = bytes?;
+    )?;
+    drop(tmp_profile);
     if bytes.is_empty() {
         return None;
     }
@@ -905,5 +900,33 @@ mod tests {
             &cancel,
         )
         .is_none());
+    }
+
+    #[test]
+    fn headless_spa_profile_dir_is_unique_private_and_raii_cleaned() {
+        let dir_a = create_headless_spa_profile_dir().expect("create profile dir a");
+        let dir_b = create_headless_spa_profile_dir().expect("create profile dir b");
+        let path_a: std::path::PathBuf = AsRef::<std::path::Path>::as_ref(&dir_a).to_path_buf();
+        let path_b: std::path::PathBuf = AsRef::<std::path::Path>::as_ref(&dir_b).to_path_buf();
+        let pid_tag = format!("tofu-headless-spa-{}-", std::process::id());
+        let name_a = path_a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert_ne!(path_a, path_b);
+        assert!(path_a.is_dir());
+        assert!(
+            !name_a.starts_with(&pid_tag),
+            "name must not be pid-based: {name_a}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&path_a).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
     }
 }

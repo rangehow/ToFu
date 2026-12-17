@@ -113,7 +113,7 @@ fn timeout_error(domain: DomainKind, op: &str, timeout: Duration) -> DomainCliEr
     }
 }
 
-fn run_domain_command(
+pub(super) fn run_domain_command(
     cmd: &mut Command,
     cancel: &CancelToken,
     deadline: Option<Instant>,
@@ -223,6 +223,30 @@ fn run_domain_command(
             Err(err)
         }
     }
+}
+
+pub(in crate::engine) fn create_private_temp_dir_in(
+    parent: &Path,
+    prefix: &str,
+) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix).rand_bytes(16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
+
+pub(in crate::engine) fn create_private_temp_dir(
+    prefix: &str,
+) -> std::io::Result<tempfile::TempDir> {
+    create_private_temp_dir_in(&std::env::temp_dir(), prefix)
+}
+
+fn create_skill_zip_staging_dir() -> std::io::Result<tempfile::TempDir> {
+    create_private_temp_dir("tofu-skill-zip-")
 }
 
 fn dispatch_in_process(
@@ -2002,37 +2026,29 @@ fn dispatch_knowledge_studio(op: &str, payload: &Value) -> Result<Value, DomainC
             let max_bytes = tofu_knowledge_studio::skills::installer::max_bytes_from(payload);
 
             // Support .zip skill archives transparently by extracting into a temporary staging dir.
-            let mut zip_staging_guard: Option<PathBuf> = None;
+            let mut zip_staging_guard: Option<tempfile::TempDir> = None;
             let inspect_root = if source_path.is_file()
                 && source_path
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
             {
-                let staging = std::env::temp_dir().join(format!(
-                    "tofu-skill-zip-{}-{}",
-                    std::process::id(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0)
-                ));
-                let _ = std::fs::remove_dir_all(&staging);
+                let staging = create_skill_zip_staging_dir().map_err(|e| {
+                    ks_err(format!("failed to create skill zip staging directory: {e}"))
+                })?;
                 let ignored = std::collections::HashSet::new();
                 tofu_knowledge_studio::skills::zip_safe::safe_extract_zip_file(
                     &source_path,
-                    &staging,
+                    staging.path(),
                     None,
                     &ignored,
                     max_bytes,
                     "Skill package must be a valid zip archive",
                 )
-                .map_err(|e| {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    ks_err(e.to_string())
-                })?;
-                zip_staging_guard = Some(staging.clone());
-                staging
+                .map_err(|e| ks_err(e.to_string()))?;
+                let staging_path = staging.path().to_path_buf();
+                zip_staging_guard = Some(staging);
+                staging_path
             } else {
                 source_path.clone()
             };
@@ -2145,9 +2161,7 @@ fn dispatch_knowledge_studio(op: &str, payload: &Value) -> Result<Value, DomainC
                 }))
             })();
 
-            if let Some(staging) = zip_staging_guard {
-                let _ = std::fs::remove_dir_all(staging);
-            }
+            drop(zip_staging_guard);
             result
         }
         "knowledge_upsert" => {
@@ -3129,5 +3143,43 @@ mod tests {
             "timeout wait stalled: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn skill_zip_staging_dir_is_unique_private_and_raii_cleaned() {
+        let unrelated =
+            std::env::temp_dir().join(format!("tofu-skill-zip-unrelated-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&unrelated);
+        let dir_a = create_skill_zip_staging_dir().expect("create staging a");
+        let dir_b = create_skill_zip_staging_dir().expect("create staging b");
+        let path_a: PathBuf = AsRef::<Path>::as_ref(&dir_a).to_path_buf();
+        let path_b: PathBuf = AsRef::<Path>::as_ref(&dir_b).to_path_buf();
+        assert_ne!(path_a, path_b);
+        assert!(unrelated.is_dir(), "unrelated pre-existing dir must remain");
+        let _ = std::fs::remove_dir_all(&unrelated);
+        assert!(path_a.is_dir(), "staging dir a must exist");
+        assert!(path_b.is_dir(), "staging dir b must exist");
+        let pid_tag = format!("tofu-skill-zip-{}-", std::process::id());
+        let name_a = path_a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(
+            !name_a.starts_with(&pid_tag),
+            "name must not be pid-based: {name_a}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::symlink_metadata(&path_a).unwrap().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&path_b).unwrap().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists(), "staging dir a must be cleaned on drop");
+        assert!(!path_b.exists(), "staging dir b must be cleaned on drop");
     }
 }

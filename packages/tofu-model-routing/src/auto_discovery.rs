@@ -3002,6 +3002,10 @@ mod tests {
         assert_eq!(astra["list_pricing"]["input"], json!(8.0));
         assert_eq!(astra["list_pricing"]["output"], json!(40.0));
         assert_eq!(astra["list_pricing"]["cache_read"], json!(0.4));
+        assert_eq!(
+            astra["inference_profile"]["features"]["responses_persistent_reasoning"],
+            "supported"
+        );
         let astra_caps: BTreeSet<&str> = astra["capabilities"]
             .as_array()
             .unwrap()

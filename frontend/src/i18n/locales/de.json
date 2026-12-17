@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "Lokale Quellen verwalten und durchsuchen",
   "mobile.low": "Niedrig",
   "mobile.lowest": "Minimal",
+  "mobile.persistent": "Dauerhaftes Denken",
+  "mobile.persistentHint": "Bis zu 24 Stunden. Kann den Verbrauch erhöhen.",
   "mobile.max": "Max.",
   "mobile.medium": "Mittel",
   "mobile.modeChatDesc": "Allrounder, Standard",

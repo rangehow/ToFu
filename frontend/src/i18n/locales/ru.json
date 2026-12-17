@@ -2965,6 +2965,8 @@
   "mobile.knowledgeDesc": "Управление локальными источниками и поиск по ним",
   "mobile.low": "Низкая",
   "mobile.lowest": "Минимальная",
+  "mobile.persistent": "Длительное рассуждение",
+  "mobile.persistentHint": "До 24 часов. Расход может вырасти.",
   "mobile.max": "Максимальная",
   "mobile.medium": "Средняя",
   "mobile.modeChatDesc": "Универсальный помощник, по умолчанию",

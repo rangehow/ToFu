@@ -36,6 +36,208 @@ Start the packaged Tofu desktop app (lifecycle manager + tray node + browser).
   --node PATH      explicit tofu-node binary
   -h, --help       show this help";
 
+const HARDLINKS_MANIFEST_REL: &str = "bin/hardlinks.tsv";
+
+fn is_safe_bundle_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains(':')
+        && rel
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn join_bundle_rel(root: &Path, rel: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for seg in rel.split('/') {
+        path.push(seg);
+    }
+    path
+}
+
+fn alias_matches_target(alias: &fs::Metadata, target: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        alias.dev() == target.dev() && alias.ino() == target.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        if alias.len() != target.len() {
+            return false;
+        }
+        match (alias.modified(), target.modified()) {
+            (Ok(a), Ok(t)) => a >= t,
+            _ => false,
+        }
+    }
+}
+
+fn copy_atomically(target: &Path, alias: &Path, tmp: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(tmp);
+    fs::copy(target, tmp)?;
+    if let Err(err) = fs::rename(tmp, alias) {
+        let _ = fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Materialize single-copy multicall/launcher aliases recorded in
+/// `<root>/bin/hardlinks.tsv` via `fs::hard_link` (with atomic `fs::copy`
+/// fallback on filesystems without hardlink support such as FAT32/exFAT).
+///
+/// Windows portable ZIPs cannot store hardlinks; each unique binary ships once
+/// and `tofu` / `Tofu.exe` materializes its aliases idempotently on startup.
+pub fn materialize_bundle_hardlinks(root: &Path) -> Result<usize, String> {
+    let manifest_path = join_bundle_rel(root, HARDLINKS_MANIFEST_REL);
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(format!("could not read {}: {err}", manifest_path.display()));
+        }
+    };
+    let mut created = 0usize;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let (Some(alias_rel), Some(target_rel), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "invalid {HARDLINKS_MANIFEST_REL} entry: {raw_line}"
+            ));
+        };
+        if !is_safe_bundle_rel(alias_rel)
+            || !is_safe_bundle_rel(target_rel)
+            || alias_rel == target_rel
+        {
+            return Err(format!(
+                "unsafe {HARDLINKS_MANIFEST_REL} entry: {alias_rel} -> {target_rel}"
+            ));
+        }
+        let target_path = join_bundle_rel(root, target_rel);
+        let alias_path = join_bundle_rel(root, alias_rel);
+        let target_meta = fs::symlink_metadata(&target_path).map_err(|err| {
+            format!(
+                "missing target {target_rel} for alias {alias_rel} ({}): {err}",
+                target_path.display()
+            )
+        })?;
+        if !target_meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to hardlink non-regular target {target_rel} for alias {alias_rel}"
+            ));
+        }
+        let mut alias_exists = false;
+        if let Ok(alias_meta) = fs::symlink_metadata(&alias_path) {
+            if alias_meta.file_type().is_file() && alias_matches_target(&alias_meta, &target_meta) {
+                continue;
+            }
+            alias_exists = true;
+        }
+        let Some(parent) = alias_path.parent() else {
+            return Err(format!("alias path has no parent: {alias_rel}"));
+        };
+        if !parent.is_dir() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+        }
+        let file_name = alias_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "alias".to_owned());
+        let tmp_path = parent.join(format!(".{file_name}.link-tmp.{}", std::process::id()));
+        if !alias_exists {
+            match fs::hard_link(&target_path, &alias_path) {
+                Ok(()) => {
+                    created += 1;
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(alias_meta) = fs::symlink_metadata(&alias_path) {
+                        if alias_meta.file_type().is_file()
+                            && alias_matches_target(&alias_meta, &target_meta)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(format!(
+                        "permission denied creating {alias_rel} under {}: {err}",
+                        root.display()
+                    ));
+                }
+                Err(_) => {
+                    copy_atomically(&target_path, &alias_path, &tmp_path).map_err(|err| {
+                        format!(
+                            "could not copy {target_rel} to {alias_rel} under {}: {err}",
+                            root.display()
+                        )
+                    })?;
+                    created += 1;
+                    continue;
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        match fs::hard_link(&target_path, &tmp_path) {
+            Ok(()) => {
+                if let Err(err) = fs::rename(&tmp_path, &alias_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "could not update {alias_rel} under {}: {err}",
+                        root.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(format!(
+                    "permission denied updating {alias_rel} under {}: {err}",
+                    root.display()
+                ));
+            }
+            Err(_) => {
+                copy_atomically(&target_path, &alias_path, &tmp_path).map_err(|err| {
+                    format!(
+                        "could not copy {target_rel} to {alias_rel} under {}: {err}",
+                        root.display()
+                    )
+                })?;
+            }
+        }
+        created += 1;
+    }
+    Ok(created)
+}
+
+/// If the running executable resides inside a deduplicated prebuilt bundle
+/// (either `<root>/Tofu.exe` or `<root>/bin/tofu.exe`), materialize its
+/// `bin/hardlinks.tsv` aliases idempotently.
+pub(crate) fn ensure_bundle_hardlinks_for_current_exe() -> Result<(), String> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(());
+    };
+    let Some(dir) = exe.parent() else {
+        return Ok(());
+    };
+    let candidates = [Some(dir), dir.parent()];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.join(".tofu-prebuilt").is_file()
+            && join_bundle_rel(candidate, HARDLINKS_MANIFEST_REL).is_file()
+        {
+            materialize_bundle_hardlinks(candidate)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -484,6 +686,24 @@ fn spawn_manager(
                 path.to_string_lossy().into_owned(),
             );
         }
+        // Windows portable ZIPs omit duplicate `target/release/*.exe` copies;
+        // prepend `bin/` to PATH so companion stdio MCP binaries resolve.
+        let bin_dir = project.join("bin");
+        if bin_dir.is_dir() {
+            let bin_str = bin_dir.to_string_lossy().into_owned();
+            let existing = env.get("PATH").cloned().unwrap_or_default();
+            let already = existing
+                .split(';')
+                .any(|entry| entry.trim().eq_ignore_ascii_case(&bin_str));
+            if !already {
+                let updated = if existing.is_empty() {
+                    bin_str
+                } else {
+                    format!("{bin_str};{existing}")
+                };
+                env.insert("PATH".into(), updated);
+            }
+        }
     }
     tofu_manager::resource_policy::install_process_resource_defaults(project, env, None);
     let mut command = command_line(binary);
@@ -743,6 +963,14 @@ pub fn run(args: &[String]) -> i32 {
     install_stop_handlers();
 
     let project = tofu_manager::win32::canonical_path(&options.project);
+    if let Err(error) = materialize_bundle_hardlinks(&project) {
+        eprintln!(
+            "[desktop] failed to prepare runtime aliases under {}: {error}",
+            project.display()
+        );
+        eprintln!("[desktop] if installed in a read-only folder (such as C:\\Program Files\\Tofu), run Create-Tofu-Shortcut.ps1 once as Administrator or extract the ZIP into a writable folder.");
+        return 1;
+    }
     let mut env = match bootstrap_status::load_dotenv_into_env(&project) {
         Ok(env) => env,
         Err(error) => {

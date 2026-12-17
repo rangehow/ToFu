@@ -145,7 +145,11 @@ for the next restart while preserving the configured bind address.
 During shutdown, the manager and worker both accept only finite, positive
 `TOFU_SHUTDOWN_HARD_SECS` values, clamped to 5–300 seconds. Both use 30 seconds
 for missing or invalid values. The manager adds its five-second margin after
-validation so an invalid timeout cannot cut the worker's drain short.
+validation. Restart captures the outgoing worker's budget before staging the
+replacement environment. The stop intent persists the new settings for
+recovery while the outgoing worker keeps its full drain time.
+The manager reads the outgoing lock before changing directories and refuses
+a restart if another host or a running worker holds the destination lock.
 
 For a Git source installation, the manager selects the committed revision when
 the restart begins. A private Git index materializes that revision under

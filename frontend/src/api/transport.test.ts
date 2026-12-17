@@ -122,3 +122,16 @@ describe('backend-unavailable transport gate', () => {
     await expect(reqB).resolves.toEqual({ ok: true, availability: 'available' });
   });
 });
+
+describe('Colab problem recovery fields', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('keeps the action URL and provider-specific code in the typed problem', async () => {
+    const endpoint = '/api/v4/resources/colab';
+    const problem = { type: 'urn:tofu:problem:COLAB_API_DISABLED', title: 'Google Colab',
+      status: 409, code: 'COLAB_API_DISABLED', detail: 'Enable Colab', instance: endpoint, requestId: 'test',
+      action_url: 'https://console.cloud.google.com/apis/library/colaboratory.googleapis.com?project=demo' };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(problem),
+      { status: 409, headers: { 'content-type': 'application/problem+json' } })));
+    await expect(request(endpoint, { onError: 'throw' })).rejects.toMatchObject({ problem });
+  });
+});

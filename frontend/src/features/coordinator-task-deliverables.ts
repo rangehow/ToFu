@@ -83,11 +83,16 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
   let byKey = new Map(summary.map(task => [task.key, task]));
   let otherCount = resumed ? resumed.otherCount : 0;
   let summaryFlight: AbortController | null = null;
+  let readSequence = 0, summarySequence = 0;
   let alive = true;
   const lists = new Map<string, TaskList>();
   const open = new Set<string>();
 
-  function adoptSummary(page: LeadDeliverablePage) {
+  function adoptSummary(page: LeadDeliverablePage, sequence: number) {
+    // Every page carries the whole board's counts. Even an unchanged response
+    // supersedes earlier reads for those counts, independently of each task's list.
+    if (sequence < summarySequence) return;
+    summarySequence = sequence;
     const next = JSON.stringify([page.tasks, page.otherCount]);
     if (next === JSON.stringify([summary, otherCount])) return;
     summary = page.tasks.map(task => ({ ...task }));
@@ -102,8 +107,9 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     const controller = new AbortController();
     summaryFlight = controller;
     try {
+      const sequence = ++readSequence;
       const page = await ports.read({ task: OTHER_TASKS }, controller.signal);
-      if (alive && summaryFlight === controller) adoptSummary(page);
+      if (alive && summaryFlight === controller) adoptSummary(page, sequence);
     } catch (error) {
       // The board stays usable without counts; the next push or reconnect reads again.
       if (!controller.signal.aborted) console.warn('[TaskDeliverables] summary read failed', apiFailure(error).message);
@@ -138,6 +144,7 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     entry.state = 'loading';
     paint(key);
     try {
+      const sequence = ++readSequence;
       const page = await ports.read({ task: key, ...(cursor === null ? {} : { cursor }) }, controller.signal);
       if (!alive || entry.flight !== controller) return;
       if (cursor === null) {
@@ -169,7 +176,7 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
         entry.cursorEnd = page.items.at(-1)?.id ?? entry.cursorEnd;
       }
       entry.state = 'ok';
-      adoptSummary(page);
+      adoptSummary(page, sequence);
     } catch (error) {
       if (controller.signal.aborted || entry.flight !== controller) return;
       entry.state = { retryCursor: cursor, message: apiFailure(error).message };

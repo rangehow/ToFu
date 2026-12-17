@@ -145,6 +145,54 @@ it("a deliverable push for this lead re-reads the counts and every open task; ot
   expect(reads).toHaveLength(6);
 });
 
+it('keeps a newly reported task discoverable when an older open task read finishes late', async () => {
+  const store = pages();
+  const fresh = pages({ ...SUMMARY, tasks: [{ key: KEY_B, title: 'Deck', count: 1, latestAt: NOW }, ...SUMMARY.tasks] });
+  let answer!: (page: LeadDeliverablePage) => void;
+  const read = vi.fn<TaskDeliverablesPorts['read']>()
+    .mockResolvedValueOnce(store[OTHER_TASKS])
+    .mockReturnValueOnce(new Promise(resolve => { answer = resolve; }))
+    .mockResolvedValueOnce(fresh[OTHER_TASKS])
+    .mockRejectedValueOnce(new Error('offline'));
+  const { helper, reads, handlers } = setup(undefined, read);
+  try {
+    await flush();
+    toggle(KEY_A)!.focus();
+    toggle(KEY_A)!.click();
+    handlers.forEach(changed => changed({ kind: 'lead_deliverable', conversationId: 'lead' }));
+    await flush();
+    expect(toggle(KEY_B)).not.toBeNull();
+
+    answer(store[KEY_A]);
+    await flush();
+    expect(reads).toEqual([OTHER_TASKS, KEY_A, OTHER_TASKS, KEY_A]);
+    expect(helper.region(KEY_A).textContent).toContain('Report r2');
+    expect(helper.region(KEY_A).textContent).toContain('leadDeliverables.retry');
+    expect(toggle(KEY_B)).not.toBeNull();
+    expect(document.activeElement).toBe(toggle(KEY_A));
+  } finally { helper.destroy(); }
+});
+
+it('keeps the summary from a newer task read even when its counts did not change', async () => {
+  const store = pages();
+  let answer!: (page: LeadDeliverablePage) => void;
+  const read = vi.fn<TaskDeliverablesPorts['read']>()
+    .mockResolvedValueOnce(store[OTHER_TASKS])
+    .mockReturnValueOnce(new Promise(resolve => { answer = resolve; }))
+    .mockResolvedValueOnce(store[KEY_A]);
+  const { helper, boardChanges } = setup(undefined, read);
+  try {
+    await flush();
+    boardChanges.forEach(changed => changed());
+    toggle(KEY_A)!.focus();
+    await flush();
+    answer({ ...store[OTHER_TASKS], tasks: [SUMMARY.tasks[1]] });
+    await flush();
+    expect(helper.count(KEY_A)).toBe(2);
+    expect(document.activeElement).toBe(toggle(KEY_A));
+  } finally { helper.destroy(); }
+});
+
 it.each([false, true])('retries the failed deliverables page with reports still visible (exhausted=%s)', async exhausted => {
   const store = pages();
   if (exhausted) store[KEY_A].nextCursor = null;

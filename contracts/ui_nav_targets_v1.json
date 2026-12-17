@@ -21,12 +21,12 @@
       "scheme": "setting",
       "tab": "general",
       "name": {
-        "zh": "完整桌面版",
-        "en": "Full desktop app"
+        "zh": "电脑接入与下载",
+        "en": "Connect a computer and download Tofu"
       },
       "description": {
-        "zh": "已安装 Tofu？添加设备，核对指纹后在资源中心确认上线。",
-        "en": "Already installed Tofu? Add the device, check its fingerprint and confirm it’s online in Resources."
+        "zh": "共享电脑算力需要桌面版或节点程序。安装后选择「添加设备」，核对指纹即可配对。",
+        "en": "To share compute, install the desktop app or node. Choose Add device and compare fingerprints to pair."
       }
     },
     {

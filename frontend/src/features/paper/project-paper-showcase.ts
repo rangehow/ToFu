@@ -18,7 +18,7 @@
  *    (Reading Path / Figures / Checks & Review / Papers).
  */
 import '../../styles/application/03-paper-project-showcase.css';
-import { t } from '../../i18n';
+import { ensureI18nDomains, isI18nDomainLoaded, t } from '../../i18n';
 import { iconHtml } from '../../icons';
 import { createButton, createDisclosureSummary } from '../../ui';
 import {
@@ -227,18 +227,26 @@ export function createProjectPaperShowcase(
   }
 
   function renderErrorBanner(parent: HTMLElement): void {
+    const catalogReady = isI18nDomainLoaded('paper');
     const bar = el('div', 'pps-error-bar', parent);
     bar.setAttribute('role', 'status');
     const msg = el('span', 'pps-error-text', bar);
-    msg.textContent = t('paper.showcase.loadError');
+    msg.textContent = catalogReady ? t('paper.showcase.loadError') : t('context.loadFailed');
     bar.append(
       createButton({
-        label: t('paper.showcase.retry'),
+        label: catalogReady ? t('paper.showcase.retry') : t('boot.retry'),
         size: 'sm',
         variant: 'ghost',
-        onClick: () => load(true),
+        onClick: catalogReady ? () => load(true) : paint,
       }),
     );
+  }
+
+  function showError(): void {
+    attach();
+    root.dataset.expanded = 'false';
+    root.replaceChildren();
+    renderErrorBanner(root);
   }
 
   function renderLoadingStrip(): void {
@@ -269,6 +277,7 @@ export function createProjectPaperShowcase(
     const brandBtn = el('button', 'pps-strip-brand', left);
     brandBtn.type = 'button';
     brandBtn.title = t('paper.showcase.expand');
+    brandBtn.setAttribute('aria-label', brandBtn.title);
     brandBtn.addEventListener('click', () => setExpanded(true));
     const glyph = el('span', 'pps-eyebrow-icon', brandBtn);
     glyph.setAttribute('aria-hidden', 'true');
@@ -298,10 +307,11 @@ export function createProjectPaperShowcase(
       el('span', 'pps-strip-title', titleBtn).textContent = display.title;
     }
 
-    const meta = el('div', 'pps-strip-meta-group', left);
     if (ms.venue_hint) {
-      el('span', 'pps-venue-pill', meta).textContent = ms.venue_hint;
+      const venue = el('span', 'pps-venue-pill', left);
+      venue.textContent = venue.title = ms.venue_hint;
     }
+    const meta = el('div', 'pps-strip-meta-group', left);
     if (ms.compile_status === 'compiled' && ms.page_count > 0) {
       el('span', 'pps-strip-meta', meta).textContent = t('paper.showcase.pagesCount', { count: ms.page_count });
     } else if (ms.compile_status !== 'compiled') {
@@ -485,7 +495,8 @@ export function createProjectPaperShowcase(
     statusPill.dataset.status = ms.compile_status;
     statusPill.textContent = compileStatusLabel(ms);
     if (ms.venue_hint) {
-      el('span', 'pps-venue-pill', subBits).textContent = ms.venue_hint;
+      const venue = el('span', 'pps-venue-pill', subBits);
+      venue.textContent = venue.title = ms.venue_hint;
     }
     if (ms.pdf_is_stale) {
       el('span', 'pps-stale-pill', subBits).textContent = t('paper.showcase.staleBadge');
@@ -520,7 +531,7 @@ export function createProjectPaperShowcase(
     if (statParts.length) {
       el('span', 'pps-vitality-text', statsLine).textContent = statParts.join(' · ');
     }
-    if (ms.check_health.review_score) {
+    if (!ms.pdf_is_stale && ms.check_health.review_score) {
       const scorePill = el('span', 'pps-metric-pill', statsLine);
       scorePill.textContent = ms.check_health.review_venue
         ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`
@@ -878,21 +889,29 @@ export function createProjectPaperShowcase(
     const key = normalizePathKey(currentPath);
     const overview = currentOverview;
 
-    if (!overview || !overview.is_paper_project || !overview.manuscripts.length) {
-      if (isLoading && key && isKnownPaperProject(key)) {
-        resetPaintScope();
-        renderLoadingStrip();
-        return;
-      }
-      if (loadError && key && isKnownPaperProject(key)) {
-        resetPaintScope();
-        attach();
-        root.dataset.expanded = 'false';
-        root.replaceChildren();
-        renderErrorBanner(root);
-        return;
-      }
+    const hasPaper = overview?.is_paper_project && overview.manuscripts.length > 0;
+    const showPending = (isLoading || loadError) && key && isKnownPaperProject(key);
+    if (!hasPaper && !showPending) {
       detach();
+      return;
+    }
+
+    // Coordinator and World can mount before Paper Mode. Even the skeleton
+    // needs the lazy catalog; don't translate until this paint owns it.
+    if (!isI18nDomainLoaded('paper')) {
+      const signal = resetPaintScope();
+      void ensureI18nDomains('paper').then(() => {
+        if (!signal.aborted) paint();
+      }, () => {
+        if (!signal.aborted) showError();
+      });
+      return;
+    }
+
+    if (!hasPaper) {
+      resetPaintScope();
+      if (isLoading) renderLoadingStrip();
+      else showError();
       return;
     }
 
@@ -970,10 +989,7 @@ export function createProjectPaperShowcase(
     });
   }
 
-  const onLanguageChange = () => {
-    if (alive && currentOverview?.is_paper_project) paint();
-  };
-  window.addEventListener('tofu:language-change', onLanguageChange);
+  window.addEventListener('tofu:language-change', paint);
 
   const unsubscribeBridge = subscribeProjectPaperBridge(() => {
     if (!alive || !currentOverview?.is_paper_project) return;
@@ -1016,7 +1032,7 @@ export function createProjectPaperShowcase(
       alive = false;
       cancelFetch();
       resetPaintScope();
-      window.removeEventListener('tofu:language-change', onLanguageChange);
+      window.removeEventListener('tofu:language-change', paint);
       unsubscribeBridge();
       root.remove();
     },

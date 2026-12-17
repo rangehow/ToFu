@@ -18,6 +18,7 @@ use crate::route::{
     add_cache_breakpoints, gateway_trait, honors_cache_markers, is_claude, merge_affinity_headers,
     route_feature, RouteSpec,
 };
+use tofu_model_routing::controls::{persistent_route, PersistentRoute};
 
 type Msg = Map<String, Value>;
 
@@ -712,7 +713,12 @@ fn responses_prompt_cache_retention<'a>(
         .filter(|s| !s.is_empty())
 }
 
-fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result<Msg> {
+fn to_responses(
+    mut body: Msg,
+    route: &RouteSpec<'_>,
+    owned_images: bool,
+    persistent: Option<PersistentRoute>,
+) -> Result<Msg> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -743,6 +749,9 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
         }
     }
     let effort = responses_effort(&body, route)?;
+    if persistent.is_some() && effort.is_some() {
+        return conversion_error("reasoning_effort_conflict");
+    }
     let retention = responses_prompt_cache_retention(&body, route).map(str::to_owned);
     let reasoning_summary =
         body.shift_remove("_responses_reasoning_summary")
@@ -824,7 +833,19 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     // `include: ["reasoning.encrypted_content"]` so `store: false` preserves
     // lossless cross-round reasoning state.
     let mut reasoning = Msg::new();
-    let active_effort = effort.filter(|effort| !effort.is_empty());
+    let active_effort = match persistent {
+        // Codex's local Persistent choice is encoded as "disabled" on that face
+        // only. It is not the off rung, nor a public API effort.
+        Some(PersistentRoute::Codex) => Some("disabled".to_owned()),
+        Some(PersistentRoute::OpenAi) => {
+            reasoning.insert(
+                "experimental".into(),
+                json!({"persistent":{"deadline":"24h"}}),
+            );
+            None
+        }
+        None => effort.filter(|effort| !effort.is_empty()),
+    };
     let effort_enabled = active_effort
         .as_deref()
         .is_some_and(|e| !matches!(e, "none" | "off"));
@@ -842,7 +863,7 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     if !reasoning.is_empty() || replay {
         out.insert("reasoning".to_owned(), Value::Object(reasoning));
     }
-    if replay || is_codex {
+    if replay || is_codex || persistent.is_some() {
         out.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
     }
     if let Some(verbosity) = text_verbosity {
@@ -884,6 +905,43 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
         let mut reasoning_items = Vec::new();
         if role == "assistant" {
             if let Some(Value::Array(items)) = msg_map.shift_remove("_responses_reasoning_items") {
+                if persistent == Some(PersistentRoute::OpenAi)
+                    && items.iter().any(|i| i["type"] == "function_call")
+                {
+                    // Only replay assistant output, never foreign roles or tool
+                    // results. The following canonical tool messages supply results.
+                    let calls = msg_map
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| Error::Unsupported("Missing Persistent calls".into()))?;
+                    let mut expected = calls.iter();
+                    for item in &items {
+                        match item["type"].as_str() {
+                            Some(
+                                "reasoning_deadline"
+                                | "current_time_reminder"
+                                | "clock_call"
+                                | "clock_call_output"
+                                | "reasoning",
+                            ) => (),
+                            Some("message") if item["role"] == "assistant" => (),
+                            Some("function_call")
+                                if expected.next().is_some_and(|c| {
+                                    c["id"] == item["call_id"]
+                                        && c["function"]["name"] == item["name"]
+                                }) =>
+                            {
+                                ()
+                            }
+                            _ => return conversion_error("invalid_persistent_output"),
+                        }
+                    }
+                    if expected.next().is_some() {
+                        return conversion_error("missing_persistent_call");
+                    }
+                    input.extend(items);
+                    continue;
+                }
                 for item in items {
                     let Value::Object(mut item_map) = item else {
                         continue;
@@ -1080,6 +1138,16 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
             converted.push(Value::Object(converted_tool));
         }
         out.insert("tools".to_owned(), Value::Array(converted));
+    }
+    if persistent == Some(PersistentRoute::OpenAi) {
+        // Hosted, not a local tool: add it after local tool projection/preflight.
+        let tools = out
+            .entry("tools")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .expect("converted tools");
+        tools.retain(|tool| tool["type"] != "clock");
+        tools.push(json!({"type":"clock"}));
     }
     Ok(out)
 }
@@ -1585,6 +1653,17 @@ fn prepare_scoped_with_hook(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let persistent = if body.shift_remove("_responses_persistent") == Some(Value::Bool(true)) {
+        let Some(binding) = route
+            .inference_profile
+            .and_then(|profile| persistent_route(profile, protocol.name(), route.base_url, &model))
+        else {
+            return conversion_error("unsupported_persistent_reasoning");
+        };
+        Some(binding)
+    } else {
+        None
+    };
     crate::tool_wire::project_tool_wire(&mut body, protocol.name(), route)?;
     let contract = crate::call_ids::contract(protocol.name(), &model);
     if let Some(Value::Array(messages)) = body.get_mut("messages") {
@@ -1669,7 +1748,7 @@ fn prepare_scoped_with_hook(
             }
             headers.extend(extra);
             (
-                to_responses(body, route, owned_media)?,
+                to_responses(body, route, owned_media, persistent)?,
                 tofu_core_utils::provider_endpoint::openai_responses(base),
                 headers,
             )
@@ -1755,6 +1834,65 @@ pub fn prepare_request_json(request: &Value) -> Result<SealedRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_is_scoped_to_declared_responses_routes_and_never_a_fixed_effort() {
+        let mut request = json!({
+            "model":"gpt-6.3-astra", "protocol":"responses", "base_url":"https://api.openai.com/v1/",
+            "messages":[{"role":"user", "content":"test"}],
+            "reasoning":{"thinking_depth":"persistent"},
+            "inference_profile":{
+                "features":{"responses_persistent_reasoning":"supported"},
+                "reasoning":{"support":"supported","wire_format":"reasoning_effort","can_disable":false,
+                             "supported_efforts":["medium","max"],"default_effort":"medium"}
+            }
+        });
+        let payload = |r: &Value| -> Value {
+            serde_json::from_slice(&prepare_request_json(r).unwrap().payload).unwrap()
+        };
+        let api = payload(&request);
+        assert_eq!(
+            api["reasoning"],
+            json!({"experimental":{"persistent":{"deadline":"24h"}}})
+        );
+        assert_eq!(api["tools"], json!([{"type":"clock"}]));
+        assert_eq!(api["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(api["store"], false);
+        for conflict in [
+            json!({"effort":"high"}),
+            json!({"thinking_enabled":false}),
+            json!({"extra":{"reasoning_effort":"high"}}),
+        ] {
+            let mut invalid = request.clone();
+            invalid["reasoning"]
+                .as_object_mut()
+                .unwrap()
+                .extend(conflict.as_object().unwrap().clone());
+            assert!(prepare_request_json(&invalid).is_err());
+        }
+        assert!(api.get("reasoning_effort").is_none());
+        request["reasoning"]["thinking_depth"] = json!("max");
+        let max = payload(&request);
+        assert_eq!(max["reasoning"], json!({"effort":"max"}));
+        assert!(max.get("tools").is_none());
+        request["reasoning"]["thinking_depth"] = json!("persistent");
+        request["base_url"] = json!("https://chatgpt.com/backend-api/codex");
+        let codex = payload(&request);
+        assert_eq!(codex["reasoning"]["effort"], "disabled");
+        assert!(codex["reasoning"].get("experimental").is_none());
+        assert!(codex.get("tools").is_none());
+        for (field, value) in [
+            ("base_url", "https://other.test/v1"),
+            ("protocol", "openai"),
+            ("model", "gpt-5"),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = json!(value);
+            assert!(prepare_request_json(&invalid).is_err(), "{field}");
+        }
+        request["inference_profile"]["features"] = json!({});
+        assert!(prepare_request_json(&request).is_err());
+    }
 
     #[test]
     fn decoded_result_schema_moves_into_the_description() {

@@ -1036,10 +1036,11 @@ async fn spawn_paper_background_task(
     paper_hash: String,
     conversation_id: Option<String>,
     model: Option<String>,
-    system_prompt: &'static str,
+    system_prompt: impl Into<String>,
     user_prompt: String,
     fallback_result: Value,
 ) -> String {
+    let system_prompt = system_prompt.into();
     let task_id = format!(
         "paper_{}_{}",
         kind,
@@ -1095,7 +1096,7 @@ async fn spawn_paper_background_task(
             &tenant,
             kind,
             model.as_deref(),
-            system_prompt,
+            &system_prompt,
             &user_prompt,
             Some(cancellation.clone()),
         )
@@ -1103,6 +1104,19 @@ async fn spawn_paper_background_task(
         .map(|response| {
             response.map(|(content, used_model)| {
                 let mut report = fallback_result.as_object().cloned().unwrap_or_default();
+                let content = match report
+                    .get("lang")
+                    .and_then(Value::as_str)
+                    .filter(|lang| tofu_paper::review::is_review_lang(lang))
+                {
+                    Some(lang) => tofu_paper::review::finalize_review_body(
+                        &content,
+                        tofu_paper::review::parse_report_lang(lang, None)["ui_lang"]
+                            .as_str()
+                            .unwrap_or("en"),
+                    ),
+                    None => content,
+                };
                 report.insert("content".to_owned(), Value::String(content.clone()));
                 report.insert("text".to_owned(), Value::String(content));
                 report.insert("model".to_owned(), Value::String(used_model));
@@ -1132,6 +1146,15 @@ async fn spawn_paper_background_task(
 }
 
 async fn load_library_paper_text(routes: &NativeRoutes, owner_id: i64, paper_id: &str) -> String {
+    library_source(routes, owner_id, paper_id, true).await
+}
+
+async fn library_source(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    paper_id: &str,
+    allow_title: bool,
+) -> String {
     if paper_id.is_empty() {
         return String::new();
     }
@@ -1145,7 +1168,7 @@ async fn load_library_paper_text(routes: &NativeRoutes, owner_id: i64, paper_id:
         .and_then(|v| {
             v.get("parsedText")
                 .or_else(|| v.get("parsed_text"))
-                .or_else(|| v.get("title"))
+                .or_else(|| if allow_title { v.get("title") } else { None })
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_owned())
         })
@@ -1232,7 +1255,15 @@ pub(crate) async fn start_paper_report_task(
     path: &str,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let paper_hash = obj
+    let lang = obj
+        .get("lang")
+        .or_else(|| obj.get("language"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh");
+    let review = tofu_paper::review::is_review_lang(lang);
+    let mut paper_hash = obj
         .get("paper_hash")
         .or_else(|| obj.get("paper_id"))
         .or_else(|| obj.get("arxiv_id"))
@@ -1244,7 +1275,7 @@ pub(crate) async fn start_paper_report_task(
         .get("text")
         .or_else(|| obj.get("paper_text"))
         .or_else(|| obj.get("content"))
-        .or_else(|| obj.get("title"))
+        .or_else(|| if review { None } else { obj.get("title") })
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
@@ -1252,18 +1283,34 @@ pub(crate) async fn start_paper_report_task(
         return v4_bad_request(method, "paper_hash or text is required", path, request_id);
     }
     let text = if raw_text.is_empty() {
-        load_library_paper_text(routes, owner_id, &paper_hash).await
+        library_source(routes, owner_id, &paper_hash, !review).await
     } else {
         raw_text.to_owned()
     };
-    let lang = obj
-        .get("lang")
-        .or_else(|| obj.get("language"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("zh")
-        .to_owned();
+    let (system, user) = if review {
+        if text.is_empty() {
+            return v4_bad_request(
+                method,
+                "No paper_text provided for review",
+                path,
+                request_id,
+            );
+        }
+        paper_hash = super::paper::paper_text_hash(&text);
+        let parsed = tofu_paper::review::parse_report_lang(lang, None);
+        (
+            tofu_paper::review::manuscript_review_prompt(
+                parsed["venue"].as_str().unwrap_or("generic"),
+                parsed["ui_lang"].as_str().unwrap_or("en"),
+            ),
+            format!("Manuscript:\n{text}"),
+        )
+    } else {
+        (
+            "Produce a thorough structured academic reading report in Markdown.".to_owned(),
+            format!("Language: {lang}\n\nPaper:\n{text}"),
+        )
+    };
     let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
     let conversation_id = obj
         .get("conversation_id")
@@ -1278,18 +1325,18 @@ pub(crate) async fn start_paper_report_task(
         tenant,
         "report",
         "paper_report",
-        paper_hash,
+        paper_hash.clone(),
         conversation_id,
         model,
-        "Produce a thorough structured academic reading report in Markdown.",
-        format!("Language: {lang}\n\nPaper:\n{text}"),
+        system,
+        user,
         json!({"lang": lang}),
     )
     .await;
     v4_json_response(
         method,
         StatusCode::OK,
-        &json!({ "task_id": task_id, "status": "running" }),
+        &json!({ "task_id": task_id, "status": "running","paper_hash":paper_hash }),
         request_id,
     )
 }
@@ -2104,10 +2151,27 @@ pub(crate) async fn handle(
             let Some(owner_id) = require_owner_id(Some(ctx)) else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            let obj = match parse_json_body(body, headers, true, false, None) {
+            let mut obj = match parse_json_body(body, headers, true, false, None) {
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
+            if obj.contains_key("project_id")
+                && obj
+                    .get("lang")
+                    .or_else(|| obj.get("language"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| tofu_paper::review::is_review_lang(s.trim()))
+            {
+                let text = match super::paper::project_review_source(
+                    routes, ctx, &obj, method, path, request_id,
+                )
+                .await
+                {
+                    Ok(text) => text,
+                    Err(response) => return Some(response),
+                };
+                obj.insert("text".into(), Value::String(text));
+            }
             Some(
                 start_paper_report_task(
                     routes,

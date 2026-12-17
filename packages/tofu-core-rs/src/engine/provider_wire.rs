@@ -584,6 +584,15 @@ pub fn prepare_with_extras(
         .and_then(|m| m.get("_tofuOmitEncryptedReasoning"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Never carry a previous turn's deadline into a newly requested window.
+    let continuing = options
+        .reasoning
+        .is_some_and(|r| r["thinking_depth"] == "persistent");
+    let turn_start = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == super::types::Role::User && !m.is_meta)
+        .unwrap_or(0);
     let mut messages = Vec::with_capacity(request.messages.len());
     for (index, message) in request.messages.iter().enumerate() {
         let mut row = json!({"role": message.role.as_str(), "content": message.content});
@@ -634,6 +643,29 @@ pub fn prepare_with_extras(
         }
         if message.is_meta {
             row["_isMeta"] = json!(true);
+        }
+        if continuing && index >= turn_start && !message.tool_calls.is_empty() {
+            for block in &message.reasoning_blocks {
+                let Some(account) = block
+                    .provider_hint
+                    .as_deref()
+                    .and_then(|h| h.strip_prefix(PERSISTENT_OUTPUT))
+                else {
+                    continue;
+                };
+                if omit_encrypted_reasoning
+                    || account != responses_account_hint.as_deref().unwrap_or("responses")
+                {
+                    return Err(canonical::Error::Unsupported("Cannot continue Persistent on a different account or without its encrypted history".into()));
+                }
+                let items = serde_json::from_str::<Vec<Value>>(
+                    block.redacted_data.as_deref().unwrap_or_default(),
+                )
+                .map_err(|_| {
+                    canonical::Error::Unsupported("Invalid Persistent response history".into())
+                })?;
+                row["_responses_reasoning_items"] = Value::Array(items);
+            }
         }
         if !message.reasoning_blocks.is_empty() {
             apply_reasoning_blocks(
@@ -771,6 +803,13 @@ fn apply_reasoning_blocks(
         Protocol::Anthropic => {
             let mut blocks = Vec::new();
             for block in &source.reasoning_blocks {
+                if block
+                    .provider_hint
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with(PERSISTENT_OUTPUT))
+                {
+                    continue;
+                }
                 if let Some(text) = &block.text {
                     if !text.is_empty() {
                         let mut thinking = json!({"type": "thinking", "thinking": text});
@@ -1092,10 +1131,23 @@ pub struct ProviderReport {
 
 /// Rebuild the structured thinking state the stream parser recorded on the
 /// finished message (Anthropic `thinking_signature`, Responses `encrypted_content`).
+// The existing opaque reasoning sidecar survives checkpoint/recovery. A
+// distinct tag prevents this ordered output from becoming an encrypted blob
+// on other Responses accounts or a redacted_thinking block on Anthropic.
+const PERSISTENT_OUTPUT: &str = "persistent-output:";
+
 fn reasoning_from_finished(
     done: &stream::Finished,
     responses_account_hint: Option<&str>,
 ) -> Vec<ReasoningBlock> {
+    if let Some(output) = &done.responses_persistent_output {
+        let account = responses_account_hint.unwrap_or("responses");
+        return vec![ReasoningBlock {
+            provider_hint: Some(format!("{PERSISTENT_OUTPUT}{account}")),
+            redacted_data: Some(output.to_string()),
+            ..Default::default()
+        }];
+    }
     if !done.responses_reasoning_items.is_empty() {
         let hint = responses_account_hint
             .filter(|s| !s.is_empty())
@@ -1304,6 +1356,99 @@ fn map_parsed_outcome(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn persistent_replays_clock_deadline_and_encrypted_items_in_order_only_on_same_account() {
+    use super::types::Role;
+    let profile = json!({"features":{"responses_persistent_reasoning":"supported"},
+        "reasoning":{"support":"supported","wire_format":"reasoning_effort","default_effort":"medium","supported_efforts":["medium","max"]}});
+    let mut route = RouteSpec::plain("https://api.openai.com/v1", "fixture");
+    route.inference_profile = Some(&profile);
+    let config = json!({"thinkingDepth":"persistent","thinkingEnabled":true});
+    let reasoning = super::tools::surface::resolve_reasoning_config(config.as_object().unwrap());
+    let tools =
+        [json!({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}})];
+    let mut options = RequestOptions {
+        protocol: Protocol::Responses,
+        route,
+        max_tokens: 512,
+        temperature: None,
+        tools: Some(&tools),
+        reasoning: reasoning.as_ref(),
+    };
+    let model = "gpt-6.3-astra";
+    let mut messages = vec![Message::text(Role::User, "check")];
+    let extras = json!({"_tofuResponsesAccountHint":"responses:one"});
+    let first = prepare_with_extras(
+        &ProviderRequest::new(model.into(), messages.clone(), 1, true),
+        &options,
+        extras.as_object(),
+    )
+    .unwrap();
+    let call = json!({"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"});
+    let output = json!([
+        {"type":"reasoning_deadline","deadline":"2026-12-08T14:00:00Z","reason":"activated"},
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+        {"type":"current_time_reminder","current_time":"2026-12-07T14:20:00Z"},
+        {"type":"clock_call","call_id":"clock_1"}, {"type":"clock_call_output","call_id":"clock_1","output":"14:20"},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking"}],"phase":"commentary"},
+        call
+    ]);
+    let events = [
+        json!({"type":"response.output_item.added","output_index":6,"item":call}),
+        json!({"type":"response.output_item.done","output_index":6,"item":call}),
+        json!({"type":"response.completed","response":{"status":"completed","output":output}}),
+    ];
+    let body = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>()
+        .into_bytes();
+    let report = decode(
+        &first,
+        TransportResponse {
+            status: Some(200),
+            body,
+            failure: None,
+        },
+        "trace",
+    );
+    let ProviderOutcome::Completed {
+        text,
+        tool_calls,
+        reasoning_blocks,
+        ..
+    } = report.outcome
+    else {
+        panic!("{:?}", report.outcome)
+    };
+    assert_eq!(tool_calls.len(), 1);
+    let mut assistant = Message::text(Role::Assistant, text);
+    assistant.tool_calls = tool_calls;
+    assistant.reasoning_blocks = reasoning_blocks;
+    messages.push(assistant);
+    messages.push(Message::tool_result("call_1", "result"));
+    let second = ProviderRequest::new(model.into(), messages, 2, true);
+    let next = prepare_with_extras(&second, &options, extras.as_object()).unwrap();
+    let payload: Value = serde_json::from_slice(&next.sealed.payload).unwrap();
+    assert_eq!(
+        payload["reasoning"]["experimental"]["persistent"]["deadline"],
+        "24h"
+    );
+    assert_eq!(payload["tools"][1], json!({"type":"clock"}));
+    let input = payload["input"].as_array().unwrap();
+    assert_eq!(&input[1..input.len() - 1], output.as_array().unwrap());
+    assert_eq!(input.last().unwrap()["type"], "function_call_output");
+    let foreign = json!({"_tofuResponsesAccountHint":"responses:two"});
+    assert!(prepare_with_extras(&second, &options, foreign.as_object()).is_err());
+    let fixed = json!({"thinking_depth":"max"});
+    options.reasoning = Some(&fixed);
+    let normal = prepare_with_extras(&second, &options, extras.as_object()).unwrap();
+    assert!(!String::from_utf8(normal.sealed.payload)
+        .unwrap()
+        .contains("reasoning_deadline"));
 }
 
 pub fn decode(

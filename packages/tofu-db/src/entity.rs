@@ -5,6 +5,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
+#[path = "entity_append_tests.rs"]
+mod append_tests;
+#[cfg(test)]
 #[path = "entity_checkpoint_tests.rs"]
 mod checkpoint_tests;
 #[path = "entity_query_view.rs"]
@@ -2624,24 +2627,14 @@ pub(crate) fn expand_entity_graph_node(
         return Ok(());
     }
     let page = Page::decode(encoded)?;
-    let first_key = page.first_key_ref()?;
-    let last_key = page.last_key()?;
-    if node
-        .expected_level
-        .is_some_and(|expected| expected != page.level())
-        || node
-            .lower_bound
-            .as_deref()
-            .is_some_and(|expected| first_key != expected)
-        || node
-            .upper_bound
-            .as_deref()
-            .is_some_and(|upper| last_key >= upper)
-    {
-        return Err(invalid_data(
-            "entity reachability level or key-range witness mismatch",
-        ));
-    }
+    check_page_witness(
+        node.expected_level,
+        node.lower_bound.as_deref(),
+        node.upper_bound.as_deref(),
+        page.level(),
+        page.first_key_ref()?,
+        page.last_key()?,
+    )?;
     if let Page::Leaf(leaf) = &page {
         for (key, _, value) in leaf.iter() {
             if let Some(value) = value {
@@ -3134,24 +3127,34 @@ where
     })
 }
 
-fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) -> io::Result<()> {
-    if node
-        .expected_level
-        .is_some_and(|expected| expected != cached.level)
-        || node
-            .lower_bound
-            .as_deref()
-            .is_some_and(|expected| cached.first_key.as_slice() != expected)
-        || node
-            .upper_bound
-            .as_deref()
-            .is_some_and(|upper| cached.last_key.as_slice() >= upper)
+fn check_page_witness(
+    expected_level: Option<u8>,
+    lower_bound: Option<&[u8]>,
+    upper_bound: Option<&[u8]>,
+    level: u8,
+    first_key: &[u8],
+    last_key: &[u8],
+) -> io::Result<()> {
+    if expected_level.is_some_and(|expected| level != expected)
+        || lower_bound.is_some_and(|expected| first_key != expected)
+        || upper_bound.is_some_and(|upper| last_key >= upper)
     {
         return Err(invalid_data(
             "entity reachability level or key-range witness mismatch",
         ));
     }
     Ok(())
+}
+
+fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) -> io::Result<()> {
+    check_page_witness(
+        node.expected_level,
+        node.lower_bound.as_deref(),
+        node.upper_bound.as_deref(),
+        cached.level,
+        &cached.first_key,
+        &cached.last_key,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4706,7 +4709,7 @@ impl<'a> Tree<'a> {
             return Ok((root, Vec::new()));
         }
         let mut written_block_ids = Vec::new();
-        let (mut replacements, mut level) = if let Some(root) = root {
+        let (replacements, level) = if let Some(root) = root {
             let root_node = self.load_node(root)?;
             let root_page = match &*root_node {
                 RootNode::Page(page) => page,
@@ -4733,12 +4736,16 @@ impl<'a> Tree<'a> {
                 (self.pack_leaves(entries, &mut written_block_ids)?, 0)
             }
         };
-        if replacements.is_empty() {
-            // Reclamation (or an all-reclaimable-delete batch) emptied the
-            // tree: the root becomes None, matching the fresh-database
-            // state.
-            return Ok((None, written_block_ids));
-        }
+        let root = self.pack_root(replacements, level, &mut written_block_ids)?;
+        Ok((root, written_block_ids))
+    }
+
+    fn pack_root(
+        &self,
+        mut replacements: Vec<Child>,
+        mut level: u8,
+        written_block_ids: &mut Vec<BlockId>,
+    ) -> io::Result<Option<BlockId>> {
         while replacements.len() > 1 {
             level = level
                 .checked_add(1)
@@ -4746,9 +4753,102 @@ impl<'a> Tree<'a> {
             if level as usize > MAX_TREE_DEPTH {
                 return Err(invalid_data("entity tree depth limit reached"));
             }
-            replacements = self.pack_internal(level, replacements, &mut written_block_ids)?;
+            replacements = self.pack_internal(level, replacements, written_block_ids)?;
         }
-        Ok((Some(replacements[0].block_id), written_block_ids))
+        // Reclamation may have removed every row.
+        Ok(replacements.first().map(|child| child.block_id))
+    }
+
+    /// A strictly disjoint append can retain the old rightmost leaf intact.
+    /// Rebuilding only the internal right spine also keeps its tail values
+    /// out of the new WAL record. Decline before staging any blocks unless
+    /// this batch by itself splits a leaf under the actual page codec.
+    fn append_new_leaves(
+        &self,
+        mut root: Option<BlockId>,
+        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        sequence: u64,
+    ) -> io::Result<Option<(BlockId, Vec<BlockId>)>> {
+        let Some((first, _)) = writes.first_key_value() else {
+            return Ok(None);
+        };
+        // Retain decoded ancestors without cloning the left siblings. Most
+        // overlapping writes can decline before any child vector is built.
+        let mut ancestors: Vec<Arc<RootNode>> = Vec::new();
+        let mut pages = Vec::new();
+        while let Some(id) = root {
+            let node = self.load_node(id)?;
+            let RootNode::Page(page) = &*node else {
+                if ancestors.is_empty() {
+                    return Ok(None);
+                }
+                return Err(invalid_data("entity page magic mismatch"));
+            };
+            if let Some(RootNode::Page(Page::Internal(parent))) = ancestors.last().map(Arc::as_ref)
+            {
+                check_page_witness(
+                    Some(parent.level - 1),
+                    parent.last_key(),
+                    None,
+                    page.level(),
+                    page.first_key_ref()?,
+                    page.last_key()?,
+                )?;
+            }
+            match page {
+                Page::Leaf(leaf) => {
+                    if leaf.last_key().is_none_or(|last| last >= first.as_slice()) {
+                        return Ok(None);
+                    }
+                    pages.push(Child {
+                        lower_bound: leaf.key_at(0).to_vec(),
+                        block_id: id,
+                    });
+                    break;
+                }
+                Page::Internal(internal) => {
+                    if ancestors.len() == MAX_TREE_DEPTH {
+                        return Err(invalid_data("entity tree depth limit reached"));
+                    }
+                    root = Some(internal.block_id_at(internal.len() - 1));
+                    ancestors.push(node);
+                }
+            }
+        }
+        let mut written = Vec::new();
+        let mut frame = LeafFrame::new();
+        for (key, value) in writes {
+            self.push_leaf_frame_entry(
+                key,
+                sequence,
+                value.as_deref(),
+                &mut frame,
+                &mut pages,
+                &mut written,
+            )?;
+        }
+        if written.is_empty() {
+            return Ok(None);
+        }
+        self.flush_leaf_frame(&mut frame, &mut pages, &mut written)?;
+        let mut level = 0;
+        for node in ancestors.into_iter().rev() {
+            let RootNode::Page(Page::Internal(parent)) = &*node else {
+                return Err(invalid_data("entity page magic mismatch"));
+            };
+            level = parent.level;
+            let mut children = Vec::with_capacity(parent.len() - 1 + pages.len());
+            children.extend((0..parent.len() - 1).map(|i| parent.child_at(i)));
+            children.append(&mut pages);
+            pages = self.pack_internal(level, children, &mut written)?;
+        }
+        // A split produced at least two leaves, so the root must be internal.
+        let root = self
+            .pack_root(pages, level, &mut written)?
+            .ok_or_else(|| invalid_data("empty entity internal page"))?;
+        written.sort_unstable();
+        written.dedup();
+        Ok(Some((root, written)))
     }
 
     fn apply_page(
@@ -6679,8 +6779,37 @@ impl EntityDatabase {
     }
 
     pub fn commit(&mut self, transaction: EntityTransaction) -> io::Result<u64> {
+        // Keep small (including compressed) records deferred. On a complete
+        // tree the embedded API can publish disjoint new pages in one normal
+        // root record, without first logging their values in an overlay delta.
+        let mut encoded = None;
+        if self.overlay_enabled
+            && transaction.has_plain_writes()
+            && transaction.replacement_ranges.is_empty()
+            && transaction.staged_reference_blocks.is_empty()
+            && !self.overlay_drain.driver_alive()
+            && transaction.snapshot == self.current_snapshot()
+            && !self.overlay_has_entries()?
+            && transaction.overlay_delta_fits_envelope()
+            && transaction.writes.values().all(Option::is_some)
+        {
+            self.ensure_transaction_instance(&transaction)?;
+            let delta = crate::entity_overlay::encode_overlay_delta(&transaction.writes);
+            if delta.len() > PAGE_PACK_TARGET_BYTES {
+                let engine = self.writer_engine()?;
+                engine.require_write_admission()?;
+                let sequence = engine.next_sequence()?;
+                if let Some((root, ids)) =
+                    self.cow_tree()
+                        .append_new_leaves(self.root, &transaction.writes, sequence)?
+                {
+                    return self.publish_atomic_root_commit(Some(root), &ids, sequence);
+                }
+            }
+            encoded = Some(delta);
+        }
         let prepared = self.prepare_commit(transaction)?;
-        if let Some(overlay_record) = prepared.overlay_record() {
+        if let Some(overlay_record) = encoded.or_else(|| prepared.overlay_record()) {
             // Deferred-application path: the commit's durable record is the
             // EntityOverlay family envelope, exactly like
             // `AuthorityDatabase::commit`. An early return here used to drop

@@ -72,7 +72,7 @@ fn exercise(sqlite: bool) {
                 .is_some_and(|text| text.contains("Request an undeclared tool"))
         });
         requests.lock().unwrap().push(request);
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         let delta = if first {
             let tool = if forbidden {
                 "mcp__foreign__write"

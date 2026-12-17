@@ -132,12 +132,25 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
-The task history drawer keeps keyed rows while they remain visible. Large
-scroll jumps used to rebuild every glyph and status badge. During one paint,
-the drawer can reuse departing, non-interactive rows with the same locale,
-status and board badge. It binds fresh text, tooltip, accessible name and
-position before insertion. Rows with deadline badges or explanation actions
-are built for their own task. No detached rows survive in a reuse cache.
+The task history drawer reconciles keyed rows on each server read. Scrolling
+within the same window skips row work. Overlapping windows keep shared rows
+untouched so focus and text selection survive. Detaching every row on a jump
+was costly, so disjoint windows rebind plain articles in place unless a
+selection intersects the feed. They update text, badges, tooltip, accessible
+name and position. Each mounted article can reuse one static glyph per
+encountered status in its locale. Deadline and explanation rows stay tied to
+their task. No offscreen rows are cached.
+
+The 5,000-task test checks every visible task key and permits article
+insertions and removals only for changes in window size across its plain-row
+jumps. Vitest runs this file in a dedicated phase and checks both under
+8 ms per scroll and under 50 ms for projection. Run it independently with
+the following command.
+
+```sh
+node_modules/.bin/vitest run frontend/src/features/coordinator-task-history.test.ts \
+  --disableConsoleIntercept
+```
 
 ### One progress source (owner decision 2026-11-08)
 

@@ -220,7 +220,7 @@ pub(in crate::routes) fn is_safe_hash_dir(phash: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-pub(super) fn paper_text_hash(text: &str) -> String {
+pub(in crate::routes) fn paper_text_hash(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();

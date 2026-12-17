@@ -98,7 +98,7 @@ fi
 # bundle is an artifact, never an assumption).
 SRC_FRONTEND_DIGEST=""
 if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
-  SRC_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$ROOT" --quiet)"
+  SRC_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$ROOT")"
 fi
 
 rm -rf "$STAGE"
@@ -186,7 +186,7 @@ fi
 
 # Re-measure the staged frontend bundle and assert exact digest parity with the checkout.
 if [[ -n "$SRC_FRONTEND_DIGEST" ]]; then
-  STAGED_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet)"
+  STAGED_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE")"
   node - "$SRC_FRONTEND_DIGEST" "$STAGED_FRONTEND_DIGEST" <<'NODE'
 const src = JSON.parse(process.argv[2]);
 const staged = JSON.parse(process.argv[3]);

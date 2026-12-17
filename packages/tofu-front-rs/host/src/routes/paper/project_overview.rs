@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tofu_paper::project_overview::{
     analyze_paper_project_summary_with_manifest, analyze_paper_project_with_manifest,
-    apply_cached_review_hint, digest_watched_stamps, git_tracked_status_digest,
+    apply_manuscript_review, digest_watched_stamps, git_tracked_status_digest,
     git_untracked_files_digest, paper_asset_mime_type, stable_project_id, watched_stamps_unchanged,
     CachedReviewHint, PaperFileStamp, PaperOverviewInput, PaperProjectOverview,
     PaperProjectSummary, ProjectWatchManifest, RetainedBuildHint,
@@ -32,7 +32,9 @@ const MAX_GIT_POINTER_BYTES: usize = 4096;
 // Evict-only retention bounds (AGENTS.md Principle 3 — never admission limits).
 const PAPER_PROJECT_CACHE_CAP: usize = 256;
 const PAPER_TEXT_HASH_CACHE_CAP: usize = 256;
-const REVIEW_VENUES: [&str; 7] = ["neurips", "iclr", "icml", "acl", "emnlp", "cvpr", "generic"];
+const REVIEW_VENUES: [&str; 10] = [
+    "neurips", "iclr", "icml", "acl", "emnlp", "cvpr", "iccv", "eccv", "nlpcc", "generic",
+];
 
 fn next_paper_cache_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -575,8 +577,8 @@ fn cached_pdf_paper_text_hash_sync(
         *guard.entry(slot_key.clone()).or_insert(0) += 1;
     }
     let bytes = read_paper_source_bytes(canon_root, pdf_path, None).ok()?;
-    let (_, text) = tofu_paper::pdf_text::extract_pdf_text(&bytes);
-    let computed = (!text.trim().is_empty()).then(|| paper_text_hash(&text));
+    let computed =
+        tofu_paper::pdf_text::extract_manuscript_text(&bytes).map(|text| paper_text_hash(&text));
     if let Some(current_stamp) = stamp {
         let mut guard = paper_text_hash_cache()
             .write()
@@ -1036,52 +1038,130 @@ async fn collect_retained_build_hints(
     }]
 }
 
-async fn lookup_cached_review_hint(
+async fn lookup_cached_reviews(
     routes: &NativeRoutes,
     owner_id: i64,
-    tenant_id: &str,
-    overview_pdf_path: Option<&Path>,
-    project_root: &Path,
-) -> Option<CachedReviewHint> {
-    let pdf_path = overview_pdf_path?.to_path_buf();
-    let root = project_root.to_path_buf();
-    let tenant_owned = tenant_id.to_owned();
-    let paper_hash = crate::spawn_blocking(move || {
-        cached_pdf_paper_text_hash_sync(owner_id, tenant_owned, &root, &pdf_path)
-    })
-    .await
-    .ok()??;
-
-    let payloads: Vec<Map<String, Value>> = REVIEW_VENUES
-        .iter()
-        .map(|&venue| {
-            let mut q = Map::new();
-            q.insert("user_id".to_owned(), Value::from(owner_id));
-            q.insert("paper_hash".to_owned(), Value::String(paper_hash.clone()));
-            q.insert(
-                "lang".to_owned(),
-                Value::String(format!("review:{venue}:en")),
-            );
-            q
-        })
-        .collect();
-    let results = routes.query_many("paper.report.get", payloads).await.ok()?;
-    for (&venue, result) in REVIEW_VENUES.iter().zip(results) {
-        if let Value::Object(row) = result {
+    papers: &[(usize, String, Option<String>)],
+) -> HashMap<usize, CachedReviewHint> {
+    let mut keys = Vec::new();
+    let mut payloads = Vec::new();
+    for (index, hash, target) in papers {
+        for venue in REVIEW_VENUES {
+            if target
+                .as_deref()
+                .is_some_and(|v| !venue.eq_ignore_ascii_case(v))
+            {
+                continue;
+            }
+            for language in ["en", "zh"] {
+                let mut q = Map::new();
+                q.insert("user_id".into(), Value::from(owner_id));
+                q.insert("paper_hash".into(), Value::String(hash.clone()));
+                q.insert(
+                    "lang".into(),
+                    Value::String(format!("review:{venue}:{language}")),
+                );
+                keys.push((*index, venue));
+                payloads.push(q);
+            }
+        }
+    }
+    let mut reviews = HashMap::new();
+    if payloads.is_empty() {
+        return reviews;
+    }
+    if let Ok(results) = routes.query_many("paper.report.get", payloads).await {
+        for ((index, venue), row) in keys.into_iter().zip(results) {
             if let Some(body) = row
                 .get("content")
                 .or_else(|| row.get("report"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                return Some(CachedReviewHint {
+                reviews.entry(index).or_insert_with(|| CachedReviewHint {
                     venue: Some(venue.to_ascii_uppercase()),
                     review_body: body.to_owned(),
                 });
             }
         }
     }
-    None
+    reviews
+}
+
+/// Re-resolve the authorized manuscript at start. Never use caller-provided
+/// file paths, title, synopsis or alternate text as the source of a project review.
+pub(in crate::routes) async fn project_review_source(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    obj: &Map<String, Value>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<String, Response<BoxBody>> {
+    let principal = Some(principal);
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Err(v4_unauthorized(method, path, request_id));
+    };
+    if !paper_document_tenant_matches(routes, principal) {
+        return Err(v4_not_found(method, "Project not found", path, request_id));
+    }
+    let field = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default();
+    let id = field("project_id");
+    let manuscript = field("manuscript_id").to_owned();
+    let expected = field("paper_hash").to_owned();
+    if id.is_empty() || manuscript.is_empty() || expected.is_empty() {
+        return Err(v4_bad_request(
+            method,
+            "Project, manuscript and PDF hash are required",
+            path,
+            request_id,
+        ));
+    }
+    let project = resolve_authorized_project(
+        routes,
+        owner_id,
+        id,
+        obj.get("project_path").and_then(Value::as_str),
+        method,
+        path,
+        request_id,
+    )
+    .await?;
+    if project.id != id {
+        return Err(v4_not_found(method, "Project not found", path, request_id));
+    }
+    let input = PaperOverviewInput {
+        asset_url_prefix: asset_url_prefix_for(&project),
+        retained_builds: collect_retained_build_hints(routes, owner_id, &project.display_path)
+            .await,
+        project_id: project.id,
+        project_path: project.canon_path.clone(),
+        project_name: project.name,
+        cached_review: None,
+        now_ms: now_millis(),
+    };
+    let tenant = tenant_id_str(principal);
+    crate::spawn_blocking(move || {
+        let overview = load_or_analyze_paper_overview_sync(owner_id, tenant, input);
+        let ms = overview
+            .manuscripts
+            .iter()
+            .find(|ms| ms.id == manuscript && !ms.pdf_is_stale)?;
+        let pdf = project.canon_path.join(ms.pdf_rel_path.as_deref()?);
+        let bytes = read_paper_source_bytes(&project.canon_path, &pdf, None).ok()?;
+        let text = tofu_paper::pdf_text::extract_manuscript_text(&bytes)?;
+        (!text.trim().is_empty() && paper_text_hash(&text) == expected).then_some(text)
+    })
+    .await
+    .map_err(|_| v4_internal_error(method, "Failed to read manuscript", path, request_id))?
+    .ok_or_else(|| {
+        v4_bad_request(
+            method,
+            "Manuscript changed or unreadable. Recompile and refresh the project.",
+            path,
+            request_id,
+        )
+    })
 }
 
 fn asset_url_prefix_for(project: &OwnedProject) -> String {
@@ -1150,37 +1230,45 @@ pub(super) async fn handle_project_paper_overview(
         }
     };
 
-    // If a primary PDF exists and no local review receipt was found, patch any cached
-    // Paper Mode review directly into `first_pass` without running a second full scan.
-    let patched_overview = if let Some(primary) = first_pass.manuscripts.first() {
-        if primary.check_health.review_score.is_none() {
-            let primary_pdf = primary
-                .pdf_rel_path
-                .as_deref()
-                .map(|rel| project.canon_path.join(rel));
-            if let Some(review_hint) = lookup_cached_review_hint(
-                routes,
-                owner_id,
-                &tenant_id,
-                primary_pdf.as_deref(),
-                &project.canon_path,
-            )
-            .await
-            {
-                let mut patched = (*first_pass).clone();
-                apply_cached_review_hint(&mut patched, &review_hint);
-                Some(patched)
-            } else {
-                None
+    // Hash each current manuscript off the async executor, then batch all
+    // report lookups. Keep owner-specific projections out of the shared scan.
+    let pdfs: Vec<_> = first_pass
+        .manuscripts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, ms)| {
+            if ms.pdf_is_stale {
+                return None;
             }
-        } else {
-            None
+            Some((
+                index,
+                project.canon_path.join(ms.pdf_rel_path.as_deref()?),
+                ms.venue_hint.clone(),
+            ))
+        })
+        .collect();
+    let root = project.canon_path.clone();
+    let papers = crate::spawn_blocking(move || {
+        pdfs.into_iter()
+            .filter_map(|(index, pdf, venue)| {
+                let hash =
+                    cached_pdf_paper_text_hash_sync(owner_id, tenant_id.clone(), &root, &pdf)?;
+                Some((index, hash, venue))
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    let reviews = lookup_cached_reviews(routes, owner_id, &papers).await;
+    let mut overview = first_pass;
+    for (index, hash, _) in papers {
+        let ms = &mut Arc::make_mut(&mut overview).manuscripts[index];
+        ms.check_health.paper_hash = Some(hash);
+        if let Some(review) = reviews.get(&index) {
+            apply_manuscript_review(ms, review);
         }
-    } else {
-        None
-    };
-
-    let overview_ref = patched_overview.as_ref().unwrap_or(&first_pass);
+    }
+    let overview_ref = overview.as_ref();
     let Ok(payload) = serde_json::to_value(overview_ref) else {
         return v4_internal_error(
             method,
@@ -1354,10 +1442,48 @@ mod tests {
     }
 
     fn sample_pdf(pages: usize, marker: &str) -> Vec<u8> {
-        let mut out = b"%PDF-1.5\n/Type /Pages\n".to_vec();
-        for i in 1..=pages {
-            out.extend_from_slice(format!("/Type /Page\n({marker} page {i})\n").as_bytes());
+        use std::io::Write;
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let kids = (0..pages)
+            .map(|i| format!("{} 0 R", i + 5))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut stream =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        write!(stream, "BT /F1 12 Tf 10 250 Td ({marker}) Tj ET").unwrap();
+        let data = stream.finish().unwrap();
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>").into_bytes(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            [
+                format!(
+                    "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                    data.len()
+                )
+                .as_bytes(),
+                &data,
+                b"\nendstream",
+            ]
+            .concat(),
+        ];
+        for _ in 0..pages {
+            objects.push(b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec());
         }
+        let size = objects.len() + 1;
+        let mut xref = format!("xref\n0 {size}\n0000000000 65535 f \n");
+        for (i, obj) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", out.len()));
+            writeln!(out, "{} 0 obj", i + 1).unwrap();
+            out.extend(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let offset = out.len();
+        writeln!(
+            out,
+            "{xref}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{offset}\n%%EOF"
+        )
+        .unwrap();
         out
     }
 
@@ -1637,6 +1763,34 @@ mod tests {
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let health = &body["data"]["manuscripts"][0]["check_health"];
         assert_eq!(health["review_score"], "8");
+        let ms = &body["data"]["manuscripts"][0];
+        let mut req = json!({"project_id":project_id,"manuscript_id":ms["id"],"paper_hash":health["paper_hash"]});
+        let source = project_review_source(
+            &routes,
+            &principal,
+            req.as_object().unwrap(),
+            &Method::POST,
+            "/test",
+            "review",
+        )
+        .await
+        .unwrap();
+        assert!(source.contains("reviewable body"));
+        req["paper_hash"] = json!("stale");
+        assert_eq!(
+            project_review_source(
+                &routes,
+                &principal,
+                req.as_object().unwrap(),
+                &Method::POST,
+                "/test",
+                "review"
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(health["review_venue"], "ICLR");
         assert!(
             body["data"]["manuscripts"][0]["reading_guide"][4]["summary"]
@@ -1646,10 +1800,10 @@ mod tests {
         );
         // Analyzed strictly ONCE (patched `CachedReviewHint` instead of second full pass).
         assert_eq!(overview_runs(owner, "", &canon), 1);
-        // All 7 venue lookups issued concurrently, and `iclr` won over `generic`.
+        // Both languages for each venue issued concurrently, and `iclr` won over `generic`.
         assert_eq!(
             store.queried_langs.lock().unwrap().len(),
-            REVIEW_VENUES.len()
+            REVIEW_VENUES.len() * 2
         );
     }
 
@@ -1888,7 +2042,7 @@ mod tests {
             ) -> Result<Vec<Value>, RouteStorageError> {
                 if operation == "paper.report.get" {
                     self.query_many_calls.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(payloads.len(), REVIEW_VENUES.len());
+                    assert_eq!(payloads.len(), REVIEW_VENUES.len() * 2);
                 }
                 Ok(vec![Value::Null; payloads.len()])
             }
@@ -1913,7 +2067,8 @@ mod tests {
             single_report_queries: std::sync::atomic::AtomicUsize::new(0),
         });
         let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path().join("data"));
-        let _ = lookup_cached_review_hint(&routes, 8_200_006, "", Some(&pdf), &canon).await;
+        let hash = cached_pdf_paper_text_hash_sync(8_200_006, "".into(), &canon, &pdf).unwrap();
+        lookup_cached_reviews(&routes, 8_200_006, &[(0, hash, None)]).await;
         assert_eq!(store.query_many_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.single_report_queries.load(Ordering::SeqCst), 0);
     }

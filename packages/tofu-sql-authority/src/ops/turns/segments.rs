@@ -140,9 +140,8 @@ fn is_tool_carrier(value: &Obj) -> bool {
     is_type(value, "tool_use") || truthy(get(value, "toolCallId"))
 }
 
-/// `execution_batch_keys(values)`.
-fn execution_batch_keys(values: &[Value]) -> OpResult<Vec<BatchKey>> {
-    let empty = Obj::new();
+/// Only visible rounds advance a batch. Keep archive positions for legacy block IDs.
+fn execution_batch_keys(values: &[Value]) -> OpResult<Vec<(usize, &Obj, BatchKey)>> {
     let mut occurrence_counts: HashMap<BaseKey, usize> = HashMap::new();
     let mut keys = Vec::with_capacity(values.len());
     let mut previous_base: Option<BaseKey> = None;
@@ -150,7 +149,10 @@ fn execution_batch_keys(values: &[Value]) -> OpResult<Vec<BatchKey>> {
     let mut current_key: Option<BatchKey> = None;
     let mut current_has_tool = false;
     for (position, raw_value) in values.iter().enumerate() {
-        let value = raw_value.as_object().unwrap_or(&empty);
+        let Some(value) = raw_value.as_object() else { continue };
+        if is_synthetic_inbox_round(value) {
+            continue;
+        }
         let base = execution_batch_key(value, position);
         let (attempt_id, task_id) = execution_identity(value);
         let unscoped = attempt_id.is_empty() && task_id.is_empty();
@@ -174,7 +176,7 @@ fn execution_batch_keys(values: &[Value]) -> OpResult<Vec<BatchKey>> {
             *counter += 1;
             current_has_tool = false;
         }
-        keys.push(current_key.clone().expect("initialized by the first row"));
+        keys.push((position, value, current_key.clone().expect("initialized by the first visible row")));
         current_has_tool = current_has_tool || is_tool_carrier(value);
         previous_base = Some(base);
         previous_value = Some(value);
@@ -369,17 +371,12 @@ fn assemble_segments(content: &str, thinking: &str, rounds: &[Value]) -> OpResul
     let mut trailing_first_tool: Option<usize> = None;
     let mut trailing_batch_live = false;
     let mut trailing_batch_prose = false;
-    for (index, raw) in rounds.iter().enumerate() {
-        let Value::Object(round) = raw else { continue };
-        if is_synthetic_inbox_round(round) {
-            continue;
-        }
-        let batch_key = &ordered_batch_keys[index];
+    for (index, round, batch_key) in &ordered_batch_keys {
         let new_batch = previous_batch_key != Some(batch_key);
         if new_batch {
             previous_batch_key = Some(batch_key);
         }
-        let (round_segments, batch_emitted_prose) = build_round_segments(round, index, batch_key, new_batch);
+        let (round_segments, batch_emitted_prose) = build_round_segments(round, *index, batch_key, new_batch);
         segments.extend(round_segments);
         if new_batch {
             trailing_first_tool = Some(segments.len() - 1);
@@ -1261,6 +1258,19 @@ pub fn projection_with_stable_segments(raw_projection: &Value, actor: &str, stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_turn_segments_match_visible_batches() {
+        let cases: Obj =
+            serde_json::from_str(include_str!("../../../../../tests/fixtures/archived_turn_segments.json")).unwrap();
+        for (name, case) in cases {
+            let status = case["status"].as_str().unwrap();
+            let stable = projection_with_stable_segments(&case["projection"], "assistant", status).unwrap();
+            let segments = stable["segments"].as_array().unwrap();
+            let ids: Vec<_> = segments.iter().map(|s| &s["blockId"]).collect();
+            assert_eq!(json!(ids), case["blockIds"], "{name}");
+        }
+    }
 
     #[test]
     fn multi_round_projection_orders_completed_tools_before_terminal_blocks() {

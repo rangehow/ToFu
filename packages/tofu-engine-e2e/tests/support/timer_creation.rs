@@ -59,88 +59,21 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         sidecar.client(&storage)
     };
 
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let reported = Arc::clone(&calls);
     let phase = Arc::new(AtomicUsize::new(0));
     let provider_phase = Arc::clone(&phase);
-    let provider = MockHttpServer::start(move |mut socket| {
-        let body = read_http_post_json(&mut socket);
-        let messages = body["messages"].as_array().unwrap();
-        let last = messages.last().unwrap();
+    let (provider, advertised) = timer_tool_provider("timer_create", move || {
         let phase = provider_phase.load(Ordering::Acquire);
-        let timer_call_for_phase = |phase: usize| {
-            let code = if phase == 1 && workspace_predicate {
-                "test -f ../ready.txt"
-            } else if phase == 1 {
-                "true;false"
-            } else if workspace_predicate {
-                "test -f ready.txt"
-            } else {
-                "true"
-            };
-            sse_tool_call(
-                &format!("make-literal-timer-{phase}"),
-                "timer_create",
-                &json!({
-                    "condition_command":code,"continuation_message":"Resume the literal timer fixture",
-                })
-                .to_string(),
-            ) + &sse_finish("tool_calls")
+        let code = match (phase, workspace_predicate) {
+            (4, _) => return None,
+            (1, true) => "test -f ../ready.txt",
+            (1, false) => "true;false",
+            (_, true) => "test -f ready.txt",
+            (_, false) => "true",
         };
-        let last_tool_name = (last["role"] == "tool").then(|| {
-            messages
-                .iter()
-                .rev()
-                .find(|msg| msg["role"] == "assistant")
-                .and_then(|msg| msg["tool_calls"].as_array())
-                .and_then(|calls| calls.last())
-                .and_then(|call| call["function"]["name"].as_str())
-                .unwrap_or("")
-        });
-        let output = if phase == 4
-            || (last["role"] == "tool" && last_tool_name != Some("search_tools"))
-        {
-            sse_text("Timer fixture finished.") + &sse_finish("stop")
-        } else if last["role"] == "tool" && last_tool_name == Some("search_tools") {
-            let discovered = last["content"]
-                .as_str()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|val| val["items"].as_array().cloned())
-                .into_iter()
-                .flatten()
-                .any(|item| item["name"] == "timer_create");
-            reported.lock().unwrap().push((phase, discovered));
-            timer_call_for_phase(phase)
-        } else {
-            let has_search_tools = body["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|tool| tool["function"]["name"] == "search_tools");
-            let directly_advertised = body["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|tool| tool["function"]["name"] == "timer_create");
-            if has_search_tools {
-                assert!(
-                    !directly_advertised,
-                    "timer_create should remain deferred off Round-0 wire when search_tools is active"
-                );
-                sse_tool_call(
-                    &format!("discover-timer-create-{phase}"),
-                    "search_tools",
-                    &json!({"query": "timer_create"}).to_string(),
-                ) + &sse_finish("tool_calls")
-            } else {
-                reported.lock().unwrap().push((phase, directly_advertised));
-                timer_call_for_phase(phase)
-            }
-        };
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        sse_chunk(&mut socket, &(output + "data: [DONE]\n\n")).unwrap();
-        socket.write_all(b"0\r\n\r\n").unwrap();
-        socket.flush().unwrap();
+        Some((
+            format!("make-literal-timer-{phase}"),
+            json!({"condition_command":code,"continuation_message":"Resume the literal timer fixture"}),
+        ))
     });
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
@@ -221,20 +154,40 @@ fn create_and_check(sqlite: bool, workspace_predicate: bool) {
         };
         let attempt = &pair["attempt"];
         let turn_id = attempt["turnId"].as_str().unwrap();
-        wait_until("literal timer tool Turn settlement", || {
-            let row = read_turn_record(&client, OWNER_ID, target, turn_id).ok()?;
-            (row["status"] == "completed").then_some(row)
-        });
-        assert_eq!(read_timers().as_array().unwrap().len(), count, "{label}");
+        let result = expect_timer_tool_turn(&client, target, turn_id, label, &advertised, enabled);
+        assert_eq!(result["toolName"], "timer_create", "{result}");
+        let timers = read_timers();
+        let timers = timers.as_array().unwrap();
+        assert_eq!(timers.len(), count, "{label}: {result}");
+        if count == 0 {
+            assert_eq!(result["status"], "rejected", "{label}: {result}");
+            assert_eq!(
+                result["rejection"]["kind"], "refused_before_entry",
+                "{label}: {result}"
+            );
+        } else {
+            assert_eq!(result["status"], "done", "{label}: {result}");
+            let receipt: Value =
+                serde_json::from_str(result["toolContent"].as_str().unwrap()).unwrap();
+            let timer = timers
+                .iter()
+                .find(|timer| timer["conv_id"] == target)
+                .unwrap();
+            assert_eq!(receipt["timer_id"], timer["id"]);
+            assert_eq!(receipt["status"], "active");
+            assert_eq!(
+                receipt["readiness"],
+                if workspace_predicate {
+                    "manual"
+                } else {
+                    "scheduled"
+                }
+            );
+        }
         if label == "valid" {
             source = Some(attempt.clone());
         }
     }
-    let calls = calls.lock().unwrap();
-    for (index, advertised) in [(0, false), (1, true), (2, true)] {
-        assert!(calls.contains(&(index, advertised)), "{calls:?}");
-    }
-    drop(calls);
 
     let list = read_timers();
     let timer = list

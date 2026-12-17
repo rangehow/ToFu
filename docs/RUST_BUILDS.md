@@ -49,9 +49,13 @@ For change-scoped behavioral verification, run `make test-behavior`
 `packages/tofu-xtask/src/test_behavior.rs`). It maps changed paths through the
 exact `cargo metadata` package graph (with target-level integration precision
 such as `packages/<crate>/tests/<target>.rs`), contract rules, frontend surface
-rules (`scripts/check_frontend_parallel.mjs` + `vitest run --related`), deploy
+rules (`scripts/check_frontend_parallel.mjs` + `vitest related --run`), deploy
 and Node gates, docs gates, and the TypeScript SDK, executing every affected
-track concurrently across available cores.
+track concurrently across available cores. A selected Vitest track requires
+the checkout's Vitest executable even when no specs import the changed module.
+Changing Vitest or TypeScript configuration, the npm manifest or its lockfile
+selects the entire unit suite once. Dependency changes also run the Node
+checks. TypeScript and dependency changes include type checking.
 
 For crate source changes the default plan tests the owner and its direct
 normal, build, and development dependents. `--direct-only` selects the
@@ -64,6 +68,18 @@ downstream crates. For example, a `tofu-db` source change selects the
 only normal and build edges. Changes under a crate's `tests/` stay within
 the owning crate. A known integration test target runs individually, and
 shared fixtures select the owner's suite.
+
+The test and ship planners read NUL-delimited Git paths and request both
+sides of a move. Parsing display text loses quoted filenames and can drop
+the original owner of a renamed source file. A clean test checkout without
+an explicit base compares HEAD to its first parent, or to the empty tree
+for a root commit. Removed scripts still select dependent gates. Direct
+shell and Node invocations use the files that remain in the checkout.
+The planner checks directory entries so dangling links still fail their
+checks. The Node test runner takes literal filenames, including brackets.
+Shipping tracks committed and dirty tracked paths even in forced modes.
+An unknown running revision requires a full build. An unreadable Git diff
+fails planning so that it cannot authorize reuse of stale binaries.
 
 For automated agent live verification and zero-friction local shipping, use
 `make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):

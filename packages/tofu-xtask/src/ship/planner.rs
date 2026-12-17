@@ -265,7 +265,7 @@ pub(crate) fn compute_ship_plan(
             manager: true,
         };
         reasons.push("explicit --full build requested".into());
-    } else if !has_reusable_slot {
+    } else if !has_reusable_slot || live.running_revision.is_none() {
         build = BuildSelection {
             frontend: !skip_frontend,
             server: true,
@@ -274,7 +274,9 @@ pub(crate) fn compute_ship_plan(
             tofu_db: true,
             manager: true,
         };
-        reasons.push("no complete published release slot to reuse unchanged binaries from".into());
+        reasons.push(
+            "no complete published release slot with a known source revision to reuse".into(),
+        );
     } else {
         let mut touched_crates = BTreeSet::new();
         for rel in changed_files {

@@ -271,7 +271,9 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
                 &storage_config,
                 &data_root,
                 stdin.lock(),
-                stdout.lock(),
+                // The initial phase may publish fault_ready on the delta writer
+                // while this thread joins it. Only lock stdout when writing.
+                stdout,
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {

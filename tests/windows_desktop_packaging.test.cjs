@@ -347,6 +347,11 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
     assert.ok(fs.existsSync(zipPath));
     assert.ok(fs.existsSync(`${zipPath}.sha256`));
     assert.ok(fs.existsSync(`${zipPath}.attestation.json`));
+    const attestation = JSON.parse(fs.readFileSync(`${zipPath}.attestation.json`, "utf8"));
+    const { treeSha256 } = JSON.parse(execFileSync(process.execPath, [
+      path.join(repo, "scripts/frontend_bundle_digest.mjs"), "--project", repo,
+    ], { encoding: "utf8" }));
+    assert.equal(attestation.build_fingerprint.split(":").at(-1), treeSha256.slice(0, 12));
 
     const psText = fs.readFileSync(capturedPs, "utf8");
     for (const token of [
@@ -443,6 +448,12 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
       writeFakeBin(linBins, name, Math.min(sz, 4096), name, true);
     }
     const linOut = path.join(work, "lin-out");
+    // Exercise a full-size directory listing, including entries after the
+    // early VERSION match, so validation cannot depend on pipe buffering.
+    const assets = path.join(repo, "static", "icons");
+    for (let i = 0; i < 1024; i++) {
+      fs.writeFileSync(path.join(assets, `icon-${String(i).padStart(128, "0")}.svg`), "<svg/>");
+    }
     execFileSync("bash", [buildScript, "--skip-build", "--bin-dir", linBins, "--out", linOut]);
     const arch = os.arch() === "arm64" ? "aarch64" : "x86_64";
     const tarball = path.join(linOut, `Tofu-0.20.0-linux-${arch}.tar.gz`);

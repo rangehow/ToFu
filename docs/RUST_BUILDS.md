@@ -37,6 +37,12 @@ the caller's real-disk `$TMPDIR` (because native fastpath rejects `tmpfs` by
 design) and keeping `native_routes_wave5` off `/dev/*` when falling back to
 `/dev/shm`.
 
+The runner closes the queue on every producer exit, including errors while
+reading Cargo output. An invocation panic returns its worker allocation and
+records a failure under the test label. The thread scope joins all workers
+before comparing the outcome count with the number of scheduled invocations.
+Missing outcomes fail the run.
+
 For change-scoped behavioral verification, run `make test-behavior`
 (`tofu-xtask test-behavior [--base <ref>] [--files a,b] [--plan] [--json]
 [--include-dependents|--direct-only] [-- <libtest args>]`, owned by

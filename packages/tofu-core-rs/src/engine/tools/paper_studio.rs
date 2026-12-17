@@ -549,6 +549,13 @@ fn run_paper_frame(workspace: &Path, args: &Value) -> Result<String, String> {
     let mut section_files = Vec::new();
     let mut blueprints = serde_json::Map::new();
     blueprints.insert(
+        "title".into(),
+        json!(writing_craft::section_writing_blueprint(
+            "title",
+            venue_label
+        )),
+    );
+    blueprints.insert(
         "abstract".into(),
         json!(writing_craft::section_writing_blueprint(
             "abstract",
@@ -1475,7 +1482,7 @@ fn run_paper_compile(
     }
     let pdf_plain_text = std::fs::read(&pdf_out_path)
         .ok()
-        .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).1);
+        .map(|b| tofu_paper::pdf_text::extract_manuscript_text(&b).unwrap_or_default());
     let catalogue = venue::shipped_catalogue();
     let venue_conformance = if !venue_label.is_empty() {
         venue::audit_venue_conformance(
@@ -1841,6 +1848,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
 
     // 8. Venue conformance & compiled PDF visual geometry audit (if main.tex / main.pdf exist)
     let main_tex_str = std::fs::read_to_string(project_dir.join("main.tex")).unwrap_or_default();
+    if let Some(note) = writing_craft::title_scope_advice(&main_tex_str) {
+        warnings.push(note.to_owned());
+    }
     let section_pairs: Vec<(String, String)> = sections_map
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -1854,7 +1864,7 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         .then(|| {
             std::fs::read(&main_pdf_path)
                 .ok()
-                .map(|b| tofu_paper::pdf_text::extract_pdf_text(&b).1)
+                .map(|b| tofu_paper::pdf_text::extract_manuscript_text(&b).unwrap_or_default())
         })
         .flatten();
     let catalogue = venue::shipped_catalogue();
@@ -1990,9 +2000,9 @@ fn run_paper_audit(workspace: &Path, args: &Value) -> Result<String, String> {
         "visual_geometry_audit": visual_geometry_audit,
         "bib_entry_count": bib_entries.len(),
         "next_step_hint": if ready && warnings.is_empty() {
-            "All ACL/CCF-A gates passed cleanly! Your paper is ready for final delivery."
+            "Automated checks passed. Inspect the rendered pages and assess the contribution against the closest work before submission."
         } else if ready {
-            "Zero hard errors! Polish the remaining `warnings` (depth, prose craft, table/figure polish, or orphan labels) and re-run `paper_compile` + `paper_audit` to elevate the paper to Oral/Best-Paper polish."
+            "Review the remaining warnings against the manuscript. Recompile and repeat the audit after edits."
         } else {
             "Fix every item in `errors` (LaTeX syntax, unsourced numbers, missing citations, venue conformance, visual overlaps, or required ablation arms) and re-run `paper_compile` + `paper_audit`."
         }

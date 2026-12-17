@@ -2,6 +2,64 @@
 
 ## Reader-facing choices in the resident job
 
+### Start a paper or revise an existing one
+
+The outline writer proposes a finding and a question as alternative
+titles, each tied to a supporting observation, closest prior claim and
+scope limit. The owner can inspect `title_options` and `opening_rationale`
+through the task progress view before rendering. The delivered manifest
+keeps the options alongside the original title. Paper Studio exposes the
+same guidance in `paper_frame` and a model-range study title can trigger
+advice in `paper_audit`. It does not block delivery. See the [cross-venue
+comparison](CCFA_CORPUS_ANALYSIS.md#titles-and-abstracts-across-recent-venues).
+
+For work in progress, open the project manuscript in Paper Mode. The
+overview shows whether a review exists for the current PDF text. Choose
+the venue and model in Review. Read the first proposed change, pin the
+current scores, revise the source, rebuild, refresh and review again.
+The comparison is session-only and keyed by project, manuscript path and
+venue. Identical extracted text counts as a repeat reading. A changed
+model or a stochastic rereading can move scores without improving the paper.
+Inspect the reasons and preserve the control result before accepting an edit.
+Before revising an empirical paper, compare the manuscript's completion
+counts with the run manifests and identify the snapshot used by each plot.
+For a resumed experiment keep the old cohort and the new cohort distinct.
+Match question, entity and gold answer before comparing two predictions.
+Report whether the effect persists outside a previously sampled prefix.
+Changing the accelerator or model creates another comparison and cannot
+fill an unmeasured cell of the original study.
+
+**Problem.** A project synopsis could reach the ordinary report writer
+under a review key. A cached primary review could then appear on sibling
+manuscripts. Literal PDF strings missed the actual content of compressed
+TeX output, including the anonymous review header.
+
+**Decision.** The project overview batches report reads by current
+manuscript text and venue. At review start the host reauthorizes the
+project, resolves the manuscript again, reads its confined workspace PDF,
+decodes it with Poppler and checks the text hash before invoking the model.
+Missing, stale, unreadable and changed project sources require a fresh
+reviewable PDF. The library can provide parsed text independently.
+The native text reviewer has no search, execution or visual tools. Its
+review distinguishes evidence in the paper from missing external checks.
+Use the rendered page audit for layout. Never turn an empty review into a
+zero or a local compile check into an acceptance estimate.
+
+For ACL and EMNLP the [ARR review form](https://aclrollingreview.org/reviewform)
+defines soundness, excitement and overall assessment (OA), including
+half points. Confidence and reproducibility are integral. OA 3 indicates
+Findings, 3.5 Borderline Conference and 4 Conference. ToFu's separate
+novelty diagnosis needs a named comparison. It can remain unassessed.
+The existing simulated PC loop uses a different scale. Keep its judgments
+separate from ARR and disclose self-review when using a single model.
+
+**Alternatives considered.** Averaging the axes would replace the venue's
+overall judgment. Forcing a figure onto page one would penalize proofs
+and introductions that work better with a short example. Both decisions
+remain evidence-dependent.
+
+### Ground the nearest comparison
+
 An arbitrary positive novelty flag used to suffice. The job now reconstructs
 each comparison from a unique index into the retrieved set. A positive
 comparison needs the prior operation, shared assumption, proposed change

@@ -887,6 +887,17 @@ pub fn audit_manuscript_depth(
     })
 }
 
+/// Editorial advice only. Scale may itself be the contribution.
+pub fn title_scope_advice(main_tex: &str) -> Option<&'static str> {
+    let tex = strip_tex_comments_only(main_tex);
+    let cmd = opt_re(r"\\title\b")?.find(&tex)?;
+    let (title, _) = next_brace_arg(&tex, cmd.end())?;
+    let inventory = opt_re(
+        r"(?i)\b\d+(?:\.\d+)?\s*[bm]\s*(?:--?|–|—|to)\s*\d+(?:\.\d+)?\s*[bm]\s+(?:study|analysis|evaluation|investigation|experiment[s]?)\b",
+    )?;
+    inventory.is_match(title).then_some("Does performance change across the model sizes in the title? If scale only describes coverage, move it into the setup and name the measured contrast in the title.")
+}
+
 /// Authoritative CCF-A section writing blueprint calibrated against high-citation
 /// NeurIPS/ICML/ICLR/CVPR/ACL LaTeX papers.
 pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String {
@@ -896,11 +907,14 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
         venue_label.trim()
     };
     let body = match section_id.trim().to_lowercase().as_str() {
+        "title" => {
+            "Propose a finding-led title and a question-led title. Name the measured behavior. A proxy needs an argument before it can stand for a latent ability. Keep a number when it changes the claim or describes the resource contributed. Move a run inventory to the setup. For each candidate name the supporting result, the closest prior claim and the case where this wording would mislead. Preserve the author's title until they choose."
+        }
         "abstract" => {
-            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Name the obstacle and the change that addresses it. State the decisive comparison, its scope and its direction, including a null or adverse result. Only report efficiency when measured."
+            "Write a self-contained paragraph. Open with the specific problem or observation. NEVER start with \"In recent years\". Give the reader one decisive comparison in the same setting and units. Say what changed, what was held fixed, and which interpretation survives. Avoid stitching extrema across devices or datasets into one effect. Put a reversal or partial replication next to the claim it limits. Leave run inventories to Methods. End with a consequence for the reader. Only report efficiency when measured."
         }
         "introduction" => {
-            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Explain why the discrepancy matters. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. Trace the consequence through the opening visual when supplied. Introduce the smallest change that resolves the tension and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
+            "Start where an informed reader expects one outcome and the evidence or a worked example gives another. Develop the failed prediction instead of repeating the abstract. Give the closest approach its strongest case with \\citep{...} and identify the assumption at issue. For a phenomenon, trace the contrast in the first plot. For a method, follow one input through both paths. For an evaluation, show what counts as success on one item. A definition or counterexample may carry a proof better. Introduce the smallest change and the experiment that could disprove it. Let the argument determine paragraph breaks. Avoid a stock contribution list."
         }
         "related_work" => {
             "Organize by the competing explanations or operations, using descriptive \\paragraph{...} headings where useful. Compare what the closest cited methods hold fixed and what they change. Identify where they succeed and what remains unresolved. Separate incompatible metrics and budgets. Treat missing comparisons as unknown."
@@ -1054,6 +1068,20 @@ mod tests {
     fn lint_ignores_comments_and_math_mode() {
         let txt = "% TODO: remove rich tapestry in comment\nWe evaluate $\\text{TODO}_1$ with exact precision.";
         assert!(lint_academic_prose("method", txt).is_empty());
+    }
+
+    #[test]
+    fn title_advice_distinguishes_a_run_inventory_from_a_scale_result() {
+        assert!(title_scope_advice(r"\title{Stored but Not Extractable: A 0.6B–3B Study of bf16 Master-Weight Rounding in Knowledge Injection}").is_some());
+        assert!(title_scope_advice(
+            r"\title{Scaling Reverses Transfer Between 0.6B and 3B Parameters}"
+        )
+        .is_none());
+        assert!(title_scope_advice(
+            "% \\title{A 1B--7B Study of A}\n\\title{Mapping 1,000+ Language Models}"
+        )
+        .is_none());
+        assert!(section_writing_blueprint("title", "ACL").contains("proxy"));
     }
 
     #[test]

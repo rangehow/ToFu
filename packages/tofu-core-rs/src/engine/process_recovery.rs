@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +28,9 @@ use serde_json::{json, Map, Value};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 use super::cancel::CancelToken;
-use super::checkpoint::{build_checkpoint, CheckpointInput, RESTART_RESUME_COMMAND_PREFIX};
+use super::checkpoint::{
+    build_checkpoint, CheckpointInput, MAX_CHECKPOINT_VIEW_BYTES, RESTART_RESUME_COMMAND_PREFIX,
+};
 use super::ports::{
     DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
 };
@@ -50,7 +52,58 @@ const CASE_AUTO_TURN_RETRY_MAX: u32 = 1;
 /// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
 /// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
 /// `tofu-core-rs` keeps `tofu-db` as a dev-dependency only; a unit test pins parity.
-const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+///
+/// Hosted here (`pub mod process_recovery`) and re-exported `pub(super)` from
+/// `serve::execute_job` because `serve.rs` keeps `mod execute_job` private.
+pub(in crate::engine) const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+/// Preserve `candidate` iff it fits within [`MAX_RECEIPT_COMMAND_ID_BYTES`] UTF-8
+/// bytes and contains no ASCII control bytes; otherwise hash the canonical JSON
+/// array `[kind, owner_user_id, ...scope_parts]` with SHA-256 and emit
+/// `{safe_kind}:{owner_user_id}:{digest}`.
+///
+/// If `kind` is empty, contains ASCII control bytes, or would push the formatted
+/// fallback past [`MAX_RECEIPT_COMMAND_ID_BYTES`] even for `u64::MAX` (20 decimal
+/// bytes), `"cmd"` is used as `safe_kind` while the original `kind` stays inside
+/// the hashed canonical JSON array.
+pub(in crate::engine) fn bounded_receipt_command_id(
+    kind: &str,
+    owner_user_id: u64,
+    candidate: String,
+    scope_parts: &[&str],
+) -> String {
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    const SHA256_HEX_BYTES: usize = 64;
+    const U64_MAX_DECIMAL_BYTES: usize = "18446744073709551615".len();
+    const MAX_SAFE_KIND_BYTES: usize =
+        MAX_RECEIPT_COMMAND_ID_BYTES - 1 - U64_MAX_DECIMAL_BYTES - 1 - SHA256_HEX_BYTES;
+
+    let mut scope = Vec::with_capacity(scope_parts.len() + 2);
+    scope.push(Value::String(kind.to_owned()));
+    scope.push(Value::from(owner_user_id));
+    scope.extend(
+        scope_parts
+            .iter()
+            .map(|part| Value::String((*part).to_owned())),
+    );
+    let encoded = serde_json::to_vec(&Value::Array(scope))
+        .unwrap_or_else(|_| format!("{kind}\0{owner_user_id}\0{candidate}").into_bytes());
+    let digest = tofu_bytes_util::sha256_hex(&encoded);
+
+    let safe_kind = if !kind.is_empty()
+        && kind.len() <= MAX_SAFE_KIND_BYTES
+        && !kind.bytes().any(|b| b.is_ascii_control())
+    {
+        kind
+    } else {
+        "cmd"
+    };
+    format!("{safe_kind}:{owner_user_id}:{digest}")
+}
 /// Matches `serve::bootstrap_turn::RESTART_DISPATCH_SUFFIX` so `restart-resume:` IDs
 /// stay byte-identical across `process_recovery` and `bootstrap_turn`.
 const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
@@ -1150,19 +1203,32 @@ fn run_resume(
     }))
 }
 
+fn read_process_recovery_request_line(mut input: impl BufRead) -> io::Result<String> {
+    let limit = MAX_CHECKPOINT_VIEW_BYTES;
+    let mut buf = Vec::new();
+    (&mut input)
+        .take((limit as u64).saturating_add(1))
+        .read_until(b'\n', &mut buf)?;
+    if buf.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("process recovery request exceeds {limit} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// Entry point for `tofu-engine process-recovery --storage-config FILE --data-root ROOT`.
 pub fn serve_process_recovery(
     storage_config: &Path,
     data_root: &Path,
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), String> {
     let auth = load_storage_config(storage_config)?;
-    let mut line = String::new();
-    let n = input
-        .read_line(&mut line)
+    let line = read_process_recovery_request_line(input)
         .map_err(|err| format!("failed reading stdin request: {err}"))?;
-    if n == 0 || line.trim().is_empty() {
+    if line.trim().is_empty() {
         return Err("missing process recovery request on stdin".into());
     }
     let request: Value =
@@ -1793,5 +1859,222 @@ mod tests {
             assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
             assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
         }
+    }
+
+    #[test]
+    fn serve_process_recovery_rejects_oversized_line_without_reading_past_limit() {
+        use std::io::Read;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingRepeatBufRead {
+            fill: u8,
+            total: usize,
+            pos: usize,
+            chunk: [u8; 4096],
+            consumed: Arc<AtomicUsize>,
+        }
+
+        impl CountingRepeatBufRead {
+            fn new(fill: u8, total: usize, consumed: Arc<AtomicUsize>) -> Self {
+                Self {
+                    fill,
+                    total,
+                    pos: 0,
+                    chunk: [fill; 4096],
+                    consumed,
+                }
+            }
+        }
+
+        impl Read for CountingRepeatBufRead {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let rem = self.total.saturating_sub(self.pos);
+                let n = rem.min(buf.len());
+                buf[..n].fill(self.fill);
+                self.pos += n;
+                self.consumed.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for CountingRepeatBufRead {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                let rem = self.total.saturating_sub(self.pos);
+                let n = rem.min(self.chunk.len());
+                Ok(&self.chunk[..n])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                let rem = self.total.saturating_sub(self.pos);
+                let n = amt.min(rem);
+                self.pos += n;
+                self.consumed.fetch_add(n, Ordering::SeqCst);
+            }
+        }
+
+        let limit = super::super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES;
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("storage.json");
+        let token_hex: String = PR_SECRET.iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(
+            &cfg_path,
+            json!({
+                "host": "127.0.0.1",
+                "port": 1,
+                "owner_user_id": 1,
+                "tenant_id": 1,
+                "token_hex": token_hex,
+                "authority_id": "test-bounded-stdin",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Oversized ASCII line via `serve_process_recovery` stops at `limit + 1`.
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reader = CountingRepeatBufRead::new(b'a', limit + 64 * 1024, Arc::clone(&consumed));
+        let mut out = Vec::new();
+        let err = serve_process_recovery(&cfg_path, tmp.path(), reader, &mut out)
+            .expect_err("oversized stdin line must fail");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        assert_eq!(
+            consumed.load(Ordering::SeqCst),
+            limit + 1,
+            "must not consume past limit + 1"
+        );
+        assert!(out.is_empty());
+
+        // Oversized invalid UTF-8 is rejected with `InvalidData` length error BEFORE UTF-8 decode.
+        let consumed_bad = Arc::new(AtomicUsize::new(0));
+        let bad_reader =
+            CountingRepeatBufRead::new(0xff, limit + 64 * 1024, Arc::clone(&consumed_bad));
+        let io_err = read_process_recovery_request_line(bad_reader)
+            .expect_err("oversized invalid UTF-8 must fail");
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            io_err.to_string().contains("exceeds"),
+            "expected length rejection before UTF-8 decode, got: {io_err}"
+        );
+        assert_eq!(consumed_bad.load(Ordering::SeqCst), limit + 1);
+
+        // Short invalid UTF-8 fails with `InvalidData`.
+        let short_bad = read_process_recovery_request_line(Cursor::new(b"\xff\xfe\n"))
+            .expect_err("invalid UTF-8 line must fail");
+        assert_eq!(short_bad.kind(), io::ErrorKind::InvalidData);
+
+        // Exact `limit`-byte valid JSON line is accepted.
+        let prefix = br#"{"id":"ok-exact","boundary":"other"}"#;
+        let mut exact = Vec::with_capacity(limit);
+        exact.extend_from_slice(prefix);
+        exact.resize(limit - 1, b' ');
+        exact.push(b'\n');
+        assert_eq!(exact.len(), limit);
+        let mut exact_out = Vec::new();
+        serve_process_recovery(&cfg_path, tmp.path(), Cursor::new(exact), &mut exact_out)
+            .expect("exact limit-byte JSON line must succeed");
+        let reply: Value = serde_json::from_slice(&exact_out).unwrap();
+        assert_eq!(reply["id"], json!("ok-exact"));
+        assert!(reply["unsupported"].is_string());
+    }
+
+    #[test]
+    fn bounded_receipt_command_id_preserves_clean_and_hashes_overflow_or_control() {
+        assert_eq!(MAX_RECEIPT_COMMAND_ID_BYTES, 200);
+        assert_eq!(u64::MAX.to_string().len(), 20);
+        let is_hex_64 =
+            |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+
+        // Short clean candidate and exact 200-byte ASCII/UTF-8 candidates stay verbatim.
+        assert_eq!(
+            bounded_receipt_command_id("k", 7, "k:conv-1:1".to_owned(), &["conv-1", "1"]),
+            "k:conv-1:1"
+        );
+        let exact_ascii = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            bounded_receipt_command_id("k", 7, exact_ascii.clone(), &["s"]),
+            exact_ascii
+        );
+        let exact_utf8 = format!("aa{}", "中".repeat(66));
+        assert_eq!(exact_utf8.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            bounded_receipt_command_id("k", 7, exact_utf8.clone(), &["s"]),
+            exact_utf8
+        );
+
+        // 201-byte ASCII hashes canonical JSON `[kind, owner_user_id, ...scope_parts]`.
+        let over_ascii = "a".repeat(MAX_RECEIPT_COMMAND_ID_BYTES + 1);
+        let expected_digest = tofu_bytes_util::sha256_hex(
+            &serde_json::to_vec(&json!(["queue-clear", 7_u64, "conv-1", "q-1"])).unwrap(),
+        );
+        assert_eq!(
+            bounded_receipt_command_id("queue-clear", 7, over_ascii.clone(), &["conv-1", "q-1"]),
+            format!("queue-clear:7:{expected_digest}")
+        );
+
+        // 201-byte UTF-8 and ASCII control bytes hash cleanly.
+        let over_utf8 = "中".repeat(67);
+        assert_eq!(over_utf8.len(), MAX_RECEIPT_COMMAND_ID_BYTES + 1);
+        for candidate in [
+            over_utf8.as_str(),
+            "ok\r\nbad",
+            "ok\r1",
+            "ok\n1",
+            "ok\x001",
+            "ok\x1f1",
+            "ok\x7f1",
+        ] {
+            let out = bounded_receipt_command_id("kind", 7, candidate.to_owned(), &[candidate]);
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{candidate:?}");
+            assert!(!out.bytes().any(|b| b.is_ascii_control()), "{candidate:?}");
+            assert!(is_hex_64(out.strip_prefix("kind:7:").unwrap()));
+        }
+
+        // Distinct owners and JSON-array boundaries yield distinct digests.
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a", "b"])
+                .strip_prefix("k:7:")
+                .unwrap(),
+            bounded_receipt_command_id("k", 8, over_ascii.clone(), &["a", "b"])
+                .strip_prefix("k:8:")
+                .unwrap(),
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a:b", "c"]),
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a", "b:c"]),
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a,b", "c"]),
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a", "b,c"]),
+        );
+        assert_ne!(
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a\x001b", "c"]),
+            bounded_receipt_command_id("k", 7, over_ascii.clone(), &["a", "b\x001c"]),
+        );
+
+        // `safe_kind` boundary against `u64::MAX` (114 kept -> exact 200; 115 / UTF-8 / control / empty -> "cmd").
+        let max_kind = "k".repeat(114);
+        let at_limit = bounded_receipt_command_id(&max_kind, u64::MAX, over_ascii.clone(), &["s"]);
+        assert_eq!(at_limit.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(at_limit.starts_with(&format!("{max_kind}:{}:", u64::MAX)));
+
+        let long_a = "a".repeat(115);
+        let long_b = "b".repeat(250);
+        let fb_a = bounded_receipt_command_id(&long_a, u64::MAX, over_ascii.clone(), &["s"]);
+        let fb_b = bounded_receipt_command_id(&long_b, u64::MAX, over_ascii.clone(), &["s"]);
+        let fb_utf8 =
+            bounded_receipt_command_id(&"中".repeat(39), u64::MAX, over_ascii.clone(), &["s"]);
+        let fb_ctrl_a =
+            bounded_receipt_command_id("bad\nkind", u64::MAX, over_ascii.clone(), &["s"]);
+        let fb_ctrl_b =
+            bounded_receipt_command_id("bad\x001kind", u64::MAX, over_ascii.clone(), &["s"]);
+        let fb_empty = bounded_receipt_command_id("", u64::MAX, over_ascii, &["s"]);
+        let cmd_prefix = format!("cmd:{}:", u64::MAX);
+        for out in [&fb_a, &fb_b, &fb_utf8, &fb_ctrl_a, &fb_ctrl_b, &fb_empty] {
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{out}");
+            assert!(!out.bytes().any(|b| b.is_ascii_control()), "{out:?}");
+            assert!(is_hex_64(out.strip_prefix(&cmd_prefix).unwrap()), "{out}");
+        }
+        assert_ne!(fb_a, fb_b);
+        assert_ne!(fb_ctrl_a, fb_ctrl_b);
     }
 }

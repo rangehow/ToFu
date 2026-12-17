@@ -209,6 +209,19 @@ pub(super) fn cmd_start(
     let maintenance = final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
         || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true));
     let ready = !maintenance && start_is_ready(&final_status);
+    if let Some(binding) = storage_binding.filter(|_| ready) {
+        if final_status["workerStorageBindingSha256"].as_str() != Some(binding) {
+            let message = "The manager could not verify the ready worker's storage selection for this installation.";
+            if config.json {
+                final_status["ok"] = json!(false);
+                final_status["error"] = json!(message);
+                println!("{}", python_pretty(&final_status));
+            } else {
+                eprintln!("{message}");
+            }
+            return Err(1);
+        }
+    }
     let success = !wait_for_start || ready;
     if status_is_ready(&final_status) && already_running {
         if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {

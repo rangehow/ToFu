@@ -499,6 +499,65 @@ mod tests {
     }
 
     #[test]
+    fn installer_upgrades_the_proven_legacy_selection_of_an_admitted_launcher() {
+        use crate::manager::storage_selection::select_storage;
+        use sha2::{Digest, Sha256};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+
+        let fx = ScratchManager::new("installer-legacy-selection");
+        let connection = fx.dir.join("external.json");
+        std::fs::write(
+            fx.dir.join(".env"),
+            "TOFU_DATA_LAYOUT=intree\nTOFU_STORAGE_CONNECTION_FILE=external.json\n",
+        )
+        .unwrap();
+        let mut environment = Env::from([(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            "external.json".into(),
+        )]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut environment).unwrap();
+        let selection = select_storage(&fx.dir, &mut environment).unwrap();
+        let legacy = hex::encode(Sha256::digest(format!(
+            r#"{{"version":1,"backend":null,"connectionFile":{},"owner":1,"tenant":null}}"#,
+            json!(connection),
+        )));
+        assert_ne!(selection.fingerprint, legacy);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut launcher = Command::new("sh")
+            .args(["-c", "read _", "tofu-server"])
+            .current_dir(&fx.dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = i64::from(launcher.id());
+        {
+            let mut s = fx.mgr.lock();
+            s.state.insert("port".into(), json!(port));
+            s.state.insert(
+                "worker".into(),
+                json!({
+                    "pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
+                    "dataDirectory": fx.dir.join("data"), "storageSelectionSha256": legacy,
+                }),
+            );
+        }
+        let result = fx
+            .mgr
+            .start_installation(None, None, "source-install", &binding);
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
+        assert!(result.truthy("alreadyRunning"), "{result:?}");
+        assert_eq!(result["launcherPid"], pid);
+        assert_eq!(
+            fx.mgr.state_snapshot()["worker"]["storageSelectionSha256"],
+            selection.fingerprint
+        );
+    }
+
+    #[test]
     fn cold_start_refuses_bad_worker_options_before_admitting_launch_settings() {
         let fx = ScratchManager::new("cold-worker-options");
         std::fs::write(

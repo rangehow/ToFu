@@ -1,6 +1,8 @@
 //! Public lifecycle operations (`start`, `stop`, `restart`, `status`) and worker termination.
 
-use super::storage_selection::{installation_binding, select_storage, StorageSelection};
+use super::storage_selection::{
+    installation_binding, select_storage, worker_installation_binding, StorageSelection,
+};
 use super::{
     env_from_value, env_value, merge, obj, value_text, Inner, LifecycleManager, Prepared,
     DEFAULT_WORKER_SHUTDOWN_HARD_SECS, RESTART_IN_PROGRESS, WORKER_TERMINATE_TIMEOUT_MARGIN,
@@ -167,13 +169,15 @@ impl LifecycleManager {
         }
         let launcher_alive = !worker_running && Self::launcher_is_alive(s);
         let mut bound_install = None;
+        let mut installation_worker_selection = None;
         if let Some(expected) = preparation.installation_binding {
             if worker_running || launcher_alive {
                 let worker = Self::worker(s);
                 let locked_worker_matches =
                     !worker_running || worker.get("pid") == status.get("pid");
-                if !locked_worker_matches || !self.worker_matches_installation(s, &worker, expected)
-                {
+                installation_worker_selection =
+                    self.installation_worker_selection(s, &worker, expected);
+                if !locked_worker_matches || installation_worker_selection.is_none() {
                     return obj(json!({"ok": false, "message": INSTALL_STORAGE_MISMATCH}));
                 }
             } else {
@@ -212,6 +216,7 @@ impl LifecycleManager {
                 s.state.str_of("launchSource").to_owned()
             };
             Self::remember_worker(s, &status, &launch_source);
+            Self::remember_installation_worker_selection(s, installation_worker_selection);
             let observed = if port_accepts(self.port(s)) {
                 "running"
             } else {
@@ -351,6 +356,7 @@ impl LifecycleManager {
             Self::clear_failure_budget(s);
         }
         if launcher_alive {
+            Self::remember_installation_worker_selection(s, installation_worker_selection);
             Self::set_observed(s, "starting", "");
             self.save_logged(s);
             let pid = Self::worker(s).get("pid").cloned().unwrap_or(Value::Null);
@@ -1472,6 +1478,19 @@ impl LifecycleManager {
                 prep.insert("updatedAt".into(), json!(now_ts));
             }
         }
+        let worker_storage_binding = if ready == json!(true)
+            && liveness == json!(true)
+            && probe.truthy("storageReady")
+            && !conflict
+            && identity_error.is_none()
+            && low
+                .i64_of("pid")
+                .is_some_and(|pid| worker.i64_of("pid") == Some(pid))
+        {
+            worker_installation_binding(&worker)
+        } else {
+            None
+        };
         let fields = json!({
             "desired": s.state.get("desired"), "observed": observed, "port": self.port(s),
             "health": liveness, "liveness": liveness, "ready": ready,
@@ -1480,6 +1499,7 @@ impl LifecycleManager {
             "readinessState": probe.get("readinessState"),
             "storageReady": probe.get("storageReady"), "storageState": probe.get("storageState"),
             "storageError": probe.get("storageError"),
+            "workerStorageBindingSha256": worker_storage_binding,
             "storageLease": if storage_lease.is_empty() { Value::Null } else { Value::Object(storage_lease) },
             "nativeStorageService": pick(&storage_record, &["state", "pid", "nativePid", "serviceId", "error"]),
             "executionService": pick(&execution_record, &["state", "pid", "serviceId", "implementation", "error"]),

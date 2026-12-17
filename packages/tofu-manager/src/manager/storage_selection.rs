@@ -110,27 +110,41 @@ fn worker_storage_selection(worker: &Object) -> Option<(&Path, &str)> {
         .then_some((data_directory, selection))
 }
 
+pub(super) fn worker_installation_binding(worker: &Object) -> Option<String> {
+    let (directory, selection) = worker_storage_selection(worker)?;
+    Some(installation_binding(directory, selection))
+}
+
 impl LifecycleManager {
-    pub(super) fn worker_matches_installation(
+    pub(super) fn installation_worker_selection(
         &self,
         s: &Inner,
         worker: &Object,
         expected: &str,
-    ) -> bool {
-        let Some((data_directory, recorded)) = worker_storage_selection(worker) else {
-            return false;
-        };
+    ) -> Option<String> {
+        let (data_directory, recorded) = worker_storage_selection(worker)?;
         if installation_binding(data_directory, recorded) == expected {
-            return true;
+            return Some(recorded.to_owned());
         }
         // Reconstruct a canonical selector only when the current settings still
         // prove the existing worker's recorded v1 selection.
         self.worker_environment(&Self::server_env_for_recovery(s), self.port(s))
             .and_then(|mut env| select_storage(&self.project, &mut env))
-            .is_ok_and(|selection| {
+            .ok()
+            .filter(|selection| {
                 selection.matches(recorded)
                     && installation_binding(data_directory, &selection.fingerprint) == expected
             })
+            .map(|selection| selection.fingerprint)
+    }
+
+    pub(super) fn remember_installation_worker_selection(s: &mut Inner, selection: Option<String>) {
+        if let (Some(selection), Some(worker)) = (
+            selection,
+            s.state.get_mut("worker").and_then(Value::as_object_mut),
+        ) {
+            worker.insert("storageSelectionSha256".into(), json!(selection));
+        }
     }
 
     fn storage_selection_record(s: &Inner) -> Option<&Value> {

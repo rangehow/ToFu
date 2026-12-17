@@ -512,7 +512,16 @@ fn execute_fake_authority_request(
     }
     let answer = match request.operation.as_str() {
         "credential.exists" => json!({"exists": false}),
-        "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
+        "credential.validate" => {
+            use sha2::{Digest, Sha256};
+            let motion_hash = format!("{:x}", Sha256::digest(b"tofu_live_motion_reader"));
+            let scopes = if payload["secret_hash"].as_str() == Some(motion_hash.as_str()) {
+                json!(["tasks"])
+            } else {
+                json!(["usage"])
+            };
+            json!({"id":"reader","scopes":scopes,"owner_user_id":1})
+        }
         "credential.touch" => json!({"ok": true}),
         "scheduler.task.get" => match payload["task_id"].as_str() {
             Some("scheduled") => json!({

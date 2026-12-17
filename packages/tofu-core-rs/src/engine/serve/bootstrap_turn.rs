@@ -1256,33 +1256,6 @@ pub(super) fn build_provider_with_routing_store(
             .map(|t| t.provider_id.clone())
             .unwrap_or_default();
         routes.insert(model.to_owned(), primary_targets);
-        if !fallback_disabled {
-            if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
-                let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
-                if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
-                    if !fb_list.is_empty() {
-                        context.window = context
-                            .window
-                            .zip(known_window(&fb_list))
-                            .map(|(a, b)| a.min(b));
-                    }
-                    let mut fb_targets: Vec<WireEndpointTarget> = fb_list
-                        .into_iter()
-                        .map(|fb_resolved| {
-                            WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens)
-                        })
-                        .collect();
-                    if !primary_provider_id.is_empty() {
-                        fb_targets
-                            .sort_by_key(|t| usize::from(t.provider_id == primary_provider_id));
-                    }
-                    if !fb_targets.is_empty() {
-                        routes.insert(fb.to_owned(), fb_targets);
-                        context.fallback_models.push(fb.to_owned());
-                    }
-                }
-            }
-        }
         // Hydrate durable SupplyHealthLedger quota resets AND live in-memory
         // credential cooldowns into the circuit breaker and `routing_health`,
         // keeping sibling OAuth accounts sharing one `credential_id` isolated.
@@ -1343,6 +1316,41 @@ pub(super) fn build_provider_with_routing_store(
             }
         }
         if !fallback_disabled {
+            // Resolve and filter explicit `fallback_model` only after hydrating
+            // `SupplyHealthLedger` into `ctx.circuit_breaker` so exhausted targets
+            // are dropped and do not shrink `context.window`.
+            if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
+                let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
+                if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                    let admissible: Vec<(WireEndpointTarget, Option<u64>)> = fb_list
+                        .into_iter()
+                        .filter_map(|fb_resolved| {
+                            let window = fb_resolved.context_window.filter(|w| *w > 0);
+                            let target =
+                                WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens);
+                            (ctx.circuit_breaker.state_for_target(&target)
+                                != super::super::provider_wire::CircuitState::Open)
+                                .then_some((target, window))
+                        })
+                        .collect();
+                    if !admissible.is_empty() {
+                        let fb_window = admissible
+                            .iter()
+                            .try_fold(u64::MAX, |smallest, (_, window)| {
+                                window.map(|w| smallest.min(w))
+                            });
+                        context.window = context.window.zip(fb_window).map(|(a, b)| a.min(b));
+                        let mut fb_targets: Vec<WireEndpointTarget> =
+                            admissible.into_iter().map(|(target, _)| target).collect();
+                        if !primary_provider_id.is_empty() {
+                            fb_targets
+                                .sort_by_key(|t| usize::from(t.provider_id == primary_provider_id));
+                        }
+                        routes.insert(fb.to_owned(), fb_targets);
+                        context.fallback_models.push(fb.to_owned());
+                    }
+                }
+            }
             if let Some(ref authority_doc) = context.model_routing_authority {
                 if let Ok(compiled_auth) =
                     tofu_model_routing::selection::CompiledAuthority::from_normalized(
@@ -2314,5 +2322,220 @@ mod attended_usage_tests {
             ),
             now_s,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_fallback_model_is_filtered_after_hydrating_exhausted_supply_ledger() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner = 11u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-bootstrap-fb-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(root_path.join("config")).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, SECRET, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "local", "name": "Local"}],
+            "models": [
+                {"creator_id": "local", "model_id": "model-primary", "display_name": "Primary", "capabilities": ["text"], "context_window": 128000, "quality_rank": 1.0, "registration_state": "ready"},
+                {"creator_id": "local", "model_id": "model-fallback-dead", "display_name": "Fallback Dead", "capabilities": ["text"], "context_window": 16000, "quality_rank": 2.0, "registration_state": "ready"},
+                {"creator_id": "local", "model_id": "model-fallback-split", "display_name": "Fallback Split", "capabilities": ["text"], "context_window": 64000, "quality_rank": 3.0, "registration_state": "ready"}
+            ],
+            "providers": [
+                {"provider_id": "prov-primary", "name": "Primary", "scope": "local"},
+                {"provider_id": "prov-dead", "name": "Dead", "scope": "local"},
+                {"provider_id": "prov-healthy", "name": "Healthy", "scope": "local"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-p", "provider_id": "prov-primary", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-d", "provider_id": "prov-dead", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-h", "provider_id": "prov-healthy", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-p", "provider_access_id": "pa-p", "base_url": "http://127.0.0.1:18001/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}},
+                {"connection_id": "c-d", "provider_access_id": "pa-d", "base_url": "http://127.0.0.1:18002/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}},
+                {"connection_id": "c-h", "provider_access_id": "pa-h", "base_url": "http://127.0.0.1:18003/v1", "protocol": "local_serve", "enabled": true, "priority": 2, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "cred-p", "provider_access_id": "pa-p", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-p"], "models": [{"creator_id": "local", "model_id": "model-primary"}]}, "quota_policy": {}},
+                {"credential_id": "cred-dead", "provider_access_id": "pa-d", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-d"], "models": [{"creator_id": "local", "model_id": "model-fallback-dead"}, {"creator_id": "local", "model_id": "model-fallback-split"}]}, "quota_policy": {}},
+                {"credential_id": "cred-healthy", "provider_access_id": "pa-h", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-h"], "models": [{"creator_id": "local", "model_id": "model-fallback-split"}]}, "quota_policy": {}}
+            ],
+            "offerings": [
+                {"offering_id": "o-p", "provider_access_id": "pa-p", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-primary"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 128000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "o-d", "provider_access_id": "pa-d", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-fallback-dead"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 16000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "o-sd", "provider_access_id": "pa-d", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-fallback-split"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 16000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "o-sh", "provider_access_id": "pa-h", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-fallback-split"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 64000, "priority": 2, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}
+            ],
+            "deployments": [
+                {"deployment_id": "d-p", "offering_id": "o-p", "connection_id": "c-p", "wire_model_id": "model-primary", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-d", "offering_id": "o-d", "connection_id": "c-d", "wire_model_id": "model-fallback-dead", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-sd", "offering_id": "o-sd", "connection_id": "c-d", "wire_model_id": "model-fallback-split", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-sh", "offering_id": "o-sh", "connection_id": "c-h", "wire_model_id": "model-fallback-split", "priority": 2, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"}
+            ],
+            "revocation_history": []
+        });
+        client
+            .command(
+                "model_routing.commit",
+                json!({
+                    "owner_user_id": owner,
+                    "tenant_id": "",
+                    "expected_revision": 0,
+                    "document": doc,
+                    "updated_at": 10.0,
+                })
+                .as_object(),
+                Some("commit-bootstrap-fb-test"),
+                None,
+            )
+            .unwrap();
+
+        let now_ms = now_unix_ms() as i64;
+        let dead_key = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+            "prov-dead",
+            "cred-dead",
+            "",
+        );
+        crate::engine::tools::resource_brief::record_supply_quota_exhausted(
+            &client,
+            owner,
+            &dead_key,
+            "insufficient_quota",
+            Some(now_ms + 3_600_000),
+            now_ms,
+        );
+
+        let make_ctx = || {
+            let web_config = WebToolConfig::default();
+            let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
+                web_config: web_config.clone(),
+            });
+            let oauth_manager = OAuthTokenManager::new(
+                Arc::new(Arc::clone(&client)),
+                oauth_transport,
+                SecretKeySource::ConfigDir(root_path.join("config")),
+            );
+            ServeContext {
+                client: Arc::clone(&client),
+                owner_user_id: owner,
+                data_root: root_path.clone(),
+                provider_base_url: None,
+                research_harvest_available: false,
+                native_swarm: false,
+                automation_execution: false,
+                coordinator_report_available: false,
+                trading_replay: None,
+                coordinator_board_available: false,
+                coordinator_deadline_available: false,
+                coordinator_report_files_available: false,
+                device_wait_available: false,
+                device_wait_selector_available: false,
+                worker_id: "bootstrap-test-worker".into(),
+                registry: ActiveTurnRegistry::new(),
+                swarms: super::super::super::resident::SwarmSessionRegistry::new(),
+                human_gates: PendingHumanGateRegistry::new(),
+                transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+                circuit_breaker: ProviderCircuitBreaker::new(3, Duration::from_secs(30)),
+                oauth_manager,
+                redactor: Arc::new(crate::engine::redaction::ExactValueRedactor::new(
+                    std::iter::empty::<(&str, &str)>(),
+                )),
+                mcp_client: None,
+                web_config,
+                domain_cli: DomainCliPool::new(),
+                browser: tofu_browser::bridge::BrowserBridge::new(root_path.join("config")),
+                scratch: None,
+                #[cfg(target_os = "linux")]
+                skill_transfer_scratch: std::sync::OnceLock::new(),
+                compaction_pool: std::sync::OnceLock::new(),
+                auto_resume_pause_guard: None,
+                wake_hook: None,
+                channel_outbox_wake: None,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                shutdown_cancel: CancelToken::new(),
+            }
+        };
+
+        let attempt_cfg = Map::new();
+        // 1. Completely exhausted explicit fallback is filtered out on a cold circuit breaker
+        //    and does not shrink context.window to the excluded fallback's 16k window.
+        let ctx_dead = make_ctx();
+        let (provider_dead, route_ctx_dead) = build_provider_with_routing_store(
+            &ctx_dead,
+            &attempt_cfg,
+            "model-primary",
+            Some("model-fallback-dead"),
+            "conv-dead",
+            "att-dead",
+            None,
+        )
+        .expect("build provider");
+        assert!(
+            !route_ctx_dead
+                .fallback_models
+                .contains(&"model-fallback-dead".to_owned()),
+            "exhausted explicit fallback leaked into fallback_models: {:?}",
+            route_ctx_dead.fallback_models
+        );
+        assert!(!provider_dead.routes.contains_key("model-fallback-dead"));
+        assert_eq!(route_ctx_dead.window, Some(128_000));
+
+        // 2. Split explicit fallback drops the exhausted target while retaining the healthy target.
+        let ctx_split = make_ctx();
+        let (provider_split, route_ctx_split) = build_provider_with_routing_store(
+            &ctx_split,
+            &attempt_cfg,
+            "model-primary",
+            Some("model-fallback-split"),
+            "conv-split",
+            "att-split",
+            None,
+        )
+        .expect("build provider split");
+        assert_eq!(
+            route_ctx_split.fallback_models.first().map(String::as_str),
+            Some("model-fallback-split")
+        );
+        let split_creds: Vec<&str> = provider_split.routes["model-fallback-split"]
+            .iter()
+            .map(|t| t.credential_id.as_str())
+            .collect();
+        assert_eq!(split_creds, vec!["cred-healthy"]);
+        assert_eq!(route_ctx_split.window, Some(64_000));
+
+        drop(ctx_dead);
+        drop(ctx_split);
+        drop(client);
+        drop(lease);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 }

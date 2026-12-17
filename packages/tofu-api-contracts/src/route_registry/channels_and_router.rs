@@ -1,6 +1,6 @@
 //! Messaging channels, global router, myday, daily reports, and adapters routes.
 
-use super::{v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration};
+use super::{v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
 const ADAPTER: Owner = owner!("routes/adapter");
 const CHANNELS_WITH_WECHAT_WECHAT_BRIDGE: Owner = owner!(
@@ -43,7 +43,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_adapter_v4_adapter_oauth_status_route_4_get")
         .describe(&["capabilities"], "Poll an agent-local subscription OAuth session")
         .handler(ADAPTER, "adapter_oauth_status_route"),
-    v4("GET", "/api/v4/adapter/status", Authenticated)
+    v4("GET", "/api/v4/adapter/status", Require(&["capabilities"]))
         .operation("api_v1_adapter_v4_adapter_status_route_0_get")
         .describe(&["capabilities"], "Subscription-adapter state per online agent")
         .handler(ADAPTER, "adapter_status_route"),
@@ -232,129 +232,129 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/channels/wecom/threads/{thread_key}")
         .describe(&["channels"], "Set a 企业微信 thread's ingress mode or reply policy (null restores the default)")
         .handler(CHANNELS_WITH_WECHAT_WECHAT_BRIDGE, "update_thread_wecom_v1"),
-    v4("POST", "/api/v4/daily-report", Authenticated)
+    v4("POST", "/api/v4/daily-report", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_generate_daily_report_0_post")
         .describe(&["v4"], "api_v1_daily_report_v4.generate_daily_report_0")
         .undocumented()
         .handler(DAILY_REPORT, "generate_daily_report"),
-    v4("GET", "/api/v4/daily-report/<date_str>", Authenticated)
+    v4("GET", "/api/v4/daily-report/<date_str>", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_get_cached_report_1_get")
         .openapi_path("/api/v4/daily-report/{date_str}")
         .describe(&["v4"], "api_v1_daily_report_v4.get_cached_report_1")
         .undocumented()
         .handler(DAILY_REPORT, "get_cached_report"),
-    v4("POST", "/api/v4/daily-report/backfill/<date_str>", Authenticated)
+    v4("POST", "/api/v4/daily-report/backfill/<date_str>", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_backfill_report_2_post")
         .openapi_path("/api/v4/daily-report/backfill/{date_str}")
         .describe(&["v4"], "api_v1_daily_report_v4.backfill_report_2")
         .undocumented()
         .handler(DAILY_REPORT, "backfill_report"),
-    v4("GET", "/api/v4/daily-report/calendar/<int:year>/<int:month>", Authenticated)
+    v4("GET", "/api/v4/daily-report/calendar/<int:year>/<int:month>", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_get_calendar_month_3_get")
         .openapi_path("/api/v4/daily-report/calendar/{year}/{month}")
         .describe(&["v4"], "api_v1_daily_report_v4.get_calendar_month_3")
         .handler(DAILY_REPORT, "get_calendar_month"),
-    v4("GET", "/api/v4/daily-report/conv-count/<date_str>", Authenticated)
+    v4("GET", "/api/v4/daily-report/conv-count/<date_str>", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_get_conv_count_8_get")
         .openapi_path("/api/v4/daily-report/conv-count/{date_str}")
         .describe(&["v4"], "api_v1_daily_report_v4.get_conv_count_8")
         .undocumented()
         .handler(DAILY_REPORT, "get_conv_count"),
-    v4("POST", "/api/v4/daily-report/generate", Authenticated)
+    v4("POST", "/api/v4/daily-report/generate", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_start_generation_11_post")
         .describe(&["v4"], "api_v1_daily_report_v4.start_generation_11")
         .undocumented()
         .handler(DAILY_REPORT, "start_generation"),
-    v4("DELETE", "/api/v4/daily-report/inherited-todo", Authenticated)
+    v4("DELETE", "/api/v4/daily-report/inherited-todo", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_delete_inherited_todo_7_delete")
         .describe(&["v4"], "api_v1_daily_report_v4.delete_inherited_todo_7")
         .undocumented()
         .handler(DAILY_REPORT, "delete_inherited_todo"),
-    v4("POST", "/api/v4/daily-report/inherited-todo", Authenticated)
+    v4("POST", "/api/v4/daily-report/inherited-todo", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_delete_inherited_todo_7_post")
         .describe(&["v4"], "api_v1_daily_report_v4.delete_inherited_todo_7")
         .undocumented()
         .handler(DAILY_REPORT, "delete_inherited_todo"),
-    v4("PATCH", "/api/v4/daily-report/inherited-todo-toggle", Authenticated)
+    v4("PATCH", "/api/v4/daily-report/inherited-todo-toggle", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_toggle_inherited_todo_6_patch")
         .describe(&["v4"], "api_v1_daily_report_v4.toggle_inherited_todo_6")
         .undocumented()
         .handler(DAILY_REPORT, "toggle_inherited_todo"),
-    v4("GET", "/api/v4/daily-report/status/<date_str>", Authenticated)
+    v4("GET", "/api/v4/daily-report/status/<date_str>", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_get_generation_status_12_get")
         .openapi_path("/api/v4/daily-report/status/{date_str}")
         .describe(&["v4"], "api_v1_daily_report_v4.get_generation_status_12")
         .undocumented()
         .handler(DAILY_REPORT, "get_generation_status"),
-    v4("DELETE", "/api/v4/daily-report/task", Authenticated)
+    v4("DELETE", "/api/v4/daily-report/task", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_delete_manual_task_10_delete")
         .describe(&["v4"], "api_v1_daily_report_v4.delete_manual_task_10")
         .undocumented()
         .handler(DAILY_REPORT, "delete_manual_task"),
-    v4("POST", "/api/v4/daily-report/task", Authenticated)
+    v4("POST", "/api/v4/daily-report/task", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_add_manual_task_9_post")
         .describe(&["v4"], "api_v1_daily_report_v4.add_manual_task_9")
         .undocumented()
         .handler(DAILY_REPORT, "add_manual_task"),
-    v4("PATCH", "/api/v4/daily-report/task-status", Authenticated)
+    v4("PATCH", "/api/v4/daily-report/task-status", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_update_task_status_4_patch")
         .describe(&["v4"], "api_v1_daily_report_v4.update_task_status_4")
         .undocumented()
         .handler(DAILY_REPORT, "update_task_status"),
-    v4("PATCH", "/api/v4/daily-report/todo-toggle", Authenticated)
+    v4("PATCH", "/api/v4/daily-report/todo-toggle", Require(&["conversations"]))
         .operation("api_v1_daily_report_v4_toggle_tomorrow_todo_5_patch")
         .describe(&["v4"], "api_v1_daily_report_v4.toggle_tomorrow_todo_5")
         .undocumented()
         .handler(DAILY_REPORT, "toggle_tomorrow_todo"),
-    v4("GET", "/api/v4/myday/goals", Authenticated)
+    v4("GET", "/api/v4/myday/goals", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goals_read_0_get")
         .describe(&["myday"], "Read the owner's My Day goals with item states and progress")
         .handler(MYDAY, "myday_goals_read"),
-    v4("POST", "/api/v4/myday/goals", Authenticated)
+    v4("POST", "/api/v4/myday/goals", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_create_1_post")
         .describe(&["myday"], "Create an owner goal")
         .handler(MYDAY, "myday_goal_create"),
-    v4("PATCH", "/api/v4/myday/goals/<goal_id>", Authenticated)
+    v4("PATCH", "/api/v4/myday/goals/<goal_id>", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_update_2_patch")
         .openapi_path("/api/v4/myday/goals/{goal_id}")
         .describe(&["myday"], "Edit, archive or restore a goal")
         .handler(MYDAY, "myday_goal_update"),
-    v4("POST", "/api/v4/myday/goals/<goal_id>/decompose", Authenticated)
+    v4("POST", "/api/v4/myday/goals/<goal_id>/decompose", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_decompose_7_post")
         .openapi_path("/api/v4/myday/goals/{goal_id}/decompose")
         .describe(&["myday"], "Run or join the decomposition of a goal into suggested items")
         .handler(MYDAY, "myday_goal_decompose"),
-    v4("POST", "/api/v4/myday/goals/<goal_id>/items", Authenticated)
+    v4("POST", "/api/v4/myday/goals/<goal_id>/items", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_item_add_3_post")
         .openapi_path("/api/v4/myday/goals/{goal_id}/items")
         .describe(&["myday"], "Add an owner item to a goal")
         .handler(MYDAY, "myday_goal_item_add"),
-    v4("DELETE", "/api/v4/myday/goals/<goal_id>/items/<item_id>", Authenticated)
+    v4("DELETE", "/api/v4/myday/goals/<goal_id>/items/<item_id>", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_item_remove_5_delete")
         .openapi_path("/api/v4/myday/goals/{goal_id}/items/{item_id}")
         .describe(&["myday"], "Remove an owner item or dismiss a suggestion")
         .handler(MYDAY, "myday_goal_item_remove"),
-    v4("PATCH", "/api/v4/myday/goals/<goal_id>/items/<item_id>", Authenticated)
+    v4("PATCH", "/api/v4/myday/goals/<goal_id>/items/<item_id>", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_item_update_4_patch")
         .openapi_path("/api/v4/myday/goals/{goal_id}/items/{item_id}")
         .describe(&["myday"], "Set an item status (manual), edit it, accept a suggestion or follow Worker evidence")
         .handler(MYDAY, "myday_goal_item_update"),
-    v4("DELETE", "/api/v4/myday/goals/<goal_id>/link", Authenticated)
+    v4("DELETE", "/api/v4/myday/goals/<goal_id>/link", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_unlink_9_delete")
         .openapi_path("/api/v4/myday/goals/{goal_id}/link")
         .describe(&["myday"], "Remove a goal's request mapping")
         .handler(MYDAY, "myday_goal_unlink"),
-    v4("POST", "/api/v4/myday/goals/<goal_id>/link", Authenticated)
+    v4("POST", "/api/v4/myday/goals/<goal_id>/link", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_link_8_post")
         .openapi_path("/api/v4/myday/goals/{goal_id}/link")
         .describe(&["myday"], "Map a goal to one of the owner's Coordinator requests")
         .handler(MYDAY, "myday_goal_link"),
-    v4("POST", "/api/v4/myday/goals/<goal_id>/suggestions", Authenticated)
+    v4("POST", "/api/v4/myday/goals/<goal_id>/suggestions", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_goal_suggestions_6_post")
         .openapi_path("/api/v4/myday/goals/{goal_id}/suggestions")
         .describe(&["myday"], "Accept or dismiss every pending suggestion of a goal")
         .handler(MYDAY, "myday_goal_suggestions"),
-    v4("GET", "/api/v4/myday/requests", Authenticated)
+    v4("GET", "/api/v4/myday/requests", Require(&["conversations"]))
         .operation("api_v1_myday_v4_myday_requests_read_10_get")
         .describe(&["myday"], "List the owner's recent Coordinator requests a goal can map to")
         .handler(MYDAY, "myday_requests_read"),

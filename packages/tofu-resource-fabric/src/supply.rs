@@ -17,6 +17,7 @@
 //!   silently bypass owner grants or data residency constraints.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -521,6 +522,175 @@ impl SupplyHealthLedger {
             .is_none_or(|entry| entry.is_admissible(now_ms))
     }
 
+    /// Whether `unit` may currently accept a request, consulting both its exact
+    /// `unit.id` record and any `cred:<provider>:<cred_id>:<acct_id>` records
+    /// recorded for the unit's provider.
+    ///
+    /// A unit is inadmissible when its direct `unit.id` record is an active
+    /// incident, or when one or more matching `cred:<provider>:*` entries exist
+    /// and every one of them is an active incident at `now_ms`.
+    pub fn is_unit_admissible(&self, unit: &SupplyUnit, now_ms: i64) -> bool {
+        self.is_unit_admissible_with_credentials(unit, None, now_ms)
+    }
+
+    /// Like [`Self::is_unit_admissible`], using an optional map of
+    /// `provider_id -> enabled credential health keys` (from
+    /// [`project_routing_provider_supply`]) so an untouched healthy sibling
+    /// credential absent from `self.entries` keeps the unit admissible.
+    pub fn is_unit_admissible_with_credentials(
+        &self,
+        unit: &SupplyUnit,
+        known_credentials: Option<&BTreeMap<String, Vec<String>>>,
+        now_ms: i64,
+    ) -> bool {
+        self.evaluate_unit_health(unit, known_credentials, now_ms)
+            .admissible
+    }
+
+    fn evaluate_unit_health(
+        &self,
+        unit: &SupplyUnit,
+        known_credentials: Option<&BTreeMap<String, Vec<String>>>,
+        now_ms: i64,
+    ) -> UnitHealthEval {
+        if let Some(rec) = self.entries.get(&unit.id) {
+            if !rec.is_admissible(now_ms) {
+                let recovery_until_ms = matches!(
+                    rec.status,
+                    SupplyHealthStatus::Cooled | SupplyHealthStatus::Exhausted
+                )
+                .then(|| rec.cooled_until_ms.unwrap_or(i64::MAX));
+                return UnitHealthEval {
+                    admissible: false,
+                    recovery_until_ms,
+                };
+            }
+        }
+        let providers = unit_credential_providers(unit);
+        if providers.is_empty() {
+            return UnitHealthEval {
+                admissible: true,
+                recovery_until_ms: None,
+            };
+        }
+        if let Some(known_map) = known_credentials {
+            let mut known_slots: Vec<&str> = Vec::new();
+            for pid in &providers {
+                if let Some(slots) = known_map.get(pid) {
+                    for slot in slots {
+                        let trimmed = slot.trim();
+                        if !trimmed.is_empty() && !known_slots.contains(&trimmed) {
+                            known_slots.push(trimmed);
+                        }
+                    }
+                }
+            }
+            if !known_slots.is_empty() {
+                let mut soonest_recovery: Option<i64> = None;
+                for slot in known_slots {
+                    let slot_eval = self.evaluate_credential_slot(slot, now_ms);
+                    if slot_eval.admissible {
+                        return UnitHealthEval {
+                            admissible: true,
+                            recovery_until_ms: None,
+                        };
+                    }
+                    if let Some(until) = slot_eval.recovery_until_ms {
+                        soonest_recovery =
+                            Some(soonest_recovery.map_or(until, |cur| cur.min(until)));
+                    }
+                }
+                return UnitHealthEval {
+                    admissible: false,
+                    recovery_until_ms: soonest_recovery,
+                };
+            }
+        }
+        let mut saw_any = false;
+        let mut soonest_recovery: Option<i64> = None;
+        for pid in &providers {
+            let prefix = format!("cred:{pid}:");
+            for (_, rec) in self
+                .entries
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                saw_any = true;
+                if rec.is_admissible(now_ms) {
+                    return UnitHealthEval {
+                        admissible: true,
+                        recovery_until_ms: None,
+                    };
+                }
+                if matches!(
+                    rec.status,
+                    SupplyHealthStatus::Cooled | SupplyHealthStatus::Exhausted
+                ) {
+                    let until = rec.cooled_until_ms.unwrap_or(i64::MAX);
+                    soonest_recovery = Some(soonest_recovery.map_or(until, |cur| cur.min(until)));
+                }
+            }
+        }
+        UnitHealthEval {
+            admissible: !saw_any,
+            recovery_until_ms: if saw_any { soonest_recovery } else { None },
+        }
+    }
+
+    fn evaluate_credential_slot(&self, slot: &str, now_ms: i64) -> UnitHealthEval {
+        if let Some(base) = slot.strip_suffix(':') {
+            // Query exact `base` separately from the `slot` prefix range because
+            // ASCII characters such as `-` and `0`..`9` sort before `:`.
+            let exact = self.entries.get(base).into_iter();
+            let prefixed = self
+                .entries
+                .range(slot.to_owned()..)
+                .take_while(|(k, _)| k.starts_with(slot))
+                .map(|(_, rec)| rec);
+            let mut saw_any = false;
+            let mut soonest_recovery: Option<i64> = None;
+            for rec in exact.chain(prefixed) {
+                saw_any = true;
+                if rec.is_admissible(now_ms) {
+                    return UnitHealthEval {
+                        admissible: true,
+                        recovery_until_ms: None,
+                    };
+                }
+                if matches!(
+                    rec.status,
+                    SupplyHealthStatus::Cooled | SupplyHealthStatus::Exhausted
+                ) {
+                    let until = rec.cooled_until_ms.unwrap_or(i64::MAX);
+                    soonest_recovery = Some(soonest_recovery.map_or(until, |cur| cur.min(until)));
+                }
+            }
+            UnitHealthEval {
+                admissible: !saw_any,
+                recovery_until_ms: if saw_any { soonest_recovery } else { None },
+            }
+        } else {
+            match self.entries.get(slot) {
+                None => UnitHealthEval {
+                    admissible: true,
+                    recovery_until_ms: None,
+                },
+                Some(rec) if rec.is_admissible(now_ms) => UnitHealthEval {
+                    admissible: true,
+                    recovery_until_ms: None,
+                },
+                Some(rec) => UnitHealthEval {
+                    admissible: false,
+                    recovery_until_ms: matches!(
+                        rec.status,
+                        SupplyHealthStatus::Cooled | SupplyHealthStatus::Exhausted
+                    )
+                    .then(|| rec.cooled_until_ms.unwrap_or(i64::MAX)),
+                },
+            }
+        }
+    }
+
     pub fn cooled_until(&self, supply_id: &str, now_ms: i64) -> Option<i64> {
         let rec = self.entries.get(supply_id)?;
         if rec.is_active_incident(now_ms) {
@@ -689,6 +859,70 @@ pub struct SupplyPlan {
     pub rationale: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitHealthEval {
+    admissible: bool,
+    recovery_until_ms: Option<i64>,
+}
+
+fn unit_credential_providers(unit: &SupplyUnit) -> Vec<String> {
+    let id = unit.id.trim();
+    if let Some(pid) = id.strip_prefix("provider:") {
+        let trimmed = pid.trim();
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_owned()]
+        };
+    }
+    if let Some(rest) = id.strip_prefix("free_api:") {
+        if let Some(mid) = unit
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(pid) = rest
+                .strip_suffix(mid)
+                .and_then(|s| s.strip_suffix(':'))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return vec![pid.to_owned()];
+            }
+        }
+        if let Some(cli_rest) = rest.strip_prefix(LOCAL_CLI_PROVIDER_PREFIX) {
+            let sub = cli_rest
+                .split_once(':')
+                .map_or(cli_rest, |(head, _)| head)
+                .trim();
+            if !sub.is_empty() {
+                return vec![format!("{LOCAL_CLI_PROVIDER_PREFIX}{sub}")];
+            }
+        }
+        if let Some((pid, _)) = rest.split_once(':') {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() {
+                return vec![trimmed.to_owned()];
+            }
+        }
+        return Vec::new();
+    }
+    if let Some(pid) = id.strip_prefix("sub:") {
+        let trimmed = pid.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![trimmed.to_owned()];
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "codex" | "claude" | "kimi") {
+            out.push(format!("oauth_{lower}"));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
 /// Deterministic zero-hyperparameter supply ranking and failover plan builder.
 pub fn plan_supply(
     units: &[SupplyUnit],
@@ -696,6 +930,28 @@ pub fn plan_supply(
     strategy: ResourceStrategy,
     exclude_family: Option<&str>,
     ledger: &SupplyHealthLedger,
+    now_ms: i64,
+) -> SupplyPlan {
+    plan_supply_with_credentials(
+        units,
+        work_class,
+        strategy,
+        exclude_family,
+        ledger,
+        None,
+        now_ms,
+    )
+}
+
+/// Like [`plan_supply`], accepting an optional `provider_id -> enabled credential
+/// health keys` map so untouched sibling credentials keep a provider unit admissible.
+pub fn plan_supply_with_credentials(
+    units: &[SupplyUnit],
+    work_class: WorkClass,
+    strategy: ResourceStrategy,
+    exclude_family: Option<&str>,
+    ledger: &SupplyHealthLedger,
+    known_credentials: Option<&BTreeMap<String, Vec<String>>>,
     now_ms: i64,
 ) -> SupplyPlan {
     let require_local =
@@ -713,19 +969,15 @@ pub fn plan_supply(
         if require_local && !unit.local_only && unit.tier != SupplyTier::LocalHosted {
             continue;
         }
-        if ledger.is_admissible(&unit.id, now_ms) {
+        let eval = ledger.evaluate_unit_health(unit, known_credentials, now_ms);
+        if eval.admissible {
             healthy.push(unit.clone());
         } else {
             skipped_unhealthy.push(unit.id.clone());
             // Keep transient cooled candidates (never evicted or auth-blocked) as last resort
             // so hardware/cooldown observations never refuse work when every route is hot.
-            if let Some(rec) = ledger.entries.get(&unit.id) {
-                if matches!(
-                    rec.status,
-                    SupplyHealthStatus::Cooled | SupplyHealthStatus::Exhausted
-                ) {
-                    cooled_recovery.push((rec.cooled_until_ms.unwrap_or(i64::MAX), unit.clone()));
-                }
+            if let Some(until) = eval.recovery_until_ms {
+                cooled_recovery.push((until, unit.clone()));
             }
         }
     }
@@ -890,6 +1142,17 @@ pub fn build_waterfall(
     ledger: &SupplyHealthLedger,
     now_ms: i64,
 ) -> Vec<SupplyWaterfallTier> {
+    build_waterfall_with_credentials(units, ledger, None, now_ms)
+}
+
+/// Like [`build_waterfall`], accepting an optional `provider_id -> enabled
+/// credential health keys` map so untouched sibling credentials stay admissible.
+pub fn build_waterfall_with_credentials(
+    units: &[SupplyUnit],
+    ledger: &SupplyHealthLedger,
+    known_credentials: Option<&BTreeMap<String, Vec<String>>>,
+    now_ms: i64,
+) -> Vec<SupplyWaterfallTier> {
     let mut out = Vec::with_capacity(SupplyTier::ALL.len());
     for tier in SupplyTier::ALL {
         let mut total = 0usize;
@@ -900,7 +1163,7 @@ pub fn build_waterfall(
 
         for unit in units.iter().filter(|u| u.enabled && u.tier == tier) {
             total += 1;
-            if ledger.is_admissible(&unit.id, now_ms) {
+            if ledger.is_unit_admissible_with_credentials(unit, known_credentials, now_ms) {
                 healthy += 1;
             } else {
                 cooled += 1;
@@ -997,6 +1260,315 @@ pub fn is_local_hosted_provider(provider_id: &str, base_url: Option<&str>) -> bo
         }
     }
     false
+}
+
+/// Provider role returned by the caller-supplied classifier in
+/// [`project_routing_provider_supply`] (keeps `tofu-resource-fabric` free of a
+/// `tofu-model-routing` dependency edge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingProviderKind {
+    SubscriptionPrimary,
+    SubscriptionApiCredit,
+    Standalone,
+}
+
+/// Normalized, secret-free supply projection for one enabled provider row in a
+/// `tofu.model-routing/v2` (or legacy map-shaped) document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedProviderSupply {
+    pub provider_id: String,
+    pub label: String,
+    pub base_url: Option<String>,
+    pub total_model_count: usize,
+    pub free_models: Vec<String>,
+    pub kind: RoutingProviderKind,
+    pub linked_subscription: Option<String>,
+    pub is_local_cli: bool,
+    pub is_local_hosted: bool,
+    pub runtime: &'static str,
+    pub credential_health_keys: Vec<String>,
+}
+
+fn resolve_routing_row_provider_id<'a>(
+    access_to_provider: &BTreeMap<&'a str, &'a str>,
+    row: &'a Value,
+) -> Option<&'a str> {
+    if let Some(access_id) = row
+        .get("provider_access_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return access_to_provider.get(access_id).copied();
+    }
+    row.get("provider_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Single shared `tofu.model-routing/v2` -> provider-supply projection used by
+/// both `tofu-core-rs` (`resource_brief`) and `tofu-front-host` (`snapshot_supply`).
+///
+/// Joins `connections`, `offerings`, and `credentials` through enabled
+/// `provider_accesses` (falling back to legacy `provider_id` only when
+/// `provider_access_id` is absent), skips disabled and `stale: true` offerings,
+/// emits every zero-cost model without truncation, classifies lowercased
+/// provider IDs, and tags `local_cli:*` providers with `runtime = "local_cli"`.
+pub fn project_routing_provider_supply(
+    authority_or_doc: &Value,
+    mut classify: impl FnMut(&str) -> (RoutingProviderKind, Option<String>),
+) -> Vec<ProjectedProviderSupply> {
+    let doc = authority_or_doc.get("document").unwrap_or(authority_or_doc);
+
+    let mut access_to_provider: BTreeMap<&str, &str> = BTreeMap::new();
+    if let Some(accesses) = doc.get("provider_accesses").and_then(Value::as_array) {
+        for access in accesses {
+            if access.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let (Some(aid), Some(pid)) = (
+                access
+                    .get("provider_access_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                access
+                    .get("provider_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                access_to_provider.insert(aid, pid);
+            }
+        }
+    }
+
+    let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(conns) = doc.get("connections").and_then(Value::as_array) {
+        for conn in conns {
+            if conn.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let (Some(pid), Some(url)) = (
+                resolve_routing_row_provider_id(&access_to_provider, conn),
+                conn.get("base_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
+                provider_urls
+                    .entry(pid.to_owned())
+                    .or_insert_with(|| url.to_owned());
+            }
+        }
+    }
+
+    let mut total_offerings_by_provider: BTreeMap<String, usize> = BTreeMap::new();
+    let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_free_by_provider: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(offerings) = doc.get("offerings").and_then(Value::as_array) {
+        for off in offerings {
+            if off.get("enabled").and_then(Value::as_bool) == Some(false)
+                || off.get("stale").and_then(Value::as_bool) == Some(true)
+            {
+                continue;
+            }
+            let Some(pid) = resolve_routing_row_provider_id(&access_to_provider, off) else {
+                continue;
+            };
+            let mid = off
+                .get("model")
+                .and_then(|m| m.get("model_id").and_then(Value::as_str))
+                .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or_default();
+            if mid.is_empty() {
+                continue;
+            }
+            *total_offerings_by_provider
+                .entry(pid.to_owned())
+                .or_insert(0) += 1;
+            let inp = off
+                .get("pricing")
+                .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
+            let out = off
+                .get("pricing")
+                .and_then(|p| p.get("output_per_million").and_then(Value::as_f64));
+            if is_zero_cost_offering(pid, mid, inp, out)
+                && seen_free_by_provider
+                    .entry(pid.to_owned())
+                    .or_default()
+                    .insert(mid.to_owned())
+            {
+                free_offerings_by_provider
+                    .entry(pid.to_owned())
+                    .or_default()
+                    .push(mid.to_owned());
+            }
+        }
+    }
+
+    let mut sub_accounts_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(accounts) = doc.get("subscription_accounts").and_then(Value::as_array) {
+        for acct in accounts {
+            if acct.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(prov) = acct
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(acct_id) = acct
+                .get("account_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let list = sub_accounts_by_provider
+                .entry(prov.to_ascii_lowercase())
+                .or_default();
+            if !list.iter().any(|existing| existing == acct_id) {
+                list.push(acct_id.to_owned());
+            }
+        }
+    }
+
+    let mut credentials_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(credentials) = doc.get("credentials").and_then(Value::as_array) {
+        for cred in credentials {
+            if cred.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(pid) = resolve_routing_row_provider_id(&access_to_provider, cred) else {
+                continue;
+            };
+            let Some(cid) = cred
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let kind = cred
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let list = credentials_by_provider.entry(pid.to_owned()).or_default();
+            let mut push_unique = |key: String| {
+                if !list.iter().any(|existing| existing == &key) {
+                    list.push(key);
+                }
+            };
+            if kind == "oauth" {
+                let sub_key = pid
+                    .strip_prefix("oauth_")
+                    .unwrap_or(pid)
+                    .to_ascii_lowercase();
+                if let Some(accts) = sub_accounts_by_provider
+                    .get(&sub_key)
+                    .filter(|a| !a.is_empty())
+                {
+                    for acct_id in accts {
+                        push_unique(SupplyHealthLedger::credential_supply_id(pid, cid, acct_id));
+                    }
+                } else {
+                    push_unique(SupplyHealthLedger::credential_supply_id(pid, cid, ""));
+                }
+            } else {
+                push_unique(SupplyHealthLedger::credential_supply_id(pid, cid, ""));
+            }
+        }
+    }
+
+    let mut raw_providers: Vec<(&str, &Value)> = Vec::new();
+    match doc.get("providers") {
+        Some(Value::Array(arr)) => {
+            for row in arr {
+                if let Some(pid) = row
+                    .get("provider_id")
+                    .or_else(|| row.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    raw_providers.push((pid, row));
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (pid, row) in map {
+                let trimmed = pid.trim();
+                if !trimmed.is_empty() && row.is_object() {
+                    raw_providers.push((trimmed, row));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut seen_providers = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw_providers.len());
+    for (pid, row) in raw_providers {
+        if row.get("enabled").and_then(Value::as_bool) == Some(false)
+            || !seen_providers.insert(pid.to_owned())
+        {
+            continue;
+        }
+        let label = row
+            .get("name")
+            .or_else(|| row.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(pid)
+            .to_owned();
+        let base_url = provider_urls.get(pid).cloned().or_else(|| {
+            row.get("base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let total_model_count = row
+            .get("models")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or_else(|| total_offerings_by_provider.get(pid).copied().unwrap_or(0));
+        let free_models = free_offerings_by_provider.remove(pid).unwrap_or_default();
+        let credential_health_keys = credentials_by_provider.remove(pid).unwrap_or_default();
+        let pid_lower = pid.to_ascii_lowercase();
+        let is_local_cli = pid_lower.starts_with(LOCAL_CLI_PROVIDER_PREFIX);
+        let (kind, linked_subscription) = classify(&pid_lower);
+        let is_local_hosted = !is_local_cli && is_local_hosted_provider(pid, base_url.as_deref());
+        let runtime = if is_local_cli {
+            "local_cli"
+        } else {
+            "tofu_native"
+        };
+        out.push(ProjectedProviderSupply {
+            provider_id: pid.to_owned(),
+            label,
+            base_url,
+            total_model_count,
+            free_models,
+            kind,
+            linked_subscription,
+            is_local_cli,
+            is_local_hosted,
+            runtime,
+            credential_health_keys,
+        });
+    }
+    out
 }
 
 /// Well-known free-tier provider IDs already supported in ToFu's `lib/model_info/data/`.
@@ -1222,5 +1794,280 @@ mod tests {
             "openrouter",
             Some("https://openrouter.ai/api/v1"),
         ));
+    }
+
+    #[test]
+    fn plan_and_waterfall_respect_credential_scoped_exhaustion_and_sibling_health() {
+        let now = 1_800_000_000_000i64;
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("bailian_token_plan", "cred-1", "oa_1"),
+            "token-plan exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openrouter", "cred-or-1", ""),
+            "free quota exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("local_cli:antigravity", "cred-ag", ""),
+            "antigravity exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openai_proxy", "cred-px", ""),
+            "proxy exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("oauth_codex", "cred-shared", "acct-a"),
+            "codex acct-a exhausted",
+            Some(now + 60_000),
+            now,
+        );
+
+        let mut free_or = unit("free_api:openrouter:m1:free", SupplyTier::Free);
+        free_or.model_id = Some("m1:free".into());
+        let mut free_ag = unit("free_api:local_cli:antigravity:g:free", SupplyTier::Free);
+        free_ag.model_id = Some("g:free".into());
+        let units = vec![
+            unit("provider:bailian_token_plan", SupplyTier::Subscription),
+            unit("provider:local_cli:antigravity", SupplyTier::Subscription),
+            unit("provider:local_cli:opencode", SupplyTier::Subscription),
+            unit("sub:codex", SupplyTier::Subscription),
+            unit("provider:openai", SupplyTier::PaidByo),
+            free_or.clone(),
+            free_ag.clone(),
+        ];
+
+        // While now_ms < cooled_until_ms, exhausted cred:* units are skipped & counted as cooled.
+        let plan = plan_supply(
+            &units,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            now + 1_000,
+        );
+        assert!(plan
+            .skipped_unhealthy
+            .contains(&"provider:bailian_token_plan".to_owned()));
+        assert!(plan
+            .skipped_unhealthy
+            .contains(&"free_api:openrouter:m1:free".to_owned()));
+        assert!(plan
+            .skipped_unhealthy
+            .contains(&"provider:local_cli:antigravity".to_owned()));
+        assert!(plan
+            .skipped_unhealthy
+            .contains(&"free_api:local_cli:antigravity:g:free".to_owned()));
+        assert!(plan.skipped_unhealthy.contains(&"sub:codex".to_owned()));
+        // Distinct prefixes (`local_cli:opencode`, `openai` vs `openai_proxy`) stay healthy.
+        assert!(!plan
+            .skipped_unhealthy
+            .contains(&"provider:local_cli:opencode".to_owned()));
+        assert!(!plan
+            .skipped_unhealthy
+            .contains(&"provider:openai".to_owned()));
+        assert_eq!(
+            plan.primary.as_ref().map(|u| u.id.as_str()),
+            Some("provider:local_cli:opencode")
+        );
+
+        let wf = build_waterfall(&units, &ledger, now + 1_000);
+        let free_tier = wf.iter().find(|t| t.tier == SupplyTier::Free).unwrap();
+        assert_eq!(
+            (free_tier.total, free_tier.healthy, free_tier.cooled),
+            (2, 0, 2)
+        );
+        let sub_tier = wf
+            .iter()
+            .find(|t| t.tier == SupplyTier::Subscription)
+            .unwrap();
+        assert_eq!(
+            (sub_tier.total, sub_tier.healthy, sub_tier.cooled),
+            (4, 1, 3)
+        );
+        let byo_tier = wf.iter().find(|t| t.tier == SupplyTier::PaidByo).unwrap();
+        assert_eq!(
+            (byo_tier.total, byo_tier.healthy, byo_tier.cooled),
+            (1, 1, 0)
+        );
+
+        // Once now_ms >= cooled_until_ms, units recover in both plan_supply and build_waterfall.
+        let plan_recovered = plan_supply(
+            &units,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            now + 60_000,
+        );
+        assert!(plan_recovered.skipped_unhealthy.is_empty());
+        let wf_recovered = build_waterfall(&units, &ledger, now + 60_000);
+        let free_rec = wf_recovered
+            .iter()
+            .find(|t| t.tier == SupplyTier::Free)
+            .unwrap();
+        assert_eq!(
+            (free_rec.total, free_rec.healthy, free_rec.cooled),
+            (2, 2, 0)
+        );
+
+        // A healthy sibling credential/account keeps the unit admissible while another is exhausted.
+        ledger.record_success(
+            SupplyHealthLedger::credential_supply_id("openrouter", "cred-or-2", ""),
+            now + 500,
+        );
+        ledger.record_success(
+            SupplyHealthLedger::credential_supply_id("oauth_codex", "cred-shared", "acct-b"),
+            now + 500,
+        );
+        let plan_sibling = plan_supply(
+            &units,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            now + 1_000,
+        );
+        assert!(!plan_sibling
+            .skipped_unhealthy
+            .contains(&"free_api:openrouter:m1:free".to_owned()));
+        assert!(!plan_sibling
+            .skipped_unhealthy
+            .contains(&"sub:codex".to_owned()));
+        assert_eq!(
+            plan_sibling.primary.as_ref().map(|u| u.id.as_str()),
+            Some("free_api:openrouter:m1:free")
+        );
+
+        // Once the sibling credential is also exhausted, the unit is cooled again,
+        // and when every enabled unit is exhausted, soonest-recovering cred wins last-resort recovery.
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openrouter", "cred-or-2", ""),
+            "also exhausted",
+            Some(now + 120_000),
+            now + 1_000,
+        );
+        ledger.record_quota_exhausted_until(
+            SupplyHealthLedger::credential_supply_id("openai", "cred-oa", ""),
+            "openai exhausted soon",
+            Some(now + 20_000),
+            now + 1_000,
+        );
+        let only_two = vec![free_or, unit("provider:openai", SupplyTier::PaidByo)];
+        let plan_all_hot = plan_supply(
+            &only_two,
+            WorkClass::BulkFree,
+            ResourceStrategy::FreeFirst,
+            None,
+            &ledger,
+            now + 1_000,
+        );
+        assert_eq!(plan_all_hot.skipped_unhealthy.len(), 2);
+        assert_eq!(
+            plan_all_hot.primary.as_ref().map(|u| u.id.as_str()),
+            Some("provider:openai")
+        );
+    }
+
+    #[test]
+    fn with_credentials_keeps_untouched_sibling_admissible_and_separates_prefixes() {
+        let now = 1_800_000_000_000i64;
+        let doc = serde_json::json!({
+            "providers": [
+                {"provider_id": "openrouter", "name": "OpenRouter", "enabled": true},
+                {"provider_id": "oauth_codex", "name": "Codex", "enabled": true},
+                {"provider_id": "bailian_token_plan", "name": "Bailian", "enabled": true},
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-or", "provider_id": "openrouter", "enabled": true},
+                {"provider_access_id": "pa-cx", "provider_id": "oauth_codex", "enabled": true},
+                {"provider_access_id": "pa-bl", "provider_id": "bailian_token_plan", "enabled": true},
+            ],
+            "credentials": [
+                {"credential_id": "c1", "provider_access_id": "pa-or", "kind": "api_key", "enabled": true},
+                {"credential_id": "c10", "provider_access_id": "pa-or", "kind": "api_key", "enabled": true},
+                {"credential_id": "c-disabled", "provider_access_id": "pa-or", "kind": "api_key", "enabled": false},
+                {"credential_id": "cx-shared", "provider_access_id": "pa-cx", "kind": "oauth", "enabled": true},
+                {"credential_id": "bl-1", "provider_access_id": "pa-bl", "kind": "api_key", "enabled": true},
+            ],
+            "subscription_accounts": [
+                {"provider": "codex", "account_id": "acct-a"},
+                {"provider": "codex", "account_id": "acct-b"},
+            ],
+        });
+        let projected =
+            project_routing_provider_supply(&doc, |_| (RoutingProviderKind::Standalone, None));
+        let known: BTreeMap<String, Vec<String>> = projected
+            .into_iter()
+            .map(|p| (p.provider_id, p.credential_health_keys))
+            .collect();
+        assert_eq!(
+            known["openrouter"],
+            vec!["cred:openrouter:c1:", "cred:openrouter:c10:"]
+        );
+        assert_eq!(
+            known["oauth_codex"],
+            vec![
+                "cred:oauth_codex:cx-shared:acct-a",
+                "cred:oauth_codex:cx-shared:acct-b",
+            ]
+        );
+
+        let mut ledger = SupplyHealthLedger::default();
+        // Record c10 as healthy (sorts before `c1:` in ASCII because '0' < ':') and exhaust c1.
+        ledger.record_success("cred:openrouter:c10:", now);
+        ledger.record_quota_exhausted_until(
+            "cred:openrouter:c1:oa_hash",
+            "exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        // Only acct-a exhausted; acct-b is untouched (absent from ledger).
+        ledger.record_quota_exhausted_until(
+            "cred:oauth_codex:cx-shared:acct-a",
+            "exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        // Legacy 3-segment entry without trailing colon still matches bl-1.
+        ledger.record_quota_exhausted_until(
+            "cred:bailian_token_plan:bl-1",
+            "exhausted",
+            Some(now + 60_000),
+            now,
+        );
+
+        let units = vec![
+            unit("provider:openrouter", SupplyTier::PaidByo),
+            unit("sub:codex", SupplyTier::Subscription),
+            unit("provider:bailian_token_plan", SupplyTier::Subscription),
+        ];
+        let wf = build_waterfall_with_credentials(&units, &ledger, Some(&known), now + 1_000);
+        let byo = wf.iter().find(|t| t.tier == SupplyTier::PaidByo).unwrap();
+        assert_eq!((byo.total, byo.healthy, byo.cooled), (1, 1, 0));
+        let sub = wf
+            .iter()
+            .find(|t| t.tier == SupplyTier::Subscription)
+            .unwrap();
+        assert_eq!((sub.total, sub.healthy, sub.cooled), (2, 1, 1));
+
+        // Exhaust c10 too: openrouter now cools (and `c1` vs `c10` range scan didn't stop early).
+        ledger.record_quota_exhausted_until(
+            "cred:openrouter:c10:",
+            "exhausted",
+            Some(now + 60_000),
+            now,
+        );
+        let wf2 = build_waterfall_with_credentials(&units, &ledger, Some(&known), now + 1_000);
+        let byo2 = wf2.iter().find(|t| t.tier == SupplyTier::PaidByo).unwrap();
+        assert_eq!((byo2.total, byo2.healthy, byo2.cooled), (1, 0, 1));
     }
 }

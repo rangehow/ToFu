@@ -427,8 +427,11 @@ impl FrontHost {
         let status = match decision {
             GateDecision::Allow(Some(principal)) => {
                 if let Some(owner_id) = principal.owner_user_id.filter(|owner| *owner > 0) {
-                    let abort = self.native_routes.as_ref().cloned().map(
-                        |routes| -> crate::push::socket::AbortTask {
+                    let can_abort = principal.has_scope("chat") || principal.has_scope("tasks");
+                    let abort = can_abort
+                        .then(|| self.native_routes.as_ref().cloned())
+                        .flatten()
+                        .map(|routes| -> crate::push::socket::AbortTask {
                             Box::new(move |task_id| {
                                 let routes = Arc::clone(&routes);
                                 let task_id = task_id.to_owned();
@@ -460,8 +463,7 @@ impl FrontHost {
                                     });
                                 }
                             })
-                        },
-                    );
+                        });
                     let request_id = resolve_request_id(request.headers(), request.uri().query());
                     return push
                         .handle_native(
@@ -475,7 +477,9 @@ impl FrontHost {
                 }
                 StatusCode::UNAUTHORIZED
             }
-            GateDecision::ForbiddenCrossSite => StatusCode::FORBIDDEN,
+            GateDecision::Forbidden { .. } | GateDecision::ForbiddenCrossSite => {
+                StatusCode::FORBIDDEN
+            }
             GateDecision::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::UNAUTHORIZED,
         };

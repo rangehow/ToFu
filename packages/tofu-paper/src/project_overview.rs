@@ -8,9 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
@@ -181,11 +181,17 @@ pub struct PaperFileStamp {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(unix)]
+    nlink: u64,
     len: u64,
     #[cfg(unix)]
     mtime_sec: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(not(unix))]
     modified_ns: Option<u128>,
     is_dir: bool,
@@ -202,9 +208,12 @@ impl PaperFileStamp {
             Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                nlink: meta.nlink(),
                 len: meta.len(),
                 mtime_sec: meta.mtime(),
                 mtime_nsec: meta.mtime_nsec(),
+                ctime_sec: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
                 is_dir: ft.is_dir(),
                 is_file: ft.is_file(),
                 is_symlink: ft.is_symlink(),
@@ -238,8 +247,11 @@ impl PaperFileStamp {
         {
             hasher.update(self.dev.to_le_bytes());
             hasher.update(self.ino.to_le_bytes());
+            hasher.update(self.nlink.to_le_bytes());
             hasher.update(self.mtime_sec.to_le_bytes());
             hasher.update(self.mtime_nsec.to_le_bytes());
+            hasher.update(self.ctime_sec.to_le_bytes());
+            hasher.update(self.ctime_nsec.to_le_bytes());
         }
         #[cfg(not(unix))]
         {
@@ -266,6 +278,8 @@ impl PaperFileStamp {
 pub struct ProjectWatchManifest {
     pub used_git: bool,
     pub captured_git_snapshot: bool,
+    pub untracked_files_digest: Option<[u8; 32]>,
+    pub git_status_digest: Option<[u8; 32]>,
     pub watched_dirs: Vec<(PathBuf, Option<PaperFileStamp>)>,
     pub watched_files: Vec<(PathBuf, Option<PaperFileStamp>)>,
     pub nested_git_markers: Vec<(PathBuf, Option<PaperFileStamp>)>,
@@ -301,6 +315,8 @@ pub fn watched_stamps_unchanged(entries: &[(PathBuf, Option<PaperFileStamp>)]) -
 struct WatchRecorder {
     used_git: bool,
     captured_git_snapshot: bool,
+    untracked_files_digest: Option<[u8; 32]>,
+    git_status_digest: Option<[u8; 32]>,
     dirs: BTreeMap<PathBuf, Option<PaperFileStamp>>,
     files: BTreeMap<PathBuf, Option<PaperFileStamp>>,
     nested_git_markers: BTreeMap<PathBuf, Option<PaperFileStamp>>,
@@ -339,6 +355,8 @@ impl WatchRecorder {
         ProjectWatchManifest {
             used_git: self.used_git,
             captured_git_snapshot: self.captured_git_snapshot,
+            untracked_files_digest: self.untracked_files_digest,
+            git_status_digest: self.git_status_digest,
             watched_dirs: self.dirs.into_iter().collect(),
             watched_files: self.files.into_iter().collect(),
             nested_git_markers: self.nested_git_markers.into_iter().collect(),
@@ -1579,40 +1597,271 @@ fn scan_gitignored_pdfs_in_build_dirs(
     }
 }
 
+#[cfg(test)]
+static TEST_GIT_INVOCATIONS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<Vec<String>>>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn record_test_git_invocation(root: &Path, args: &[&str]) {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--no-optional-locks".to_owned());
+    full.extend(args.iter().map(|s| (*s).to_owned()));
+    let mut guard = TEST_GIT_INVOCATIONS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.entry(root.to_path_buf()).or_default().push(full);
+}
+
+fn run_git_readonly(root: &Path, args: &[&str]) -> Option<Output> {
+    #[cfg(test)]
+    record_test_git_invocation(root, args);
+    Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .ok()
+}
+
+fn git_untracked_entries_stdout(root: &Path) -> Option<Vec<u8>> {
+    let out = run_git_readonly(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ],
+    )?;
+    out.status.success().then_some(out.stdout)
+}
+
+fn git_tracked_status_stdout(root: &Path) -> Option<Vec<u8>> {
+    let out = run_git_readonly(root, &["status", "--porcelain", "--untracked-files=no"])?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// SHA-256 digest of collapsed untracked entries (`git --no-optional-locks ls-files -z
+/// --others --exclude-standard --directory --no-empty-directory`) for exact cache
+/// invalidation without descending into untracked directory trees via bare wildcard globs.
+pub fn git_untracked_files_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    git_untracked_entries_stdout(canon_root).map(|bytes| Sha256::digest(&bytes).into())
+}
+
+/// SHA-256 digest of tracked repository status (`git --no-optional-locks status --porcelain
+/// --untracked-files=no`) matching [`ProjectWatchManifest::git_status_digest`].
+pub fn git_tracked_status_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    git_tracked_status_stdout(canon_root).map(|bytes| Sha256::digest(&bytes).into())
+}
+
+fn git_check_ignored_rel_paths(root: &Path, rel_paths: &[String]) -> Option<HashSet<String>> {
+    if rel_paths.is_empty() {
+        return Some(HashSet::new());
+    }
+    const ARGS: &[&str] = &["check-ignore", "-z", "--stdin"];
+    #[cfg(test)]
+    record_test_git_invocation(root, ARGS);
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .args(ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let (write_ok, read_buf) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> bool {
+            for rel in rel_paths {
+                if stdin.write_all(rel.as_bytes()).is_err() || stdin.write_all(&[0]).is_err() {
+                    return false;
+                }
+            }
+            drop(stdin);
+            true
+        });
+        let mut buf = Vec::new();
+        let read_res = stdout.read_to_end(&mut buf);
+        let wrote = writer.join().unwrap_or(false);
+        (wrote, read_res.ok().map(|_| buf))
+    });
+    let status = child.wait().ok()?;
+    let buf = read_buf?;
+    if !write_ok || !matches!(status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let mut ignored = HashSet::new();
+    for raw in buf.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        if let Ok(rel) = std::str::from_utf8(raw) {
+            ignored.insert(rel.to_owned());
+        }
+    }
+    Some(ignored)
+}
+
+fn read_git_pointer_line(path: &Path) -> Option<String> {
+    const MAX_POINTER_BYTES: usize = 4096;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_POINTER_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_POINTER_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.lines().next().unwrap_or("").trim().to_owned())
+}
+
+fn repo_has_local_git_excludes(canon_root: &Path) -> bool {
+    if fs::symlink_metadata(canon_root.join(".gitignore")).is_ok() {
+        return true;
+    }
+    let dot_git = canon_root.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    let git_dir = if meta.file_type().is_dir() {
+        dot_git
+    } else if meta.file_type().is_file() {
+        let Some(line) = read_git_pointer_line(&dot_git) else {
+            return false;
+        };
+        let Some(raw) = line.strip_prefix("gitdir:").map(str::trim) else {
+            return false;
+        };
+        if raw.is_empty() {
+            return false;
+        }
+        let cand = PathBuf::from(raw);
+        if cand.is_absolute() {
+            cand
+        } else {
+            canon_root.join(cand)
+        }
+    } else {
+        return false;
+    };
+    let common_dir = match read_git_pointer_line(&git_dir.join("commondir")) {
+        Some(raw) if !raw.is_empty() => {
+            let cand = PathBuf::from(&raw);
+            if cand.is_absolute() {
+                cand
+            } else {
+                git_dir.join(cand)
+            }
+        }
+        _ => git_dir,
+    };
+    let Ok(file) = fs::File::open(common_dir.join("info/exclude")) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            return true;
+        }
+        line.clear();
+    }
+    false
+}
+
+fn is_skipped_untracked_dir_name(name: &str) -> bool {
+    name == ".tofu"
+        || name.starts_with('.')
+        || SOURCE_SKIP_DIRS.contains(&name.to_ascii_lowercase().as_str())
+}
+
+fn has_skipped_untracked_dir_segment(dir_rel: &str) -> bool {
+    dir_rel.split('/').any(is_skipped_untracked_dir_name)
+}
+
+fn has_skipped_untracked_parent_dir(file_rel: &str) -> bool {
+    file_rel
+        .rsplit_once('/')
+        .is_some_and(|(parent, _)| has_skipped_untracked_dir_segment(parent))
+}
+
+fn matches_paper_git_pathspec(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".tex")
+        || lower.ends_with(".ltx")
+        || lower.ends_with(".bib")
+        || lower.ends_with(".pdf")
+        || lower.contains("paper_review")
+        || lower.contains("paper_check")
+        || lower.ends_with("review.md")
+}
+
+fn resolve_safe_dir_under(canon_root: &Path, dir_rel: &str) -> Option<PathBuf> {
+    let mut cursor = canon_root.to_path_buf();
+    for seg in dir_rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        cursor.push(seg);
+        let meta = fs::symlink_metadata(&cursor).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    Some(cursor)
+}
+
+struct CollectedProjectFiles {
+    tex_files: Vec<PathBuf>,
+    bib_files: Vec<PathBuf>,
+    pdf_files: Vec<PathBuf>,
+    review_files: Vec<PathBuf>,
+    untracked_relevant_files: Vec<String>,
+}
+
 fn collect_project_files_via_git(
     canon_root: &Path,
     recorder: &mut WatchRecorder,
-) -> Option<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+) -> Option<CollectedProjectFiles> {
     if !canon_root.join(".git").exists() {
         return None;
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(canon_root)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-        ])
-        .args(PAPER_GIT_PATHSPECS)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let mut cached_args: Vec<&str> = Vec::with_capacity(4 + PAPER_GIT_PATHSPECS.len());
+    cached_args.extend_from_slice(&["ls-files", "-z", "--cached", "--"]);
+    cached_args.extend_from_slice(PAPER_GIT_PATHSPECS);
+    let (cached_stdout, others_stdout) = std::thread::scope(|s| {
+        let others_handle = s.spawn(|| git_untracked_entries_stdout(canon_root));
+        let cached = run_git_readonly(canon_root, &cached_args)
+            .filter(|out| out.status.success())
+            .map(|out| out.stdout);
+        let others = others_handle.join().ok().flatten();
+        (cached, others)
+    });
+    let cached_stdout = cached_stdout?;
+    let others_stdout = others_stdout?;
+    let untracked_digest: [u8; 32] = Sha256::digest(&others_stdout).into();
 
-    recorder.used_git = true;
-    recorder.record_dir(canon_root);
     let mut tex_files = Vec::new();
     let mut bib_files = Vec::new();
     let mut pdf_files = Vec::new();
     let mut review_files = Vec::new();
+    let mut untracked_relevant_files = Vec::new();
     let mut seen = HashSet::new();
 
-    for raw in output.stdout.split(|&b| b == 0) {
+    // 1. Tracked (index-only) paper files matching `PAPER_GIT_PATHSPECS`.
+    for raw in cached_stdout.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
         }
@@ -1642,6 +1891,202 @@ fn collect_project_files_via_git(
         );
     }
 
+    // 2. Untracked entries collapsed to directory boundaries; walk only non-skipped
+    //    untracked dirs in Rust so `.tofu/`, dot-dirs, `SOURCE_SKIP_DIRS`, and nested
+    //    `.git` repos are never traversed.
+    struct UntrackedDirNode {
+        path: PathBuf,
+        rel: String,
+        check_dir_ignores: bool,
+    }
+
+    let repo_has_excludes = repo_has_local_git_excludes(canon_root);
+    let mut current_level: Vec<UntrackedDirNode> = Vec::new();
+    let mut seen_untracked_dirs: HashSet<String> = HashSet::new();
+
+    for raw in others_stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if let Some(dir_rel) = rel.strip_suffix('/') {
+            if dir_rel.is_empty()
+                || has_skipped_untracked_dir_segment(dir_rel)
+                || !seen_untracked_dirs.insert(dir_rel.to_owned())
+            {
+                continue;
+            }
+            let Some(dir_path) = resolve_safe_dir_under(canon_root, dir_rel) else {
+                continue;
+            };
+            let nested_git = dir_path.join(".git");
+            if fs::symlink_metadata(&nested_git).is_ok() {
+                recorder.record_nested_git(&nested_git);
+                continue;
+            }
+            let mut check_dir_ignores = repo_has_excludes;
+            if let Some((parent_rel, _)) = dir_rel.rsplit_once('/') {
+                let mut ancestor = canon_root.to_path_buf();
+                for seg in parent_rel.split('/') {
+                    ancestor.push(seg);
+                    let gi = ancestor.join(".gitignore");
+                    if fs::symlink_metadata(&gi).is_ok() {
+                        recorder.record_file(&gi);
+                        check_dir_ignores = true;
+                    }
+                }
+            }
+            current_level.push(UntrackedDirNode {
+                path: dir_path,
+                rel: dir_rel.to_owned(),
+                check_dir_ignores,
+            });
+            continue;
+        }
+
+        if rel.starts_with(".tofu/") || has_skipped_untracked_parent_dir(rel) {
+            continue;
+        }
+        let file_name = rel.rsplit('/').next().unwrap_or(rel);
+        if file_name == ".gitignore" {
+            recorder.record_file(&canon_root.join(rel));
+            continue;
+        }
+        let is_paper = matches_paper_git_pathspec(file_name);
+        let is_relevant = is_manuscript_relevant_path(rel);
+        if !is_paper && !is_relevant {
+            continue;
+        }
+        let full = canon_root.join(rel);
+        let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, &full) else {
+            continue;
+        };
+        if is_relevant {
+            untracked_relevant_files.push(rel.to_owned());
+        }
+        if is_paper && seen.insert(resolved.clone()) {
+            if let Some(parent) = resolved.parent() {
+                recorder.record_dir(parent);
+            }
+            recorder.record_file_with_stamp(&resolved, PaperFileStamp::from_metadata(&meta));
+            classify_project_file(
+                resolved,
+                &mut tex_files,
+                &mut bib_files,
+                &mut pdf_files,
+                &mut review_files,
+            );
+        }
+    }
+
+    // BFS across non-skipped untracked directories, batch-filtering child directories
+    // through `git check-ignore` only when a root/ancestor/nested `.gitignore` or
+    // non-empty `info/exclude` applies to that subtree.
+    let mut raw_untracked_candidates: Vec<(PathBuf, String, bool, bool)> = Vec::new();
+    while !current_level.is_empty() {
+        let mut next_level: Vec<UntrackedDirNode> = Vec::new();
+        for node in current_level {
+            recorder.record_dir(&node.path);
+            let Ok(entries) = fs::read_dir(&node.path) else {
+                continue;
+            };
+            let mut child_check_ignores = node.check_dir_ignores;
+            let mut local_subdirs: Vec<(PathBuf, String)> = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                let path = entry.path();
+                if ft.is_dir() {
+                    if is_skipped_untracked_dir_name(name) {
+                        continue;
+                    }
+                    let nested_git = path.join(".git");
+                    if fs::symlink_metadata(&nested_git).is_ok() {
+                        recorder.record_nested_git(&nested_git);
+                        continue;
+                    }
+                    let child_rel = format!("{}/{name}", node.rel);
+                    local_subdirs.push((path, child_rel));
+                } else if ft.is_file() {
+                    if name == ".gitignore" {
+                        recorder.record_file(&path);
+                        child_check_ignores = true;
+                        continue;
+                    }
+                    let is_paper = matches_paper_git_pathspec(name);
+                    let child_rel = format!("{}/{name}", node.rel);
+                    let is_relevant = is_manuscript_relevant_path(&child_rel);
+                    if is_paper || is_relevant {
+                        raw_untracked_candidates.push((path, child_rel, is_paper, is_relevant));
+                    }
+                }
+            }
+            for (sub_path, sub_rel) in local_subdirs {
+                next_level.push(UntrackedDirNode {
+                    path: sub_path,
+                    rel: sub_rel,
+                    check_dir_ignores: child_check_ignores,
+                });
+            }
+        }
+        let dirs_to_check: Vec<String> = next_level
+            .iter()
+            .filter(|n| n.check_dir_ignores)
+            .map(|n| n.rel.clone())
+            .collect();
+        if !dirs_to_check.is_empty() {
+            let ignored_dirs = git_check_ignored_rel_paths(canon_root, &dirs_to_check)?;
+            next_level.retain(|n| !n.check_dir_ignores || !ignored_dirs.contains(&n.rel));
+        }
+        current_level = next_level;
+    }
+
+    if !raw_untracked_candidates.is_empty() {
+        let candidate_rels: Vec<String> = raw_untracked_candidates
+            .iter()
+            .map(|(_, rel, _, _)| rel.clone())
+            .collect();
+        let ignored_files = git_check_ignored_rel_paths(canon_root, &candidate_rels)?;
+        for (path, rel, is_paper, is_relevant) in raw_untracked_candidates {
+            if ignored_files.contains(&rel) {
+                continue;
+            }
+            let Some((resolved, meta)) = resolve_safe_regular_file(canon_root, &path) else {
+                continue;
+            };
+            if is_relevant {
+                untracked_relevant_files.push(rel);
+            }
+            if is_paper && seen.insert(resolved.clone()) {
+                if let Some(parent) = resolved.parent() {
+                    recorder.record_dir(parent);
+                }
+                recorder.record_file_with_stamp(&resolved, PaperFileStamp::from_metadata(&meta));
+                classify_project_file(
+                    resolved,
+                    &mut tex_files,
+                    &mut bib_files,
+                    &mut pdf_files,
+                    &mut review_files,
+                );
+            }
+        }
+    }
+
+    recorder.used_git = true;
+    recorder.untracked_files_digest = Some(untracked_digest);
+    recorder.record_dir(canon_root);
+
     scan_gitignored_pdfs_in_build_dirs(canon_root, &tex_files, &mut pdf_files, recorder);
     scan_tofu_review_receipts(canon_root, &mut review_files, recorder);
     for file in &review_files {
@@ -1656,13 +2101,18 @@ fn collect_project_files_via_git(
     pdf_files.dedup();
     review_files.sort();
     review_files.dedup();
-    Some((tex_files, bib_files, pdf_files, review_files))
+    untracked_relevant_files.sort();
+    untracked_relevant_files.dedup();
+    Some(CollectedProjectFiles {
+        tex_files,
+        bib_files,
+        pdf_files,
+        review_files,
+        untracked_relevant_files,
+    })
 }
 
-fn collect_project_files(
-    canon_root: &Path,
-    recorder: &mut WatchRecorder,
-) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+fn collect_project_files(canon_root: &Path, recorder: &mut WatchRecorder) -> CollectedProjectFiles {
     if let Some(git_files) = collect_project_files_via_git(canon_root, recorder) {
         return git_files;
     }
@@ -1741,7 +2191,13 @@ fn collect_project_files(
     pdf_files.dedup();
     review_files.sort();
     review_files.dedup();
-    (tex_files, bib_files, pdf_files, review_files)
+    CollectedProjectFiles {
+        tex_files,
+        bib_files,
+        pdf_files,
+        review_files,
+        untracked_relevant_files: Vec::new(),
+    }
 }
 
 fn resolve_tex_input_path(canon_root: &Path, base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
@@ -2802,46 +3258,72 @@ fn is_manuscript_relevant_path(rel: &str) -> bool {
 struct GitRepoSnapshot {
     changed: Vec<(String, &'static str, Option<i64>)>,
     recent_commits: Vec<PaperRecentCommit>,
+    status_digest: Option<[u8; 32]>,
 }
 
-fn capture_git_repo_snapshot(root: &Path) -> Option<GitRepoSnapshot> {
+fn capture_git_repo_snapshot(
+    root: &Path,
+    untracked_relevant: &[String],
+) -> Option<GitRepoSnapshot> {
     if !root.join(".git").exists() {
         return None;
     }
+    let (status_stdout, log_out) = std::thread::scope(|s| {
+        let log_handle = s.spawn(|| {
+            run_git_readonly(
+                root,
+                &[
+                    "log",
+                    "-n",
+                    "6",
+                    "--date=unix",
+                    "--name-only",
+                    "--pretty=format:COMMIT%x1f%h%x1f%ct%x1f%s",
+                ],
+            )
+        });
+        let status = git_tracked_status_stdout(root);
+        let log = log_handle.join().ok().flatten();
+        (status, log)
+    });
+
     let mut changed = Vec::new();
     let mut seen_changed = HashSet::new();
-    if let Ok(status_out) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .output()
-    {
-        if status_out.status.success() {
-            let text = String::from_utf8_lossy(&status_out.stdout);
-            for line in text.lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let code = line[..2].trim();
-                let raw_path = line[3..].trim();
-                let rel = raw_path
-                    .rsplit(" -> ")
-                    .next()
-                    .unwrap_or(raw_path)
-                    .trim_matches('"')
-                    .to_owned();
-                if !is_manuscript_relevant_path(&rel) || !seen_changed.insert(rel.clone()) {
-                    continue;
-                }
-                let status = match code {
-                    "??" | "A" => "added",
-                    "D" => "deleted",
-                    _ => "modified",
-                };
-                let mtime = file_mtime_ms(&root.join(&rel));
-                changed.push((rel, status, mtime));
+    let status_digest = status_stdout
+        .as_ref()
+        .map(|bytes| Sha256::digest(bytes).into());
+    if let Some(status_bytes) = status_stdout {
+        let text = String::from_utf8_lossy(&status_bytes);
+        for line in text.lines() {
+            if line.len() < 4 {
+                continue;
             }
+            let code = line[..2].trim();
+            let raw_path = line[3..].trim();
+            let rel = raw_path
+                .rsplit(" -> ")
+                .next()
+                .unwrap_or(raw_path)
+                .trim_matches('"')
+                .to_owned();
+            if !is_manuscript_relevant_path(&rel) || !seen_changed.insert(rel.clone()) {
+                continue;
+            }
+            let status = match code {
+                "??" | "A" => "added",
+                "D" => "deleted",
+                _ => "modified",
+            };
+            let mtime = file_mtime_ms(&root.join(&rel));
+            changed.push((rel, status, mtime));
         }
+    }
+    for rel in untracked_relevant {
+        if !is_manuscript_relevant_path(rel) || !seen_changed.insert(rel.clone()) {
+            continue;
+        }
+        let mtime = file_mtime_ms(&root.join(rel));
+        changed.push((rel.clone(), "added", mtime));
     }
 
     // Prefer editable LaTeX/BibTeX sources ahead of compiled/binary artifacts.
@@ -2859,19 +3341,7 @@ fn capture_git_repo_snapshot(root: &Path) -> Option<GitRepoSnapshot> {
     });
 
     let mut recent_commits: Vec<PaperRecentCommit> = Vec::new();
-    if let Ok(log_out) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "log",
-            "-n",
-            "6",
-            "--date=unix",
-            "--name-only",
-            "--pretty=format:COMMIT%x1f%h%x1f%ct%x1f%s",
-        ])
-        .output()
-    {
+    if let Some(log_out) = log_out {
         if log_out.status.success() {
             let text = String::from_utf8_lossy(&log_out.stdout);
             let mut current: Option<PaperRecentCommit> = None;
@@ -2915,6 +3385,7 @@ fn capture_git_repo_snapshot(root: &Path) -> Option<GitRepoSnapshot> {
     Some(GitRepoSnapshot {
         changed,
         recent_commits,
+        status_digest,
     })
 }
 
@@ -4540,6 +5011,7 @@ struct DiscoveredPaperCandidates {
     pdf_files: Vec<PathBuf>,
     review_files: Vec<PathBuf>,
     main_tex_candidates: Vec<KeptTexCandidate>,
+    untracked_relevant_files: Vec<String>,
     excluded_aux_count: usize,
 }
 
@@ -4548,8 +5020,13 @@ fn discover_paper_candidates(
     canon_root: &Path,
     recorder: &mut WatchRecorder,
 ) -> DiscoveredPaperCandidates {
-    let (tex_files, bib_files, pdf_files, review_files) =
-        collect_project_files(canon_root, recorder);
+    let CollectedProjectFiles {
+        tex_files,
+        bib_files,
+        pdf_files,
+        review_files,
+        untracked_relevant_files,
+    } = collect_project_files(canon_root, recorder);
 
     // 1. Identify real LaTeX entrypoints (`\documentclass`) via bounded header reads,
     //    filtering out fixtures, standalone figure classes, auxiliary/template/backup
@@ -4714,6 +5191,7 @@ fn discover_paper_candidates(
                 artifacts: c.artifacts,
             })
             .collect(),
+        untracked_relevant_files,
         excluded_aux_count,
     }
 }
@@ -4762,9 +5240,10 @@ fn analyze_paper_project_inner(
             || !review_files.is_empty()
             || !input.retained_builds.is_empty())
     {
-        let snap = capture_git_repo_snapshot(&canon_root);
+        let snap = capture_git_repo_snapshot(&canon_root, &discovered.untracked_relevant_files);
         if let Some(ref s) = snap {
             recorder.captured_git_snapshot = true;
+            recorder.git_status_digest = s.status_digest;
             for (rel, _, _) in &s.changed {
                 recorder.record_file(&canon_root.join(rel));
             }
@@ -5696,6 +6175,215 @@ Body text that must never be swallowed into the title.
             serde_json::to_value(&first_pass).expect("patched json"),
             serde_json::to_value(&second_pass).expect("second pass json")
         );
+    }
+
+    #[test]
+    fn git_repo_discovery_skips_dot_and_nested_git_dirs_honors_gitignore_and_preserves_index() {
+        let tmp = TempDir::new().expect("tempdir");
+        let canon = fs::canonicalize(tmp.path()).expect("canon");
+        let git_ok = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.email", "test@example.com"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.name", "Test"])
+            .status();
+
+        let write = |rel: &str, body: &str| {
+            let full = canon.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(full, body).expect("write");
+        };
+        let tex = |title: &str| {
+            format!("\\documentclass{{article}}\n\\title{{{title}}}\n\\begin{{document}}Hi\\end{{document}}\n")
+        };
+
+        write("tracked.tex", &tex("Tracked Paper"));
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "tracked.tex"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["commit", "-qm", "init"])
+            .status();
+
+        // Untracked skipped trees must never be surfaced as manuscripts.
+        write("node_modules/pkg/noise.tex", &tex("Node Modules Noise"));
+        write("target/debug/noise.tex", &tex("Target Noise"));
+        write(".worktrees/w1/noise.tex", &tex("Worktree Noise"));
+        write(".hidden/noise.tex", &tex("Hidden Dotdir Noise"));
+        fs::create_dir_all(canon.join("nested_repo/.git")).expect("nested git");
+        write("nested_repo/noise.tex", &tex("Nested Repo Noise"));
+        write(
+            ".tofu/worktrees/lane/noise.tex",
+            &tex("Tofu Worktree Noise"),
+        );
+
+        // Normal untracked subdir + nested `.gitignore` (with negation) + empty subdir.
+        write("normal_untr/notes.txt", "keep dir non-empty\n");
+        write("normal_untr/sub/paper.tex", &tex("Normal Untracked Paper"));
+        write(
+            "normal_untr/nested_gi/.gitignore",
+            "ignored.tex\nign_dir/\nign_star/*\n!ign_star/kept.tex\n",
+        );
+        write("normal_untr/nested_gi/ignored.tex", &tex("Ignored Paper"));
+        write(
+            "normal_untr/nested_gi/ign_dir/drop.tex",
+            &tex("Ignored Dir Paper"),
+        );
+        write(
+            "normal_untr/nested_gi/ign_star/drop.tex",
+            &tex("Ignored Star Paper"),
+        );
+        write(
+            "normal_untr/nested_gi/ign_star/kept.tex",
+            &tex("Kept Negated Paper"),
+        );
+        fs::create_dir_all(canon.join("normal_untr/nested_gi/empty_sub")).expect("empty_sub");
+
+        // Make `.git/index` stat-dirty by shifting tracked.tex mtime without altering contents.
+        let past = UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        fs::File::options()
+            .write(true)
+            .open(canon.join("tracked.tex"))
+            .expect("open tracked")
+            .set_modified(past)
+            .expect("set_modified");
+        let index_before = PaperFileStamp::from_symlink_path(&canon.join(".git/index"));
+
+        let input = PaperOverviewInput {
+            project_id: "git-opt".to_owned(),
+            project_path: canon.clone(),
+            project_name: "git-opt".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let (overview, manifest) = analyze_paper_project_with_manifest(&input);
+        assert!(manifest.used_git);
+        assert!(manifest.captured_git_snapshot);
+
+        // `--no-optional-locks` must leave a stat-dirty `.git/index` untouched.
+        assert_eq!(
+            PaperFileStamp::from_symlink_path(&canon.join(".git/index")),
+            index_before,
+            "read-only analysis must not rewrite .git/index"
+        );
+
+        let paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .filter_map(|m| m.main_tex_path.as_deref())
+            .collect();
+        assert_eq!(
+            paths,
+            BTreeSet::from([
+                "normal_untr/nested_gi/ign_star/kept.tex",
+                "normal_untr/sub/paper.tex",
+                "tracked.tex",
+            ])
+        );
+
+        let watched_dirs: BTreeSet<&Path> = manifest
+            .watched_dirs
+            .iter()
+            .map(|(p, _)| p.as_path())
+            .collect();
+        assert!(watched_dirs.contains(canon.join("normal_untr").as_path()));
+        assert!(watched_dirs.contains(canon.join("normal_untr/sub").as_path()));
+        assert!(watched_dirs.contains(canon.join("normal_untr/nested_gi").as_path()));
+        assert!(watched_dirs.contains(canon.join("normal_untr/nested_gi/empty_sub").as_path()));
+        assert!(!watched_dirs.contains(canon.join("node_modules").as_path()));
+        assert!(!watched_dirs.contains(canon.join(".worktrees").as_path()));
+        assert!(!watched_dirs.contains(canon.join("nested_repo").as_path()));
+        assert!(!watched_dirs.contains(canon.join("normal_untr/nested_gi/ign_dir").as_path()));
+
+        let nested_markers: BTreeSet<&Path> = manifest
+            .nested_git_markers
+            .iter()
+            .map(|(p, _)| p.as_path())
+            .collect();
+        assert!(nested_markers.contains(canon.join("nested_repo/.git").as_path()));
+
+        // Untracked manuscript file discovered in the walk is merged into recent changes.
+        let changed_paths: BTreeSet<&str> = overview
+            .manuscripts
+            .iter()
+            .flat_map(|m| m.recent_changes.changed_files.iter())
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(changed_paths.contains("normal_untr/sub/paper.tex"));
+
+        // Verify exact git invocations & reused digests before running validation helpers.
+        let invocations = TEST_GIT_INVOCATIONS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.get(&canon).cloned())
+            .unwrap_or_default();
+        assert!(!invocations.is_empty());
+        for argv in &invocations {
+            assert_eq!(
+                argv.first().map(String::as_str),
+                Some("--no-optional-locks"),
+                "every git call must pass --no-optional-locks: {argv:?}"
+            );
+            if argv.iter().any(|a| a == "ls-files") && argv.iter().any(|a| a == "--others") {
+                for spec in PAPER_GIT_PATHSPECS {
+                    assert!(
+                        !argv.iter().any(|a| a == spec),
+                        "ls-files --others must not pass bare wildcard pathspec {spec}: {argv:?}"
+                    );
+                }
+            }
+        }
+        assert!(invocations
+            .iter()
+            .any(|a| a.iter().any(|s| s == "--cached")));
+        assert!(invocations.iter().any(|a| {
+            a.iter().any(|s| s == "--others")
+                && a.iter().any(|s| s == "--directory")
+                && a.iter().any(|s| s == "--no-empty-directory")
+        }));
+        assert!(invocations.iter().any(|a| {
+            a.iter().any(|s| s == "status") && a.iter().any(|s| s == "--untracked-files=no")
+        }));
+
+        assert!(manifest.untracked_files_digest.is_some());
+        assert_eq!(
+            manifest.untracked_files_digest,
+            git_untracked_files_digest(&canon)
+        );
+        assert!(manifest.git_status_digest.is_some());
+        assert_eq!(
+            manifest.git_status_digest,
+            git_tracked_status_digest(&canon)
+        );
+
+        let (summary, summary_manifest) = analyze_paper_project_summary_with_manifest(&input);
+        assert!(summary.is_some());
+        assert_eq!(
+            summary_manifest.untracked_files_digest,
+            manifest.untracked_files_digest
+        );
+        assert!(summary_manifest.git_status_digest.is_none());
     }
 
     #[test]

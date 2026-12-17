@@ -91,26 +91,54 @@ fn re_field_head() -> &'static Regex {
     })
 }
 
-fn re_cite() -> &'static Regex {
+fn re_cite_command() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
             // Consume TeX line breaks as pairs so the second slash cannot start a command.
-            r"\\\\|\\(?:[Cc]ite(?:p|t|alt|alp|author)?(?:\s*\*)?|citeyear|citeyearpar",
+            r"\\\\|\\(?:citeyear(?:par)?|[Cc]ite(?:p|t|alt|alp|author)?(?:\s*\*)?",
             r"|parencite|textcite|autocite|footcite|smartcite|supercite|nocite)",
-            r"\s*(?:\[[^\]]{0,200}\]\s*)*\{([^}]{1,2000})\}",
         ))
         .expect("static regex")
     })
+}
+
+// A nested command's notes must close inside the outer note. Bounding each
+// scan there avoids revisiting a long chain of following optional arguments.
+fn after_citation_note(note: &str) -> Option<&str> {
+    const MAX_NOTE_CHARS: usize = 200;
+    let mut depth = 1;
+    for (i, ch) in note.char_indices().take(MAX_NOTE_CHARS + 1) {
+        match ch {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => continue,
+        }
+        if depth == 0 {
+            return Some(&note[i + 1..]);
+        }
+    }
+    None
+}
+
+fn citation_group(args: &str) -> Option<&str> {
+    static KEYS: OnceLock<Regex> = OnceLock::new();
+    let mut args = args.trim_start();
+    while let Some(note) = args.strip_prefix('[') {
+        args = after_citation_note(note)?.trim_start();
+    }
+    let keys = KEYS.get_or_init(|| Regex::new(r"^\{([^}]{1,2000})\}").expect("static regex"));
+    Some(keys.captures(args)?.get(1)?.as_str())
 }
 
 /// Literal citation keys and their command's one-based line in comment-stripped TeX.
 pub(crate) fn citation_keys(text: &str) -> impl Iterator<Item = (&str, usize)> {
     let mut line = 1;
     let mut previous = 0;
-    re_cite()
-        .captures_iter(text)
-        .filter_map(|cap| Some((cap.get_match().start(), cap.get(1)?.as_str())))
+    re_cite_command()
+        .find_iter(text)
+        .filter(|command| command.as_str() != r"\\")
+        .filter_map(|command| Some((command.start(), citation_group(&text[command.end()..])?)))
         .flat_map(move |(start, group)| {
             line += text[previous..start].matches('\n').count();
             previous = start;
@@ -2971,6 +2999,18 @@ mod deep_pass2_tests {
     }
 
     #[test]
+    fn citations_in_optional_notes_keep_their_own_lines() {
+        let tex = strip_tex_comments(
+            r"\citep*[see \\cite{escaped} % \cite{commented}
+  \citeauthor{missing}]{known}",
+        );
+        assert_eq!(
+            citation_keys(&tex).collect::<Vec<_>>(),
+            [("known", 1), ("missing", 2)]
+        );
+    }
+
+    #[test]
     fn starred_citations_resolve_keys_and_locate_missing_ones() {
         let tex = r"% \citep*{commented}
 \citet*{known}
@@ -2995,14 +3035,14 @@ mod deep_pass2_tests {
         let dir = tempfile::tempdir().unwrap();
         let tex = r"\% \Citet *{known}
 \citep* [see] % \citep*{commented}
-  [p.~2]{missing, sibling}
+  [p.~2, \citeyearpar[cf.]{nested}]{missing, sibling}
 \\citep*{literal} \citep**{invalid} \citepExtra{other}
 \\% \citep*{after-break}
 \newcommand{\mycite}[1]{\citep*{#1}}";
         std::fs::write(dir.path().join("main.tex"), tex).unwrap();
         std::fs::write(
             dir.path().join("refs.bib"),
-            "@misc{known,}\n@misc{sibling,}",
+            "@misc{known,}\n@misc{sibling,}\n@misc{nested,}",
         )
         .unwrap();
 

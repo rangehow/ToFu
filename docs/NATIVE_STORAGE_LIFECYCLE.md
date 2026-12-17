@@ -839,6 +839,9 @@ the resident host was still serving an admitted engine.
 
 Decision: the manager prepares the storage engine and the frontend in separate
 children (`tofu ctl prepare-frontend --parts storage-engine|frontend`).
+When `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority, the manager
+prepares only the frontend. It leaves the connection document and the external
+authority under their owner's lifecycle.
 When engine preparation fails and this manager owns a ready storage host
 whose engine shares this source's storage contract (`native_engine.retention_refusal`,
 see "Engine certification gate"), `LifecycleManager.restart` retains that host
@@ -890,6 +893,11 @@ the same engine deployment path used by rollback. The deployment is audited as
 line. The publisher verifies the staged bytes against the approved digest
 before replacing the deployed executable, its pins and the build receipt.
 Configured external engines remain under their owner's publication path.
+The store-feature gate checks the data directory selected for the launch.
+It also checks packaged engines when checkout sources are absent. The resident
+rechecks the planned store immediately before launching, to catch features
+written after preparation. Automatic TofuDB rollback uses the failed resident's
+recorded root or derives it from the authority directory in older plans.
 When preparation uses a separate committed source snapshot, preflight uses
 that snapshot's storage contract. An older engine can be kept
 only if its digest is bound to that contract by its deployment receipt or a

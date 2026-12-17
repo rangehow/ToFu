@@ -122,3 +122,120 @@ describe('backend-unavailable transport gate', () => {
     await expect(reqB).resolves.toEqual({ ok: true, availability: 'available' });
   });
 });
+
+describe('Colab problem recovery fields', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('keeps the action URL and provider-specific code in the typed problem', async () => {
+    const endpoint = '/api/v4/resources/colab';
+    const problem = { type: 'urn:tofu:problem:COLAB_API_DISABLED', title: 'Google Colab',
+      status: 409, code: 'COLAB_API_DISABLED', detail: 'Enable Colab', instance: endpoint, requestId: 'test',
+      action_url: 'https://console.cloud.google.com/apis/library/colaboratory.googleapis.com?project=demo' };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(problem),
+      { status: 409, headers: { 'content-type': 'application/problem+json' } })));
+    await expect(request(endpoint, { onError: 'throw' })).rejects.toMatchObject({ problem });
+  });
+});
+
+describe('onError:null warning filtering', () => {
+  afterEach(() => {
+    observeBackendUnavailable(null);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  function stubAbortableFetch() {
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      const rejectAbort = () => reject(
+        init?.signal?.reason ?? new DOMException('signal is aborted without reason', 'AbortError'),
+      );
+      if (init?.signal?.aborted) {
+        rejectAbort();
+        return;
+      }
+      init?.signal?.addEventListener('abort', rejectAbort, { once: true });
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('returns null without calling console.warn when the caller aborts userSignal', async () => {
+    stubAbortableFetch();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    const controller = new AbortController();
+    const pending = request('/api/v4/paper/project-asset', {
+      onError: 'null',
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(pending).resolves.toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('signal is aborted without reason', 'AbortError'));
+    await expect(request('/api/v4/paper/project-asset', {
+      onError: 'null',
+      signal: preAborted.signal,
+    })).resolves.toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('still calls console.warn for timeout, network, HTTP error, and non-caller AbortError', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    // 1. Timeout (with an active caller signal that did NOT abort)
+    vi.useFakeTimers();
+    stubAbortableFetch();
+    const activeController = new AbortController();
+    const timedOut = request('/api/v4/items', {
+      onError: 'null',
+      timeout: 10,
+      signal: activeController.signal,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(timedOut).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+
+    // 2. Caller signal aborted with TimeoutError reason (classified as timeout, not aborted)
+    warn.mockClear();
+    stubAbortableFetch();
+    const timeoutReasonController = new AbortController();
+    const timeoutReasonReq = request('/api/v4/items', {
+      onError: 'null',
+      signal: timeoutReasonController.signal,
+    });
+    timeoutReasonController.abort(new DOMException('signal timed out', 'TimeoutError'));
+    await expect(timeoutReasonReq).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // 3. Network error
+    warn.mockClear();
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await expect(request('/api/v4/items', { onError: 'null' })).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // 4. HTTP error
+    warn.mockClear();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('boom', { status: 500 })));
+    await expect(request('/api/v4/items', { onError: 'null' })).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // 5. Non-caller AbortError (no signal, and unaborted caller signal)
+    warn.mockClear();
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      throw new DOMException('The operation was aborted', 'AbortError');
+    }));
+    await expect(request('/api/v4/items', { onError: 'null' })).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    warn.mockClear();
+    const unaborted = new AbortController();
+    await expect(request('/api/v4/items', {
+      onError: 'null',
+      signal: unaborted.signal,
+    })).resolves.toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+});

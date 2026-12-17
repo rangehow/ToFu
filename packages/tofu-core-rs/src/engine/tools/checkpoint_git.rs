@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_paper::build_runner::toolchain::subprocess_output_max_bytes;
 
 use super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT;
@@ -109,22 +110,12 @@ pub fn shadow_store_dir(canonical_ws: &Path, store_root: Option<&Path>) -> PathB
     }
 }
 
-fn run_shadow_git(
+fn build_shadow_git_command(
     git_dir: &Path,
     work_tree: Option<&Path>,
     index_file: Option<&Path>,
     args: &[&str],
-) -> Result<Vec<u8>, String> {
-    shadow_git_input(git_dir, work_tree, index_file, args, None)
-}
-
-fn shadow_git_input(
-    git_dir: &Path,
-    work_tree: Option<&Path>,
-    index_file: Option<&Path>,
-    args: &[&str],
-    input: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
+) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_DIR", git_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -153,8 +144,13 @@ fn shadow_git_input(
         cmd.env("GIT_INDEX_FILE", idx);
     }
     cmd.args(args);
-    let output = tofu_project::git_lanes_engine::git_output_with_input(&mut cmd, input)
-        .map_err(|err| format!("failed to execute git: {err}"))?;
+    cmd
+}
+
+fn finish_shadow_git_output(
+    args: &[&str],
+    output: std::process::Output,
+) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -166,6 +162,98 @@ fn shadow_git_input(
         ));
     }
     Ok(output.stdout)
+}
+
+fn run_shadow_git(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    shadow_git_input(git_dir, work_tree, index_file, args, None)
+}
+
+fn shadow_git_input(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = build_shadow_git_command(git_dir, work_tree, index_file, args);
+    let output = tofu_project::git_lanes_engine::git_output_with_input(&mut cmd, input)
+        .map_err(|err| format!("failed to execute git: {err}"))?;
+    finish_shadow_git_output(args, output)
+}
+
+fn run_shadow_git_bounded(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+) -> Result<Vec<u8>, String> {
+    shadow_git_input_bounded(git_dir, work_tree, index_file, args, None)
+}
+
+fn shadow_git_input_bounded(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    shadow_git_input_with_limits(
+        git_dir,
+        work_tree,
+        index_file,
+        args,
+        input,
+        DEFAULT_DOMAIN_CLI_TIMEOUT,
+        subprocess_output_max_bytes(),
+    )
+}
+
+fn shadow_git_input_with_limits(
+    git_dir: &Path,
+    work_tree: Option<&Path>,
+    index_file: Option<&Path>,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = build_shadow_git_command(git_dir, work_tree, index_file, args);
+    let output = tofu_project::git_lanes_engine::git_output_with_input_bounded(
+        &mut cmd,
+        input,
+        timeout,
+        max_output_bytes,
+    )
+    .map_err(|err| format!("failed to execute git: {err}"))?;
+    finish_shadow_git_output(args, output)
+}
+
+fn read_regular_file_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let (file, meta) = super::media_provider_exec::open_regular_file_nofollow(path, label)?;
+    let limit = MAX_FRAME_BODY_BYTES as u64;
+    if meta.len() > limit {
+        return Err(format!(
+            "{label} '{}' exceeds maximum size of {MAX_FRAME_BODY_BYTES} bytes (got {} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read {label} '{}': {err}", path.display()))?;
+    if bytes.len() > MAX_FRAME_BODY_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds maximum size of {MAX_FRAME_BODY_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 fn diff_repository(canonical_ws: &Path, store_dir: &Path, live: bool) -> Result<PathBuf, String> {
@@ -388,7 +476,12 @@ fn prepare_shadow_excludes(
 // membership with an EMPTY index every time and let Git resolve attributes,
 // including nested/ignored .gitattributes, before reusing any stat entries.
 fn staging_inputs(git_dir: &Path, workspace: &Path, empty: &Path) -> Option<(Vec<u8>, Sha256)> {
-    let paths = run_shadow_git(
+    // Validate and read `config` before spawning `git` so a symlink, FIFO, or
+    // oversized config fails closed immediately instead of stalling `git` or
+    // following the link.
+    let config_bytes =
+        read_regular_file_bounded(&git_dir.join("config"), "shadow git config").ok()?;
+    let paths = run_shadow_git_bounded(
         git_dir,
         Some(workspace),
         Some(empty),
@@ -400,7 +493,7 @@ fn staging_inputs(git_dir: &Path, workspace: &Path, empty: &Path) -> Option<(Vec
     if paths.split(|b| *b == 0).any(|p| p.ends_with(b"/")) {
         return None;
     }
-    let attrs = shadow_git_input(
+    let attrs = shadow_git_input_bounded(
         git_dir,
         Some(workspace),
         Some(empty),
@@ -419,7 +512,7 @@ fn staging_inputs(git_dir: &Path, workspace: &Path, empty: &Path) -> Option<(Vec
     let mut hash = Sha256::new();
     hash.update(Sha256::digest(&paths));
     hash.update(Sha256::digest(attrs));
-    hash.update(Sha256::digest(fs::read(git_dir.join("config")).ok()?));
+    hash.update(Sha256::digest(config_bytes));
     Some((paths, hash))
 }
 
@@ -439,7 +532,7 @@ fn capture_workspace_tree(git_dir: &Path, canonical_ws: &Path) -> Result<String,
     // Verify the actual linked bytes, so a torn cache pair or another process
     // publishing a different index can only cause a cold capture.
     let candidate = scratch.path().join("candidate");
-    let previous = fs::read(&seal).ok();
+    let previous = read_regular_file_bounded(&seal, "shadow git capture seal").ok();
     let warm = inputs.is_some()
         && previous.is_some()
         && fs::hard_link(&cached, &candidate).is_ok()
@@ -455,7 +548,7 @@ fn capture_workspace_tree(git_dir: &Path, canonical_ws: &Path) -> Result<String,
         Some(&tmp_idx),
         &["add", "-A", "--", "."],
     )?;
-    let out = run_shadow_git(git_dir, Some(canonical_ws), Some(&tmp_idx), &["write-tree"])?;
+    let out = run_shadow_git_bounded(git_dir, Some(canonical_ws), Some(&tmp_idx), &["write-tree"])?;
     let oid = String::from_utf8_lossy(&out).trim().to_owned();
     if oid.len() < 40 {
         return Err(format!("unexpected git write-tree output: {oid:?}"));
@@ -464,7 +557,7 @@ fn capture_workspace_tree(git_dir: &Path, canonical_ws: &Path) -> Result<String,
         // Bind only an index with exactly the observed membership. This
         // catches path changes between discovery and Git's staging pass.
         if (!warm || Some(&next[..]) != previous.as_deref())
-            && run_shadow_git(
+            && run_shadow_git_bounded(
                 git_dir,
                 Some(canonical_ws),
                 Some(&tmp_idx),
@@ -2002,7 +2095,7 @@ fn build_checkpoint(
     let short = &tree_oid[..8.min(tree_oid.len())];
     let id = format!("cp-{seq:04}-{short}");
     let ref_name = format!("refs/tofu/checkpoints/{id}");
-    run_shadow_git(git_dir, None, None, &["update-ref", &ref_name, &commit_oid])?;
+    run_shadow_git_bounded(git_dir, None, None, &["update-ref", &ref_name, &commit_oid])?;
     let changed_files = files.len();
     let record = CheckpointRecord {
         id,
@@ -3081,5 +3174,196 @@ mod tests {
         )
         .expect_err("truncated commit-tree stdout must be rejected");
         assert!(err.contains("output limit"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+    }
+
+    #[cfg(unix)]
+    fn run_with_fifo_watchdog<T, F>(fifo_path: &Path, timeout: Duration, f: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(val) => {
+                handle.join().expect("worker thread exited cleanly");
+                val
+            }
+            Err(_) => {
+                // Unblock a stuck O_RDONLY open on the FIFO so the worker exits instead of leaking.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo_path);
+                let _ = handle.join();
+                panic!("operation blocked on FIFO {}", fifo_path.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_shadow_git_config_and_seal_reject_symlink_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("hello.txt"), "world\n").unwrap();
+        let git_dir = ensure_shadow_repo(ws.path(), store.path()).unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty = empty_dir.path().join("empty");
+
+        // Warm up once to produce capture.index and capture.sha256.
+        let first_tree = capture_workspace_tree(&git_dir, ws.path()).unwrap();
+        let seal = git_dir.join("capture.sha256");
+        let config = git_dir.join("config");
+        assert!(seal.is_file());
+        assert!(config.is_file());
+
+        // 1. Symlink at git_dir/config causes staging_inputs to fail closed (None).
+        let config_bytes = fs::read(&config).unwrap();
+        let real_config = store.path().join("real-config");
+        fs::write(&real_config, &config_bytes).unwrap();
+        fs::remove_file(&config).unwrap();
+        symlink(&real_config, &config).unwrap();
+        assert!(
+            staging_inputs(&git_dir, ws.path(), &empty).is_none(),
+            "staging_inputs must reject symlinked config"
+        );
+
+        // 2. FIFO at git_dir/config does not block and returns None.
+        fs::remove_file(&config).unwrap();
+        make_fifo(&config);
+        let git_for_fifo = git_dir.clone();
+        let ws_for_fifo = ws.path().to_path_buf();
+        let empty_for_fifo = empty.clone();
+        let fifo_res = run_with_fifo_watchdog(&config, Duration::from_secs(10), move || {
+            staging_inputs(&git_for_fifo, &ws_for_fifo, &empty_for_fifo).is_some()
+        });
+        assert!(!fifo_res, "staging_inputs must reject FIFO config");
+        fs::remove_file(&config).unwrap();
+        fs::write(&config, &config_bytes).unwrap();
+        assert!(
+            staging_inputs(&git_dir, ws.path(), &empty).is_some(),
+            "normal staging_inputs must succeed"
+        );
+
+        // 3. Symlink at capture.sha256 must not be followed for a warm hit; capture falls back cold and replaces it.
+        let seal_bytes = fs::read(&seal).unwrap();
+        let real_seal = store.path().join("real-seal");
+        fs::write(&real_seal, &seal_bytes).unwrap();
+        fs::remove_file(&seal).unwrap();
+        symlink(&real_seal, &seal).unwrap();
+        assert_eq!(
+            capture_workspace_tree(&git_dir, ws.path()).unwrap(),
+            first_tree
+        );
+        assert!(
+            !fs::symlink_metadata(&seal)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlinked seal must be rejected and replaced on cold capture"
+        );
+
+        // 4. FIFO at capture.sha256 must not block read_regular_file_bounded or capture_workspace_tree.
+        fs::remove_file(&seal).unwrap();
+        make_fifo(&seal);
+        let seal_for_read = seal.clone();
+        let seal_read_err = run_with_fifo_watchdog(&seal, Duration::from_secs(5), move || {
+            read_regular_file_bounded(&seal_for_read, "shadow git capture seal").unwrap_err()
+        });
+        assert!(
+            seal_read_err.contains("regular file"),
+            "unexpected seal FIFO error: {seal_read_err}"
+        );
+        let git_for_seal = git_dir.clone();
+        let ws_for_seal = ws.path().to_path_buf();
+        let seal_tree = run_with_fifo_watchdog(&seal, Duration::from_secs(30), move || {
+            capture_workspace_tree(&git_for_seal, &ws_for_seal).unwrap()
+        });
+        assert_eq!(seal_tree, first_tree);
+        assert!(fs::symlink_metadata(&seal).unwrap().file_type().is_file());
+    }
+
+    #[test]
+    fn w30_shadow_git_bounded_rejects_oversize_and_timeout_while_normal_succeeds() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("a.txt"), "hello\n").unwrap();
+        let git_dir = ensure_shadow_repo(ws.path(), store.path()).unwrap();
+        let empty = scratch.path().join("empty");
+
+        // Oversized metadata file is rejected before reading.
+        let big = scratch.path().join("big-config");
+        let big_file = fs::File::create(&big).unwrap();
+        big_file.set_len((MAX_FRAME_BODY_BYTES as u64) + 1).unwrap();
+        let err = read_regular_file_bounded(&big, "shadow git config")
+            .expect_err("oversized metadata file must fail");
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        // Normal `staging_inputs` and bounded `write-tree` succeed.
+        assert!(staging_inputs(&git_dir, ws.path(), &empty).is_some());
+        let idx = scratch.path().join("idx");
+        run_shadow_git(
+            &git_dir,
+            Some(ws.path()),
+            Some(&idx),
+            &["add", "-A", "--", "."],
+        )
+        .unwrap();
+        let tree_out =
+            run_shadow_git_bounded(&git_dir, Some(ws.path()), Some(&idx), &["write-tree"]).unwrap();
+        let oid = String::from_utf8_lossy(&tree_out).trim().to_owned();
+        assert_eq!(oid.len(), 40, "unexpected tree oid: {oid}");
+
+        // Bounded metadata helper rejects oversized stdout.
+        let err = shadow_git_input_with_limits(
+            &git_dir,
+            Some(ws.path()),
+            Some(&idx),
+            &["write-tree"],
+            None,
+            Duration::from_secs(10),
+            8,
+        )
+        .expect_err("oversized stdout must be rejected");
+        assert!(err.contains("exceeded"), "unexpected error: {err}");
+
+        // Bounded metadata helper rejects hung subprocess on timeout.
+        #[cfg(unix)]
+        {
+            let started = std::time::Instant::now();
+            let err = shadow_git_input_with_limits(
+                &git_dir,
+                None,
+                None,
+                &["-c", "alias.slow=!sleep 10", "slow"],
+                None,
+                Duration::from_millis(120),
+                4096,
+            )
+            .expect_err("timed-out git subprocess must be rejected");
+            assert!(err.contains("timed out"), "unexpected error: {err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "timeout took too long: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

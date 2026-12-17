@@ -243,6 +243,13 @@ pub fn gettempdir() -> PathBuf {
 /// Component-by-component symlink resolution matching Python's `os.path.realpath`
 /// / `Path.resolve(strict=False)` (works for non-existent tails too).
 pub fn realpath_non_strict(path: &Path) -> PathBuf {
+    // Keep the drive or UNC share even when the final file does not exist yet.
+    fn volume_root(path: &Path) -> PathBuf {
+        path.components()
+            .take_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+            .collect()
+    }
+
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -262,7 +269,7 @@ pub fn realpath_non_strict(path: &Path) -> PathBuf {
         .collect();
     stack.reverse();
 
-    let mut resolved = PathBuf::from("/");
+    let mut resolved = volume_root(&absolute);
     let mut links_followed: usize = 0;
 
     while let Some(part) = stack.pop() {
@@ -278,7 +285,7 @@ pub fn realpath_non_strict(path: &Path) -> PathBuf {
                         links_followed += 1;
                         resolved.pop();
                         if target.is_absolute() {
-                            resolved = PathBuf::from("/");
+                            resolved = volume_root(&target);
                         }
                         let mut extra: Vec<PathBuf> = target
                             .components()
@@ -1251,6 +1258,17 @@ mod tests {
         assert_eq!(reserve_bytes(10 * GIB), 2 * GIB);
         assert_eq!(reserve_bytes(1000 * GIB), 8 * GIB);
         assert_eq!(reserve_bytes(4 * GIB), GIB);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn realpath_non_strict_preserves_windows_volume_for_missing_tails() {
+        let root = std::env::temp_dir();
+        let path = root
+            .join("nonexistent-tofu-dir")
+            .join("..")
+            .join("tofu.exe");
+        assert_eq!(realpath_non_strict(&path), root.join("tofu.exe"));
     }
 
     #[cfg(unix)]

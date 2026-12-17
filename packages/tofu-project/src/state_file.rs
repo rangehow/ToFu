@@ -31,12 +31,14 @@
 //! | path-verification cache | last known good, else empty cache |
 //! | discovery journal (append-only JSONL) | valid prefix, damaged bytes quarantined |
 
+use crate::fs_compat::read_regular_nofollow_bounded;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -157,17 +159,30 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 /// Replace `path` with `bytes` so that a crash leaves either the previous
 /// document or the new one, never a partial write.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_mode(path, bytes, 0o600)
+}
+
+/// Replace `path` atomically with `bytes`, applying `mode` to the temporary
+/// file before renaming it into place (Unix only; ignored on other targets).
+pub(crate) fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let parent = parent_of(path);
     fs::create_dir_all(parent)?;
     let temporary = temporary_path(path);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    crate::fs_compat::set_open_mode(&mut opts, 0o600);
+    crate::fs_compat::set_open_mode(&mut opts, mode);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
     let mut file = opts.open(&temporary)?;
-    let flushed = file
-        .write_all(bytes)
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_all());
+    let flushed = file.write_all(bytes).and_then(|()| {
+        if mode != 0o600 {
+            crate::fs_compat::set_permissions_mode(&temporary, mode)?;
+        }
+        file.flush().and_then(|()| file.sync_all())
+    });
     drop(file);
     if let Err(error) = flushed {
         let _ = fs::remove_file(&temporary);
@@ -222,7 +237,7 @@ pub fn load_document<T>(
     parse: impl Fn(&[u8]) -> Result<T, String>,
     empty: impl Fn() -> T,
 ) -> io::Result<Loaded<T>> {
-    match fs::read(path) {
+    match read_regular_nofollow_bounded(path, MAX_PAYLOAD_BYTES as u64) {
         Ok(bytes) => match parse(&bytes) {
             Ok(value) => Ok(Loaded {
                 value,
@@ -247,31 +262,37 @@ fn recover<T>(
 ) -> io::Result<Loaded<T>> {
     let quarantine = quarantine_document(path)?;
     let last_good = last_good_path(path);
-    let fallback = fs::read(&last_good)
-        .ok()
-        .and_then(|bytes| parse(&bytes).ok().map(|value| (value, bytes)));
-    let (value, restored, detail) = match fallback {
-        Some((value, bytes)) => {
-            // Put the trusted bytes back so the next load is clean.
-            write_atomic(path, &bytes)?;
-            (value, Restored::LastKnownGood, detail)
-        }
-        None => {
-            let last_good_state = match fs::read(&last_good) {
-                Ok(_) => "unreadable".to_owned(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => "missing".to_owned(),
-                Err(error) => format!("unreadable: {error}"),
-            };
-            if last_good_state != "missing" {
-                let _ = quarantine_document(&last_good);
-            }
-            (
+    let (value, restored, detail) =
+        match read_regular_nofollow_bounded(&last_good, MAX_PAYLOAD_BYTES as u64) {
+            Ok(bytes) => match parse(&bytes) {
+                Ok(value) => {
+                    // Put the trusted bytes back so the next load is clean.
+                    write_atomic(path, &bytes)?;
+                    (value, Restored::LastKnownGood, detail)
+                }
+                Err(_) => {
+                    let _ = quarantine_document(&last_good);
+                    (
+                        empty(),
+                        Restored::Empty,
+                        format!("{detail}; last-known-good unreadable"),
+                    )
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (
                 empty(),
                 Restored::Empty,
-                format!("{detail}; last-known-good {last_good_state}"),
-            )
-        }
-    };
+                format!("{detail}; last-known-good missing"),
+            ),
+            Err(error) => {
+                let _ = quarantine_document(&last_good);
+                (
+                    empty(),
+                    Restored::Empty,
+                    format!("{detail}; last-known-good unreadable: {error}"),
+                )
+            }
+        };
     let recovery = Recovery {
         kind,
         store: path.to_path_buf(),
@@ -309,7 +330,7 @@ pub fn quarantine_copy(
     restored: Restored,
     detail: &str,
 ) -> io::Result<Option<PathBuf>> {
-    let bytes = match fs::read(path) {
+    let bytes = match read_regular_nofollow_bounded(path, MAX_PAYLOAD_BYTES as u64) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -371,7 +392,11 @@ pub fn record(record: &Value) {
 /// Every recovery event recorded for `path`, oldest first. Unreadable lines are
 /// skipped, so a damaged diagnostic log never hides later events.
 pub fn recovery_records(path: &Path) -> Vec<Value> {
-    let Ok(text) = fs::read_to_string(diagnostic_path(path)) else {
+    let Ok(bytes) = read_regular_nofollow_bounded(&diagnostic_path(path), MAX_PAYLOAD_BYTES as u64)
+    else {
+        return Vec::new();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return Vec::new();
     };
     text.lines()
@@ -403,6 +428,57 @@ pub(crate) mod fault {
 #[cfg(test)]
 fn injected_interruption() -> bool {
     fault::take()
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn run_nonblocking_fifo<T: Send + 'static>(
+    fifo: &Path,
+    label: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(val) => {
+            let _ = handle.join();
+            val
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            panic!("{label}: worker thread panicked on FIFO");
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Unblock a stuck blocking O_RDONLY open(2) before failing the test.
+            let unblock = |p: &Path| {
+                let _ = open(
+                    p,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+            };
+            unblock(fifo);
+            if let (Some(parent), Some(name)) =
+                (fifo.parent(), fifo.file_name().and_then(|n| n.to_str()))
+            {
+                let prefix = format!("{name}.");
+                if let Ok(rd) = fs::read_dir(parent) {
+                    for entry in rd.flatten() {
+                        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                            unblock(&entry.path());
+                        }
+                    }
+                }
+            }
+            let _ = handle.join();
+            panic!("{label}: blocked on FIFO");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -653,5 +729,179 @@ mod tests {
         let names = names(value);
         let prefix = names[0].split('-').next().unwrap_or_default().to_owned();
         names.iter().all(|name| name.starts_with(&prefix))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_and_fifo_rejected_across_state_file_reads() {
+        use crate::fs_compat::make_fifo;
+        use std::os::unix::fs::symlink;
+
+        let scratch = Scratch::new("nf");
+        let real = scratch.0.join("real.json");
+        fs::write(&real, document(&["secret"])).unwrap();
+
+        let sym_store = scratch.0.join("sym.json");
+        symlink(&real, &sym_store).unwrap();
+        let err = load_document(&sym_store, "test-store", parse, empty)
+            .err()
+            .expect("symlinked store must fail");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+
+        let fifo_store = scratch.0.join("fifo.json");
+        make_fifo(&fifo_store);
+        let fs_path = fifo_store.clone();
+        assert!(run_nonblocking_fifo(&fifo_store, "load_document", move || {
+            load_document(&fs_path, "test-store", parse, empty)
+        })
+        .is_err());
+
+        let q_sym = scratch.0.join("q-sym.jsonl");
+        symlink(&real, &q_sym).unwrap();
+        assert!(quarantine_copy(&q_sym, "test-store", Restored::ValidPrefix, "bad").is_err());
+
+        let q_fifo = scratch.0.join("q-fifo.jsonl");
+        make_fifo(&q_fifo);
+        let qf_path = q_fifo.clone();
+        assert!(run_nonblocking_fifo(&q_fifo, "quarantine_copy", move || {
+            quarantine_copy(&qf_path, "test-store", Restored::ValidPrefix, "bad")
+        })
+        .is_err());
+
+        let rec_store = scratch.0.join("rec.json");
+        let real_diag = scratch.0.join("real-diag.jsonl");
+        fs::write(&real_diag, "{\"event\":\"state.recovered\"}\n").unwrap();
+        let diag = diagnostic_path(&rec_store);
+        symlink(&real_diag, &diag).unwrap();
+        assert!(recovery_records(&rec_store).is_empty());
+        fs::remove_file(&diag).unwrap();
+        make_fifo(&diag);
+        let rs_path = rec_store.clone();
+        assert!(run_nonblocking_fifo(&diag, "recovery_records", move || {
+            recovery_records(&rs_path)
+        })
+        .is_empty());
+
+        let lkg_sym_scratch = Scratch::new("lkg-sym");
+        let lkg_sym_store = lkg_sym_scratch.store();
+        write_atomic(&lkg_sym_store, b"{corrupt").unwrap();
+        symlink(&real, last_good_path(&lkg_sym_store)).unwrap();
+        let loaded = load(&lkg_sym_store);
+        assert!(names(&loaded.value).is_empty());
+        let rec = loaded.recovery.expect("recovery expected");
+        assert_eq!(rec.restored, Restored::Empty);
+        assert!(
+            rec.detail.contains("last-known-good unreadable:"),
+            "{}",
+            rec.detail
+        );
+        assert_eq!(fs::read(&real).unwrap(), document(&["secret"]));
+
+        let lkg_fifo_scratch = Scratch::new("lkg-fifo");
+        let lkg_fifo_store = lkg_fifo_scratch.store();
+        write_atomic(&lkg_fifo_store, b"{corrupt").unwrap();
+        let lkg_fifo = last_good_path(&lkg_fifo_store);
+        make_fifo(&lkg_fifo);
+        let lfs_path = lkg_fifo_store.clone();
+        let loaded_fifo = run_nonblocking_fifo(&lkg_fifo, "recover lkg fifo", move || {
+            load_document(&lfs_path, "test-store", parse, empty).unwrap()
+        });
+        assert!(names(&loaded_fifo.value).is_empty());
+        let rec_fifo = loaded_fifo.recovery.expect("recovery expected");
+        assert_eq!(rec_fifo.restored, Restored::Empty);
+        assert!(
+            rec_fifo.detail.contains("last-known-good unreadable:"),
+            "{}",
+            rec_fifo.detail
+        );
+    }
+
+    #[test]
+    fn oversized_rejected_across_state_file_reads() {
+        use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+
+        let over = MAX_PAYLOAD_BYTES + 1;
+        let scratch = Scratch::new("sz");
+        let store = scratch.store();
+        let mut big = document(&["alpha"]);
+        big.resize(over, b' ');
+        fs::write(&store, &big).unwrap();
+
+        let err = load_document(&store, "test-store", parse, empty)
+            .err()
+            .expect("oversized store must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+
+        let q_err = quarantine_copy(&store, "test-store", Restored::ValidPrefix, "bad")
+            .expect_err("oversized quarantine_copy must fail");
+        assert_eq!(q_err.kind(), io::ErrorKind::InvalidData);
+
+        let lkg_scratch = Scratch::new("lkg-sz");
+        let lkg_store = lkg_scratch.store();
+        write_atomic(&lkg_store, b"{corrupt").unwrap();
+        fs::write(last_good_path(&lkg_store), &big).unwrap();
+        let loaded = load(&lkg_store);
+        assert!(names(&loaded.value).is_empty());
+        let rec = loaded.recovery.expect("recovery expected");
+        assert_eq!(rec.restored, Restored::Empty);
+        assert!(
+            rec.detail.contains("exceeds maximum size"),
+            "{}",
+            rec.detail
+        );
+        assert_eq!(quarantined(&lkg_scratch.0).len(), 2);
+
+        big.clear();
+        big.extend_from_slice(br#"{"event":"state.recovered"}"#);
+        big.resize(over - 1, b' ');
+        big.push(b'\n');
+        fs::write(diagnostic_path(&store), &big).unwrap();
+        assert!(recovery_records(&store).is_empty());
+    }
+
+    #[test]
+    fn recover_reads_last_good_once_and_preserves_parity() {
+        let scratch = Scratch::new("single-read");
+        let store = scratch.store();
+        let lkg = last_good_path(&store);
+        write_atomic(&store, b"{bad").unwrap();
+        write_atomic(&lkg, b"{bad-lkg").unwrap();
+
+        let lkg_for_parse = lkg.clone();
+        let loaded = load_document(
+            &store,
+            "test-store",
+            move |bytes| {
+                if bytes == b"{bad-lkg" {
+                    let _ = fs::remove_file(&lkg_for_parse);
+                }
+                Err("bad".into())
+            },
+            empty,
+        )
+        .unwrap();
+        assert!(names(&loaded.value).is_empty());
+        let rec = loaded.recovery.expect("recovery expected");
+        assert_eq!(rec.restored, Restored::Empty);
+        assert_eq!(
+            rec.detail, "bad; last-known-good unreadable",
+            "recover must not re-read last_good after parse failure"
+        );
+
+        let missing_scratch = Scratch::new("parity-missing");
+        let missing_store = missing_scratch.store();
+        write_atomic(&missing_store, b"{bad").unwrap();
+        let missing_loaded = load_document(
+            &missing_store,
+            "test-store",
+            |_| Err::<Value, String>("bad".into()),
+            empty,
+        )
+        .unwrap();
+        assert_eq!(
+            missing_loaded.recovery.unwrap().detail,
+            "bad; last-known-good missing"
+        );
     }
 }

@@ -12075,6 +12075,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "serve",
     },
     Operation {
+        method: "GET",
+        path: Some("/api/v4/resources/colab/config"),
+        rule: "/api/v4/resources/colab/config",
+        operation_id: Some("resources_colab_config"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
+        handler: "serve",
+    },
+    Operation {
         method: "PUT",
         path: Some("/api/v4/resources/colab/config"),
         rule: "/api/v4/resources/colab/config",
@@ -17434,6 +17450,20 @@ pub struct Problem {
         skip_serializing_if = "Option::is_none"
     )]
     pub restart_pending: Option<bool>,
+    #[serde(
+        rename = "action_url",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub action_url: Option<String>,
+    #[serde(
+        rename = "expected_redirect_uri",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_redirect_uri: Option<String>,
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

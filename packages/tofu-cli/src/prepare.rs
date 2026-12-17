@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::resource_policy::{configured_storage_connection, deployment_storage_backend};
 
 use crate::ctl::CtlConfig;
 
@@ -498,7 +499,9 @@ impl Drop for FrontendLockLease {
 }
 
 fn acquire_frontend_lock(project: &Path) -> Result<FrontendLockLease, String> {
-    let lock_path = project.join("data/.frontend-build.lock");
+    let lock_path = project
+        .join("data")
+        .join(tofu_manager::datapaths::FRONTEND_BUILD_LOCK_FILE);
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!("frontend artifact rebuild lock could not be created: {error}")
@@ -624,12 +627,15 @@ pub fn prepare_native_engine_artifact(
     uncertified_override: Option<&Value>,
 ) -> Result<Option<String>, String> {
     let root = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    let source_root = tofu_manager::native_engine::engine_source_root(&root, environment);
-    let backend = tofu_manager::resource_policy::deployment_storage_backend(&root, environment)
-        .map_err(|error| format!("{error}\nStorage engine preparation failed; the running service has not been stopped."))?;
-    if backend != "tofudb" {
+    let backend = deployment_storage_backend(&root, environment).map_err(|error| {
+        format!(
+            "{error}\nStorage engine preparation failed; the running service has not been stopped."
+        )
+    })?;
+    if backend != "tofudb" || configured_storage_connection(environment).is_some() {
         return Ok(None);
     }
+    let source_root = tofu_manager::native_engine::engine_source_root(&root, environment);
     let decision = tofu_manager::native_engine::prepare_managed_engine(
         &root,
         &source_root,
@@ -841,6 +847,11 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
             println!(
                 "{}",
                 match parts {
+                    Parts::StorageEngine
+                        if configured_storage_connection(&environment).is_some() =>
+                    {
+                        "External storage connection is configured. Attachment is checked at startup."
+                    }
                     Parts::StorageEngine => "Storage engine artifact is ready.",
                     Parts::Frontend => "Frontend artifact is ready.",
                     Parts::All => "Worker artifacts are ready.",

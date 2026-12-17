@@ -3815,9 +3815,9 @@ impl ProductionToolPort {
         }
     }
 
-    fn effective_search_catalog(&self) -> Vec<Value> {
+    fn effective_search_catalog(&self) -> std::borrow::Cow<'_, [Value]> {
         if !self.executable_catalog.is_empty() {
-            return self.executable_catalog.clone();
+            return std::borrow::Cow::Borrowed(&self.executable_catalog);
         }
         let mut catalog: Vec<Value> = surface::all_tool_specifications().into_values().collect();
         if let Some(mcp) = &self.mcp_client {
@@ -3835,7 +3835,7 @@ impl ProductionToolPort {
                 )
                 .is_none()
         });
-        catalog
+        std::borrow::Cow::Owned(catalog)
     }
 
     pub(super) fn search_tools_value_with_catalog(&self, args: &Value, catalog: &[Value]) -> Value {
@@ -4010,8 +4010,17 @@ impl ProductionToolPort {
             }
         }
 
-        if disclosed_cinema || disclosed_slides || disclosed_paper {
+        let program_inventory = record_disclosed
+            && self.ptc_enabled
+            && res["detail_level"] == "inventory"
+            && res["prefix"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("mcp__"));
+        if program_inventory || disclosed_cinema || disclosed_slides || disclosed_paper {
             let mut guides = Vec::new();
+            if program_inventory {
+                guides.push(gateway_schema::MCP_PROGRAM_GUIDE);
+            }
             if disclosed_paper {
                 guides.push(surface::PAPER_WORKFLOW_GUIDE);
             }
@@ -4053,7 +4062,7 @@ impl ProductionToolPort {
         }
         let catalog = self.effective_search_catalog();
         let mut namespace_by_name = Map::new();
-        for spec in &catalog {
+        for spec in catalog.iter() {
             if let Some(name) = spec["function"]["name"].as_str() {
                 let ns = crate::tools_catalog::gateway_search::mcp_server_name(name);
                 let val = if ns.is_empty() {
@@ -4385,11 +4394,14 @@ impl ProductionToolPort {
         }
 
         self.record_child(
-            child_name,
-            child_args,
+            workflow::ChildObservation {
+                call: &child_call,
+                args: child_args,
+                from_program: parent_program_call_id.is_some(),
+                generation,
+            },
             &run,
             settled_effect.state,
-            generation,
             cancel,
         );
         ptc_runtime::PtcChildOutcome {

@@ -500,65 +500,9 @@ pub fn persistent_data_path(project: &Path, environment: &Env) -> PathBuf {
         .get("TOFU_PROJECT_PATH")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project.to_path_buf());
-    if let Some(explicit) = environment
-        .get("TOFU_DATA_DIR")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-    {
-        let path = PathBuf::from(explicit);
-        let abs = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir().unwrap_or_default().join(path)
-        };
-        let mut normalized = PathBuf::new();
-        for comp in abs.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    normalized.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => normalized.push(other),
-            }
-        }
-        return if normalized.file_name().is_some_and(|n| n == "data") {
-            normalized
-        } else {
-            normalized.join("data")
-        };
-    }
-    let layout = environment
-        .get("TOFU_DATA_LAYOUT")
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "auto".to_owned());
-    let intree_data = root.join("data");
-    if layout == "intree" {
-        return intree_data;
-    }
-    let xdg_base = environment
-        .get("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default())
-                .join(".local")
-                .join("share")
-        });
-    let per_user_data = xdg_base.join("Tofu").join("data");
-    if layout == "xdg" {
-        return per_user_data;
-    }
-    if fs::read_dir(&intree_data)
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false)
-    {
-        intree_data
-    } else {
-        per_user_data
-    }
+        .map(Path::new)
+        .unwrap_or(project);
+    datapaths::runtime_base(root, environment).join("data")
 }
 
 pub fn probe_memory_and_disk(project: &Path, environment: &Env) -> MemoryDiskSnapshot {
@@ -1088,6 +1032,12 @@ pub fn compose(project: &Path, server_env: &Env, manager_values: &Env) -> Compos
     for (key, value) in server_env {
         env.insert(key.clone(), value.clone());
     }
+    // Pin the selected directory for both preparation and all managed children.
+    let data_dir = persistent_data_path(&project, &env);
+    env.insert(
+        "TOFU_DATA_DIR".into(),
+        data_dir.to_string_lossy().into_owned(),
+    );
     install_process_resource_defaults(&project, &mut env, None);
     let exec_enabled = execution_enabled(&project, &env);
     if exec_enabled {
@@ -1164,6 +1114,14 @@ pub fn sqlite_authority_bytes(data_dir: &Path) -> Option<i64> {
         }
     }
     (total > 0).then_some(total as i64)
+}
+
+/// The selected connection document, when a launch is given an existing authority.
+pub fn configured_storage_connection(environment: &Env) -> Option<&str> {
+    environment
+        .get("TOFU_STORAGE_CONNECTION_FILE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
 }
 
 /// `runtime_guards.load_deployment_configuration(environment).storage_backend`

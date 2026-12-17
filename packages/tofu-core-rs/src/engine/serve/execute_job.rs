@@ -2251,7 +2251,7 @@ fn execute_conversation_attempt(
     let colab_host = (((resource_tools_allowed
         && ProductionToolPort::permits_resource_execution(&attempt_config))
         || delegated_worker_compute_allowed)
-        && colab_config.join("colab-oauth.json").is_file())
+        && tofu_resource_fabric::colab::has_client(&colab_config))
     .then(|| ctx.mcp_client.clone())
     .flatten();
     if resource_tools_allowed {

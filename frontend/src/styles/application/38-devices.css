@@ -652,9 +652,8 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
 .rh-colab__uri {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font-family: var(--font-mono);
   font-size: var(--font-size-xs);
   color: var(--text-primary);
@@ -1128,3 +1127,30 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
     align-items: flex-start;
   }
 }
+
+.rh-colab__advanced {
+  align-self: center;
+  color: var(--text-secondary);
+}
+.rh-colab__preview {
+  display: grid;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
+}
+.rh-colab__preview:empty { display: none; }
+.rh-colab__preview code {
+  padding: var(--space-2);
+  background: var(--surface-elevated);
+  border-radius: var(--radius);
+  color: var(--text-secondary);
+}
+.rh-colab__step > .rh-colab__ext-link { font-size: var(--font-size-xs); }
+.rh-colab__step > .rh-colab__actions a { overflow-wrap: anywhere; }
+.rh-colab__advanced::before {
+  content: '›';
+  display: inline-block;
+  margin-inline-end: var(--space-1);
+  transform: rotate(90deg);
+}
+.rh-colab__advanced[aria-expanded="true"]::before { transform: rotate(-90deg); }

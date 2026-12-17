@@ -13,6 +13,7 @@ import {
   goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace, workspacePath,
 } from '../application-shell/page-host';
 import { mountDevicesPage } from './devices/page';
+import { completeColabPopup } from './devices/colab-oauth';
 import { openColab } from './devices/colab';
 import { openGdrive } from './devices/gdrive';
 import { openRemoteAccess } from './devices/remote_access';
@@ -140,11 +141,13 @@ export function _mountDevicesPage(): void {
         },
         openMobile: () => openDevicesOverlay('resources/remote'),
       }, confirm, closed);
+    } else if (sub === 'colab' && rest.length === 2 && rest[0] === 'complete' && /^[a-f0-9]{64}$/.test(rest[1])) {
+      entry.close = completeColabPopup(rest[1], closed);
     } else if (sub === 'colab' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
       entry.close = openColab(
         store.client,
         rest.length > 0,
-        closed,
+        () => { void store.refresh(); closed(); },
         id => {
           window.history.replaceState(window.history.state, '', `#/devices/changes/${id}`);
           if (opener?.path === path) opener.path = `devices/changes/${id}`;

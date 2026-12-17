@@ -691,7 +691,7 @@ components:
           format: uri-reference
         code:
           type: string
-          pattern: "^[a-z][a-z0-9_]*$"
+          pattern: "^([a-z][a-z0-9_]*|COLAB_API_DISABLED|INVALID_CLIENT_CONFIG|REDIRECT_URI_MISMATCH|ACCESS_DENIED_TEST_USER)$"
         requestId:
           type: string
           minLength: 1
@@ -716,6 +716,14 @@ components:
           minimum: 0
         restartPending:
           type: boolean
+        action_url:
+          type: string
+          format: uri
+        expected_redirect_uri:
+          type: string
+          format: uri
+        reason:
+          type: string
     DirectiveOriginKind:
       type: object
       additionalProperties: false

@@ -13,7 +13,8 @@ use tofu_manager::{
     datapaths, envpolicy, log_retention,
     native_engine::{managed_engine_destination, pinned_engine_digest},
     resource_policy::{
-        deployment_storage_backend, sqlite_authority_bytes, tofudb_authority_has_data,
+        configured_storage_connection, deployment_storage_backend, sqlite_authority_bytes,
+        tofudb_authority_has_data,
     },
 };
 
@@ -120,11 +121,7 @@ pub(crate) fn initialize_storage(
     approved_engine_sha256: Option<&str>,
 ) -> Result<(), String> {
     let backend = deployment_storage_backend(project, environment)?;
-    if environment
-        .get("TOFU_STORAGE_CONNECTION_FILE")
-        .is_some_and(|path| !path.is_empty())
-        || backend != "tofudb"
-    {
+    if backend != "tofudb" || configured_storage_connection(environment).is_some() {
         return Ok(());
     }
     let data = datapaths::runtime_base(project, environment).join("data");
@@ -245,8 +242,8 @@ fn install(options: Options) -> Result<(), String> {
         Err(_) if !dotenv.exists() => envpolicy::Env::new(),
         Err(error) => return Err(error),
     };
-    let mut environment = project_env_before.clone();
-    environment.extend(envpolicy::process_environment());
+    let mut install_environment = project_env_before.clone();
+    install_environment.extend(envpolicy::process_environment());
     let mut updates = envpolicy::Env::new();
     if let Some(port) = options.port {
         updates.insert("PORT".into(), port.to_string());
@@ -254,24 +251,40 @@ fn install(options: Options) -> Result<(), String> {
     if let Some(file) = options.key_file.as_deref() {
         updates.insert("LLM_API_KEYS".into(), load_key(file)?);
     }
-    environment.extend(updates.clone());
-    install_frontend(&project, &environment)?;
+    install_environment.extend(updates.clone());
+    install_frontend(&project, &install_environment)?;
+
+    // Use the same forwarded overrides and project settings as `ctl start`.
+    let mut forwarded = ctl::collect_forwarded_server_env(&project);
+    forwarded.extend(updates.clone());
+    let manager_values = envpolicy::Env::from([(
+        "TOFU_PROJECT_PATH".into(),
+        project.to_string_lossy().into_owned(),
+    )]);
+    let mut launch_environment =
+        tofu_manager::resource_policy::compose(&project, &forwarded, &manager_values).environment;
     let approved_engine_sha256 =
-        prepare::prepare_native_engine_artifact(&project, &environment, None)?;
+        prepare::prepare_native_engine_artifact(&project, &launch_environment, None)?;
     if approved_engine_sha256.is_some() {
         let project_env_after = envpolicy::read_dotenv(&dotenv)?;
         tofu_manager::preparation::adopt_prepared_engine_settings(
-            &mut environment,
+            &mut launch_environment,
             &project_env_before,
             &project_env_after,
         );
     }
-    initialize_storage(&project, &environment, approved_engine_sha256.as_deref())?;
+    initialize_storage(
+        &project,
+        &launch_environment,
+        approved_engine_sha256.as_deref(),
+    )?;
     // Dev-host hardening (non-fatal): keep VS Code's fileWatcher away from
     // build/runtime trees even when the opened folder is $HOME, not this
     // checkout. See `vscode_settings` for the root-cause write-up.
-    match vscode_settings::ensure_machine_settings(environment.get("HOME").map(Path::new), &project)
-    {
+    match vscode_settings::ensure_machine_settings(
+        install_environment.get("HOME").map(Path::new),
+        &project,
+    ) {
         Ok(vscode_settings::Outcome::Created) => {
             eprintln!(
                 "Prepared VS Code machine settings (~/.vscode-server/data/Machine/settings.json)"
@@ -309,7 +322,7 @@ fn install(options: Options) -> Result<(), String> {
     if ctl::run(&start) != 0 {
         return Err("The native manager did not report a ready application".into());
     }
-    let port = envpolicy::server_port(&[], &environment);
+    let port = envpolicy::server_port(&[], &launch_environment);
     let check = [
         "--runtime",
         "--project",

@@ -451,11 +451,19 @@ and [Cloudflare's composition and control flow guidance](https://developers.clou
 
 **Decision.** Evaluate each target and key once in source order. Write through existing object and array paths and reject unsupported destinations. Bind declaration lists left to right and reuse destructuring in callbacks. The VM supports ordered scalar-key `Set` operations and UTC date arithmetic from explicit ISO dates, offset timestamps or epoch milliseconds. Use `Array.from(set)`, `date.getTime()` or `date.toISOString()` at JSON boundaries. Object identity, arbitrary aliasing and wall-clock access are outside this subset.
 
-An error after successful children adds only their names and call IDs to `completedCalls`. The existing failed receipts remain available. Check effects before resuming. There is no automatic retry. Successful programs retain the compact result projection. Queued child lifecycle and program progress events for one parent can share an ordered commit. A parent change, an empty queue or any other event flushes the group. File preparation, effect intents and settlements retain separate acknowledgements.
+Array literals and call arguments share a single ordered expansion path for arrays, sets and strings. Strings expand by Unicode code point. Each expanded element consumes existing step and byte budgets. Invalid iterables stop evaluation before later argument effects. The VM also supports `Number.prototype.toFixed` with ECMAScript precision and tie handling, and `String.prototype.charCodeAt` with UTF-16 code units.
+
+An error after successful children includes their names, call IDs and zero-based child indexes in `completedCalls`. A `ref` is present only while that particular program child's snapshot remains retained. Use `tools.result({ref})` to read it. Replacing the same binding withdraws the earlier reference. Caller-supplied batch IDs cannot label program snapshots. Successful arguments and results stay outside this recovery metadata.
+
+The VM records serial and parallel receipts in dispatch order. It settles all started siblings before propagating the first invocation failure. In multi-call programs `failedIndexes` identifies failed children even when the program handled a receipt and returned successfully. A host result with a top-level boolean `truncated`, `partial`, `has_more` or `hasMore` set to true contributes its child index and a signal of `truncated`, `partial` or `more` to `incompleteSources`. The program may omit the original rows. An absent signal says nothing about source completeness. The host neither fetches more data nor retries effects automatically.
+
+Queued child lifecycle and program progress events for one parent can share an ordered commit. A parent change, an empty queue or any other event flushes the group. File preparation, effect intents and settlements retain separate acknowledgements.
 
 **Alternatives.** Rewriting guest code, swallowing failed invocations or replaying a whole program could change its side effects. Waiting to fill a batch can deadlock a producer waiting for acknowledgement. Exercise `ptc_workflow_` and `queued_gateway_events_` in the owning crate's unit tests.
 
 ### Task-local evidence and action reconciliation
+
+Search and name resolution borrow the installed executable catalog for the duration of the request. A cold port still assembles and filters its own catalog. A model requesting the inventory of a single MCP server on a program-enabled port receives a short workflow guide alongside the names. It describes existing account, evidence and verification boundaries. Programmatic searches and individual signature requests omit this guide. An operation appearing in a catalog establishes neither live account access nor authorization to act.
 
 For a multi-action summary the host indexes retained receipts once per
 query, then counts each planned occurrence in its original order. A single
@@ -471,6 +479,7 @@ evidence or changes its retention.
 | `tools.keep(value)` | Freeze serializable JSON and return a descriptor with a reference. Only metadata is added to the program output. Convert BigInt explicitly before saving. |
 | `tools.inputs({name,offset,limit})` | Inspect available metadata, newest first. All fields are optional. An empty page says nothing about source contents. |
 | `tools.result({ref})` or `tools.result(name,args)` | Read a historical snapshot. The latter uses the resolved name and exact recursively key-sorted arguments. Different arguments, later replacements and expired handles cannot alias an earlier result. |
+| `tools.status()` | Group retained observations by canonical operation. Report the latest state, attempts, snapshot count, distinct confirmed, failed and unknown bindings, and whether history is incomplete. Omit arguments and result bodies. |
 | `tools.status(name)` or `tools.status(name,args)` | Inspect the last observation for a tool or check one exact call binding. |
 | `tools.plan(calls)` | Replace the active batch of distinct expected bindings atomically. An empty array clears it. Only the model or caller can specify which actions the task requires. |
 | `tools.reconcile()` or `tools.reconcile(calls)` | Compare the active plan or a one-off list against host observations from this turn, including observations before registration. Return counts and per-binding attempts and successes in first-occurrence order. |

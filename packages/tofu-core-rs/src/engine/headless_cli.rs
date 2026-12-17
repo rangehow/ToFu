@@ -18,6 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::network_auth::sync_http::MAX_ERROR_BODY_BYTES;
 use tofu_paper::build_runner::toolchain::{subprocess_output_max_bytes, BoundedOutput};
 
 use super::agent_runner::{
@@ -44,6 +46,85 @@ use super::tools::fs_ops::{resolve_confined_path, workspace_relative_display};
 use super::tools::paper_studio::run_bounded_subprocess;
 use super::tools::surface::ToolProfile;
 use super::types::{Message, Role, ToolCall};
+
+/// Read a single `\n`-terminated line (or until EOF) of at most `max_bytes`
+/// bytes into `out`, appending to `out` to match [`BufRead::read_line`].
+///
+/// Consumes at most `max_bytes + 1` bytes from `reader`. If more than
+/// `max_bytes` bytes are read before `\n` or EOF, returns
+/// [`io::ErrorKind::InvalidData`] (`"line exceeds maximum length"`) before
+/// UTF-8 decoding so a multi-byte UTF-8 sequence split at the boundary is
+/// reported as oversize rather than invalid UTF-8. Returns `Ok(0)` at EOF
+/// without modifying `out`.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', &mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "line exceeds maximum length",
+        ));
+    }
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let text = String::from_utf8(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("stream did not contain valid UTF-8: {err}"),
+        )
+    })?;
+    let len = text.len();
+    out.push_str(&text);
+    Ok(len)
+}
+
+/// Read at most `max_bytes` bytes from an HTTP error body and decode lossily.
+fn read_error_body_bounded<R: Read>(reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let _ = reader.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Read up to `max_bytes` UTF-8 bytes from `reader` until EOF.
+///
+/// Consumes at most `max_bytes + 1` bytes and checks oversize before UTF-8
+/// decoding so a multi-byte UTF-8 sequence split at the boundary is reported
+/// as oversize rather than invalid UTF-8.
+fn read_to_string_bounded<R: Read>(reader: R, max_bytes: usize, label: &str) -> io::Result<String> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} did not contain valid UTF-8: {err}"),
+        )
+    })
+}
+
+fn read_piped_stdin_prompt<R: Read>(reader: R) -> io::Result<Option<String>> {
+    let buf = read_to_string_bounded(reader, MAX_FRAME_BODY_BYTES, "stdin")?;
+    if buf.trim().is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
+}
 
 /// Process-wide exclusion flag ensuring concurrent in-process unit tests do not
 /// race on POSIX `sigaction` installation while real `tofu run` / `tofu chat`
@@ -1772,8 +1853,14 @@ impl ApprovalGatePort for TerminalApprovalGate {
             );
             let _ = err.flush();
             let mut line = String::new();
-            if io::stdin().read_line(&mut line).is_err() {
-                return ApprovalDecision::Denied("interactive approval stdin closed".into());
+            if let Err(err) =
+                read_line_bounded(&mut io::stdin().lock(), &mut line, MAX_FRAME_BODY_BYTES)
+            {
+                return ApprovalDecision::Denied(if err.kind() == io::ErrorKind::InvalidData {
+                    format!("interactive approval input rejected: {err}")
+                } else {
+                    "interactive approval stdin closed".into()
+                });
             }
             if cancel.is_cancelled() {
                 return ApprovalDecision::Cancelled;
@@ -2427,7 +2514,7 @@ impl TuiInputEditor {
             let _ = write!(err, "\n> ");
             let _ = err.flush();
         }
-        let n = reader.read_line(&mut line)?;
+        let n = read_line_bounded(reader, &mut line, MAX_FRAME_BODY_BYTES)?;
         if n == 0 {
             return Ok(EditorEvent::Eof);
         }
@@ -3525,6 +3612,139 @@ fn serialize_messages_for_remote(history: &[Message]) -> Vec<Value> {
         .collect()
 }
 
+fn read_remote_sse_stream<R: BufRead>(
+    reader: &mut R,
+    sink: &dyn EventSink,
+    cancel: &CancelToken,
+) -> Result<RemoteServerTurnResult, String> {
+    let mut line = String::new();
+    let mut content = String::new();
+    let mut last_usage: Option<Value> = None;
+    let mut cancelled = false;
+    loop {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        line.clear();
+        match read_line_bounded(reader, &mut line, MAX_FRAME_BODY_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                if cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                return Err(format!("SSE stream read error: {err}"));
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        let Some(data) = trimmed
+            .strip_prefix("data:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(err_msg) = frame
+            .pointer("/error/message")
+            .or_else(|| frame.get("error"))
+            .and_then(Value::as_str)
+        {
+            return Err(format!("server stream error: {err_msg}"));
+        }
+        // 1. OpenAI-compatible SSE relay frames from `/api/v4/agent/run` (`stream_headless_task`)
+        if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
+            if let Some(first) = choices.first() {
+                if let Some(delta_txt) = first
+                    .pointer("/delta/content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    content.push_str(delta_txt);
+                    sink.publish(&json!({"type": "delta", "content": delta_txt}));
+                }
+                if let Some(think_txt) = first
+                    .pointer("/delta/reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    sink.publish(&json!({"type": "delta", "thinking": think_txt}));
+                }
+            }
+        }
+        // 2. ToFu structured SSE event frames (`delta`, `tool_start`, `tool_end`, `usage`, `done`)
+        if let Some(ev_type) = frame.get("type").and_then(Value::as_str) {
+            match ev_type {
+                "delta" | "content_delta" => {
+                    if let Some(delta_txt) = frame
+                        .get("content")
+                        .or_else(|| frame.get("delta"))
+                        .or_else(|| frame.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        content.push_str(delta_txt);
+                    }
+                    sink.publish(&frame);
+                }
+                "tool_start" | "tool_end" | "tool_complete" | "tool_result" => {
+                    sink.publish(&frame);
+                }
+                "usage" | "round_usage" => {
+                    let u = frame.get("usage").cloned().unwrap_or_else(|| frame.clone());
+                    last_usage = Some(u.clone());
+                    sink.publish(&json!({"type": "usage", "usage": u}));
+                }
+                "done" => {
+                    if content.is_empty() {
+                        if let Some(out) = frame
+                            .get("output")
+                            .or_else(|| frame.get("content"))
+                            .and_then(Value::as_str)
+                        {
+                            content.push_str(out);
+                            sink.publish(&json!({"type": "delta", "content": out}));
+                        }
+                    }
+                    if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
+                        last_usage = Some(u.clone());
+                        sink.publish(&json!({"type": "usage", "usage": u}));
+                    }
+                    break;
+                }
+                "error" => {
+                    let detail = frame
+                        .get("detail")
+                        .or_else(|| frame.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("remote agent stream failed");
+                    return Err(detail.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
+            last_usage = Some(u.clone());
+            sink.publish(&json!({"type": "usage", "usage": u}));
+        }
+    }
+    Ok(RemoteServerTurnResult {
+        content,
+        usage: last_usage,
+        cancelled,
+    })
+}
+
 /// Execute one multi-turn turn against `POST {server_url}/api/v4/agent/run`
 /// sending the FULL conversation `history` and requesting real SSE streaming
 /// (`stream: true`), while remaining compatible with JSON responses.
@@ -3573,7 +3793,7 @@ pub fn run_remote_server_chat_turn(
     let resp = match req.send_string(&body_str) {
         Ok(r) => r,
         Err(ureq::Error::Status(code, resp)) => {
-            let err_body = resp.into_string().unwrap_or_default();
+            let err_body = read_error_body_bounded(resp.into_reader(), MAX_ERROR_BODY_BYTES);
             return Err(format!("HTTP {code}: {err_body}"));
         }
         Err(e) => return Err(format!("request to {url} failed: {e}")),
@@ -3582,138 +3802,13 @@ pub fn run_remote_server_chat_turn(
     let content_type = resp.content_type().to_ascii_lowercase();
     if content_type.contains("text/event-stream") {
         let mut reader = BufReader::new(resp.into_reader());
-        let mut line = String::new();
-        let mut content = String::new();
-        let mut last_usage: Option<Value> = None;
-        let mut cancelled = false;
-        loop {
-            if cancel.is_cancelled() {
-                cancelled = true;
-                break;
-            }
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) => {
-                    if cancel.is_cancelled() {
-                        cancelled = true;
-                        break;
-                    }
-                    return Err(format!("SSE stream read error: {err}"));
-                }
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with(':') {
-                continue;
-            }
-            let Some(data) = trimmed
-                .strip_prefix("data:")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if data == "[DONE]" {
-                break;
-            }
-            let Ok(frame) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if let Some(err_msg) = frame
-                .pointer("/error/message")
-                .or_else(|| frame.get("error"))
-                .and_then(Value::as_str)
-            {
-                return Err(format!("server stream error: {err_msg}"));
-            }
-            // 1. OpenAI-compatible SSE relay frames from `/api/v4/agent/run` (`stream_headless_task`)
-            if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
-                if let Some(first) = choices.first() {
-                    if let Some(delta_txt) = first
-                        .pointer("/delta/content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        content.push_str(delta_txt);
-                        sink.publish(&json!({"type": "delta", "content": delta_txt}));
-                    }
-                    if let Some(think_txt) = first
-                        .pointer("/delta/reasoning_content")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        sink.publish(&json!({"type": "delta", "thinking": think_txt}));
-                    }
-                }
-            }
-            // 2. ToFu structured SSE event frames (`delta`, `tool_start`, `tool_end`, `usage`, `done`)
-            if let Some(ev_type) = frame.get("type").and_then(Value::as_str) {
-                match ev_type {
-                    "delta" | "content_delta" => {
-                        if let Some(delta_txt) = frame
-                            .get("content")
-                            .or_else(|| frame.get("delta"))
-                            .or_else(|| frame.get("text"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            content.push_str(delta_txt);
-                        }
-                        sink.publish(&frame);
-                    }
-                    "tool_start" | "tool_end" | "tool_complete" | "tool_result" => {
-                        sink.publish(&frame);
-                    }
-                    "usage" | "round_usage" => {
-                        let u = frame.get("usage").cloned().unwrap_or_else(|| frame.clone());
-                        last_usage = Some(u.clone());
-                        sink.publish(&json!({"type": "usage", "usage": u}));
-                    }
-                    "done" => {
-                        if content.is_empty() {
-                            if let Some(out) = frame
-                                .get("output")
-                                .or_else(|| frame.get("content"))
-                                .and_then(Value::as_str)
-                            {
-                                content.push_str(out);
-                                sink.publish(&json!({"type": "delta", "content": out}));
-                            }
-                        }
-                        if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
-                            last_usage = Some(u.clone());
-                            sink.publish(&json!({"type": "usage", "usage": u}));
-                        }
-                        break;
-                    }
-                    "error" => {
-                        let detail = frame
-                            .get("detail")
-                            .or_else(|| frame.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("remote agent stream failed");
-                        return Err(detail.to_owned());
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(u) = frame.get("usage").filter(|v| v.is_object()) {
-                last_usage = Some(u.clone());
-                sink.publish(&json!({"type": "usage", "usage": u}));
-            }
-        }
-        return Ok(RemoteServerTurnResult {
-            content,
-            usage: last_usage,
-            cancelled,
-        });
+        return read_remote_sse_stream(&mut reader, sink, cancel);
     }
 
     // JSON response fallback (e.g., server executed synchronous builtin AgentRunner route)
-    let resp_str = resp
-        .into_string()
-        .map_err(|e| format!("failed reading response: {e}"))?;
+    let resp_str =
+        read_to_string_bounded(resp.into_reader(), MAX_FRAME_BODY_BYTES, "response body")
+            .map_err(|e| format!("failed reading response: {e}"))?;
     let body: Value =
         serde_json::from_str(&resp_str).map_err(|e| format!("invalid JSON response: {e}"))?;
     let data = body.get("data").unwrap_or(&body);
@@ -4416,9 +4511,14 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
 
     // Read piped stdin when prompt was omitted.
     if prompt.is_none() && !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        if io::stdin().read_to_string(&mut buf).is_ok() && !buf.trim().is_empty() {
-            prompt = Some(buf);
+        match read_piped_stdin_prompt(io::stdin().lock()) {
+            Ok(Some(buf)) => prompt = Some(buf),
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("tofu run: failed reading stdin: {err}");
+                return 2;
+            }
+            Err(_) => {}
         }
     }
 
@@ -5440,8 +5540,8 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
                             );
                             let _ = err.flush();
                             let mut ans = String::new();
-                            let _ = reader.read_line(&mut ans);
-                            matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                            read_line_bounded(reader, &mut ans, MAX_FRAME_BODY_BYTES).is_ok()
+                                && matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
                         } else {
                             false
                         };
@@ -6269,5 +6369,343 @@ mod bounded_subprocess_tests {
         handle.join().unwrap();
         assert!(err.contains("cancelled"), "unexpected error: {err}");
         assert!(c_start.elapsed() < Duration::from_millis(1200));
+    }
+
+    fn spawn_canned_http_server(
+        headers: &'static str,
+        prefix: &'static [u8],
+        fill_byte: u8,
+        fill_len: usize,
+        suffix: &'static [u8],
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let Ok(n) = stream.read(&mut tmp) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&req_buf[..header_end]);
+            let content_len: usize = header_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.eq_ignore_ascii_case("content-length") {
+                        v.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while req_buf.len() < header_end + content_len {
+                let Ok(n) = stream.read(&mut tmp) else {
+                    return;
+                };
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            if stream.write_all(headers.as_bytes()).is_err() || stream.write_all(prefix).is_err() {
+                return;
+            }
+            let chunk = [fill_byte; 8192];
+            let mut rem = fill_len;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                rem -= n;
+            }
+            let _ = stream.write_all(suffix);
+            let _ = stream.flush();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn w30_remote_chat_turn_bounds_sse_error_and_json_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = crate::engine::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let max_err = MAX_ERROR_BODY_BYTES;
+        let max_frame = MAX_FRAME_BODY_BYTES;
+
+        // 1. HTTP error body stops at MAX_ERROR_BODY_BYTES.
+        let (url, server) = spawn_canned_http_server(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+            b"",
+            b'E',
+            max_err + 4096,
+            b"",
+        );
+        let err = run_remote_server_chat_turn(
+            &url,
+            &[],
+            "conv-err",
+            dir.path(),
+            "test-model",
+            ToolProfile::Full,
+            None,
+            false,
+            &sink,
+            &cancel,
+        )
+        .expect_err("HTTP 500 must fail");
+        server.join().unwrap();
+        let body = err
+            .strip_prefix("HTTP 500: ")
+            .unwrap_or_else(|| panic!("unexpected HTTP 500 error prefix: {err}"));
+        assert_eq!(body.len(), max_err);
+
+        // 2. SSE frame exceeding MAX_FRAME_BODY_BYTES is rejected.
+        let (url, server) = spawn_canned_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            b"data: ",
+            b'a',
+            max_frame + 128,
+            b"\n",
+        );
+        let err = run_remote_server_chat_turn(
+            &url,
+            &[],
+            "conv-sse",
+            dir.path(),
+            "test-model",
+            ToolProfile::Full,
+            None,
+            false,
+            &sink,
+            &cancel,
+        )
+        .expect_err("oversized SSE frame must fail");
+        server.join().unwrap();
+        assert!(
+            err.contains("exceeds maximum length"),
+            "unexpected error: {err}"
+        );
+
+        // 3. JSON fallback body exceeding MAX_FRAME_BODY_BYTES is rejected (kept under ureq's 10 MiB default).
+        let (url, server) = spawn_canned_http_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+            b"{\"output\":\"",
+            b'j',
+            max_frame,
+            b"\"}",
+        );
+        let err = run_remote_server_chat_turn(
+            &url,
+            &[],
+            "conv-json",
+            dir.path(),
+            "test-model",
+            ToolProfile::Full,
+            None,
+            false,
+            &sink,
+            &cancel,
+        )
+        .expect_err("oversized JSON response must fail");
+        server.join().unwrap();
+        assert!(
+            err.contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    struct CountingReader {
+        prefix: Vec<u8>,
+        fill_len: usize,
+        suffix: Vec<u8>,
+        pos: usize,
+        consumed: Arc<std::sync::atomic::AtomicUsize>,
+        scratch: [u8; 1024],
+    }
+
+    impl CountingReader {
+        fn repeating(
+            prefix: &[u8],
+            fill_byte: u8,
+            fill_len: usize,
+            suffix: &[u8],
+        ) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let consumed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    prefix: prefix.to_vec(),
+                    fill_len,
+                    suffix: suffix.to_vec(),
+                    pos: 0,
+                    consumed: Arc::clone(&consumed),
+                    scratch: [fill_byte; 1024],
+                },
+                consumed,
+            )
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for CountingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let fill_end = self.prefix.len().saturating_add(self.fill_len);
+            if self.pos < self.prefix.len() {
+                Ok(&self.prefix[self.pos..])
+            } else if self.pos < fill_end {
+                let rem = (fill_end - self.pos).min(self.scratch.len());
+                Ok(&self.scratch[..rem])
+            } else {
+                let soff = self.pos - fill_end;
+                if soff < self.suffix.len() {
+                    Ok(&self.suffix[soff..])
+                } else {
+                    Ok(&[])
+                }
+            }
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos = self.pos.saturating_add(amt);
+            self.consumed.fetch_add(amt, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn w30_read_line_bounded_enforces_limit_and_utf8_boundary() {
+        // Exact max_bytes (including newline) succeeds and appends to `out`.
+        let (mut reader, consumed) = CountingReader::repeating(b"hell\nrest", 0, 0, b"");
+        let mut out = "pre:".to_owned();
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 5);
+        assert_eq!(out, "pre:hell\n");
+        assert_eq!(consumed.load(Ordering::Relaxed), 5);
+
+        // Next line at EOF returns exact bytes, then 0 without modifying `out`.
+        out.clear();
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 4);
+        assert_eq!(out, "rest");
+        assert_eq!(read_line_bounded(&mut reader, &mut out, 5).unwrap(), 0);
+        assert_eq!(out, "rest");
+
+        // `max_bytes + 1` rejects without consuming past `max_bytes + 1`.
+        let (mut reader, consumed) = CountingReader::repeating(b"", b'x', 4096, b"\n");
+        out.clear();
+        let err = read_line_bounded(&mut reader, &mut out, 16).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), 17);
+        assert!(out.is_empty());
+
+        // Multi-byte UTF-8 char split at the `max_bytes + 1` boundary reports
+        // oversize rather than invalid UTF-8 (both 1-byte and 2-byte splits).
+        let utf8_line = "abcde\u{754c}\n"; // 5 ASCII + 3-byte char + '\n'
+        for limit in [5, 6] {
+            let (mut reader, consumed) = CountingReader::repeating(utf8_line.as_bytes(), 0, 0, b"");
+            let err = read_line_bounded(&mut reader, &mut out, limit).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("exceeds maximum length"), "{err}");
+            assert_eq!(consumed.load(Ordering::Relaxed), limit + 1);
+        }
+
+        // Invalid UTF-8 strictly within `max_bytes` still reports InvalidData.
+        let (mut reader, _) = CountingReader::repeating(&[0xff, 0xfe, b'\n'], 0, 0, b"");
+        let err = read_line_bounded(&mut reader, &mut out, 8).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+
+        // `max_bytes == 0` returns Ok(0) at EOF and rejects any non-empty byte.
+        let (mut empty, _) = CountingReader::repeating(b"", 0, 0, b"");
+        assert_eq!(read_line_bounded(&mut empty, &mut out, 0).unwrap(), 0);
+        let (mut one, consumed) = CountingReader::repeating(b"\n", 0, 0, b"");
+        assert_eq!(
+            read_line_bounded(&mut one, &mut out, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w30_bounded_sse_error_body_and_stdin_stop_at_limits() {
+        let sink = crate::engine::ports::NullEventSink;
+        let cancel = CancelToken::new();
+
+        // Normal SSE stream succeeds.
+        let (mut ok_sse, _) = CountingReader::repeating(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\ndata: [DONE]\n",
+            0,
+            0,
+            b"",
+        );
+        let res = read_remote_sse_stream(&mut ok_sse, &sink, &cancel).unwrap();
+        assert_eq!(res.content, "hi");
+        assert!(!res.cancelled);
+
+        // SSE frame exceeding MAX_FRAME_BODY_BYTES stops consuming at MAX_FRAME_BODY_BYTES + 1.
+        let (mut big_sse, consumed) =
+            CountingReader::repeating(b"data: ", b'a', MAX_FRAME_BODY_BYTES + 4096, b"\n");
+        let err = read_remote_sse_stream(&mut big_sse, &sink, &cancel)
+            .expect_err("oversized SSE frame must fail");
+        assert!(err.contains("exceeds maximum length"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), MAX_FRAME_BODY_BYTES + 1);
+
+        // Error body stops consuming at MAX_ERROR_BODY_BYTES and decodes split UTF-8 lossily.
+        let (big_err, consumed) =
+            CountingReader::repeating(b"", b'e', MAX_ERROR_BODY_BYTES + 4096, b"");
+        let snippet = read_error_body_bounded(big_err, MAX_ERROR_BODY_BYTES);
+        assert_eq!(snippet.len(), MAX_ERROR_BODY_BYTES);
+        assert_eq!(consumed.load(Ordering::Relaxed), MAX_ERROR_BODY_BYTES);
+
+        let (utf8_err, consumed) = CountingReader::repeating("a\u{754c}".as_bytes(), 0, 0, b"");
+        let lossy = read_error_body_bounded(utf8_err, 2);
+        assert_eq!(consumed.load(Ordering::Relaxed), 2);
+        assert!(lossy.starts_with('a'));
+
+        // Piped stdin accepts whitespace (None) and valid text, and rejects > MAX_FRAME_BODY_BYTES.
+        assert_eq!(read_piped_stdin_prompt(&b"   \n\t"[..]).unwrap(), None);
+        assert_eq!(
+            read_piped_stdin_prompt(&b"hello\n"[..]).unwrap().as_deref(),
+            Some("hello\n")
+        );
+        let (big_stdin, consumed) =
+            CountingReader::repeating(b"", b's', MAX_FRAME_BODY_BYTES + 4096, b"");
+        let err = read_piped_stdin_prompt(big_stdin).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), MAX_FRAME_BODY_BYTES + 1);
+
+        // `read_to_string_bounded` reports oversize before UTF-8 decoding at a multi-byte split.
+        let (split_utf8, consumed) =
+            CountingReader::repeating("abcde\u{754c}".as_bytes(), 0, 0, b"");
+        let err = read_to_string_bounded(split_utf8, 6, "stdin").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+        assert_eq!(consumed.load(Ordering::Relaxed), 7);
+
+        let err = read_to_string_bounded(&[0xff, 0xfe][..], 8, "stdin").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("UTF-8"), "{err}");
     }
 }

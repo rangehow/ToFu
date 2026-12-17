@@ -2037,6 +2037,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sync_cached_local_cli_catalogs_skips_unchanged_and_shares_single_get() {
+        // A signed sync in another test invalidates the global overlays
+        // between the warm request and the one-read assertion.
+        let _catalog = CATALOG_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let cache_dir = data_dir.join("runtime-catalog-cache");

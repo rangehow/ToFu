@@ -13833,6 +13833,12 @@ paths:
       operationId: licensing_status
       tags: [licensing]
       summary: Read the current license
+      description: |
+        data.verification is unrestricted for a source install or invalid for
+        malformed verification keys. An enforced installation returns embedded/
+        or runtime/ followed by the lowercase SHA-256 digest of its sorted,
+        distinct, concatenated 32-byte verifier keys. Only embedded/ identifies
+        a compile-time pin. Compare with the private issuer's expected_verification.
       responses:
         '200':
           description: Success
@@ -14034,6 +14040,15 @@ paths:
       operationId: licensing_admin_overview
       tags: [licensing]
       summary: Read the licensing administration overview
+      description: |
+        Every licensing/admin operation requires an authenticated administrator
+        on a private, signing-enabled instance. Open, multi-user, process-agent,
+        and verification-only installations return 403 before reading the ledger.
+        data.preflight contains auth_mode (private), issuer (missing, invalid,
+        untrusted, or ready), expected_verification (embedded/ plus the verifier
+        digest, or null), and the merchant_configured and sku_configured booleans.
+        These are local checks only. afdian_configured is true only for both
+        configured fields. The provider still verifies each order separately.
       responses:
         '200':
           description: Success
@@ -14050,6 +14065,9 @@ paths:
       operationId: licensing_admin_init_key
       tags: [licensing]
       summary: Initialize the license issuer key
+      description: |
+        Private issuer only. Repeating initialization without rotation checks
+        the existing key pair and restores its public key in the local registry.
       responses:
         '200':
           description: Success
@@ -14099,7 +14117,10 @@ paths:
       tags: [licensing]
       summary: Issue licenses
       description: |
-        Admin only. Supply either an Afdian digital order number for verified
+        Private issuer only. An inconsistent signing identity or missing or
+        malformed verification registry blocks issuance. No payment processor
+        is contacted for an incomplete Afdian configuration.
+        Supply either an Afdian digital order number for verified
         Early Bird Pro fulfillment, or the manual license parameters. A payment is
         an operator-confirmed single order in minor units, never a wallet credit.
         Reusing an order reference returns 409 even after revocation.
@@ -36378,14 +36399,23 @@ paths:
                 properties:
                   data:
                     type: object
-                    required: [configured, connected]
+                    required: [configured, connected, builtin_available, mode]
                     properties:
                       configured: {type: boolean}
                       connected: {type: boolean}
+                      builtin_available: {type: boolean}
+                      mode: {enum: [builtin, custom_byo]}
+                      byo_configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed, null]}
+                      byo_client_id_preview: {type: [string, 'null']}
                       reconnect: {type: boolean}
                       suggested_redirect_uri: {type: string}
-                      redirect_uri: {type: string}
-                      client_id_preview: {type: string}
+                      redirect_uri: {type: [string, 'null']}
+                      client_id_preview: {type: [string, 'null']}
+                      flow_id: {type: [string, 'null']}
+                      pending: {type: boolean}
+                      oauth_error: {type: [object, 'null']}
                       active_allocations:
                         type: array
                         items:
@@ -36438,6 +36468,12 @@ paths:
                                 shape: {type: string}
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
+        '409':
+          description: Colab needs recovery. COLAB_API_DISABLED provides a Google Cloud link.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '403':
           description: Administrator access required
           content:
@@ -36479,11 +36515,61 @@ paths:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
   /api/v4/resources/colab/config:
+    get:
+      operationId: resources_colab_config
+      tags: [capabilities]
+      summary: Read Colab OAuth configuration and authorization status
+      description: Owner-local status only. The flow ID is a digest. Credentials, state and provider responses never leave the server.
+      parameters: []
+      responses:
+        '200':
+          description: Available clients and latest owner authorization
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [configured, connected, builtin_available, mode]
+                    properties:
+                      builtin_available: {type: boolean}
+                      mode: {enum: [builtin, custom_byo]}
+                      byo_configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed, null]}
+                      byo_client_id_preview: {type: [string, 'null']}
+                      configured: {type: boolean}
+                      connected: {type: boolean}
+                      suggested_redirect_uri: {type: string}
+                      redirect_uri: {type: [string, 'null']}
+                      client_id_preview: {type: [string, 'null']}
+                      flow_id: {type: [string, 'null']}
+                      pending: {type: boolean}
+                      oauth_error:
+                        type: [object, 'null']
+                        properties:
+                          code: {type: string}
+                          reason: {type: string}
+                          expected_redirect_uri: {type: string}
+                          action_url: {type: string}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '403':
+          description: Administrator access required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
     put:
       operationId: resources_colab_configure
       tags: [capabilities]
       summary: Configure Google Colab OAuth client directly from the UI
-      description: Accepts either raw Google Cloud Console OAuth client JSON or explicit client_id and client_secret, validates callback URL, and saves colab-oauth.json atomically on Home.
+      description: Imports web or installed Google JSON or manual BYO credentials. Invalid input returns INVALID_CLIENT_CONFIG with reason or REDIRECT_URI_MISMATCH with expected_redirect_uri.
       requestBody:
         required: true
         content:
@@ -36491,6 +36577,9 @@ paths:
             schema:
               type: object
               properties:
+                project_id: {type: string}
+                web: {type: object}
+                installed: {type: object}
                 google_json:
                   oneOf:
                     - type: string
@@ -36512,6 +36601,8 @@ paths:
                     required: [configured, redirect_uri, client_id_preview]
                     properties:
                       configured: {type: boolean}
+                      project_id: {type: [string, 'null']}
+                      client_type: {enum: [web, installed]}
                       redirect_uri: {type: string}
                       client_id_preview: {type: string}
                   meta:
@@ -36589,7 +36680,15 @@ paths:
       tags: [capabilities]
       summary: Begin Google authorization for Colab
       description: Returns an authorization URL bound to the authenticated owner and a one-time PKCE verifier.
-      parameters: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: {enum: [builtin, custom_byo]}
+                popup: {type: boolean}
       responses:
         '200':
           description: Begin Google authorization for Colab
@@ -36601,8 +36700,9 @@ paths:
                 properties:
                   data:
                     type: object
-                    required: [authorization_url]
+                    required: [authorization_url, flow_id]
                     properties:
+                      flow_id: {type: string}
                       authorization_url: {type: string, format: uri}
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
@@ -36620,7 +36720,7 @@ paths:
       operationId: resources_colab_authorize_callback
       tags: [capabilities]
       summary: Return from Google authorization for Colab
-      description: Requires the same authenticated owner who began authorization.
+      description: Requires the same authenticated owner who began authorization. The redirect carries no code or token. GET config reports the correlated result including ACCESS_DENIED_TEST_USER, REDIRECT_URI_MISMATCH and INVALID_CLIENT_CONFIG.
       parameters:
       - name: state
         in: query
@@ -96160,7 +96260,7 @@ components:
           format: uri-reference
         code:
           type: string
-          pattern: ^[a-z][a-z0-9_]*$
+          pattern: ^([a-z][a-z0-9_]*|COLAB_API_DISABLED|INVALID_CLIENT_CONFIG|REDIRECT_URI_MISMATCH|ACCESS_DENIED_TEST_USER)$
         requestId:
           type: string
           minLength: 1
@@ -96180,6 +96280,14 @@ components:
           minimum: 0
         restartPending:
           type: boolean
+        action_url:
+          type: string
+          format: uri
+        expected_redirect_uri:
+          type: string
+          format: uri
+        reason:
+          type: string
     ConversationSyncV3_AbortAttemptResponse:
       additionalProperties: true
       properties:

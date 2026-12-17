@@ -32,6 +32,9 @@ function sampleRecord(revoked = false): IssuedLicenseRecord {
 
 function sampleOverview(withKey: boolean, issued: IssuedLicenseRecord[] = []): AdminOverview {
   return {
+    afdian_configured: true,
+    preflight: {auth_mode:"private",issuer: withKey ? "ready" : "missing", merchant_configured:true,sku_configured:true,
+      expected_verification:withKey ? "embedded/" + "a".repeat(64) : null},
     issuer: withKey
       ? { key_id: 'abcd1234', public_key_b64: 'PUBKEY_B64', created_at: 1_700_000_000 }
       : null,
@@ -298,5 +301,190 @@ describe('subscription operations', () => {
     expect(withRefunded.canRenew).toBe(true);
     expect(withRefunded.active).toBe(true);
     expect(withRefunded.status).toBe('生效中');
+  });
+});
+
+describe('商家开售检查', () => {
+  const ready = {
+    auth_mode:'private', issuer:'ready', merchant_configured:true, sku_configured:true,
+    expected_verification: 'embedded/' + 'a'.repeat(64),
+  } as const;
+  function setup() {
+    const root = document.createElement('section');
+    document.body.replaceChildren(root);
+    const ports = {
+      overview: vi.fn(async ():Promise<AdminOverview> => ({
+        ...sampleOverview(true,[sampleRecord()]), preflight: ready, afdian_configured:true,
+      })),
+      initKey:vi.fn(), mint:vi.fn(), fulfill:vi.fn(), revoke:vi.fn(), unrevoke:vi.fn(),
+    };
+    return {root,ports,ctrl:mountStudioAdminConsole(root,ports)};
+  }
+  it('clears stale orders and offers remediation after switching to open mode',async()=>{
+    const {ApiError} = await import('../api/transport');
+    const {root,ports,ctrl}=setup();
+    await ctrl.refresh();
+    ctrl.openOrders();
+    expect(root.textContent).toContain('AFD-001');
+    ports.overview.mockRejectedValue(new ApiError('forbidden',{status:403,code:'license_private_issuer_required'}));
+    for(let i=0;i<2;i++){
+      await ctrl.refresh();
+      ctrl.openOrders();
+      expect(root.textContent).toContain('TOFU_AUTH_MODE=private');
+      expect(root.textContent).not.toContain('AFD-001');
+      expect(root.querySelector('[data-studio-mint-submit]')).toBeNull();
+    }
+    expect(ports.initKey).not.toHaveBeenCalled();
+  });
+  it('never restores an expired ledger when an earlier overview arrives late', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    await ctrl.refresh();
+    ctrl.openOrders();
+    expect(root.textContent).toContain('AFD-001');
+    let finish!: (data: AdminOverview) => void;
+    ports.overview.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const oldRead = ctrl.refresh();
+    ports.overview.mockRejectedValueOnce(new ApiError('expired', { status: 401 }));
+    await ctrl.refresh();
+    expect(root.textContent).not.toContain('AFD-001');
+    finish(sampleOverview(true, [sampleRecord()]));
+    await oldRead;
+    ctrl.openOrders();
+    expect(root.textContent).not.toContain('AFD-001');
+    expect(root.textContent).toContain('重新使用管理员凭据登录');
+    expect(root.querySelector('table')).toBeNull();
+  });
+  it('keeps a new ledger when a previous session finishes a delivery update', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    const paid = { ...sampleRecord(), payment: { currency: 'CNY' as const, amount_minor: 19900 } };
+    const previous = { ...sampleOverview(true, [paid]), as_of: paid.issued_at + 1 };
+    ports.overview.mockResolvedValueOnce(previous);
+    await ctrl.refresh();
+    ctrl.openOrders();
+    let deliver!: (data: AdminOverview) => void;
+    const pending = new Promise<AdminOverview>(resolve => { deliver = resolve; });
+    ports.fulfill.mockReturnValueOnce(pending);
+    root.querySelector<HTMLButtonElement>('[data-order-action=delivered]')!.click();
+    root.querySelector<HTMLButtonElement>('[data-confirm-order]')!.click();
+    expect(ports.fulfill).toHaveBeenCalledTimes(1);
+    ports.overview.mockRejectedValueOnce(new ApiError('forbidden', { status: 403 }));
+    await ctrl.refresh();
+    expect(root.querySelector('table')).toBeNull();
+    ports.overview.mockResolvedValueOnce(sampleOverview(true, [{ ...paid, order_ref: 'NEW-002' }]));
+    await ctrl.refresh();
+    expect(root.textContent).toContain('NEW-002');
+    deliver(previous);
+    await pending;
+    expect(root.textContent).toContain('NEW-002');
+    expect(root.textContent).not.toContain('AFD-001');
+    expect(root.textContent).not.toContain('已记录交付时间');
+    expect(ports.fulfill).toHaveBeenCalledTimes(1);
+  });
+  it('drops a late simulated issue result without fetching the expired ledger again', async () => {
+    const { root, ports, ctrl } = setup();
+    await ctrl.refresh();
+    let complete!: () => void;
+    const pending = new Promise<{ minted: IssuedLicenseRecord[] }>(resolve => {
+      complete = () => resolve({ minted: [sampleRecord()] });
+    });
+    ports.mint.mockReturnValueOnce(pending);
+    root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')!.click();
+    expect(ports.mint).toHaveBeenCalledTimes(1);
+    ctrl.expireSession();
+    ctrl.expireSession();
+    expect(root.querySelector('[data-studio-mint-submit]')).toBeNull();
+    expect(root.querySelector<HTMLButtonElement>('button')?.disabled).toBe(false);
+    complete();
+    await pending;
+    expect(ports.overview).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('.sc-token-preview')).toBeNull();
+    expect(root.textContent).toContain('重新使用管理员凭据登录');
+  });
+  it('ignores an old denial after a new authorized overview has loaded', async () => {
+    const { ApiError } = await import('../api/transport');
+    const { root, ports, ctrl } = setup();
+    let rejectOld!: (error: Error) => void;
+    ports.overview.mockReturnValueOnce(new Promise((_, reject) => { rejectOld = reject; }));
+    const oldRead = ctrl.refresh();
+    ctrl.expireSession();
+    await ctrl.refresh();
+    ctrl.openOrders();
+    rejectOld(new ApiError('expired', { status: 401 }));
+    await oldRead;
+    expect(root.textContent).toContain('AFD-001');
+    expect(root.textContent).not.toContain('访问已失效');
+  });
+  it('hides the ledger if an older server returns no private-mode result',async()=>{
+    const {root,ports,ctrl}=setup();
+    ports.overview.mockResolvedValue({...sampleOverview(true,[sampleRecord()]),preflight:undefined});
+    await ctrl.refresh();
+    ctrl.openOrders();
+    expect(root.textContent).not.toContain('AFD-001');
+    expect(root.textContent).toContain('更新签发服务');
+    expect(root.querySelector('table')).toBeNull();
+  });
+  it('suspends a stale form when the key registry changes during submission',async()=>{
+    const {ApiError} = await import('../api/transport');
+    const {root,ports,ctrl}=setup();
+    await ctrl.refresh();
+    ports.mint.mockRejectedValue(new ApiError('mismatch',{status:409,code:'issuer_key_mismatch'}));
+    root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')!.click();
+    await vi.waitFor(()=>expect(root.textContent).toContain('签发身份与验签公钥不一致'));
+    expect(root.querySelector('[data-studio-mint-submit]')).toBeNull();
+    expect(ports.mint).toHaveBeenCalledTimes(1);
+    await ctrl.refresh();
+    expect(root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')?.disabled).toBe(false);
+  });
+  it('separates offline public key integrity from Afdian readiness and rechecks',async()=>{
+    const {root,ports,ctrl}=setup();
+    ports.overview.mockResolvedValueOnce({...sampleOverview(true), afdian_configured:false,
+      preflight:{...ready,sku_configured:false}});
+    await ctrl.refresh();
+    expect(root.textContent).toContain('sku_detail[0].sku_id');
+    expect(root.querySelector<HTMLButtonElement>('[data-verify-afdian]')?.disabled).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')?.disabled).toBe(false);
+    ports.overview.mockResolvedValueOnce({...sampleOverview(true),afdian_configured:true,
+      preflight:{...ready,issuer:'untrusted',expected_verification:null}});
+    await ctrl.refresh();
+    expect(root.textContent).toContain('public_keys.json');
+    for(const selector of ['[data-studio-mint-submit]','[data-verify-afdian]']){
+      expect(root.querySelector<HTMLButtonElement>(selector)?.disabled).toBe(true);
+    }
+    expect(root.textContent).not.toContain('TOFU_DISTRIBUTION_PUBLIC_KEYS=PUBKEY_B64');
+    expect(ports.mint).not.toHaveBeenCalled();
+  });
+  it('requires explicit confirmation before rotation and discards stale build settings after a lost reply',async()=>{
+    const {root,ports,ctrl}=setup();
+    await ctrl.refresh();
+    const button = (label:string)=>Array.from(root.querySelectorAll('button')).find(el=>el.textContent===label)!;
+    button('安全轮换密钥').click();
+    expect(ports.initKey).not.toHaveBeenCalled();
+    button('取消轮换').click();
+    expect(ports.initKey).not.toHaveBeenCalled();
+    button('安全轮换密钥').click();
+    ports.initKey.mockRejectedValue(new Error('offline'));
+    button('已备份，确认轮换').click();
+    await vi.waitFor(()=>expect(root.textContent).toContain('请重新检查'));
+    expect(ports.initKey).toHaveBeenCalledExactlyOnceWith(true);
+    expect(root.textContent).not.toContain('TOFU_DISTRIBUTION_PUBLIC_KEYS=PUBKEY_B64');
+    expect(root.querySelector<HTMLButtonElement>('[data-studio-mint-submit]')?.disabled).toBe(true);
+  });
+  it('only accepts the exact embedded fingerprint and clears it on recheck',async()=>{
+    const {root,ctrl}=setup();
+    await ctrl.refresh();
+    root.querySelector<HTMLButtonElement>('[data-studio-subtab=deploy]')!.click();
+    const input=root.querySelector<HTMLInputElement>('[name=distribution_verification]')!;
+    for(const [probe,verdict] of [
+      ['unrestricted','未固定'],['runtime/'+'a'.repeat(64),'运行时'],['embedded/'+'b'.repeat(64),'不匹配'],
+      ['bad','格式'],[ready.expected_verification,'完全匹配'],
+    ]){
+      input.value=probe;
+      input.dispatchEvent(new Event('input'));
+      expect(root.querySelector('[data-verification-result]')?.textContent).toContain(verdict);
+    }
+    await ctrl.refresh();
+    expect(root.textContent).not.toContain('完全匹配');
   });
 });

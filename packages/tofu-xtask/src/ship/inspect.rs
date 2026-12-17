@@ -13,6 +13,18 @@ use super::probe::{http_get_json, tail_lines};
 
 pub(super) const DEFAULT_SERVER_PORT: u16 = 15000;
 pub(super) const DEFAULT_SUPERVISOR_PORT: u16 = 15001;
+
+pub(super) fn lock_exclusive(file: &fs::File, path: &Path) -> Result<(), String> {
+    loop {
+        #[allow(clippy::incompatible_msrv)]
+        match file.lock() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("lock {}: {err}", path.display())),
+        }
+    }
+}
+
 /// Matches `packages/tofu-server/tests/server_binary.rs` startup bound.
 pub(super) const EPHEMERAL_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Matches `scripts/deploy_local.sh` post-restart digest poll bound.
@@ -182,11 +194,15 @@ pub(super) fn git_changed_files_since(
 }
 
 pub(super) fn measure_frontend_bundle(root: &Path) -> Result<Value, String> {
+    measure_frontend_at(root, root)
+}
+
+pub(super) fn measure_frontend_at(root: &Path, output: &Path) -> Result<Value, String> {
     let tool = root.join("scripts/frontend_bundle_digest.mjs");
     let out = Command::new("node")
         .arg(&tool)
         .arg("--project")
-        .arg(root)
+        .arg(output)
         .arg("--path")
         .arg("static/vite")
         .output()
@@ -212,12 +228,29 @@ pub(super) fn build_frontend_bundle(
     scratch: &Path,
     quiet: bool,
 ) -> Result<u64, String> {
+    run_frontend_builder(root, scratch, quiet, false)
+}
+
+pub(super) fn build_frontend_stage(root: &Path, stage: &Path, quiet: bool) -> Result<u64, String> {
+    run_frontend_builder(root, stage, quiet, true)
+}
+
+fn run_frontend_builder(
+    root: &Path,
+    scratch: &Path,
+    quiet: bool,
+    staged: bool,
+) -> Result<u64, String> {
     let started = Instant::now();
     if !quiet {
         eprintln!("[ship] building frontend bundle (npm run build:frontend)...");
     }
-    let out = Command::new("npm")
-        .args(["run", "build:frontend"])
+    let mut builder = Command::new("npm");
+    builder.args(["run", "build:frontend"]);
+    if staged {
+        builder.args(["--", "--stage"]).arg(scratch);
+    }
+    let out = builder
         .current_dir(root)
         .env("TMPDIR", scratch)
         .env("TOFU_FRONTEND_BUDGET_POLICY", "report")

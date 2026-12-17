@@ -251,6 +251,69 @@ fn large_requests_upload_in_chunks_and_large_responses_reassemble() {
     assert_eq!(seen[0].payload["user_id"], 7);
 }
 
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn mux_preserves_bad_stream_terminator_as_a_terminal_protocol_error() {
+    let daemon = FakeDaemon::start(|_, _| Action::Unfinished);
+    let err = Arc::new(client(&daemon))
+        .query_async("conversation.get", None, None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "database_protocol_error");
+    assert!(err
+        .message
+        .contains("invalid storage.v2 streamed response terminator"));
+    assert_eq!(daemon.seen().len(), 1);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelled_mux_read_drains_late_chunks_without_reconnecting() {
+    let cancel = Arc::new(Cancellation::new());
+    let stop = cancel.clone();
+    let daemon = FakeDaemon::start(move |seen, _| {
+        if seen.operation == "conversation.get" {
+            stop.cancel();
+            Action::Chunked(json!("late"), 1)
+        } else {
+            Action::Ok(json!("next"))
+        }
+    });
+    let storage = Arc::new(client(&daemon));
+    storage
+        .query_async("conversation.get", None, None, Some(&cancel))
+        .await
+        .unwrap_err();
+    let result = storage
+        .query_async("conversation.count", None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(result, json!("next"));
+    let seen = daemon.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].connection, seen[1].connection);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn mux_round_trips_streamed_requests_and_responses() {
+    let daemon = FakeDaemon::start(|seen, _| Action::Chunked(seen.payload.clone(), 1024 * 1024));
+    let storage = Arc::new(client(&daemon));
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let text = "z".repeat(9 * 1024 * 1024);
+    let body = object(json!({"text": text}));
+    let result = storage
+        .command_async("artifact.create", Some(&body), Some("upload"), None)
+        .await
+        .unwrap();
+    assert_eq!(result["text"], text);
+    assert_eq!(result["user_id"], 7);
+    let seen = daemon.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].chunks, 10);
+    assert_eq!(seen[0].command_id.as_deref(), Some("upload"));
+}
+
 #[test]
 fn query_many_pipelines_and_rereads_transient_answers_through_query() {
     let daemon = FakeDaemon::start(|seen, index| match seen.operation.as_str() {

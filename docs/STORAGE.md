@@ -416,6 +416,15 @@ Each attempt gets a fresh wire deadline. Standalone calls use the attempt cap.
 Supervised calls also check the live authority retry budget before waiting
 for recovery. Stop wakes standalone backoff and prevents a further attempt.
 
+The multiplexed writer claims each queued request before sending bytes.
+Cancellation and connection failure can report a queued request as unsent
+only if they prevent the writer from claiming it. After dispatch, cancellation
+releases the payload and keeps validating late chunks on the shared socket.
+Single reads, pipelines and multiplexed replies use the same stream validator.
+It checks the terminator before removing the caller, so a malformed stream
+reaches its caller as a protocol error. A dropped handshake releases its
+connection attempt for the next caller.
+
 ## Restart readiness and recovery
 
 Boot recovery freezes its attempt-creation cutoff and drains bounded

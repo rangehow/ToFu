@@ -9,7 +9,7 @@
 //!   a single `flush().await`;
 //! - Single-flight lazy connect/reconnect via `tokio::sync::watch`;
 //! - Caller timeout or [`Cancellation`] transitions its inflight slot into a
-//!   lightweight `Discarded` tombstone without disrupting sibling RPCs on the
+//!   discarded response stream without disrupting sibling RPCs on the
 //!   shared socket;
 //! - Pre-dispatch failure tracking (`TransportError::NotDispatched`) preserves
 //!   exact command replay safety.
@@ -29,13 +29,15 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use tofu_contracts::storage_protocol::{
-    derive_auth_token, read_frame, write_frame, BlobChunk, Hello, Message, Request, Response,
-    MAX_BLOB_CHUNK_BYTES, MAX_FRAME_BODY_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    derive_auth_token, read_frame, write_blob_chunk_frame, write_frame, write_request_frame, Hello,
+    Message, RequestRef, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::cancel::Cancellation;
 use crate::contract::contract;
-use crate::session::{TransportError, TransportResult, WireResponse};
+use crate::session::{
+    response_id, upload_chunks, ResponseStream, TransportError, TransportResult, WireResponse,
+};
 
 const SOCKET_TIMEOUT_SLACK: Duration = Duration::from_secs(1);
 
@@ -317,32 +319,24 @@ struct OutboundFrame {
     /// Pre-encoded framed bytes (1 frame for normal RPCs, N+1 frames for >8 MiB
     /// streamed BlobChunk uploads).
     frames: Vec<Vec<u8>>,
-    dispatched: Arc<AtomicBool>,
+    /// Writer, cancellation and connection failure race to claim this frame.
+    /// Only a winner that prevents the write can report NotDispatched.
+    claimed: Arc<AtomicBool>,
 }
 
-enum InflightEntry {
-    Active {
-        tx: oneshot::Sender<TransportResult<WireResponse>>,
-        dispatched: Arc<AtomicBool>,
-        streamed: Vec<u8>,
-        stream_id: Option<[u8; 16]>,
-        chunks: u32,
-        final_seen: bool,
-    },
-    /// Caller timed out or cancelled before the peer answered: keep validating
-    /// wire framing and discard bytes without tearing down sibling RPCs.
-    Discarded {
-        stream_id: Option<[u8; 16]>,
-        chunks: u32,
-        final_seen: bool,
-    },
+type Inflight = Arc<StdMutex<HashMap<[u8; 16], InflightEntry>>>;
+
+struct InflightEntry {
+    stream: ResponseStream,
+    tx: Option<oneshot::Sender<TransportResult<WireResponse>>>,
+    claimed: Arc<AtomicBool>,
 }
 
 struct MuxConnection {
     schema_id: u32,
     counter: AtomicU32,
     outbound_tx: mpsc::UnboundedSender<OutboundFrame>,
-    inflight: Arc<StdMutex<HashMap<[u8; 16], InflightEntry>>>,
+    inflight: Inflight,
     closed: Arc<AtomicBool>,
     reader_abort: tokio::task::AbortHandle,
     writer_abort: tokio::task::AbortHandle,
@@ -364,21 +358,15 @@ impl MuxConnection {
 
     fn fail_all(&self, kind: FailureKind) {
         self.closed.store(true, Ordering::Release);
-        let drained: Vec<InflightEntry> = {
-            let mut map = self
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.drain().map(|(_, entry)| entry).collect()
-        };
-        for entry in drained {
-            if let InflightEntry::Active { tx, dispatched, .. } = entry {
-                let err = if !dispatched.load(Ordering::Acquire) {
-                    TransportError::NotDispatched
-                } else {
+        let drained = std::mem::take(&mut *self.inflight.lock().unwrap_or_else(|p| p.into_inner()));
+        for entry in drained.into_values() {
+            if let Some(tx) = entry.tx {
+                let error = if entry.claimed.swap(true, Ordering::AcqRel) {
                     kind.to_error()
+                } else {
+                    TransportError::NotDispatched
                 };
-                let _ = tx.send(Err(err));
+                let _ = tx.send(Err(error));
             }
         }
     }
@@ -390,7 +378,6 @@ impl MuxConnection {
     }
 }
 
-#[derive(Clone)]
 enum FailureKind {
     ConnectionClosed,
     Io,
@@ -407,42 +394,53 @@ impl FailureKind {
     }
 }
 
-struct InflightGuard {
-    inflight: Arc<StdMutex<HashMap<[u8; 16], InflightEntry>>>,
+struct PendingResponse {
+    inflight: Inflight,
     correlation_id: [u8; 16],
+    rx: oneshot::Receiver<TransportResult<WireResponse>>,
     completed: bool,
 }
 
-impl InflightGuard {
-    fn disarm(&mut self) {
+impl PendingResponse {
+    async fn receive(
+        mut self,
+        budget: Duration,
+        cancellation: Option<&Cancellation>,
+    ) -> TransportResult<WireResponse> {
+        let wait = tokio::time::timeout(budget, &mut self.rx);
+        let outcome = if let Some(cancel) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(self.abandon()),
+                result = wait => result,
+            }
+        } else {
+            wait.await
+        };
+        let reply = outcome.map_err(|_| self.abandon())?;
         self.completed = true;
+        reply.map_err(|_| TransportError::ConnectionClosed)?
+    }
+
+    fn abandon(&mut self) -> TransportError {
+        self.completed = true;
+        let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = map.get_mut(&self.correlation_id) {
+            if !entry.claimed.swap(true, Ordering::AcqRel) {
+                map.remove(&self.correlation_id);
+                return TransportError::NotDispatched;
+            }
+            entry.tx = None;
+            entry.stream.discard();
+        }
+        TransportError::Io
     }
 }
 
-impl Drop for InflightGuard {
+impl Drop for PendingResponse {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        let mut map = self
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = map.get_mut(&self.correlation_id) {
-            if let InflightEntry::Active {
-                stream_id,
-                chunks,
-                final_seen,
-                ..
-            } = entry
-            {
-                let (sid, c, fin) = (*stream_id, *chunks, *final_seen);
-                *entry = InflightEntry::Discarded {
-                    stream_id: sid,
-                    chunks: c,
-                    final_seen: fin,
-                };
-            }
+        if !self.completed {
+            self.abandon();
         }
     }
 }
@@ -450,7 +448,7 @@ impl Drop for InflightGuard {
 enum SlotState {
     Idle,
     Connected(Arc<MuxConnection>),
-    Connecting(watch::Receiver<Option<Result<Arc<MuxConnection>, FailureKind>>>),
+    Connecting(watch::Receiver<Option<Arc<MuxConnection>>>),
     Closed,
 }
 
@@ -492,8 +490,8 @@ impl AsyncMuxClient {
     async fn get_connection(&self, timeout: Duration) -> TransportResult<Arc<MuxConnection>> {
         enum Action {
             Ready(Arc<MuxConnection>),
-            Wait(watch::Receiver<Option<Result<Arc<MuxConnection>, FailureKind>>>),
-            Connect(watch::Sender<Option<Result<Arc<MuxConnection>, FailureKind>>>),
+            Wait(watch::Receiver<Option<Arc<MuxConnection>>>),
+            Connect(watch::Sender<Option<Arc<MuxConnection>>>),
             Closed,
         }
         let action = {
@@ -504,8 +502,10 @@ impl AsyncMuxClient {
             match &*guard {
                 SlotState::Closed => Action::Closed,
                 SlotState::Connected(conn) if !conn.is_closed() => Action::Ready(Arc::clone(conn)),
-                SlotState::Connecting(rx) => Action::Wait(rx.clone()),
-                SlotState::Idle | SlotState::Connected(_) => {
+                // A cancelled leader drops its sender. The next caller takes
+                // over instead of waiting on a permanently closed channel.
+                SlotState::Connecting(rx) if rx.has_changed().is_ok() => Action::Wait(rx.clone()),
+                SlotState::Idle | SlotState::Connected(_) | SlotState::Connecting(_) => {
                     let (tx, rx) = watch::channel(None);
                     *guard = SlotState::Connecting(rx);
                     Action::Connect(tx)
@@ -515,77 +515,31 @@ impl AsyncMuxClient {
         match action {
             Action::Closed => Err(TransportError::NotDispatched),
             Action::Ready(conn) => Ok(conn),
-            Action::Wait(mut rx) => {
-                let waited = tokio::time::timeout(timeout, async {
-                    loop {
-                        if let Some(res) = rx.borrow().clone() {
-                            return Ok(res);
-                        }
-                        if rx.changed().await.is_err() {
-                            return Err(TransportError::NotDispatched);
-                        }
-                    }
-                })
-                .await;
-                match waited {
-                    Ok(Ok(Ok(conn))) => Ok(conn),
-                    Ok(Ok(Err(_))) => Err(TransportError::NotDispatched),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err(TransportError::NotDispatched),
-                }
-            }
+            Action::Wait(mut rx) => tokio::time::timeout(timeout, rx.changed())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|()| rx.borrow().clone())
+                .ok_or(TransportError::NotDispatched),
             Action::Connect(tx) => {
-                let connect_res =
-                    tokio::time::timeout(timeout, connect_split_and_handshake(&self.config)).await;
-                match connect_res {
-                    Ok(Ok((reader, writer, schema_id))) => {
-                        let conn = self.spawn_connection(reader, writer, schema_id);
-                        {
-                            let mut guard = self
-                                .slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if matches!(*guard, SlotState::Closed) {
-                                drop(guard);
-                                conn.shutdown();
-                                let _ = tx.send(Some(Err(FailureKind::ConnectionClosed)));
-                                return Err(TransportError::NotDispatched);
-                            }
-                            *guard = SlotState::Connected(Arc::clone(&conn));
-                        }
-                        let _ = tx.send(Some(Ok(Arc::clone(&conn))));
-                        Ok(conn)
-                    }
-                    Ok(Err(err)) => {
-                        {
-                            let mut guard = self
-                                .slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if matches!(*guard, SlotState::Connecting(_)) {
-                                *guard = SlotState::Idle;
-                            }
-                        }
-                        let _ = tx.send(Some(Err(FailureKind::Io)));
-                        Err(match err {
-                            TransportError::Wire { .. } | TransportError::Protocol(_) => err,
-                            _ => TransportError::NotDispatched,
-                        })
-                    }
-                    Err(_) => {
-                        {
-                            let mut guard = self
-                                .slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            if matches!(*guard, SlotState::Connecting(_)) {
-                                *guard = SlotState::Idle;
-                            }
-                        }
-                        let _ = tx.send(Some(Err(FailureKind::Io)));
-                        Err(TransportError::NotDispatched)
-                    }
+                let (reader, writer, schema_id) =
+                    match tokio::time::timeout(timeout, connect_split_and_handshake(&self.config))
+                        .await
+                    {
+                        Ok(Ok(connected)) => connected,
+                        Ok(Err(
+                            err @ (TransportError::Wire { .. } | TransportError::Protocol(_)),
+                        )) => return Err(err),
+                        _ => return Err(TransportError::NotDispatched),
+                    };
+                let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+                if matches!(*slot, SlotState::Closed) {
+                    return Err(TransportError::NotDispatched);
                 }
+                let conn = self.spawn_connection(reader, writer, schema_id);
+                *slot = SlotState::Connected(Arc::clone(&conn));
+                let _ = tx.send(Some(Arc::clone(&conn)));
+                Ok(conn)
             }
         }
     }
@@ -606,6 +560,9 @@ impl AsyncMuxClient {
             Arc::new(StdMutex::new(None));
         let conn_holder_w = Arc::clone(&conn_holder_r);
         let conn_holder_reader = Arc::clone(&conn_holder_r);
+        // A peer can close immediately after Hello. Both failure paths need
+        // the connection handles before retiring the other task.
+        let mut starting = conn_holder_r.lock().unwrap_or_else(|p| p.into_inner());
         let inflight_r = Arc::clone(&inflight);
         let closed_w = Arc::clone(&closed);
 
@@ -616,16 +573,15 @@ impl AsyncMuxClient {
                 if closed_w.load(Ordering::Acquire) {
                     break;
                 }
-                let mut batch = Vec::with_capacity(8);
-                batch.push(first);
-                while let Ok(next) = outbound_rx.try_recv() {
-                    batch.push(next);
-                }
+                // Snapshot the ready count so continuous producers cannot
+                // postpone this flush. Release each frame as soon as written.
+                let ready = outbound_rx.len();
+                let queued = std::iter::from_fn(|| outbound_rx.try_recv().ok()).take(ready);
                 let mut write_failed = false;
-                for item in batch {
-                    // Mark dispatched before bytes hit the kernel buffer so
-                    // partial/ambiguous writes are never treated as NotDispatched.
-                    item.dispatched.store(true, Ordering::Release);
+                for item in std::iter::once(first).chain(queued) {
+                    if item.claimed.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
                     for raw in &item.frames {
                         if writer.write_all(raw).await.is_err() {
                             write_failed = true;
@@ -692,7 +648,7 @@ impl AsyncMuxClient {
             reader_abort: reader_handle.abort_handle(),
             writer_abort: writer_handle.abort_handle(),
         });
-        *conn_holder_r.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&conn));
+        *starting = Some(Arc::clone(&conn));
         conn
     }
 
@@ -705,113 +661,77 @@ impl AsyncMuxClient {
         deadline_unix_ms: u64,
         cancellation: Option<&Cancellation>,
     ) -> TransportResult<WireResponse> {
+        let connecting = self.get_connection(timeout);
+        let conn = if let Some(cancel) = cancellation {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(TransportError::NotDispatched),
+                result = connecting => result?,
+            }
+        } else {
+            connecting.await?
+        };
         if cancellation.is_some_and(Cancellation::is_cancelled) {
             return Err(TransportError::NotDispatched);
         }
-        let conn = self.get_connection(timeout).await?;
+        self.enqueue(
+            &conn,
+            operation,
+            payload_bytes,
+            command_id,
+            deadline_unix_ms,
+        )?
+        .receive(timeout.saturating_add(SOCKET_TIMEOUT_SLACK), cancellation)
+        .await
+    }
+
+    fn enqueue(
+        &self,
+        conn: &MuxConnection,
+        operation: &str,
+        payload: &[u8],
+        command_id: Option<&str>,
+        deadline_unix_ms: u64,
+    ) -> TransportResult<PendingResponse> {
         let correlation_id = conn.next_correlation();
-        let frames = build_request_frames(
+        let frames = build_request_frames(RequestRef {
             correlation_id,
-            conn.schema_id,
-            self.config.owner_id,
-            self.config.tenant_id,
+            schema_id: conn.schema_id,
+            owner_id: self.config.owner_id,
+            tenant_id: self.config.tenant_id,
             operation,
             command_id,
             deadline_unix_ms,
-            payload_bytes,
-        )?;
-
+            payload,
+        })?;
         let (tx, rx) = oneshot::channel();
-        let dispatched = Arc::new(AtomicBool::new(false));
-        {
-            let mut map = conn
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if conn.is_closed() {
-                return Err(TransportError::NotDispatched);
-            }
-            map.insert(
-                correlation_id,
-                InflightEntry::Active {
-                    tx,
-                    dispatched: Arc::clone(&dispatched),
-                    streamed: Vec::new(),
-                    stream_id: None,
-                    chunks: 0,
-                    final_seen: false,
-                },
-            );
+        let claimed = Arc::new(AtomicBool::new(false));
+        let mut map = conn.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if conn.is_closed() {
+            return Err(TransportError::NotDispatched);
         }
-        let mut guard = InflightGuard {
-            inflight: Arc::clone(&conn.inflight),
-            correlation_id,
-            completed: false,
+        let std::collections::hash_map::Entry::Vacant(slot) = map.entry(correlation_id) else {
+            return Err(TransportError::NotDispatched);
         };
-
-        let outbound = OutboundFrame {
-            frames,
-            dispatched: Arc::clone(&dispatched),
-        };
+        slot.insert(InflightEntry {
+            stream: ResponseStream::default(),
+            tx: Some(tx),
+            claimed: Arc::clone(&claimed),
+        });
+        let outbound = OutboundFrame { frames, claimed };
         if conn.outbound_tx.send(outbound).is_err() {
-            guard.disarm();
-            let mut map = conn
-                .inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
             map.remove(&correlation_id);
             return Err(TransportError::NotDispatched);
         }
-
-        let wait_budget = timeout.saturating_add(SOCKET_TIMEOUT_SLACK);
-        let outcome = if let Some(cancel) = cancellation {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(if dispatched.load(Ordering::Acquire) {
-                    TransportError::Io
-                } else {
-                    TransportError::NotDispatched
-                }),
-                res = tokio::time::timeout(wait_budget, rx) => match res {
-                    Ok(Ok(wire_res)) => {
-                        guard.disarm();
-                        wire_res
-                    }
-                    Ok(Err(_)) => {
-                        guard.disarm();
-                        Err(if dispatched.load(Ordering::Acquire) {
-                            TransportError::ConnectionClosed
-                        } else {
-                            TransportError::NotDispatched
-                        })
-                    }
-                    Err(_) => Err(TransportError::Io),
-                }
-            }
-        } else {
-            match tokio::time::timeout(wait_budget, rx).await {
-                Ok(Ok(wire_res)) => {
-                    guard.disarm();
-                    wire_res
-                }
-                Ok(Err(_)) => {
-                    guard.disarm();
-                    Err(if dispatched.load(Ordering::Acquire) {
-                        TransportError::ConnectionClosed
-                    } else {
-                        TransportError::NotDispatched
-                    })
-                }
-                Err(_) => Err(TransportError::Io),
-            }
-        };
-        outcome
+        Ok(PendingResponse {
+            inflight: Arc::clone(&conn.inflight),
+            correlation_id,
+            rx,
+            completed: false,
+        })
     }
 
-    /// Dispatch a batch of read-only requests concurrently over one multiplexed
-    /// connection: all frames are enqueued before awaiting any response, so the
-    /// writer coalesces them into a single `flush().await` and the server executes
-    /// them in parallel.
+    /// Enqueue the entire batch before awaiting replies under a shared deadline.
     pub(crate) async fn request_many_bytes(
         &self,
         requests: &[(String, Vec<u8>)],
@@ -822,275 +742,120 @@ impl AsyncMuxClient {
             return Ok(Vec::new());
         }
         let conn = self.get_connection(timeout).await?;
-        let mut pending = Vec::with_capacity(requests.len());
-        for (operation, payload_bytes) in requests {
-            let correlation_id = conn.next_correlation();
-            let frames = build_request_frames(
-                correlation_id,
-                conn.schema_id,
-                self.config.owner_id,
-                self.config.tenant_id,
-                operation,
-                None,
-                deadline_unix_ms,
-                payload_bytes,
-            )?;
-            let (tx, rx) = oneshot::channel();
-            let dispatched = Arc::new(AtomicBool::new(false));
-            {
-                let mut map = conn
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if conn.is_closed() {
-                    return Err(TransportError::NotDispatched);
-                }
-                map.insert(
-                    correlation_id,
-                    InflightEntry::Active {
-                        tx,
-                        dispatched: Arc::clone(&dispatched),
-                        streamed: Vec::new(),
-                        stream_id: None,
-                        chunks: 0,
-                        final_seen: false,
-                    },
-                );
-            }
-            let guard = InflightGuard {
-                inflight: Arc::clone(&conn.inflight),
-                correlation_id,
-                completed: false,
-            };
-            let outbound = OutboundFrame {
-                frames,
-                dispatched: Arc::clone(&dispatched),
-            };
-            if conn.outbound_tx.send(outbound).is_err() {
-                drop(guard);
-                return Err(TransportError::NotDispatched);
-            }
-            pending.push((rx, dispatched, guard));
-        }
-
-        let deadline = tokio::time::Instant::now() + timeout.saturating_add(SOCKET_TIMEOUT_SLACK);
+        let pending: Vec<_> = requests
+            .iter()
+            .map(|(operation, body)| self.enqueue(&conn, operation, body, None, deadline_unix_ms))
+            .collect();
+        let started = tokio::time::Instant::now();
+        let budget = timeout.saturating_add(SOCKET_TIMEOUT_SLACK);
         let mut outcomes = Vec::with_capacity(pending.len());
-        for (rx, dispatched, mut guard) in pending {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let res = match tokio::time::timeout(remaining, rx).await {
-                Ok(Ok(wire_res)) => {
-                    guard.disarm();
-                    wire_res
+        for item in pending {
+            outcomes.push(match item {
+                Ok(reply) => {
+                    reply
+                        .receive(budget.saturating_sub(started.elapsed()), None)
+                        .await
                 }
-                Ok(Err(_)) => {
-                    guard.disarm();
-                    Err(if dispatched.load(Ordering::Acquire) {
-                        TransportError::ConnectionClosed
-                    } else {
-                        TransportError::NotDispatched
-                    })
-                }
-                Err(_) => Err(TransportError::Io),
-            };
-            outcomes.push(res);
+                Err(error) => Err(error),
+            });
         }
         Ok(outcomes)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_request_frames(
-    correlation_id: [u8; 16],
-    schema_id: u32,
-    owner_id: u64,
-    tenant_id: Option<u64>,
-    operation: &str,
-    command_id: Option<&str>,
-    deadline_unix_ms: u64,
-    payload_bytes: &[u8],
-) -> TransportResult<Vec<Vec<u8>>> {
-    if payload_bytes.len() <= MAX_PAYLOAD_BYTES {
-        let message = Message::Request(Request {
-            correlation_id,
-            deadline_unix_ms,
-            owner_id,
-            tenant_id,
-            command_id: command_id.map(str::to_owned),
-            schema_id,
-            operation: operation.to_owned(),
-            payload: payload_bytes.to_vec(),
-        });
+fn build_request_frames(mut request: RequestRef<'_>) -> TransportResult<Vec<Vec<u8>>> {
+    let chunks = upload_chunks(&mut request)?;
+    let mut frames = Vec::with_capacity(chunks.len() + 1);
+    let mut scratch = Vec::new();
+    let codec = |e: io::Error| TransportError::Codec(e.to_string());
+    for chunk in chunks {
         let mut raw = Vec::new();
-        write_frame(&mut raw, &message).map_err(|e| TransportError::Codec(e.to_string()))?;
-        return Ok(vec![raw]);
-    }
-    let total = payload_bytes.len() as u64;
-    let total_chunks = payload_bytes.len().div_ceil(MAX_BLOB_CHUNK_BYTES);
-    let mut frames = Vec::with_capacity(total_chunks + 1);
-    for (index, chunk) in payload_bytes.chunks(MAX_BLOB_CHUNK_BYTES).enumerate() {
-        let msg = Message::BlobChunk(BlobChunk {
-            correlation_id,
-            deadline_unix_ms,
-            owner_id,
-            tenant_id,
-            command_id: command_id.map(str::to_owned),
-            schema_id,
-            stream_id: correlation_id,
-            chunk_index: index as u32,
-            final_chunk: index + 1 == total_chunks,
-            total_payload_bytes: total,
-            payload: chunk.to_vec(),
-        });
-        let mut raw = Vec::new();
-        write_frame(&mut raw, &msg).map_err(|e| TransportError::Codec(e.to_string()))?;
+        write_blob_chunk_frame(&mut raw, &chunk, &mut scratch).map_err(codec)?;
         frames.push(raw);
     }
-    let terminator = Message::Request(Request {
-        correlation_id,
-        deadline_unix_ms,
-        owner_id,
-        tenant_id,
-        command_id: command_id.map(str::to_owned),
-        schema_id,
-        operation: operation.to_owned(),
-        payload: Vec::new(),
-    });
     let mut raw = Vec::new();
-    write_frame(&mut raw, &terminator).map_err(|e| TransportError::Codec(e.to_string()))?;
+    write_request_frame(&mut raw, &request, &mut scratch).map_err(codec)?;
     frames.push(raw);
     Ok(frames)
 }
 
 fn dispatch_incoming_frame(
     expected_schema_id: u32,
-    inflight: &Arc<StdMutex<HashMap<[u8; 16], InflightEntry>>>,
+    inflight: &Inflight,
     message: Message,
 ) -> Result<(), String> {
-    let (frame_correlation, frame_schema) = match &message {
-        Message::Response(response) => (response.correlation_id, response.schema_id),
-        Message::ResponseChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
-        Message::Hello(hello) => (hello.correlation_id, 0),
-        Message::Request(request) => (request.correlation_id, request.schema_id),
-        Message::BlobChunk(chunk) => (chunk.correlation_id, chunk.schema_id),
+    let id = response_id(&message, expected_schema_id)?;
+    let mut map = inflight.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = map.get_mut(&id) else {
+        return Err("storage.v2 response correlation mismatch".to_owned());
     };
-    if frame_schema != expected_schema_id {
-        return Err("storage.v2 response schema mismatch".to_owned());
-    }
-    match message {
-        Message::ResponseChunk(chunk) => {
-            let mut map = inflight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(entry) = map.get_mut(&frame_correlation) else {
-                return Err("storage.v2 response correlation mismatch".to_owned());
-            };
-            match entry {
-                InflightEntry::Active {
-                    streamed,
-                    stream_id,
-                    chunks,
-                    final_seen,
-                    ..
-                } => {
-                    validate_response_chunk(&chunk, stream_id, chunks, final_seen)?;
-                    streamed.extend_from_slice(&chunk.payload);
-                }
-                InflightEntry::Discarded {
-                    stream_id,
-                    chunks,
-                    final_seen,
-                } => {
-                    validate_response_chunk(&chunk, stream_id, chunks, final_seen)?;
-                }
-            }
-            Ok(())
+    // Keep a malformed reply registered so fail_all delivers the protocol
+    // violation to this caller too. Dropping its sender would look like EOF.
+    if let Some(wire) = entry.stream.accept(message)? {
+        let tx = entry.tx.take();
+        map.remove(&id);
+        drop(map);
+        if let Some(tx) = tx {
+            let _ = tx.send(Ok(wire));
         }
-        Message::Response(response) => {
-            let entry = {
-                let mut map = inflight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                map.remove(&frame_correlation)
-            };
-            let Some(entry) = entry else {
-                return Err("storage.v2 response correlation mismatch".to_owned());
-            };
-            match entry {
-                InflightEntry::Active {
-                    tx,
-                    streamed,
-                    chunks,
-                    final_seen,
-                    ..
-                } => {
-                    let wire = finish_mux_response(response, chunks, final_seen, streamed)?;
-                    let _ = tx.send(Ok(wire));
-                    Ok(())
-                }
-                InflightEntry::Discarded {
-                    chunks, final_seen, ..
-                } => {
-                    let _ = finish_mux_response(response, chunks, final_seen, Vec::new())?;
-                    Ok(())
-                }
-            }
-        }
-        _ => Err("storage.v2 request answered by non-response".to_owned()),
     }
-}
-
-fn validate_response_chunk(
-    chunk: &tofu_contracts::storage_protocol::ResponseChunk,
-    stream_id: &mut Option<[u8; 16]>,
-    chunks: &mut u32,
-    final_seen: &mut bool,
-) -> Result<(), String> {
-    if *final_seen
-        || chunk.payload.is_empty()
-        || chunk.payload.len() > MAX_BLOB_CHUNK_BYTES
-        || chunk.stream_id.iter().all(|byte| *byte == 0)
-        || chunk.chunk_index != *chunks
-    {
-        return Err("invalid storage.v2 response chunk sequence".to_owned());
-    }
-    match *stream_id {
-        None => *stream_id = Some(chunk.stream_id),
-        Some(identity) if identity != chunk.stream_id => {
-            return Err("storage.v2 response stream identity changed".to_owned());
-        }
-        Some(_) => {}
-    }
-    *chunks += 1;
-    *final_seen = chunk.final_chunk;
     Ok(())
 }
 
-fn finish_mux_response(
-    response: Response,
-    chunks: u32,
-    final_seen: bool,
-    streamed: Vec<u8>,
-) -> Result<WireResponse, String> {
-    let payload = if chunks > 0 {
-        if !final_seen
-            || response.status != 0
-            || !response.payload.is_empty()
-            || response.error_code.is_some()
-            || response.error_message.is_some()
-            || response.retryable
-        {
-            return Err("invalid storage.v2 streamed response terminator".to_owned());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn peer() -> (tokio::net::TcpListener, Arc<AsyncMuxClient>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mux = AsyncMuxClient::new(AsyncMuxConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            unix_socket: None,
+            secret: vec![b'x'; 32],
+            owner_id: 1,
+            tenant_id: None,
+        });
+        (listener, mux)
+    }
+
+    #[tokio::test]
+    async fn dropping_first_handshake_allows_the_next_caller_to_connect() {
+        let (listener, mux) = peer().await;
+        for _ in 0..2 {
+            // Drop the leading future as soon as the peer accepts, before Hello replies.
+            tokio::select! {
+                accepted = listener.accept() => { accepted.unwrap(); }
+                _ = mux.get_connection(Duration::from_secs(5)) => panic!("no new handshake"),
+            }
         }
-        streamed
-    } else {
-        response.payload
-    };
-    Ok(WireResponse {
-        status: response.status,
-        payload,
-        error_code: response.error_code,
-        error_message: response.error_message,
-        retryable: response.retryable,
-        payload_value: None,
-    })
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_queued_request_never_reaches_the_peer() {
+        let (listener, mux) = peer().await;
+        let socket = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (reader, writer) = MuxStream::Tcp(socket).into_split();
+        let conn = mux.spawn_connection(reader, writer, contract().storage_schema_version);
+        // On this single-threaded runtime neither request can be written until we yield.
+        let first = mux
+            .enqueue(&conn, "record.put", b"{}", Some("first"), 1)
+            .unwrap();
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        assert!(matches!(
+            first.receive(Duration::from_secs(5), Some(&cancel)).await,
+            Err(TransportError::NotDispatched)
+        ));
+        let second = mux.enqueue(&conn, "record.get", b"{}", None, 1).unwrap();
+        let Some(Message::Request(request)) = read_async_frame_or_eof(&mut peer).await.unwrap()
+        else {
+            panic!("expected the second request");
+        };
+        assert_eq!(request.correlation_id, second.correlation_id);
+        conn.shutdown();
+    }
 }

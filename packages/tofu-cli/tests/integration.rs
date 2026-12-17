@@ -3281,22 +3281,15 @@ fn tofu_run_flushes_valid_atif_v17_atomically_on_sigterm() {
         s1.write_all(r1_resp.as_bytes()).unwrap();
         drop(s1);
 
-        // Round 2: accept, signal test to fire SIGTERM, stream a partial chunk and hold open.
+        // Keep Round 2 open before its first token so only Round 1 contributes usage.
+        // Interrupted output estimates are covered by golden_streaming_e2e.rs, scenario 7b.
         let (mut s2, _) = listener.accept().unwrap();
         let req2 = read_http_json(&mut s2);
         captured_srv.lock().unwrap().push(req2);
-        let _ = r2_tx.send(());
-        let partial = json!({
-            "id": "cmpl-sigterm-2",
-            "object": "chat.completion.chunk",
-            "model": "deepseek-v4.1-flash",
-            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "working..." }, "finish_reason": null }]
-        });
-        let _ = write!(
-            s2,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {partial}\n\n"
-        );
-        let _ = s2.flush();
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: waiting\n\n")
+            .unwrap();
+        s2.flush().unwrap();
+        r2_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         while !release_r2_srv.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

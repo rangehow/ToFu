@@ -129,6 +129,16 @@ struct ThreadScheduler {
     wake: Condvar,
 }
 
+/// An early Cargo read, spawn or metadata error must wake idle workers
+/// before the thread scope waits for them.
+struct Producer<'a>(&'a ThreadScheduler);
+
+impl Drop for Producer<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl ThreadScheduler {
     fn new(hw_threads: usize, auto_test_threads: bool) -> Self {
         let hw_threads = hw_threads.max(1);
@@ -181,6 +191,24 @@ impl ThreadScheduler {
             }
             state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    fn run_job(
+        &self,
+        job: &ScheduledJob,
+        alloc: usize,
+        invoke: impl FnOnce() -> BinaryOutcome + std::panic::UnwindSafe,
+    ) {
+        let start = Instant::now();
+        let outcome = std::panic::catch_unwind(invoke).unwrap_or_else(|_| BinaryOutcome {
+            label: job.invocation.label.clone(),
+            ok: false,
+            status_code: None,
+            elapsed: start.elapsed(),
+            stdout: Vec::new(),
+            stderr: b"test-parallel worker panicked while running the test binary\n".to_vec(),
+        });
+        self.finish_job(alloc, outcome);
     }
 
     fn finish_job(&self, alloc: usize, outcome: BinaryOutcome) {
@@ -428,20 +456,20 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
     let scheduler = ThreadScheduler::new(hw_threads, auto_test_threads);
     let mut workers_spawned = 0usize;
 
-    let outcomes: Vec<BinaryOutcome> =
-        std::thread::scope(|scope| -> Result<Vec<BinaryOutcome>, String> {
-            let mut worker_handles = Vec::new();
-            let scheduler_ref = &scheduler;
-            let test_args_ref = parsed.test_args.as_slice();
-            let output_lock_ref = &output_lock;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let _producer = Producer(&scheduler);
+        let scheduler_ref = &scheduler;
+        let test_args_ref = parsed.test_args.as_slice();
+        let output_lock_ref = &output_lock;
 
-            let mut ensure_worker = |desired: usize| {
-                while workers_spawned < desired.min(hw_threads) {
-                    workers_spawned += 1;
-                    worker_handles.push(scope.spawn(move || {
-                        while let Some((job, alloc)) = scheduler_ref.next_job() {
-                            let injected_threads = scheduler_ref.auto_test_threads.then_some(alloc);
-                            let outcome = execute_invocation(
+        let mut ensure_worker = |desired: usize| {
+            while workers_spawned < desired.min(hw_threads) {
+                workers_spawned += 1;
+                scope.spawn(move || {
+                    while let Some((job, alloc)) = scheduler_ref.next_job() {
+                        let injected_threads = scheduler_ref.auto_test_threads.then_some(alloc);
+                        scheduler_ref.run_job(&job, alloc, || {
+                            execute_invocation(
                                 &job.invocation,
                                 test_args_ref,
                                 injected_threads,
@@ -449,135 +477,135 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                                 job.cert_env.as_deref(),
                                 job.ram_sub.as_deref(),
                                 output_lock_ref,
-                            );
-                            scheduler_ref.finish_job(alloc, outcome);
-                        }
-                    }));
+                            )
+                        });
+                    }
+                });
+            }
+        };
+
+        let mut enqueue_binary =
+            |binary: &TestBinary, bin_exes: &BTreeMap<String, PathBuf>, cert_bin: Option<&Path>| {
+                let invocations = plan_invocations(
+                    binary,
+                    test_args_ref,
+                    ram_tmp.is_some(),
+                    ram_tmp.as_ref().is_some_and(|guard| guard.under_dev),
+                );
+                let default_est = if is_lib_kind(&binary.kind) { 0 } else { 1 };
+                for invocation in invocations {
+                    let seq = invocation_seq;
+                    invocation_seq += 1;
+                    let ram_sub = if invocation.use_ram_tmp {
+                        ram_tmp.as_ref().and_then(|guard| {
+                            let dir = guard.path.join(format!("b{seq}"));
+                            std::fs::create_dir(&dir).ok().map(|()| dir)
+                        })
+                    } else {
+                        None
+                    };
+                    let estimated_ms = prior_timings
+                        .get(&invocation.label)
+                        .copied()
+                        .unwrap_or(default_est);
+                    scheduler_ref.enqueue(ScheduledJob {
+                        estimated_ms,
+                        seq,
+                        invocation,
+                        ram_sub,
+                        bin_env: bin_exes.clone(),
+                        cert_env: cert_bin.map(Path::to_path_buf),
+                    });
+                    ensure_worker(invocation_seq);
                 }
             };
 
-            let mut enqueue_binary =
-                |binary: &TestBinary,
-                 bin_exes: &BTreeMap<String, PathBuf>,
-                 cert_bin: Option<&Path>| {
-                    let invocations = plan_invocations(
-                        binary,
-                        test_args_ref,
-                        ram_tmp.is_some(),
-                        ram_tmp.as_ref().is_some_and(|guard| guard.under_dev),
-                    );
-                    let default_est = if is_lib_kind(&binary.kind) { 0 } else { 1 };
-                    for invocation in invocations {
-                        let seq = invocation_seq;
-                        invocation_seq += 1;
-                        let ram_sub = if invocation.use_ram_tmp {
-                            ram_tmp.as_ref().and_then(|guard| {
-                                let dir = guard.path.join(format!("b{seq}"));
-                                std::fs::create_dir(&dir).ok().map(|()| dir)
-                            })
-                        } else {
-                            None
-                        };
-                        let estimated_ms = prior_timings
-                            .get(&invocation.label)
-                            .copied()
-                            .unwrap_or(default_est);
-                        scheduler_ref.enqueue(ScheduledJob {
-                            estimated_ms,
-                            seq,
-                            invocation,
-                            ram_sub,
-                            bin_env: bin_exes.clone(),
-                            cert_env: cert_bin.map(Path::to_path_buf),
-                        });
-                        ensure_worker(invocation_seq);
-                    }
+        for group_args in &parsed.groups {
+            if parsed.with_server_test_authority
+                && cert_bin.is_none()
+                && !group_builds_tofu_db_only(group_args)
+            {
+                cert_bin = Some(crate::native_proof::server_test_authority(root)?);
+            }
+
+            let mut build = Command::new(&cargo);
+            build
+                .current_dir(root)
+                .args([
+                    "test",
+                    "--locked",
+                    "--offline",
+                    "--no-run",
+                    "--message-format=json-render-diagnostics",
+                ])
+                .args(group_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit());
+            let mut child = build
+                .spawn()
+                .map_err(|error| format!("could not start cargo test --no-run: {error}"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "cargo test --no-run did not expose stdout pipe".to_owned())?;
+            let reader = BufReader::new(stdout);
+            for line_res in reader.lines() {
+                let line = line_res
+                    .map_err(|error| format!("reading cargo JSON output failed: {error}"))?;
+                let Some(event) = parse_artifact_line(&line) else {
+                    continue;
                 };
-
-            for group_args in &parsed.groups {
-                if parsed.with_server_test_authority
-                    && cert_bin.is_none()
-                    && !group_builds_tofu_db_only(group_args)
-                {
-                    cert_bin = Some(crate::native_proof::server_test_authority(root)?);
-                }
-
-                let mut build = Command::new(&cargo);
-                build
-                    .current_dir(root)
-                    .args([
-                        "test",
-                        "--locked",
-                        "--offline",
-                        "--no-run",
-                        "--message-format=json-render-diagnostics",
-                    ])
-                    .args(group_args)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit());
-                let mut child = build
-                    .spawn()
-                    .map_err(|error| format!("could not start cargo test --no-run: {error}"))?;
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| "cargo test --no-run did not expose stdout pipe".to_owned())?;
-                let reader = BufReader::new(stdout);
-                for line_res in reader.lines() {
-                    let line = line_res
-                        .map_err(|error| format!("reading cargo JSON output failed: {error}"))?;
-                    let Some(event) = parse_artifact_line(&line) else {
-                        continue;
-                    };
-                    match event {
-                        ArtifactEvent::Bin { name, executable } => {
-                            if name == "tofu-db"
-                                && parsed.with_server_test_authority
-                                && cert_bin.is_none()
-                            {
-                                cert_bin = Some(executable.clone());
-                            }
-                            bin_exes.insert(name.clone(), executable);
-                            for ready_test in readiness.record_bin(&name) {
-                                enqueue_binary(&ready_test, &bin_exes, cert_bin.as_deref());
-                            }
+                match event {
+                    ArtifactEvent::Bin { name, executable } => {
+                        if name == "tofu-db"
+                            && parsed.with_server_test_authority
+                            && cert_bin.is_none()
+                        {
+                            cert_bin = Some(executable.clone());
                         }
-                        ArtifactEvent::Test(binary) => {
-                            if !seen_execs.insert(binary.executable.clone()) {
-                                continue;
-                            }
-                            if is_lib_kind(&binary.kind) || readiness.is_ready(&binary.manifest_dir)
-                            {
-                                enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
-                            } else {
-                                readiness.defer(binary);
-                            }
+                        bin_exes.insert(name.clone(), executable);
+                        for ready_test in readiness.record_bin(&name) {
+                            enqueue_binary(&ready_test, &bin_exes, cert_bin.as_deref());
+                        }
+                    }
+                    ArtifactEvent::Test(binary) => {
+                        if !seen_execs.insert(binary.executable.clone()) {
+                            continue;
+                        }
+                        if is_lib_kind(&binary.kind) || readiness.is_ready(&binary.manifest_dir) {
+                            enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
+                        } else {
+                            readiness.defer(binary);
                         }
                     }
                 }
-                let status = child
-                    .wait()
-                    .map_err(|error| format!("waiting for cargo test --no-run failed: {error}"))?;
-                if !status.success() {
-                    build_failure = Some(ExitCode::from(
-                        status
-                            .code()
-                            .and_then(|code| u8::try_from(code).ok())
-                            .unwrap_or(1),
-                    ));
-                    break;
-                }
-                for binary in readiness.drain_remaining() {
-                    enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
-                }
             }
+            let status = child
+                .wait()
+                .map_err(|error| format!("waiting for cargo test --no-run failed: {error}"))?;
+            if !status.success() {
+                build_failure = Some(ExitCode::from(
+                    status
+                        .code()
+                        .and_then(|code| u8::try_from(code).ok())
+                        .unwrap_or(1),
+                ));
+                break;
+            }
+            for binary in readiness.drain_remaining() {
+                enqueue_binary(&binary, &bin_exes, cert_bin.as_deref());
+            }
+        }
 
-            scheduler_ref.close();
-            for handle in worker_handles {
-                let _ = handle.join();
-            }
-            Ok(scheduler_ref.take_outcomes())
-        })?;
+        Ok(())
+    })?;
+    let outcomes = scheduler.take_outcomes();
+    if outcomes.len() != invocation_seq {
+        return Err(format!(
+            "test-parallel collected {} outcomes for {invocation_seq} scheduled invocations",
+            outcomes.len()
+        ));
+    }
 
     if !outcomes.is_empty() {
         save_timings_cache(&cache_path, &prior_timings, &outcomes);
@@ -1185,6 +1213,45 @@ mod tests {
         if std::env::var_os("RUST_TEST_THREADS").is_none() {
             assert!(!caller_sets_test_threads(&["--nocapture".into()]));
         }
+    }
+
+    #[test]
+    fn a_panicking_runner_returns_its_slots_and_records_a_failed_invocation() {
+        let scheduler = ThreadScheduler::new(1, true);
+        scheduler.enqueue(ScheduledJob {
+            estimated_ms: 0,
+            seq: 0,
+            invocation: TestInvocation {
+                label: "fault-injection".into(),
+                executable: PathBuf::new(),
+                manifest_dir: PathBuf::new(),
+                use_ram_tmp: false,
+                extra_args: vec![],
+            },
+            ram_sub: None,
+            bin_env: BTreeMap::new(),
+            cert_env: None,
+        });
+        scheduler.close();
+        let (job, alloc) = scheduler.next_job().unwrap();
+        scheduler.run_job(&job, alloc, || panic!("runner fault"));
+        let outcomes = scheduler.take_outcomes();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].label, job.invocation.label);
+        assert!(!outcomes[0].ok);
+        assert_eq!(scheduler.state.lock().unwrap().free_slots, 1);
+    }
+
+    #[test]
+    fn scheduler_closes_before_join_on_producer_error() {
+        let scheduler = ThreadScheduler::new(1, true);
+        let fail = || -> Result<(), &'static str> {
+            let _producer = Producer(&scheduler);
+            Err("cargo stream interrupted")
+        };
+        assert!(fail().is_err());
+        assert!(scheduler.state.lock().unwrap().closed);
+        assert!(scheduler.next_job().is_none());
     }
 
     #[test]

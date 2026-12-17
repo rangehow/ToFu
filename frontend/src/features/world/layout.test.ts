@@ -84,6 +84,17 @@ describe('open-plan floor', () => {
     expect(fitOffice(768, 900, small).scale).toBeCloseTo(0.6, 5);
   });
 
+  it('tests both sides of a possible row break and keeps the earlier team on ties', () => {
+    const positions = (width: number, sizes: number[]) =>
+      layoutOffice(width, sizes.map((n, i) => ({ key: String(i), kind: 'project', seats: n * SEATS_PER_POD })), 0, 1)
+        .zones.map(zone => [zone.row, new Set(zone.pods.map(pod => pod.x)).size]);
+    expect(positions(1280, [1, 2])).toEqual([[0, 1], [0, 1]]);
+    expect(positions(1280, [2, 1])).toEqual([[0, 1], [0, 1]]);
+    expect(positions(1811, [2, 2, 1])).toEqual([[0, 2], [0, 2], [1, 1]]);
+    expect(positions(1812, [2, 2, 1])).toEqual([[0, 1], [0, 2], [0, 1]]);
+    expect(positions(1280, [2, 2, 2])).toEqual([[0, 2], [1, 1], [1, 2]]);
+  });
+
   it('lays the teams out in rows of equal-height rooms that reach the right wall, with room to spare as a commons', () => {
     for (const width of [1920, 1440, 1024]) {
       const layout = layoutOffice(width, TEAMS);

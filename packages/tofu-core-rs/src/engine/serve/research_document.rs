@@ -670,22 +670,28 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                         Ok(value) => value,
                         Err(code) => return Err(fail(&record, &code)),
                     };
-                let mut audit = gates::ground_claims(facts, &parsed["claims"]);
-                if audit["errors"] != json!([]) {
+                let review = gates::review_claims(facts, &parsed["claims"]);
+                let fixes = review.repair_requests();
+                let audit = if fixes.is_empty() {
+                    review.audit
+                } else {
+                    let repair_sys = r#"Repair only the requested fields. Return JSON {"repairs":[{"row":0,"fact_ids":["results_id"]},{"row":1,"experiment":{"comparison":"...","metric":"...","falsifier":"..."}}]}. Each patch must contain exactly the original numeric row index and the requested field. Cite distinct result IDs that directly support the unchanged claim. For a hypothesis, specify a matched control, measured outcome and observation that would refute it. Omit a patch if the evidence is insufficient."#;
                     let retry_user = format!(
-                        "{ev_user}\nPrevious rows: {}\nProblems: {}\nCorrect the links and preserve all open experiments. Never increase a rating to pass this check.", parsed["claims"],audit["errors"]
+                        "{ev_user}\nRequested fields: {}\nErrors: {}",
+                        json!(fixes),
+                        review.audit["errors"]
                     );
-                    if let Ok(retried) =
-                        session.call_json(&writer, ev_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
-                    {
-                        let revised = gates::ground_claims(facts, &retried["claims"]);
-                        if revised["errors"] == json!([])
-                            || audit["experiment_requests"] == json!([])
-                        {
-                            audit = revised;
-                        }
+                    match session.call_json(
+                        &writer,
+                        repair_sys,
+                        &retry_user,
+                        0.0,
+                        WRITER_MAX_OUTPUT,
+                    ) {
+                        Ok(response) => review.apply_repairs(&response["repairs"]),
+                        Err(_) => review.audit,
                     }
-                }
+                };
                 let ok = audit["errors"] == json!([]);
                 advance(&mut record, "evidence", audit);
                 if !ok {
@@ -822,20 +828,16 @@ Include abstract, introduction, related_work, method, experiments, limitations a
             }
             "visuals" => {
                 let outline = record["artifacts"]["outline"].clone();
-                let facts_text = extract_facts_text(&record);
-                let mut corpus = facts_text.clone();
-                corpus.push(sources_text.clone());
-                corpus.push(gates::extract_bib_years_corpus(&references_bib));
+                let evidence = manuscript_evidence(&record, &sources_text, &references_bib);
                 let palette = PalettePreset::from_name(brief["palette"].as_str());
                 let visuals = plan_and_verify_visuals(
                     &session,
                     &writer,
                     &brief,
                     &outline,
-                    &facts_text,
+                    evidence.section("experiments"),
                     &sources_text,
                     &references_bib,
-                    &corpus,
                     palette,
                 );
                 advance(&mut record, "visuals", visuals);
@@ -844,10 +846,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
             "draft" => {
                 let outline = record["artifacts"]["outline"].clone();
                 let sections = outline["sections"].as_array().cloned().unwrap_or_default();
-                let facts_text = extract_facts_text(&record);
-                let mut corpus = facts_text.clone();
-                corpus.push(sources_text.clone());
-                corpus.push(gates::extract_bib_years_corpus(&references_bib));
+                let evidence = manuscript_evidence(&record, &sources_text, &references_bib);
                 let bib_summary = format_bib_summary(&references_bib);
                 let available_labels =
                     collect_planned_labels(&brief, &outline, &record["artifacts"]["visuals"]);
@@ -875,9 +874,8 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                         &writer,
                         &brief,
                         section,
-                        &facts_text,
+                        evidence.section(sid),
                         &bib,
-                        &corpus,
                         &coherence,
                         outline["figure1_spec"].is_object(),
                         None,
@@ -1264,6 +1262,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                     "pdf_sha256":pdf.map(|(_,bytes)|sha256_bytes(bytes)),
                                     "official_venue_kit_used": written["official_venue_kit_used"],
                                     "generated_figures": written["generated_figures"],
+                                    "figure_sha256": written["figure_sha256"],
                                     "figure_audit": written["figure_audit"],
                                     "table_audit": written["table_audit"],
                                     "compile_qa": compile_qa,
@@ -1625,26 +1624,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     return Err(fail(&record, "research_document_deliver_gate"));
                 }
                 let delivered_dir = workdir.join("delivered");
-                deliver_revision(&workdir, &record["artifacts"], &references_bib)
-                    .map_err(|_| fail(&record, "research_document_revision_delivery_failed"))?;
                 let pc_review = &record["artifacts"]["pc_review"];
-                if pc_review.is_object() {
-                    std::fs::write(
-                        delivered_dir.join("simulated_pc_review.json"),
-                        serde_json::to_vec_pretty(pc_review).unwrap_or_default(),
-                    )
-                    .map_err(|_| fail(&record, "research_document_write_failed"))?;
-                    std::fs::write(
-                        delivered_dir.join("simulated_pc_review.md"),
-                        render_pc_review_markdown(
-                            brief["title"].as_str().unwrap_or("Untitled"),
-                            brief["venue_label"].as_str().unwrap_or("CCF-A"),
-                            pc_review,
-                        ),
-                    )
-                    .map_err(|_| fail(&record, "research_document_write_failed"))?;
-                }
-
                 let manifest = json!({
                     "task_id": task,
                     "title": brief["title"],
@@ -1653,13 +1633,6 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     "status": "delivered",
                     "self_review": writer == judge, "writer_model": writer, "judge_model": judge,
                     "evidence": record["artifacts"]["evidence"],
-                    "artifacts": [
-                        "main.pdf",
-                        "main.tex",
-                        "refs.bib",
-                        "simulated_pc_review.json",
-                        "simulated_pc_review.md"
-                    ],
                     "render": record["artifacts"]["render"],
                     "blind": record["artifacts"]["blind"],
                     "pc_review": {
@@ -1671,11 +1644,8 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     "citation_audit": citation_audit,
                     "ablation_audit": ablation_audit
                 });
-                std::fs::write(
-                    delivered_dir.join("manifest.json"),
-                    serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-                )
-                .map_err(|_| fail(&record, "research_document_write_failed"))?;
+                deliver_revision(&workdir, &record["artifacts"], &references_bib, manifest)
+                    .map_err(|_| fail(&record, "research_document_revision_delivery_failed"))?;
                 advance(
                     &mut record,
                     "deliver",
@@ -1781,8 +1751,15 @@ fn restore_reviewed_draft(artifacts: &mut Value) -> bool {
 }
 
 /// The selected draft, build and on-disk bytes must describe the same edition.
-/// Only the selected PDF is copied out of the per-revision render directory.
-fn deliver_revision(workdir: &Path, artifacts: &Value, bib: &str) -> std::io::Result<()> {
+/// Publish one complete bundle. A retry after the rename but before the
+/// run record was saved must never overwrite an existing user's edits.
+fn deliver_revision(
+    workdir: &Path,
+    artifacts: &Value,
+    bib: &str,
+    mut manifest: Value,
+) -> std::io::Result<()> {
+    use std::fs;
     use std::io::{Error, ErrorKind};
     let mismatch = || Error::new(ErrorKind::InvalidData, "document revision changed");
     let sections = artifacts["draft"]["sections"]
@@ -1796,21 +1773,95 @@ fn deliver_revision(workdir: &Path, artifacts: &Value, bib: &str) -> std::io::Re
     let root = workdir.join("renders").join(id);
     let source = root.join("src");
     let dest = workdir.join("delivered");
-    let tex = std::fs::read(source.join("main.tex"))?;
-    let pdf = std::fs::read(root.join("main.pdf"))?;
+    let tex = fs::read(source.join("main.tex"))?;
+    let pdf = fs::read(root.join("main.pdf"))?;
     if render["tex_sha256"] != sha256_bytes(&tex)
         || render["pdf_sha256"] != sha256_bytes(&pdf)
-        || std::fs::read(source.join("refs.bib"))? != bib.as_bytes()
+        || fs::read(source.join("refs.bib"))? != bib.as_bytes()
     {
         return Err(mismatch());
     }
-    std::fs::create_dir_all(&dest)?;
-    if source.join("figures").is_dir() {
-        copy_dir_recursive(&source.join("figures"), &dest.join("figures"))?;
+    let review = &artifacts["pc_review"];
+    if !review.is_object() {
+        return Err(mismatch());
     }
-    std::fs::write(dest.join("main.tex"), tex)?;
-    std::fs::write(dest.join("refs.bib"), bib)?;
-    std::fs::write(dest.join("main.pdf"), pdf)
+    let mut files = vec![
+        ("main.pdf".to_owned(), pdf),
+        ("main.tex".to_owned(), tex),
+        ("refs.bib".to_owned(), bib.as_bytes().to_vec()),
+        (
+            "simulated_pc_review.json".to_owned(),
+            serde_json::to_vec_pretty(review)?,
+        ),
+        (
+            "simulated_pc_review.md".to_owned(),
+            render_pc_review_markdown(
+                manifest["title"].as_str().unwrap_or("Untitled"),
+                manifest["venue_label"].as_str().unwrap_or("CCF-A"),
+                review,
+            )
+            .into_bytes(),
+        ),
+    ];
+    let names = render["generated_figures"]
+        .as_array()
+        .ok_or_else(mismatch)?;
+    // Earlier receipts recorded the list alone. An explicitly empty list
+    // still has no figure bytes to authenticate.
+    let empty = serde_json::Map::new();
+    let hashes = match render.get("figure_sha256") {
+        None if names.is_empty() => &empty,
+        Some(value) => value.as_object().ok_or_else(mismatch)?,
+        None => return Err(mismatch()),
+    };
+    let mut seen = HashSet::new();
+    for name in names {
+        let name = name.as_str().ok_or_else(mismatch)?;
+        if !seen.insert(name) || !name.ends_with(".tex") || !name.chars().all(figure_name_char) {
+            return Err(mismatch());
+        }
+        let relative = format!("figures/{name}");
+        let bytes = fs::read(source.join(&relative))?;
+        if hashes
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(mismatch)?
+            != sha256_bytes(&bytes)
+        {
+            return Err(mismatch());
+        }
+        files.push((relative, bytes));
+    }
+    if seen.len() != hashes.len() {
+        return Err(mismatch());
+    }
+    manifest["artifacts"] = json!(files.iter().map(|(name, _)| name).collect::<Vec<_>>());
+    files.push((
+        "manifest.json".to_owned(),
+        serde_json::to_vec_pretty(&manifest)?,
+    ));
+
+    let stage = tempfile::Builder::new()
+        .prefix(".delivery-")
+        .tempdir_in(workdir)?;
+    if !names.is_empty() {
+        fs::create_dir(stage.path().join("figures"))?;
+    }
+    for (name, bytes) in &files {
+        fs::write(stage.path().join(name), bytes)?;
+    }
+    match fs::rename(stage.path(), &dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.is_dir() => {
+            for (name, bytes) in files {
+                if fs::read(dest.join(name))? != bytes {
+                    return Err(mismatch());
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn dossier_sources(brief: &Value) -> HashMap<String, String> {
@@ -1829,22 +1880,24 @@ fn source_errors(brief: &Value, record: &Value) -> Vec<String> {
     let facts = &record["artifacts"]["dossier"]["facts"];
     let mut errors = gates::dossier_errors(facts, &dossier_sources(brief));
     let evidence = &record["artifacts"]["evidence"];
-    let audit = gates::ground_claims(facts, &evidence["claims"]);
-    if audit["errors"] != json!([]) || evidence["claims"] != audit["claims"] {
-        errors.push("evidence table does not match the cited results".into());
+    if !gates::evidence_matches(facts, evidence) {
+        errors.push("evidence links or pending experiments failed verification".into());
     }
     errors
 }
 
-fn extract_facts_text(record: &Value) -> Vec<String> {
-    record["artifacts"]["dossier"]["facts"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|f| f["text"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+fn manuscript_evidence<'a>(
+    record: &'a Value,
+    results: &'a str,
+    bib: &str,
+) -> gates::ManuscriptEvidence<'a> {
+    let artifacts = &record["artifacts"];
+    gates::ManuscriptEvidence::new(
+        &artifacts["dossier"]["facts"],
+        &artifacts["evidence"]["claims"],
+        results,
+        bib,
+    )
 }
 
 fn format_bib_summary(references_bib: &str) -> String {
@@ -1950,17 +2003,16 @@ fn standalone_figure_compiles(tex_body: &str, palette: PalettePreset) -> bool {
 /// Generates grounded pure-vector figures (`architecture_flow`/`staged_pipeline`,
 /// empirical `line`/`bar`/`pareto`/`stacked_bar`/`heatmap`), structured `booktabs`
 /// main results table, and optional `algorithm` block — validating every figure with
-/// standalone `pdflatex` and every plotted/tabulated number against `corpus`.
+/// standalone `pdflatex` and every plotted/tabulated number against the measured results.
 #[allow(clippy::too_many_arguments)]
 fn plan_and_verify_visuals(
     session: &Session<'_>,
     writer: &str,
     brief: &Value,
     outline: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     sources_text: &str,
     references_bib: &str,
-    corpus: &[String],
     palette: PalettePreset,
 ) -> Value {
     let has_manual_figs = brief["figures_spec"]
@@ -2028,7 +2080,7 @@ fn plan_and_verify_visuals(
         serde_json::to_string(&outline["notation"]).unwrap_or_default(),
         outline["figure1_spec"],
         bib_keys_list,
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
         sources_text,
     );
 
@@ -2066,7 +2118,7 @@ fn plan_and_verify_visuals(
             if is_empirical {
                 // Keep neighboring array elements distinct in the prose number scanner.
                 let spec_str = format!("{spec_val:#}");
-                let unsourced = gates::unsourced_numbers(&spec_str, corpus);
+                let unsourced = evidence.unsourced(&spec_str);
                 if !unsourced.is_empty() {
                     skipped_figs.push(json!({"index": idx, "kind": kind, "reason": format!("unsourced numbers: {unsourced:?}")}));
                     continue;
@@ -2115,7 +2167,7 @@ fn plan_and_verify_visuals(
                         }
                     }
                     let tex = figures::render_booktabs_table_tex(&spec);
-                    if !tex.trim().is_empty() && gates::unsourced_numbers(&tex, corpus).is_empty() {
+                    if !tex.trim().is_empty() && evidence.unsourced(&tex).is_empty() {
                         let mut clean_item =
                             serde_json::to_value(&spec).unwrap_or_else(|_| item.clone());
                         clean_item["section"] = item
@@ -2285,7 +2337,7 @@ fn build_coherence_context(
     }
     if matches!(
         sid,
-        "abstract" | "introduction" | "experiments" | "limitations"
+        "abstract" | "introduction" | "experiments" | "limitations" | "conclusion"
     ) {
         if let Some(claims) = record["artifacts"]["evidence"]["claims"].as_array() {
             if !claims.is_empty() {
@@ -2343,7 +2395,7 @@ fn validate_section_latex(
     sid: &str,
     latex: &str,
     bib: &HashSet<String>,
-    corpus: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     needs_overview: bool,
 ) -> Vec<String> {
     let mut errors = gates::latex_syntax_errors(latex);
@@ -2358,7 +2410,7 @@ fn validate_section_latex(
             errors.push(err);
         }
     }
-    for unsourced in gates::unsourced_numbers(latex, corpus) {
+    for unsourced in evidence.unsourced(latex) {
         errors.push(format!("unsourced number {unsourced}"));
     }
     for key in gates::cited_keys(latex) {
@@ -2376,9 +2428,8 @@ fn draft_section(
     writer: &str,
     brief: &Value,
     section: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     bib: &HashSet<String>,
-    corpus: &[String],
     coherence: &str,
     needs_overview: bool,
     repair: Option<&[String]>,
@@ -2399,13 +2450,13 @@ fn draft_section(
          {coherence}\n\n\
          Hard rules:\n\
          - Escape % as \\% and _ as \\_ in prose (math mode $...$ and \\ref{{\\dots}} labels may use _).\n\
-         - Every empirical number MUST trace to the Sourced Facts above; never invent numbers.\n\
+         - Every empirical number MUST trace to the Sourced Facts above. In the abstract and conclusion copy exact numeric tokens, signs and percent units from the linked results. Do not report untested hypotheses as results.\n\
          - Cite ONLY listed BibTeX keys.\n\
          - Reference every relevant generated figure, table, and algorithm label via Figure~\\ref{{...}}, Table~\\ref{{...}}, Algorithm~\\ref{{...}}.\n\
          - Write for a skeptical colleague. Put the scientific subject and action early in each sentence. Give the reader an observation that motivates the next question. Keep the reasoning, cut stock transitions, and state uncertainty where it changes the interpretation.",
         brief["title"].as_str().unwrap_or(""),
         brief["direction"].as_str().unwrap_or(""),
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
     );
     if let Some(errors) = repair {
         user.push_str(&format!(
@@ -2429,7 +2480,7 @@ fn draft_section(
     // Zero-cost deterministic LaTeX sanitizer repairs fences, bare %/_/&, Unicode math,
     // markdown bold/code, and unique bib-key typos BEFORE hard gates run!
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, corpus, needs_overview);
+    let errors = validate_section_latex(sid, &latex, bib, evidence, needs_overview);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2442,9 +2493,8 @@ fn draft_section(
             writer,
             brief,
             section,
-            facts_text,
+            evidence,
             bib,
-            corpus,
             coherence,
             needs_overview,
             Some(&errs),
@@ -2568,10 +2618,7 @@ fn revise_sections(
         .collect();
     let bib = gates::bib_keys(references_bib);
     let bib_summary = format_bib_summary(references_bib);
-    let facts_text = extract_facts_text(record);
-    let mut corpus = facts_text.clone();
-    corpus.push(sources_text.to_string());
-    corpus.push(gates::extract_bib_years_corpus(references_bib));
+    let evidence = manuscript_evidence(record, sources_text, references_bib);
     let venue_label = brief["venue_label"].as_str().unwrap_or("");
     let notation = record["artifacts"]["outline"]
         .get("notation")
@@ -2605,10 +2652,9 @@ fn revise_sections(
             &blueprint,
             record["artifacts"]["outline"]["figure1_spec"].is_object(),
             &notation,
-            &facts_text,
+            evidence.section(&sid),
             &bib_summary,
             &bib,
-            &corpus,
             None,
             0,
         )?;
@@ -2627,10 +2673,9 @@ fn revise_one_section(
     blueprint: &str,
     needs_overview: bool,
     notation: &Value,
-    facts_text: &[String],
+    evidence: &gates::SectionEvidence<'_>,
     bib_summary: &str,
     bib: &HashSet<String>,
-    corpus: &[String],
     repair: Option<&[String]>,
     attempt: usize,
 ) -> Result<String, String> {
@@ -2639,13 +2684,13 @@ fn revise_one_section(
          ## CURRENT LATEX\n{}\n\n\
          ## CCF-A SECTION BLUEPRINT\n{blueprint}\n\n\
          ## SHARED NOTATION\n{}\n\n\
-         ## SOURCED FACTS (never invent numbers)\n- {}\n\n\
+         ## SOURCED FACTS (keep null and negative findings. In the abstract and conclusion copy exact numbers with signs and units. Do not turn hypotheses into findings.)\n- {}\n\n\
          ## ALLOWED CITATIONS\n{bib_summary}",
         section["title"].as_str().unwrap_or(sid),
         section_findings.join("\n- "),
         section["latex"].as_str().unwrap_or(""),
         serde_json::to_string(notation).unwrap_or_default(),
-        facts_text.join("\n- "),
+        evidence.facts.join("\n- "),
     );
     if let Some(errs) = repair {
         prompt.push_str(&format!(
@@ -2667,7 +2712,7 @@ fn revise_one_section(
         None,
     )?;
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, corpus, needs_overview);
+    let errors = validate_section_latex(sid, &latex, bib, evidence, needs_overview);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2680,10 +2725,9 @@ fn revise_one_section(
             blueprint,
             needs_overview,
             notation,
-            facts_text,
+            evidence,
             bib_summary,
             bib,
-            corpus,
             Some(&errors),
             attempt + 1,
         )
@@ -2831,6 +2875,10 @@ fn recent_neighbors(brief: &Value) -> Vec<Value> {
     out
 }
 
+fn figure_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
 fn write_sources(
     src_dir: &Path,
     brief: &Value,
@@ -2853,8 +2901,6 @@ fn write_sources(
     let mut opening = String::new();
     if let Some(figure) = opening_figure(outline, brief)? {
         let filename = "fig_overview.tex";
-        std::fs::write(figures_dir.join(filename), &figure.tex)
-            .map_err(|_| "research_document_write_failed".to_string())?;
         generated_figures.push((filename.to_owned(), figure.tex));
         emitted_labels.insert("fig:overview".to_string());
         opening = figures::wrap_figure_float(
@@ -2894,18 +2940,13 @@ fn write_sources(
                 .unwrap_or_else(|| format!("fig_spec_{}.tex", idx + 1));
             let safe_name = raw_name
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .filter(|&c| figure_name_char(c))
                 .collect::<String>();
             let fname = if safe_name.ends_with(".tex") {
                 safe_name
             } else {
                 format!("{safe_name}.tex")
             };
-            if generated_figures.iter().any(|(name, _)| name == &fname) {
-                return Err("research_document_duplicate_figure_filename".into());
-            }
-            std::fs::write(figures_dir.join(&fname), &tex)
-                .map_err(|_| "research_document_write_failed".to_string())?;
             generated_figures.push((fname.clone(), tex));
             let kind = spec_val["kind"].as_str().unwrap_or("");
             let default_wide = matches!(
@@ -2951,11 +2992,6 @@ fn write_sources(
         });
         if let Some(tex) = chart {
             let fname = "fig_results.tex".to_string();
-            if generated_figures.iter().any(|(name, _)| name == &fname) {
-                return Err("research_document_duplicate_figure_filename".into());
-            }
-            std::fs::write(figures_dir.join(&fname), &tex)
-                .map_err(|_| "research_document_write_failed".to_string())?;
             generated_figures.push((fname.clone(), tex));
             let cap = figures::tex_escape_math_aware(
                 brief["figure_caption"]
@@ -3132,6 +3168,21 @@ fn write_sources(
         )
     };
 
+    // Write after the venue kit, once per unique output. Never let two
+    // different floats silently refer to whichever file was written last.
+    let mut figure_sha256 = serde_json::Map::new();
+    for (name, tex) in &generated_figures {
+        if figure_sha256
+            .insert(name.clone(), json!(sha256_bytes(tex.as_bytes())))
+            .is_some()
+        {
+            return Err("research_document_duplicate_figure_filename".into());
+        }
+    }
+    for (name, tex) in &generated_figures {
+        std::fs::write(figures_dir.join(name), tex)
+            .map_err(|_| "research_document_write_failed".to_string())?;
+    }
     std::fs::write(src_dir.join("main.tex"), main_tex)
         .map_err(|_| "research_document_write_failed".to_string())?;
     std::fs::write(src_dir.join("refs.bib"), references_bib)
@@ -3140,6 +3191,7 @@ fn write_sources(
     Ok(json!({
         "official_venue_kit_used": official_venue_kit_used,
         "generated_figures": generated_figures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "figure_sha256": figure_sha256,
         "figure_audit": figure_audit,
         "table_audit": table_audit
     }))
@@ -3586,16 +3638,16 @@ fn check_deliverable(
         }
     }
 
-    // LaTeX-aware numeric provenance check across the full manuscript (cited publication years only, never .bib volume/pages).
-    let mut corpus = extract_facts_text(record);
-    corpus.push(sources_text.to_string());
-    corpus.push(gates::extract_bib_years_corpus(references_bib));
-    let unsourced = gates::unsourced_numbers(&full_text, &corpus);
-    if !unsourced.is_empty() {
-        errors.push(format!(
-            "unsourced numbers in deliverable: {:?}",
-            unsourced.iter().take(8).collect::<Vec<_>>()
-        ));
+    // Resume checks must retain section boundaries. A prior result in related
+    // work cannot validate a number reported as this experiment’s outcome.
+    let evidence = manuscript_evidence(record, sources_text, references_bib);
+    for section in sections {
+        let sid = section["id"].as_str().unwrap_or("");
+        let source = sections_text(std::slice::from_ref(section));
+        let unsourced = evidence.section(sid).unsourced(&source);
+        if !unsourced.is_empty() {
+            errors.push(format!("unsourced numbers in {sid}: {unsourced:?}"));
+        }
     }
 
     // Promise-to-table & ablation completeness audit when required_arms specified.
@@ -3709,13 +3761,44 @@ fn render_pc_review_markdown(title: &str, venue_label: &str, report: &Value) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn generated_figure_receipts_bind_the_written_tex_and_reject_name_collisions() {
+        let task = tempfile::tempdir().unwrap();
+        let write = |brief: &Value| {
+            write_sources(
+                task.path(),
+                brief,
+                &json!({"figure1_spec":null,"opening_rationale":"Only results are plotted."}),
+                &Value::Null,
+                &Value::Null,
+                &[],
+                "bib",
+            )
+        };
+        let brief = json!({"results_csv": "x,y\n1,2\n3,4\n"});
+        let meta = write(&brief).unwrap();
+        let chart = task.path().join("figures/fig_results.tex");
+        assert_eq!(meta["generated_figures"], json!(["fig_results.tex"]));
+        assert_eq!(
+            meta["figure_sha256"]["fig_results.tex"],
+            sha256_bytes(&std::fs::read(&chart).unwrap())
+        );
+        let spec = json!({"kind":"bar","categories":["A"],"ylabel":"Metric","series":[{"name":"run","values":[1.0]}]});
+        assert!(figures::render_figure_spec_json(&spec).is_ok());
+        let mut conflicting = brief.clone();
+        conflicting["figures_spec"] = json!([{"filename":"fig_results","spec":spec}]);
+        assert!(write(&conflicting).is_err());
+        std::fs::remove_file(&chart).unwrap();
+        std::fs::create_dir(&chart).unwrap();
+        assert!(
+            write(&brief).is_err(),
+            "failed chart writes must stop the build"
+        );
+    }
+
+    #[test]
     fn selected_draft_retains_its_own_pdf_sources_and_review_or_refuses_delivery() {
-        let root = std::env::temp_dir().join(format!(
-            "document-test-{}-{}",
-            std::process::id(),
-            now_unix_ms()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path().to_owned();
         let mut artifacts = json!({"draft":{"sections":[{"latex":"first"}]},"pc_review":{"decision":"first"},"blind":{"order_a_final":true}});
         let sections = artifacts["draft"]["sections"].as_array().unwrap();
         let id = revision_id(sections);
@@ -3724,26 +3807,119 @@ mod tests {
         std::fs::write(render.join("src/main.tex"), "source A").unwrap();
         std::fs::write(render.join("src/refs.bib"), "bib A").unwrap();
         std::fs::write(render.join("main.pdf"), "first PDF").unwrap();
-        artifacts["render"] = json!({"revision":id,"pdf_sha256":sha256_bytes(b"first PDF"),"tex_sha256":sha256_bytes(b"source A")});
+        let figures = render.join("src/figures");
+        std::fs::create_dir(&figures).unwrap();
+        std::fs::write(figures.join("fig.tex"), "wrong chart").unwrap();
+        std::fs::write(figures.join("old.tex"), "leftover").unwrap();
+        artifacts["render"] = json!({"revision":id,"pdf_sha256":sha256_bytes(b"first PDF"),"tex_sha256":sha256_bytes(b"source A"),
+            "generated_figures":["fig.tex"], "figure_sha256":{"fig.tex":sha256_bytes(b"chart A")}});
         let best = reviewed_draft(&artifacts);
         artifacts["draft"]["sections"][0]["latex"] = json!("second");
         artifacts["pc_review"]["decision"] = json!("second");
         artifacts["blind"] = json!({});
         artifacts["pc_best_draft"] = best;
-        assert!(deliver_revision(&root, &artifacts, "bib A").is_err());
+        let deliver = |artifacts: &Value| {
+            deliver_revision(
+                &root,
+                artifacts,
+                "bib A",
+                json!({"title":"Study", "render":artifacts["render"]}),
+            )
+        };
+        assert!(deliver(&artifacts).is_err());
         assert!(restore_reviewed_draft(&mut artifacts));
         assert_eq!(artifacts["pc_review"]["decision"], "first");
         assert_eq!(artifacts["blind"]["order_a_final"], true);
-        deliver_revision(&root, &artifacts, "bib A").unwrap();
+        assert!(
+            deliver(&artifacts).is_err(),
+            "the chart changed after compilation"
+        );
+        assert!(!root.join("delivered").exists());
+        std::fs::write(figures.join("fig.tex"), "chart A").unwrap();
+        let mut missing = artifacts.clone();
+        missing["render"]["figure_sha256"] = json!({});
+        assert!(deliver(&missing).is_err());
+        missing["render"]["generated_figures"] = json!(["../main.tex"]);
+        missing["render"]["figure_sha256"] = json!({"../main.tex":sha256_bytes(b"source A")});
+        assert!(deliver(&missing).is_err());
+        assert!(!root.join("delivered").exists());
+        let delivered = root.join("delivered");
+        std::fs::write(&delivered, "occupied").unwrap();
+        assert!(deliver(&artifacts).is_err());
+        assert_eq!(std::fs::read(&delivered).unwrap(), b"occupied");
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            2,
+            "failed staging must clean up"
+        );
+        std::fs::remove_file(&delivered).unwrap();
+        deliver(&artifacts).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(delivered.join("manifest.json")).unwrap())
+                .unwrap();
+        let inventory = manifest["artifacts"].as_array().unwrap();
+        assert!(inventory.contains(&json!("figures/fig.tex")));
+        assert!(inventory
+            .iter()
+            .all(|file| delivered.join(file.as_str().unwrap()).is_file()));
+        assert_eq!(
+            std::fs::read(root.join("delivered/figures/fig.tex")).unwrap(),
+            b"chart A"
+        );
+        assert!(!root.join("delivered/figures/old.tex").exists());
+        deliver(&artifacts).unwrap();
+        std::fs::write(root.join("delivered/figures/fig.tex"), "user edit").unwrap();
+        assert!(deliver(&artifacts).is_err());
+        assert_eq!(
+            std::fs::read(root.join("delivered/figures/fig.tex")).unwrap(),
+            b"user edit"
+        );
         assert_eq!(
             std::fs::read(root.join("delivered/main.pdf")).unwrap(),
             b"first PDF"
         );
+        std::fs::write(root.join("delivered/figures/fig.tex"), "chart A").unwrap();
         std::fs::write(render.join("main.pdf"), "other PDF").unwrap();
-        assert!(deliver_revision(&root, &artifacts, "bib A").is_err());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(deliver(&artifacts).is_err());
     }
     use super::*;
+
+    #[test]
+    fn delivery_scopes_empirical_numbers_to_their_section_even_after_resume() {
+        let brief = json!({"sources_text":"Accuracy fell to 72.16%. Unselected run 93.47%.",
+            "survey_md":"Prior work achieved 86.29%.", "verify_citations_online":false});
+        let facts = json!([{"id":"e","source":"results","text":"Accuracy fell to 72.16%."},
+            {"id":"s","source":"survey","text":"Prior work achieved 86.29%."}]);
+        let claims =
+            json!([{"claim":"Accuracy fell to 72.16%.","fact_ids":["e"],"strength":"strong"}]);
+        let record = json!({"artifacts":{"dossier":{"facts":facts},"evidence":gates::ground_claims(&facts,&claims)}});
+        let errors = |id: &str, latex: &str| {
+            check_deliverable(
+                &brief,
+                &record,
+                &[json!({"id":id,"latex":latex})],
+                "",
+                brief["sources_text"].as_str().unwrap(),
+            )
+            .0
+        };
+        assert!(errors("related_work", r"Prior work achieved 86.29\%.").is_empty());
+        assert!(errors("experiments", r"Other run 93.47\%.").is_empty());
+        assert!(errors("abstract", r"Accuracy fell to 72.16\%.").is_empty());
+        for (section, value) in [
+            ("experiments", "86.29"),
+            ("abstract", "93.47"),
+            ("conclusion", "86.29"),
+        ] {
+            let rejected = errors(section, &format!("We obtain {value}\\%."));
+            assert!(
+                rejected
+                    .iter()
+                    .any(|e| e.contains(section) && e.contains(value)),
+                "{section} {rejected:?}"
+            );
+        }
+    }
 
     #[test]
     fn provider_region_failure_is_actionable_without_copying_provider_text() {
@@ -3862,6 +4038,15 @@ mod tests {
             json!([{"claim":"Accuracy fell to 72%.","fact_ids":["e"],"strength":"strong"}]);
         let mut record = json!({"artifacts":{"dossier":{"facts":facts},"evidence":gates::ground_claims(&facts,&claims)}});
         assert!(source_errors(&brief, &record).is_empty());
+        for (key, invalid) in [
+            ("errors", json!(["unresolved link"])),
+            ("experiment_requests", json!([{"claim":"No falsifier"}])),
+            ("experiment_requests", Value::Null),
+        ] {
+            let mut damaged = record.clone();
+            damaged["artifacts"]["evidence"][key] = invalid;
+            assert!(!source_errors(&brief, &damaged).is_empty(), "{key}");
+        }
         let mut swapped = record.clone();
         swapped["artifacts"]["evidence"]["claims"][0]["evidence"] = json!("Accuracy rose to 72%.");
         assert!(!source_errors(&brief, &swapped).is_empty());

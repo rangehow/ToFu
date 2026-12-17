@@ -1,5 +1,5 @@
 /**
- * Demand-loaded entry point for coordination tool-card presenters.
+ * Demand-loaded entry point for registered tool-card presenters.
  * Startup bundles import this module so the 39 KiB `coordination.ts` presenter
  * table is fetched only on the first coordination tool round, then repaints
  * subscribed cards via `refresh()`.
@@ -37,37 +37,37 @@ const COORDINATION_TOOL_NAMES = new Set<string>([
   'dispatch_project_assignment',
 ]);
 
-let loadedCoordination: Readonly<Record<string, ToolPresenter>> | null = null;
-let loadingCoordination: Promise<Readonly<Record<string, ToolPresenter>>> | null = null;
-const pendingCallbacks = new Set<() => void>();
+type Presenters = Readonly<Record<string, ToolPresenter>>;
 
-function ensureCoordinationLoaded(onReady: () => void): void {
-  if (loadedCoordination) return;
-  pendingCallbacks.add(onReady);
-  if (loadingCoordination) return;
-  const pending = import('./coordination').then((mod) => {
-    loadedCoordination = mod.COORDINATION_TOOL_PRESENTERS;
-    const callbacks = Array.from(pendingCallbacks);
-    pendingCallbacks.clear();
-    for (const cb of callbacks) cb();
-    return loadedCoordination;
-  }).catch((error: unknown) => {
-    if (loadingCoordination === pending) loadingCoordination = null;
-    pendingCallbacks.clear();
-    throw error;
-  });
-  loadingCoordination = pending;
-  void pending.catch(() => undefined);
+function lazyPresenters(load: () => Promise<Presenters>) {
+  let loaded: Presenters | undefined;
+  let loading = false;
+  const pending = new Set<() => void>();
+  return (name: string, onReady: () => void): ToolPresenter | null => {
+    if (loaded) return Object.prototype.hasOwnProperty.call(loaded, name) ? loaded[name] : null;
+    pending.add(onReady);
+    if (!loading) {
+      loading = true;
+      void load().then((presenters) => {
+        loaded = presenters;
+        const callbacks = Array.from(pending);
+        pending.clear();
+        for (const cb of callbacks) cb();
+      }).catch(() => {
+        loading = false;
+        pending.clear();
+      });
+    }
+    return null;
+  };
 }
+
+const coordination = lazyPresenters(async () => (await import('./coordination')).COORDINATION_TOOL_PRESENTERS);
+const paper = lazyPresenters(async () => ({ research_document: (await import('./paper')).PAPER_PROGRESS }));
 
 export function createLazyToolCardPresentation(ports: ToolPresentationPorts): ToolCardPresentation {
   return createToolCardPresentationCore(ports, (name, onReady) => {
-    if (!COORDINATION_TOOL_NAMES.has(name)) return null;
-    if (loadedCoordination) {
-      return Object.prototype.hasOwnProperty.call(loadedCoordination, name)
-        ? loadedCoordination[name] : null;
-    }
-    ensureCoordinationLoaded(onReady);
-    return null;
+    if (name === 'research_document') return paper(name, onReady);
+    return COORDINATION_TOOL_NAMES.has(name) ? coordination(name, onReady) : null;
   });
 }

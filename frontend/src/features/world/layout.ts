@@ -214,14 +214,15 @@ export function fitOffice(viewportWidth: number, viewportHeight: number, teams: 
     return fitting;
   };
   let best = low;
-  if (safeHeight > 0 && fits(low)) {
+  const lowHeight = safeHeight > 0 ? screenHeightAt(low) : Number.POSITIVE_INFINITY;
+  if (lowHeight <= safeHeight) {
     if (high > low) best = fits(high) ? high : search(low, high);
   } else if (safeHeight > 0 && minScale < low) {
     // Bounded halving with strict lower scale floor and monotonicity guard:
     // because tagBands(scale) enforces a positive screen-space height floor,
     // an arbitrarily small viewportHeight can never be satisfied by shrinking scale.
     let tooBig = low;
-    let bestHeight = screenHeightAt(low);
+    let bestHeight = lowHeight;
     let candidate = low;
     let fitted = false;
     for (let step = 0; step < BISECT_MAX_STEPS && candidate > minScale; step += 1) {
@@ -346,12 +347,14 @@ function arrangeRowsBottomIndexed(
   width: number,
   floorTop: number,
   bands: TagBands,
+  movable?: boolean[],
 ): number {
   const rightLimit = width - MARGIN;
   let x = MARGIN + OFFICE_W + ZONE_GAP;
   let y = floorTop;
   let rowH = OFFICE_H;
   const idleH = HEAD_H + ZONE_PAD;
+  let rowStart = 0;
   for (let i = 0; i < podsByTeam.length; i += 1) {
     const pods = podsByTeam[i];
     let w: number;
@@ -366,6 +369,13 @@ function arrangeRowsBottomIndexed(
       h = bands.head + rowsCount * POD_H + (rowsCount - 1) * bands.stack + bands.foot;
     }
     if (x > MARGIN && x + w > rightLimit) {
+      // Losing one column saves exactly one pod pitch. Unless this would
+      // remove the break, narrowing within this row can only increase its
+      // height. The first team of the next row can also move across the break.
+      if (movable && x + w - (POD_W + POD_GAP) <= rightLimit) {
+        movable.fill(true, rowStart, i + 1);
+      }
+      rowStart = i;
       x = MARGIN;
       y += rowH + CORRIDOR;
       rowH = 0;
@@ -396,13 +406,14 @@ function compactColumns(
     colsByTeam[i] = cols;
     maxSteps += Math.max(0, cols - 1);
   }
-  let currentBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands);
+  const movable = new Array<boolean>(n).fill(false);
+  let currentBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands, movable);
   for (let step = 0; step < maxSteps; step += 1) {
     let bestIndex = -1;
     let bestBottom = currentBottom;
     for (let i = 0; i < n; i += 1) {
       const cols = colsByTeam[i];
-      if (cols <= 1) continue;
+      if (!movable[i] || cols <= 1) continue;
       colsByTeam[i] = cols - 1;
       const candidateBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands);
       colsByTeam[i] = cols;
@@ -413,7 +424,8 @@ function compactColumns(
     }
     if (bestIndex < 0) break;
     colsByTeam[bestIndex] -= 1;
-    currentBottom = bestBottom;
+    movable.fill(false);
+    currentBottom = arrangeRowsBottomIndexed(podsByTeam, colsByTeam, width, floorTop, bands, movable);
   }
   return { bottom: currentBottom, colsByTeam };
 }

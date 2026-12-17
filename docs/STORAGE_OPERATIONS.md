@@ -371,6 +371,11 @@ search projection, backup closed store, restore and salvage targets).
   writes at the confirmed versions use the in-memory watermarks. On a VFS
   supporting concurrent publication, the temporary file can sync alongside
   the format update or confirmation. Rename waits for both to succeed.
+- If the watermark is absent, opening either store scans the headers of
+  loose blocks, overflow blocks and payload segments before creating the
+  shared marker. Each file family contributes its highest observed version
+  and a witness path for newer formats. This keeps the compatibility check
+  accurate on later opens without another directory scan.
 - Reads, presence and dedupe probes try the shard directory, then, only for an
   overflowed shard and only after a miss, the overflow leaf. Listings (online
   GC scan, offline GC, backup prune, verify, salvage, temporary-file planning)

@@ -50,6 +50,7 @@ pub const ENGINE_GENERATED_SOURCE_ROOT: &str = "packages/tofu-db/src";
 pub const MANAGED_ENGINE_ROOT: &str = "target";
 pub const ENGINE_PREPARATION_TARGET: &str = "target/engine-preparation";
 pub const CERTIFICATION_GATE_LOCK: &str = "target/engine-certifications/.gate.lock";
+pub(crate) const KNOWN_GOOD_ENGINE_DIRECTORY: &str = "native-storage-known-good";
 
 const MAX_ENGINE_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const SMOKE_TIMEOUT_SECS: f64 = 10.0;
@@ -668,7 +669,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     let binary_name = binary
         .file_name()
         .ok_or_else(|| format!("invalid engine binary path: {binary_str}"))?;
-    let root = project.join("data").join("native-storage-known-good");
+    let root = project.join("data").join(KNOWN_GOOD_ENGINE_DIRECTORY);
     let target = root.join(digest);
     let copy = target.join(binary_name);
     if !copy.is_file() || sha256_file(&copy).ok().as_deref() != Some(digest) {

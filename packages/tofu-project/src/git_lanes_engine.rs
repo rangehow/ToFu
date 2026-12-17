@@ -1591,7 +1591,14 @@ where
     };
     fs::create_dir_all(root_p)
         .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
-    let slug = lanes_branch_slug(branch);
+    // Git derives the registration ID from the basename. A branch-based
+    // path can still be registered after a move, and Git can create the
+    // branch before refusing that path. Keep branch identity independent
+    // of the worker directory, including across distinct owner roots.
+    let slug = match root {
+        LaneRoot::Workers(_) => format!("worker-{}", unique_hex_12()),
+        LaneRoot::RepositoryPool(_) => lanes_branch_slug(branch),
+    };
 
     let duplicate = || {
         lane_err(format!(
@@ -4040,6 +4047,19 @@ mod tests {
             std::hint::black_box(integration_writer(&project, checkout).unwrap());
         }
         eprintln!("integration writer x20 {:?}", start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_reservation_skips_an_occupied_generated_name() {
+        let root = TempDirGuard::new("worker-name-").unwrap();
+        let name = "worker-collision";
+        let link = root.path().join(name);
+        std::os::unix::fs::symlink("parked", &link).unwrap();
+        let actual = reserve_worker_path(root.path(), name).unwrap();
+        assert_ne!(actual, link);
+        assert!(actual.is_dir());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("parked"));
     }
 
     #[cfg(unix)]

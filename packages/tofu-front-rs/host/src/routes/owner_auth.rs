@@ -13,6 +13,7 @@
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, PERSONAL_USER_ID};
 use crate::auth_mode::{browser_request_is_cross_site, AuthMode};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::fernet::{hash_password_pbkdf2, verify_password_pbkdf2};
 use crate::routes::{
     now_seconds, random_hex, sha256_hex, update_json_file_atomic, JsonFileError, NativeRoutes,
@@ -114,20 +115,12 @@ pub(crate) fn state(routes: &NativeRoutes) -> OwnerAuthState {
 }
 
 fn state_at(path: &Path) -> OwnerAuthState {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return OwnerAuthState::Missing
-        }
-        Err(error) => return OwnerAuthState::Invalid(error.to_string()),
-    };
-    if !metadata.file_type().is_file() {
-        return OwnerAuthState::Invalid("owner auth path is not a regular file".to_owned());
-    }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) => return OwnerAuthState::Invalid(error.to_string()),
-    };
+    let text =
+        match read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+            Ok(text) => text,
+            Err(BoundedReadError::NotFound) => return OwnerAuthState::Missing,
+            Err(error) => return OwnerAuthState::Invalid(error.to_string()),
+        };
     let value = match serde_json::from_str::<Value>(&text) {
         Ok(value) => value,
         Err(error) => return OwnerAuthState::Invalid(error.to_string()),
@@ -162,7 +155,11 @@ pub(crate) async fn check_login(
     email: &str,
     password: &str,
 ) -> OwnerLoginCheck {
-    let record = match state(routes) {
+    let path = config_path(routes);
+    let record = match crate::spawn_blocking(move || state_at(&path))
+        .await
+        .unwrap_or_else(|error| OwnerAuthState::Invalid(error.to_string()))
+    {
         OwnerAuthState::Missing => return OwnerLoginCheck::NotConfigured,
         OwnerAuthState::Invalid(_) => return OwnerLoginCheck::Invalid,
         OwnerAuthState::Ready(record) => record,
@@ -510,5 +507,78 @@ mod tests {
         assert!(matches!(state_at(&path), OwnerAuthState::Ready(_)));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bounded_nofollow_state_at_rejects_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(OWNER_AUTH_FILE);
+        assert_eq!(state_at(&path), OwnerAuthState::Missing);
+
+        let hash = hash_password_pbkdf2("correct horse battery").unwrap();
+        let valid = serde_json::to_string(&json!({
+            "email": "owner@example.com",
+            "password_hash": hash,
+            "created_at": 10.0,
+            "updated_at": 10.0,
+        }))
+        .unwrap();
+        std::fs::write(&path, &valid).unwrap();
+        assert!(matches!(state_at(&path), OwnerAuthState::Ready(_)));
+
+        let mut oversized = valid.as_bytes().to_vec();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        let over_state = state_at(&path);
+        assert!(
+            matches!(over_state, OwnerAuthState::Invalid(_)) && over_state.configured(),
+            "oversized owner_auth.json must fail closed as Invalid, got {over_state:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-owner.json");
+            std::fs::write(&outside, &valid).unwrap();
+            let link = tmp.path().join("link-owner.json");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(
+                matches!(state_at(&link), OwnerAuthState::Invalid(_)),
+                "symlink owner_auth.json must fail closed as Invalid"
+            );
+
+            let dangling = tmp.path().join("dangling-owner.json");
+            std::os::unix::fs::symlink(tmp.path().join("absent.json"), &dangling).unwrap();
+            assert!(
+                matches!(state_at(&dangling), OwnerAuthState::Invalid(_)),
+                "dangling symlink owner_auth.json must fail closed as Invalid"
+            );
+
+            let fifo = tmp.path().join("fifo-owner.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let fifo_bg = fifo.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(matches!(state_at(&fifo_bg), OwnerAuthState::Invalid(_)));
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_invalid) => assert!(is_invalid, "FIFO owner_auth.json must be Invalid"),
+                Err(_) => {
+                    let _ = open(
+                        &fifo,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("state_at blocked on FIFO");
+                }
+            }
+        }
     }
 }

@@ -161,6 +161,8 @@ impl LifecycleManager {
             }
             s.state.insert("pendingWorkerExitIntent".into(), json!({}));
             s.state.insert("storageBlocker".into(), json!({}));
+            s.state.insert("replacementRetry".into(), json!({}));
+            s.replacement_inputs = None;
             Self::set_observed(s, "stopped", "");
             self.save_logged(s);
             return;
@@ -183,6 +185,10 @@ impl LifecycleManager {
                         "native storage host is not serving worker pid={pid}; draining the worker to restart the storage generation"
                     );
                     let drain = self.worker_drain(s);
+                    let data_dir = self.worker_data_directory(s);
+                    Self::remember_replacement_data_directory(s, &data_dir);
+                    let worker = Self::worker(s);
+                    Self::remember_departed_storage_selection(s, &worker);
                     self.stop_locked(s, "native-storage-recovery", true, drain);
                     return;
                 }

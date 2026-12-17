@@ -93,11 +93,12 @@ impl LifecycleManager {
         }
         let at = now();
         let known = s.state.obj_of("knownGood");
+        let data_dir = self.worker_data_directory(s);
         let action = match native_engine::restore_known_good(
             &self.project,
             &record,
             &known,
-            &self.worker_data_directory(s),
+            &data_dir,
         ) {
             Ok(action) => action,
             Err(error) => {
@@ -145,6 +146,9 @@ impl LifecycleManager {
             if action.is_empty() { "replacing the failed storage host and the unready worker" } else { &action }
         );
         let drain = self.worker_drain(s);
+        Self::remember_replacement_data_directory(s, &data_dir);
+        let worker = Self::worker(s);
+        Self::remember_departed_storage_selection(s, &worker);
         let stopped = self.stop_locked(s, "storage-recovery", true, drain);
         if !stopped.truthy("ok") {
             mlog!(
@@ -216,7 +220,7 @@ impl LifecycleManager {
             }
             return Err(error.into());
         }
-        let environment = self.worker_environment(&Self::server_env(s), self.port(s))?;
+        let environment = self.verified_recovery_worker_environment(s)?;
         let plan = self.storage.prepare(&environment)?;
         if let Some(plan) = plan
             .as_ref()
@@ -299,7 +303,7 @@ impl LifecycleManager {
         let outcome = (|| -> Result<(), ServiceError> {
             let failed = ServiceError::Failed;
             let mut environment = self
-                .worker_environment(&Self::server_env(s), self.port(s))
+                .verified_recovery_worker_environment(s)
                 .map_err(failed)?;
             environment
                 .entry("TOFU_STORAGE_CONNECTION_FILE".into())
@@ -339,7 +343,7 @@ impl LifecycleManager {
             }
             if unentered_source_change && !self.storage_retention_active(s, &environment) {
                 let env = self
-                    .worker_environment(&Self::server_env(s), self.port(s))
+                    .verified_recovery_worker_environment(s)
                     .map_err(ServiceError::Failed)?;
                 let storage_plan = self.storage.prepare(&env).map_err(ServiceError::Failed)?;
                 if self.storage.needs_replacement(storage_plan.as_ref(), false) {

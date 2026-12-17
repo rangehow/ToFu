@@ -6,6 +6,9 @@
 //! byte-for-byte interoperable with Python `cryptography.fernet.Fernet`,
 //! `packages/tofu-front-rs/host/src/routes/credentials.rs`, `packages/tofu-front-rs/host/src/routes/fernet.rs`, and `packages/tofu-business-domains/src/billing`.
 
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 use crate::routes::{
     now_seconds, random_hex, sort_json_value, update_json_file_atomic, JsonFileError,
 };
@@ -14,7 +17,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -598,27 +601,53 @@ fn key_file_cache() -> &'static Mutex<HashMap<PathBuf, (KeyFileStamp, FernetKey)
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
-    if let Ok(meta) = std::fs::metadata(key_path) {
-        let stamp = key_file_stamp(&meta);
-        if let Some(stamp) = stamp {
-            if let Ok(cache) = key_file_cache().lock() {
-                if let Some((cached_stamp, cached_key)) = cache.get(key_path) {
-                    if *cached_stamp == stamp {
-                        return Ok(cached_key.clone());
-                    }
+fn read_cached_or_open_key_file(key_path: &Path, file: std::fs::File) -> Result<FernetKey, String> {
+    let max_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES;
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("vault key unreadable: {err}"))?;
+    if meta.len() > limit_u64 {
+        return Err(format!(
+            "vault key unreadable: {}",
+            BoundedReadError::TooLarge { limit: max_bytes }
+        ));
+    }
+    let stamp = key_file_stamp(&meta);
+    if let Some(stamp) = stamp {
+        if let Ok(cache) = key_file_cache().lock() {
+            if let Some((cached_stamp, cached_key)) = cache.get(key_path) {
+                if *cached_stamp == stamp {
+                    return Ok(cached_key.clone());
                 }
             }
         }
-        let raw = std::fs::read_to_string(key_path)
-            .map_err(|err| format!("vault key unreadable: {err}"))?;
-        let key = FernetKey::from_b64(raw.trim())?;
-        if let Some(stamp) = stamp {
-            if let Ok(mut cache) = key_file_cache().lock() {
-                cache.insert(key_path.to_path_buf(), (stamp, key.clone()));
-            }
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("vault key unreadable: {err}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "vault key unreadable: {}",
+            BoundedReadError::TooLarge { limit: max_bytes }
+        ));
+    }
+    let raw = String::from_utf8(bytes).map_err(|err| format!("vault key unreadable: {err}"))?;
+    let key = FernetKey::from_b64(raw.trim())?;
+    if let Some(stamp) = stamp {
+        if let Ok(mut cache) = key_file_cache().lock() {
+            cache.insert(key_path.to_path_buf(), (stamp, key.clone()));
         }
-        return Ok(key);
+    }
+    Ok(key)
+}
+
+fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
+    match open_regular_nofollow(key_path) {
+        Ok(file) => return read_cached_or_open_key_file(key_path, file),
+        Err(BoundedReadError::NotFound) => {}
+        Err(err) => return Err(format!("vault key unreadable: {err}")),
     }
     if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -639,7 +668,7 @@ fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
             file.sync_all()
                 .map_err(|err| format!("vault key sync failed: {err}"))?;
             let key = FernetKey::from_b64(&generated)?;
-            if let Ok(meta) = std::fs::metadata(key_path) {
+            if let Ok(meta) = file.metadata() {
                 if let Some(stamp) = key_file_stamp(&meta) {
                     if let Ok(mut cache) = key_file_cache().lock() {
                         cache.insert(key_path.to_path_buf(), (stamp, key.clone()));
@@ -649,8 +678,11 @@ fn load_or_create_key_file(key_path: &Path) -> Result<FernetKey, String> {
             Ok(key)
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let raw = std::fs::read_to_string(key_path)
-                .map_err(|e| format!("vault key unreadable: {e}"))?;
+            let raw = read_regular_nofollow_to_string_bounded(
+                key_path,
+                crate::MAX_NATIVE_JSON_BODY_BYTES,
+            )
+            .map_err(|e| format!("vault key unreadable: {e}"))?;
             FernetKey::from_b64(raw.trim())
         }
         Err(err) => Err(format!("vault key create failed: {err}")),
@@ -822,28 +854,6 @@ pub(crate) fn vault_delete_entry(config_dir: &Path, name: &str) -> Result<bool, 
 }
 
 async fn load_or_create_key_file_async(key_path: PathBuf) -> Result<FernetKey, String> {
-    if let Ok(meta) = tokio::fs::metadata(&key_path).await {
-        let stamp = key_file_stamp(&meta);
-        if let Some(stamp) = stamp {
-            if let Ok(cache) = key_file_cache().lock() {
-                if let Some((cached_stamp, cached_key)) = cache.get(&key_path) {
-                    if *cached_stamp == stamp {
-                        return Ok(cached_key.clone());
-                    }
-                }
-            }
-        }
-        let raw = tokio::fs::read_to_string(&key_path)
-            .await
-            .map_err(|err| format!("vault key unreadable: {err}"))?;
-        let key = FernetKey::from_b64(raw.trim())?;
-        if let Some(stamp) = stamp {
-            if let Ok(mut cache) = key_file_cache().lock() {
-                cache.insert(key_path, (stamp, key.clone()));
-            }
-        }
-        return Ok(key);
-    }
     crate::spawn_blocking(move || load_or_create_key_file(&key_path))
         .await
         .map_err(|err| format!("vault key task panicked: {err}"))?
@@ -869,7 +879,9 @@ fn parse_vault_list_text(text: &str) -> Vec<Value> {
 
 pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
     let store_path = config_dir.join("credentials_vault.json");
-    let Ok(text) = std::fs::read_to_string(&store_path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&store_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return Vec::new();
     };
     parse_vault_list_text(&text)
@@ -1326,5 +1338,160 @@ mod tests {
         );
         assert!(open_bound_secret(&dir, &ct, "model_routing", 8, "cred_1").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_key_and_vault_list_reject_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Missing key file is created with valid Fernet key.
+        let created_path = tmp.path().join("fresh.key");
+        let created = load_or_create_key_file(&created_path).expect("create fresh key");
+        assert_eq!(
+            created.decrypt(&created.encrypt(b"ok").unwrap()).unwrap(),
+            b"ok"
+        );
+
+        // Normal key file loads via sync and async paths.
+        let valid_b64 = FernetKey::generate_b64().expect("generate key");
+        let normal_key = tmp.path().join("normal.key");
+        std::fs::write(&normal_key, format!("{valid_b64}\n")).expect("write key");
+        assert!(load_or_create_key_file(&normal_key).is_ok());
+        assert!(load_or_create_key_file_async(normal_key.clone())
+            .await
+            .is_ok());
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) whitespace-padded valid key is rejected.
+        let oversized_key = tmp.path().join("oversized.key");
+        let pad = " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - valid_b64.len());
+        std::fs::write(&oversized_key, format!("{valid_b64}{pad}")).expect("write oversized key");
+        assert!(
+            load_or_create_key_file(&oversized_key).is_err(),
+            "oversized key file must be rejected"
+        );
+        assert!(
+            load_or_create_key_file_async(oversized_key).await.is_err(),
+            "oversized key file must be rejected async"
+        );
+
+        // Missing vault list returns empty; normal vault list parses; oversized returns empty.
+        let cfg = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).expect("mkdir cfg");
+        assert!(vault_list_entries_raw(&cfg).is_empty());
+        let vault_path = cfg.join("credentials_vault.json");
+        let valid_vault = r#"{"version":1,"entries":{"alpha":{"hint":"a***z","note":"n"}}}"#;
+        std::fs::write(&vault_path, valid_vault).expect("write vault");
+        assert_eq!(vault_list_entries_raw(&cfg).len(), 1);
+        let mut oversized_vault = valid_vault.as_bytes().to_vec();
+        oversized_vault.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&vault_path, &oversized_vault).expect("write oversized vault");
+        assert!(
+            vault_list_entries_raw(&cfg).is_empty(),
+            "oversized vault must be rejected"
+        );
+        std::fs::remove_file(&vault_path).expect("remove oversized vault");
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let link_key = tmp.path().join("link.key");
+            std::os::unix::fs::symlink(&normal_key, &link_key).expect("symlink key");
+            assert!(
+                load_or_create_key_file(&link_key).is_err(),
+                "symlink key must be rejected"
+            );
+            assert!(
+                load_or_create_key_file_async(link_key).await.is_err(),
+                "symlink key must be rejected async"
+            );
+
+            let dangling_target = tmp.path().join("does-not-exist.key");
+            let dangling_key = tmp.path().join("dangling.key");
+            std::os::unix::fs::symlink(&dangling_target, &dangling_key).expect("dangling key");
+            assert!(
+                load_or_create_key_file(&dangling_key).is_err(),
+                "dangling symlink key must be rejected"
+            );
+            assert!(
+                !dangling_target.exists(),
+                "dangling symlink target must not be created"
+            );
+
+            let fifo_key = tmp.path().join("fifo.key");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_key)
+                .status()
+                .expect("mkfifo key");
+            assert!(status.success());
+            let fifo_bg = fifo_key.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(load_or_create_key_file(&fifo_bg).is_err());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_err) => assert!(is_err, "FIFO key must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &fifo_key,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("load_or_create_key_file blocked on FIFO");
+                }
+            }
+
+            let fifo_async_bg = fifo_key.clone();
+            let task =
+                tokio::spawn(
+                    async move { load_or_create_key_file_async(fifo_async_bg).await.is_err() },
+                );
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(is_err)) => assert!(is_err, "FIFO key async must be rejected"),
+                Ok(Err(e)) => panic!("async key task panicked: {e}"),
+                Err(_) => {
+                    let _ = open(
+                        &fifo_key,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    panic!("load_or_create_key_file_async blocked on FIFO");
+                }
+            }
+
+            let outside_vault = tmp.path().join("outside-vault.json");
+            std::fs::write(&outside_vault, valid_vault).expect("write outside vault");
+            std::os::unix::fs::symlink(&outside_vault, &vault_path).expect("symlink vault");
+            assert!(
+                vault_list_entries_raw(&cfg).is_empty(),
+                "symlink vault must be rejected"
+            );
+            std::fs::remove_file(&vault_path).expect("remove symlink vault");
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&vault_path)
+                .status()
+                .expect("mkfifo vault");
+            assert!(status.success());
+            let cfg_bg = cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(vault_list_entries_raw(&cfg_bg).is_empty());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_empty) => assert!(is_empty, "FIFO vault must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &vault_path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("vault_list_entries_raw blocked on FIFO");
+                }
+            }
+        }
     }
 }

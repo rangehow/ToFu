@@ -1170,7 +1170,34 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Read an already-open regular file descriptor, rejecting sizes strictly above `max_bytes`.
+pub(crate) fn read_open_file_bounded(file: File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes"),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let file = open_regular_nofollow(path).map_err(|e| {
         if e.kind() == io::ErrorKind::InvalidInput {
             e.to_string()
@@ -1178,20 +1205,16 @@ fn read_bounded_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
             format!("open {}: {e}", path.display())
         }
     })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("inspect {}: {e}", path.display()))?;
-    if meta.len() > max_bytes as u64 {
-        return Err(format!("file exceeds {max_bytes} bytes"));
-    }
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if buf.len() > max_bytes {
-        return Err(format!("file exceeds {max_bytes} bytes"));
-    }
-    Ok(buf)
+    read_open_file_bounded(file, max_bytes).map_err(|e| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        ) {
+            e.to_string()
+        } else {
+            format!("read {}: {e}", path.display())
+        }
+    })
 }
 
 fn run_capture_stdout(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {

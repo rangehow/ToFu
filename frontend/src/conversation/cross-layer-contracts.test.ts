@@ -320,4 +320,140 @@ describe('lazy compaction and change-receipt block renderers', () => {
       document.body.replaceChildren();
     }
   });
+
+  const systemNoteBlock = {
+    kind: 'system-note',
+    blockId: 'sn-1',
+    identitySource: 'contract',
+    source: {},
+    noteKind: 'context-injection',
+    text: 'Injected memory text',
+    provenance: { memoryPrefetch: { phase: 'done', selected: 1 } },
+  } as unknown as ConversationBlockViewModel;
+
+  const systemNoteGroupBlock = {
+    kind: 'system-note-group',
+    blockId: 'sng-1',
+    identitySource: 'contract',
+    source: {},
+    items: [systemNoteBlock],
+    provenance: { projectPathChange: { from: '/a', to: '/b' } },
+  } as unknown as ConversationBlockViewModel;
+
+  it('keeps eager shell entrypoints free of static imports of lazy-split compaction, provenance, and default-renderer modules', () => {
+    const eagerFiles = [
+      'frontend/src/conversation/ui/turn-context-rail/markup.ts',
+      'frontend/src/features/conversation-bar/context-meter.ts',
+      'frontend/src/runtime/sections/_prelude.js',
+      'frontend/src/conversation/application/conversation-surface-controller-core.ts',
+      'frontend/src/conversation/ui/surface-design-core.ts',
+    ];
+    const forbiddenModules = [
+      'compaction-snapshot-summary',
+      'turn-provenance',
+      'surface-default-renderers',
+      'program-execution-card',
+    ];
+    const staticImportOf = (moduleName: string) => new RegExp(
+      `(?:^\\s*(?:import|export)\\s+(?!type\\s)[^;]*?\\bfrom|^\\s*import)\\s+['"][^'"]*/${moduleName}(?:\\.[jt]s)?['"]`,
+      'm',
+    );
+    for (const file of eagerFiles) {
+      const source = readFileSync(resolve(cwd(), file), 'utf8');
+      for (const mod of forbiddenModules) {
+        expect(source, `${file} must not statically import ${mod}`).not.toMatch(staticImportOf(mod));
+      }
+    }
+  });
+
+  it('resolves loadProvenancePorts asynchronously for provenance and system-note blocks and cancels stale renders', async () => {
+    vi.resetModules();
+    const provenanceGate = createDeferred<{
+      renderProvenanceBlockHtml: () => string;
+      renderContextProvenanceHtml: () => string;
+      contextProvenanceFacts: () => readonly Record<string, unknown>[];
+    }>();
+    const loadProvenancePorts = vi.fn(() => provenanceGate.promise);
+    const provenanceNode = mountNode();
+    const systemNoteNode = mountNode();
+    const systemNoteGroupNode = mountNode();
+    const disposedNode = mountNode();
+    const supersededNode = mountNode();
+    try {
+      const { createLazyClassicConversationRenderers } = await import('./ui/classic-conversation-renderers-lazy');
+      const renderers = createLazyClassicConversationRenderers({
+        ...ports,
+        loadProvenancePorts: loadProvenancePorts as never,
+      });
+
+      renderers.renderBlock!(provenanceNode, provenanceBlock, context);
+      renderers.renderBlock!(systemNoteNode, systemNoteBlock, context);
+      renderers.renderBlock!(systemNoteGroupNode, systemNoteGroupBlock, context);
+
+      // Keep nodes connected so cancellation proves nodeEpochs enforcement.
+      renderers.renderBlock!(disposedNode, provenanceBlock, context);
+      renderers.disposeBlock!(disposedNode);
+
+      renderers.renderBlock!(supersededNode, systemNoteBlock, context);
+      renderers.renderBlock!(supersededNode, rolledBackBlock, context);
+
+      await vi.dynamicImportSettled();
+      expect(provenanceNode.querySelector('.lazy-prov-rich')).toBeNull();
+      expect(systemNoteNode.querySelector('.lazy-fact-body')).toBeNull();
+
+      provenanceGate.resolve({
+        renderProvenanceBlockHtml: () => '<div class="lazy-prov-rich">rich provenance</div>',
+        renderContextProvenanceHtml: () => '<div class="lazy-ctx-receipt">ctx receipt</div>',
+        contextProvenanceFacts: () => [{
+          field: 'memoryPrefetch',
+          state: 'done',
+          glyph: 'brain',
+          label: '1 memory',
+          count: 1,
+          headline: 'Prefetched 1 memory',
+          detail: 'local',
+          peek: 'memo',
+          bodyHtml: '<p class="lazy-fact-body">memo body</p>',
+        }],
+      });
+
+      await vi.waitFor(() => {
+        expect(provenanceNode.querySelector('.lazy-prov-rich')?.textContent).toBe('rich provenance');
+        expect(systemNoteNode.querySelector('.lazy-fact-body')?.textContent).toBe('memo body');
+        expect(systemNoteGroupNode.querySelector('.lazy-ctx-receipt')?.textContent).toBe('ctx receipt');
+        expect(supersededNode.querySelector('.thinking-block.content-prior')).not.toBeNull();
+      });
+
+      expect(loadProvenancePorts).toHaveBeenCalledTimes(1);
+      expect(disposedNode.innerHTML).toBe('');
+      expect(supersededNode.querySelector('.lazy-fact-body')).toBeNull();
+    } finally {
+      provenanceGate.resolve({
+        renderProvenanceBlockHtml: () => '',
+        renderContextProvenanceHtml: () => '',
+        contextProvenanceFacts: () => [],
+      });
+      document.body.replaceChildren();
+    }
+  });
+
+  it('splits awaiting login hints, passive provenance, and pending preferences inside createTurnProvenanceRendererPorts', async () => {
+    const { createTurnProvenanceRendererPorts } = await import('./presentation/turn-provenance');
+    const provPorts = createTurnProvenanceRendererPorts({ translate: t, iconHtml: () => '' });
+    const html = provPorts.renderProvenanceBlockHtml({
+      value: {
+        mcpLoginHint: { phase: 'awaiting_approval', username: 'alice' },
+        projectPathChange: { from: '/old', to: '/new' },
+        preferencesLearned: [
+          { id: 'p1', pending: true, summary: 'Prefer concise diffs' },
+          { id: 'p2', pending: false, kind: 'added', summary: 'Use tabs' },
+        ],
+      },
+    });
+    expect(html).toContain('mp-login-hint');
+    expect(html).toContain('data-context-provenance="true"');
+    expect(html).toContain('pref-learned-box');
+    expect(html).toContain('Prefer concise diffs');
+    expect(html).toContain('Use tabs');
+  });
 });

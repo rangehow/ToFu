@@ -90,6 +90,14 @@ export interface ClassicConversationRendererPorts {
   /** Structured acquisition facts for the note that witnesses them; text
    * fields are plain, `bodyHtml` is already escaped. */
   contextProvenanceFacts?(value: unknown): readonly ContextProvenanceFact[];
+  /** Demand-loaded provenance presentation ports resolved lazily when
+   * rendering provenance or system-note blocks without eager direct ports. */
+  loadProvenancePorts?: () => Promise<
+    Pick<
+      ClassicConversationRendererPorts,
+      'renderProvenanceBlockHtml' | 'renderContextProvenanceHtml' | 'contextProvenanceFacts'
+    >
+  >;
   roleLabel?(turn: ConversationTurnViewModel): string;
   actionLabel?(
     action: ConversationTurnAction,

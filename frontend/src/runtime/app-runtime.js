@@ -147,7 +147,9 @@ import { holdComposerModelNotice, renderComposerModelNotice } from '../conversat
 // Temporary shell badge port; remove with the retained new-chat presentation.
 import { paintNewChatFolderBadges } from '../conversation/ui/new-chat-folder-badges';
 import { paintOptionalProjectAttachment } from '../conversation/ui/optional-project-attachment';
-import { createConversationSurfaceController } from '../conversation/application/conversation-surface-controller';
+import { createConversationSurfaceControllerCore } from '../conversation/application/conversation-surface-controller-core';
+import { createConversationSurfaceDesignCore } from '../conversation/ui/surface-design-core';
+import { createConversationSurfaceEngine } from '../conversation/ui/surface-engine';
 import { createAnimationFrameScheduler, createCoalescedRender } from '../conversation/ui/animation-frame-scheduler';
 import { entityRecordValues, entityRecordKeys, isPublishedEntityRecord } from '../core/entity-record';
 import { createConversationStartup } from '../conversation/application/conversation-startup';
@@ -222,8 +224,8 @@ import { presentConversationActivity } from '../conversation/presentation/conver
 import { createConversationReviewTracker, isReviewedReply } from '../conversation-review';
 import { isBatchExecutionGateway } from '../conversation/presentation/execution-gateway';
 import {
-  createTurnProvenancePresentation,
-} from '../conversation/presentation/turn-provenance';
+  renderInlineMarkdown,
+} from '../conversation/presentation/turn-provenance-inline';
 import {
   resolveTurnServingRoute,
 
@@ -258,18 +260,28 @@ runtimeScope.ensureMarkdownVendors = ensureMarkdownVendors;
 const Icon = iconHtml;
 const _conversationDisplayTitle = (title, localizedDefaultTitle) =>
   conversationDisplayTitle(title, localizedDefaultTitle, t);
-const turnProvenancePresentation = createTurnProvenancePresentation({
-  translate: t,
-  iconHtml,
-});
-const {
-  inlineMarkdown: _tpInlineMd,
-  renderMcpLoginHintHtml,
-  renderTurnProvenanceHtml,
-  contextProvenanceFacts,
-  renderContextProvenanceHtml,
-  renderPreferenceLearnedHtml,
-} = turnProvenancePresentation;
+const _tpInlineMd = renderInlineMarkdown;
+let _turnProvenancePorts = null;
+let _turnProvenancePortsPromise = null;
+function _loadTurnProvenancePorts() {
+  if (_turnProvenancePorts) return Promise.resolve(_turnProvenancePorts);
+  if (!_turnProvenancePortsPromise) {
+    _turnProvenancePortsPromise = loadLazyFeature(
+      'turn-provenance',
+      () => import('../conversation/presentation/turn-provenance'),
+    ).then(({ createTurnProvenanceRendererPorts }) => {
+      _turnProvenancePorts = createTurnProvenanceRendererPorts({
+        translate: t,
+        iconHtml,
+      });
+      return _turnProvenancePorts;
+    }).catch((error) => {
+      _turnProvenancePortsPromise = null;
+      throw error;
+    });
+  }
+  return _turnProvenancePortsPromise;
+}
 const humanGuidancePresentationState =
   createHumanGuidancePresentationStore();
 const humanGuidancePresentation = Object.freeze({
@@ -9008,21 +9020,7 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
     const finish = holder.firstElementChild;
     return finish?.classList.contains('message-finish') ? finish.innerHTML : html;
   },
-  renderContextProvenanceHtml,
-  contextProvenanceFacts,
-  renderProvenanceBlockHtml(block) {
-    const value = block.value || {};
-    const passive = { ...value };
-    const awaiting = !value.mcpLoginHint?.phase || value.mcpLoginHint.phase === 'awaiting_approval';
-    if (awaiting) delete passive.mcpLoginHint;
-    if (Array.isArray(passive.preferencesLearned)) {
-      passive.preferencesLearned = passive.preferencesLearned.filter(item => !item.pending);
-      if (!passive.preferencesLearned.length) delete passive.preferencesLearned;
-    }
-    return (awaiting ? renderMcpLoginHintHtml(value.mcpLoginHint) : '')
-      + renderTurnProvenanceHtml(passive)
-      + renderPreferenceLearnedHtml(value.preferencesLearned);
-  },
+  loadProvenancePorts: _loadTurnProvenancePorts,
   resolveMediaUrl(url) {
     return typeof apiUrl === 'function' && String(url || '').startsWith('/')
       ? apiUrl(url) : String(url || '');
@@ -9410,7 +9408,15 @@ function _schedulePostCommitReadPhase() {
   });
 }
 
-const _conversationSurfaceController = createConversationSurfaceController({
+const _conversationSurfaceRenderers = {
+  ..._nativeTurnRenderers,
+  renderPlanDecision(node, decision, context) {
+    _planDecisionBar.activateConversation(context.conversationId);
+    _planDecisionBar.render(node, context.conversationId, decision);
+  },
+};
+
+const _conversationSurfaceController = createConversationSurfaceControllerCore({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
     return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
   },
@@ -9424,13 +9430,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     return document.getElementById('chatInner');
   },
   schedule: createAnimationFrameScheduler(globalThis).schedule,
-  nativeRenderers: {
-    ..._nativeTurnRenderers,
-    renderPlanDecision(node, decision, context) {
-      _planDecisionBar.activateConversation(context.conversationId);
-      _planDecisionBar.render(node, context.conversationId, decision);
-    },
-  },
+  nativeRenderers: _conversationSurfaceRenderers,
   requestInspectorEnabled() {
     return Boolean(
       typeof _featureFlags !== 'undefined' && _featureFlags?.debug_mode,
@@ -9805,7 +9805,11 @@ const _conversationSurfaceController = createConversationSurfaceController({
     }
     runtimeScope.syncConversationDock?.();
   },
-});
+}, (container, options) => createConversationSurfaceEngine(
+  container,
+  options,
+  createConversationSurfaceDesignCore(options, _conversationSurfaceRenderers),
+));
 
 const _conversationTransientTurnOverlay = createTransientTurnOverlay();
 

@@ -3385,6 +3385,64 @@ fn production_tool_port_drains_and_discards_read_file_and_pending_images() {
 }
 
 #[test]
+fn describe_reuses_covered_items_in_order_without_hiding_new_or_missing_tools() {
+    use crate::tools_catalog::gateway_search::NOTE_SCANS;
+    let dir = tempfile::tempdir().unwrap();
+    let mut port = ProductionToolPort::new(dir.path().into(), 3, "descriptions", None, None);
+    port.executable_catalog = ["list_rows", "get_row", "read_notes"].map(|name| json!({
+        "function":{"name":format!("mcp__records__{name}"),"description":"Read.\n\nArgs:\n    key: Original.",
+        "parameters":{"type":"object","properties":{"key":{"type":"string"}}}}
+    })).to_vec();
+    port.executable_catalog[0]["function"]["description"] = json!("List rows.");
+    let first = port.search_tools_value(&json!({"describe":"list_rows,get_row"}));
+    assert!(first["items"][0].get("notes").is_none());
+    assert_eq!(first["items"][1]["notes"], "key: Original.");
+    NOTE_SCANS.set(0);
+    let mixed = port.search_tools_value_ptc(&json!({"names":["get_row","absent","read_notes"]}));
+    assert_eq!(mixed["missing_names"], json!(["absent"]));
+    assert_eq!(mixed["items"][0], first["items"][1]);
+    assert_eq!(mixed["items"][1]["name"], "mcp__records__read_notes");
+    assert_eq!(NOTE_SCANS.get(), 1);
+    assert!(!port
+        .disclosed_tool_names()
+        .iter()
+        .any(|n| n.ends_with("read_notes")));
+
+    let query = json!({"describe":"read_notes, list_rows"});
+    NOTE_SCANS.set(0);
+    let covered = port.search_tools_value(&query);
+    assert_eq!(covered["query"], query["describe"]);
+    assert_eq!(
+        covered["items"],
+        json!([mixed["items"][1], first["items"][0]])
+    );
+    assert_eq!(NOTE_SCANS.get(), 0);
+    assert!(port
+        .disclosed_tool_names()
+        .iter()
+        .any(|n| n.ends_with("read_notes")));
+    let aliases = port.search_tools_value(&json!({
+        "describe":" +READ_NOTES;read_notes\nLIST_ROWS, mcp__records__list_rows"
+    }));
+    assert_eq!(aliases["items"], covered["items"]);
+    assert_eq!(aliases["total"], 2);
+    assert_eq!(NOTE_SCANS.get(), 0);
+
+    let full =
+        port.search_tools_value(&json!({"names":["read_notes","list_rows"],"detail":"full"}));
+    assert_eq!(
+        full["items"][0]["arguments_schema"],
+        port.executable_catalog[2]["function"]["parameters"]
+    );
+    assert_eq!(port.search_tools_value(&query), covered);
+    let mut live = port.executable_catalog.clone();
+    live[2]["function"]["description"] = json!("Read.\n\nArgs:\n    key: Updated.");
+    let changed = port.search_tools_value_with_catalog(&query, &live);
+    assert_eq!(changed["items"][0]["notes"], "key: Updated.");
+    assert_eq!(changed["items"][1], covered["items"][1]);
+}
+
+#[test]
 fn overlapping_discovery_reuses_only_current_signatures() {
     use crate::tools_catalog::gateway_search::SIGNATURE_RENDERS;
     let dir = tempfile::tempdir().unwrap();
@@ -3424,6 +3482,12 @@ fn overlapping_discovery_reuses_only_current_signatures() {
     let ambiguous = port.search_tools_value_with_catalog(&overlap, &conflicting);
     assert_eq!(ambiguous["items"], json!([later["items"][1]]));
     assert_eq!(ambiguous["ambiguous_names"][0]["requested"], "edit_row");
+    let scoped = port.search_tools_value_with_catalog(
+        &json!({"namespace":"records","describe":"edit_row,list_rows"}),
+        &conflicting,
+    );
+    assert_eq!(scoped["items"], later["items"]);
+    assert!(scoped.get("ambiguous_names").is_none());
 
     // Parameter order affects signatures even when JSON object equality holds.
     let mut live = port.executable_catalog.clone();

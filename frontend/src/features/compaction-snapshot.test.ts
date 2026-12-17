@@ -20,6 +20,21 @@ import {
   summarizeToolArguments,
   type CompactionTranslate,
 } from './compaction-snapshot';
+import {
+  adaptFallbackTranslator as coreAdaptFallbackTranslator,
+  computeCompactionTokenImpact as coreComputeCompactionTokenImpact,
+  describeCompactionReason as coreDescribeCompactionReason,
+  describeCompactionStatus as coreDescribeCompactionStatus,
+  formatTokenCompact as coreFormatTokenCompact,
+  REASON_CATALOG,
+} from './compaction-snapshot-core';
+import {
+  adaptFallbackTranslator as summaryAdaptFallbackTranslator,
+  computeCompactionTokenImpact as summaryComputeCompactionTokenImpact,
+  describeCompactionReason as summaryDescribeCompactionReason,
+  describeCompactionStatus as summaryDescribeCompactionStatus,
+  formatTokenCompact as summaryFormatTokenCompact,
+} from './compaction-snapshot-summary';
 import { renderCompactionBlock } from '../conversation/ui/renderers/compaction-block';
 import type { ClassicConversationRendererPorts } from '../conversation/ui/renderers/ports';
 import type { ConversationBlockViewModel } from '../conversation/presentation/conversation-view-model';
@@ -256,5 +271,24 @@ describe('canonical compaction localization & presentation authority', () => {
     const viewBtn = host.querySelector<HTMLButtonElement>('.compact-card-view');
     expect(viewBtn?.textContent).toBe('查看上下文快照');
     expect(viewBtn?.dataset.operation).toBe('arch-42');
+  });
+
+  it('re-exports compaction-snapshot-core helpers from compaction-snapshot-summary with identical references and behavior', () => {
+    expect(summaryAdaptFallbackTranslator).toBe(coreAdaptFallbackTranslator);
+    expect(summaryComputeCompactionTokenImpact).toBe(coreComputeCompactionTokenImpact);
+    expect(summaryDescribeCompactionReason).toBe(coreDescribeCompactionReason);
+    expect(summaryDescribeCompactionStatus).toBe(coreDescribeCompactionStatus);
+    expect(summaryFormatTokenCompact).toBe(coreFormatTokenCompact);
+    expect(CANONICAL_COMPACTION_REASON_CODES).toEqual(Object.keys(REASON_CATALOG));
+
+    const fallbackTr = (key: string, fallback: string) => (key === 'compaction.status.compacted' ? 'Done' : fallback);
+    const sample = { trigger: 'window', resultStatus: 'completed', tokensBefore: 50_000, tokensAfter: 12_500 };
+    expect(coreAdaptFallbackTranslator(fallbackTr)('compaction.status.compacted')).toBe('Done');
+    expect(coreAdaptFallbackTranslator(fallbackTr)('compaction.status.missing')).toBe('compaction.status.missing');
+    expect(coreDescribeCompactionReason(sample, tEn)).toEqual(summaryDescribeCompactionReason(sample, tEn));
+    expect(coreDescribeCompactionStatus(sample, tEn)).toEqual(summaryDescribeCompactionStatus(sample, tEn));
+    expect(coreComputeCompactionTokenImpact(sample)).toEqual(summaryComputeCompactionTokenImpact(sample));
+    expect(coreFormatTokenCompact(50_000)).toBe('50.0K');
+    expect(summaryFormatTokenCompact(50_000)).toBe('50.0K');
   });
 });

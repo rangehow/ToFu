@@ -14,6 +14,7 @@
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::auth_mode::{AuthMode, AuthModeState};
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     json_bytes_response, now_millis, now_seconds, parse_json_body, require_str,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_envelope_json,
@@ -207,7 +208,8 @@ fn handle_meta(routes: &NativeRoutes, method: &Method, request_id: &str) -> Resp
 }
 
 fn read_auth_mode_file_at(path: &std::path::Path) -> Option<AuthModeState> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text =
+        read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     let document: Value = serde_json::from_str(&text).ok()?;
     let obj = document.as_object()?;
     let mode = obj
@@ -510,5 +512,67 @@ mod tests {
         assert_eq!(contract.api_major, 4);
         assert_eq!(contract.min_desktop_build, "0.16.0");
         assert_eq!(contract.min_android_build, 17);
+    }
+
+    #[test]
+    fn bounded_nofollow_read_auth_mode_file_at_rejects_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        assert_eq!(read_auth_mode_file_at(&path), None);
+
+        let valid = r#"{"mode":"private","since":42.5,"set_by":"owner"}"#;
+        std::fs::write(&path, valid).unwrap();
+        let loaded = read_auth_mode_file_at(&path).expect("valid auth.json loads");
+        assert_eq!(loaded.mode, AuthMode::Private);
+        assert_eq!(loaded.set_by, "owner");
+
+        let mut oversized = valid.as_bytes().to_vec();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(
+            read_auth_mode_file_at(&path),
+            None,
+            "oversized auth.json must be rejected"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-auth.json");
+            std::fs::write(&outside, valid).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert_eq!(
+                read_auth_mode_file_at(&path),
+                None,
+                "symlink auth.json must be rejected"
+            );
+            std::fs::remove_file(&path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let path_bg = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_auth_mode_file_at(&path_bg).is_none());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_none) => assert!(is_none, "FIFO auth.json must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("read_auth_mode_file_at blocked on FIFO");
+                }
+            }
+        }
     }
 }

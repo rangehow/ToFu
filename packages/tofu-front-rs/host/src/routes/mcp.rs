@@ -17,6 +17,7 @@
 //! cleanly to Python's live `MCPBridge`.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::execution::McpSettingsSnapshot;
 use crate::routes::http_client;
 use crate::routes::{
@@ -127,12 +128,12 @@ fn apply_cached_status(row: &mut Value, settings: &McpSettingsSnapshot, name: &s
 }
 
 fn load_config_at(path: &Path) -> Option<Map<String, Value>> {
-    match std::fs::read_to_string(path) {
+    match read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => Some(map),
             _ => None,
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Map::new()),
+        Err(BoundedReadError::NotFound) => Some(Map::new()),
         Err(_) => None,
     }
 }
@@ -1952,5 +1953,65 @@ mod tests {
         );
         assert_eq!(compare_versions("not-a-version", "1.0.0"), None);
         assert_eq!(compare_versions("", "1.0.0"), None);
+    }
+
+    #[test]
+    fn bounded_nofollow_load_config_at_rejects_symlink_fifo_and_oversized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("1.json");
+        assert_eq!(load_config_at(&path), Some(Map::new()));
+
+        let valid = r#"{"demo":{"command":"npx","args":["-y","demo"]}}"#;
+        std::fs::write(&path, valid).unwrap();
+        assert_eq!(load_config_at(&path).unwrap().len(), 1);
+
+        let mut oversized = valid.as_bytes().to_vec();
+        oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
+        std::fs::write(&path, &oversized).unwrap();
+        assert_eq!(
+            load_config_at(&path),
+            None,
+            "oversized MCP config must be rejected"
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside-mcp.json");
+            std::fs::write(&outside, valid).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert_eq!(
+                load_config_at(&path),
+                None,
+                "symlink MCP config must be rejected"
+            );
+            std::fs::remove_file(&path).unwrap();
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let path_bg = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(load_config_at(&path_bg).is_none());
+            });
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(is_none) => assert!(is_none, "FIFO MCP config must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &path,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("load_config_at blocked on FIFO");
+                }
+            }
+        }
     }
 }

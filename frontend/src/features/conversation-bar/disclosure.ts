@@ -7,27 +7,51 @@ export function positionDisclosure(anchor: HTMLElement, panel: HTMLElement, hori
 
   // The body is a flex layout. A newly appended in-flow panel would squeeze
   // the app and invalidate the anchor rect as soon as it becomes fixed.
-  panel.style.position = 'fixed';
+  if (panel.style.position !== 'fixed') panel.style.position = 'fixed';
   const viewport = win.visualViewport;
   let left = viewport?.offsetLeft ?? 0;
   const top = viewport?.offsetTop ?? 0;
   let width = viewport?.width ?? win.innerWidth;
   const height = viewport?.height ?? win.innerHeight;
   const surface = horizontalBoundary?.getBoundingClientRect();
+  const rect = anchor.getBoundingClientRect();
+  let box = panel.getBoundingClientRect();
+  const currentMaxWidth = panel.style.maxWidth;
+  const currentMaxHeight = panel.style.maxHeight;
+
   if (surface && surface.width > 0) {
     const clippedLeft = Math.max(left, surface.left), clippedRight = Math.min(left + width, surface.right);
     if (clippedRight > clippedLeft) { left = clippedLeft; width = clippedRight - clippedLeft; }
   }
   const inset = 8;
-  const rect = anchor.getBoundingClientRect();
   const above = rect.top - top - inset - 6;
   const below = top + height - rect.bottom - inset - 6;
   const upwards = above >= below;
-  panel.style.maxWidth = `${Math.max(0, width - inset * 2)}px`;
-  panel.style.maxHeight = `${Math.max(44, upwards ? above : below)}px`;
-  const box = panel.getBoundingClientRect();
-  panel.style.left = `${Math.max(left + inset, Math.min(rect.right - box.width, left + width - box.width - inset))}px`;
-  panel.style.top = `${Math.max(top + inset, Math.min(upwards ? rect.top - box.height - 6 : rect.bottom + 6, top + height - box.height - inset))}px`;
+  const maxW = Math.max(0, width - inset * 2);
+  const maxH = Math.max(44, upwards ? above : below);
+  const nextMaxWidth = `${maxW}px`;
+  const nextMaxHeight = `${maxH}px`;
+  const maxWidthChanged = currentMaxWidth !== nextMaxWidth;
+  const maxHeightChanged = currentMaxHeight !== nextMaxHeight;
+  if (maxWidthChanged) panel.style.maxWidth = nextMaxWidth;
+  if (maxHeightChanged) panel.style.maxHeight = nextMaxHeight;
+
+  // Re-measure only when an updated max-size constraint can change the rendered
+  // box: width clamping can wrap text, height clamping shrinks the box used for
+  // vertical placement (and may add a scrollbar), and relaxing a binding limit
+  // lets previously clamped content expand.
+  const prevMaxW = parseFloat(currentMaxWidth);
+  const prevMaxH = parseFloat(currentMaxHeight);
+  if (
+    (maxWidthChanged && (box.width > maxW || (maxW > prevMaxW && box.width >= prevMaxW)))
+    || (maxHeightChanged && (box.height > maxH || (maxH > prevMaxH && box.height >= prevMaxH)))
+  ) {
+    box = panel.getBoundingClientRect();
+  }
+  const nextLeft = `${Math.max(left + inset, Math.min(rect.right - box.width, left + width - box.width - inset))}px`;
+  const nextTop = `${Math.max(top + inset, Math.min(upwards ? rect.top - box.height - 6 : rect.bottom + 6, top + height - box.height - inset))}px`;
+  if (panel.style.left !== nextLeft) panel.style.left = nextLeft;
+  if (panel.style.top !== nextTop) panel.style.top = nextTop;
 }
 
 const focusSelector = 'button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]';
@@ -47,6 +71,7 @@ export function createAnchoredDisclosure(ports: {
   anchor.setAttribute('aria-expanded', 'false');
   if (panel.id) anchor.setAttribute('aria-controls', panel.id);
   panel.hidden = true;
+  panel.style.position = 'fixed';
   panel.tabIndex = -1;
   function listen(target: EventTarget, type: string, fn: (event: Event) => void, capture = false): void {
     target.addEventListener(type, fn, capture);

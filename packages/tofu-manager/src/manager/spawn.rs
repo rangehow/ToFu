@@ -31,8 +31,8 @@ fn retain_prepared_storage_plan(plan: &Value) -> bool {
 impl LifecycleManager {
     // ── spawn ──────────────────────────────────────────────────────────
 
-    /// Both lease checks can defer an already committed replacement. Resume
-    /// that exact plan instead of resolving mutable build outputs again.
+    /// Both lease checks can defer a replacement. Preserve a prepared plan
+    /// when one exists so retry does not resolve mutable build outputs again.
     pub(super) fn remember_blocked_replacement(
         s: &mut Inner,
         source: &str,
@@ -40,12 +40,16 @@ impl LifecycleManager {
         prepared: Option<Prepared>,
         reset_failed: bool,
     ) {
-        if prepared.is_some() {
-            s.state.insert(
-                "replacementRetry".into(),
+        let retry = merge(
+            s.state.obj_of("replacementRetry"),
+            obj(
                 json!({"source": source, "resetFailed": reset_failed, "failedAt": now(),
                        "error": format!("storage authority lease is still held by pid {}", value_text(lease.get("pid").unwrap_or(&Value::Null)))}),
-            );
+            ),
+        );
+        s.state
+            .insert("replacementRetry".into(), Value::Object(retry));
+        if prepared.is_some() {
             s.replacement_inputs = prepared;
         }
     }
@@ -67,7 +71,7 @@ impl LifecycleManager {
             reset_failed_storage = reset_failed_storage || retry.truthy("resetFailed");
             prepared = s.replacement_inputs.clone();
         }
-        let server_env = Self::server_env(s);
+        let server_env = Self::server_env_for_recovery(s);
         let port = self.port(s);
         let composition = match self.composition(&server_env, port) {
             Ok(composition) => composition,
@@ -97,6 +101,15 @@ impl LifecycleManager {
             mlog!(Error, "{environment_error}; worker spawn was blocked");
             return obj(json!({"ok": false, "message": environment_error}));
         }
+        let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
+        Self::remember_replacement_data_directory(s, &data_dir);
+        let storage_selection = match self
+            .prepare_storage_selection(&mut env, Self::storage_selection_for_recovery(s))
+        {
+            Ok(selection) => selection,
+            Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
+        };
+        Self::remember_replacement_storage_selection(s, &storage_selection);
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -366,7 +379,8 @@ impl LifecycleManager {
         s.state.insert(
             "worker".into(),
             json!({"pid": pid, "host": hostname(), "processStartTime": procfs::start_ticks(pid),
-                   "processCwd": self.project.to_string_lossy(), "spawnedAt": now()}),
+                   "processCwd": self.project.to_string_lossy(), "spawnedAt": now(),
+                   "dataDirectory": data_dir.to_string_lossy(), "storageSelectionSha256": storage_selection}),
         );
         s.state.remove("frontDoor");
         s.state.insert("workerReadyLoggedAt".into(), json!(0.0));
@@ -511,17 +525,20 @@ mod tests {
         let new = fx.dir.join("replacement/data");
         std::fs::create_dir_all(&new).unwrap();
         s.state
-            .insert("serverEnv".into(), json!({"TOFU_DATA_DIR": old}));
-        let forwarded = Env::from([("TOFU_DATA_DIR".into(), new.display().to_string())]);
+            .insert("serverEnv".into(), json!({"TOFU_DATA_DIR": new}));
+        s.state.insert(
+            "worker".into(),
+            json!({"dataDirectory": old, "host": hostname()}),
+        );
         for dir in [&old, &new] {
             let lock = dir.join(".server.lock");
             std::fs::write(&lock, "1@another-host").unwrap();
-            let error = fx.mgr.prepare_restart_drain(&s, &forwarded).unwrap_err();
+            let error = fx.mgr.prepare_restart_drain(&s, &new).unwrap_err();
             assert!(error.contains("another-host"), "{error}");
             assert_eq!(fx.mgr.worker_data_directory(&s), old);
             std::fs::remove_file(lock).unwrap();
         }
-        assert!(fx.mgr.prepare_restart_drain(&s, &forwarded).is_ok());
+        assert!(fx.mgr.prepare_restart_drain(&s, &new).is_ok());
     }
 
     #[test]
@@ -530,15 +547,16 @@ mod tests {
         let mut s = fx.mgr.lock();
         let key = "TOFU_SHUTDOWN_HARD_SECS";
         s.state.insert("serverEnv".into(), json!({(key): "90"}));
-        let project = Env::from([(key.into(), "5".into())]);
+        let target = fx.dir.join("replacement/data");
+        std::fs::write(fx.dir.join(".env"), format!("{key}=5\n")).unwrap();
 
-        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &project).unwrap();
+        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &target).unwrap();
         assert_eq!(drain_seconds, 90.0);
         s.state.insert("serverEnv".into(), json!({(key): "5"}));
 
-        // A later operator override must apply only to the next generation.
-        let forwarded = Env::from([(key.into(), "120".into())]);
-        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &forwarded).unwrap();
+        // A later project setting applies to the next generation.
+        std::fs::write(fx.dir.join(".env"), format!("{key}=120\n")).unwrap();
+        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &target).unwrap();
         assert_eq!(drain_seconds, 5.0);
     }
 
@@ -874,6 +892,7 @@ mod tests {
              printf 'WORKER=%s\\n' \"$TOFU_SERVER_WORKER\" >> '{dump}.tmp'\n\
              printf 'MANAGED=%s\\n' \"$TOFU_MANAGED_BY\" >> '{dump}.tmp'\n\
              printf 'PROJECT=%s\\n' \"$TOFU_PROJECT_PATH\" >> '{dump}.tmp'\n\
+             printf 'DATA=%s\\n' \"$TOFU_DATA_DIR\" >> '{dump}.tmp'\n\
              mv '{dump}.tmp' '{dump}'\n\
              exit 0\n",
             dump = dump_path.display()
@@ -886,6 +905,11 @@ mod tests {
             .worker_environment(&Env::new(), 18765)
             .expect("compose worker env");
         env.insert("BIND_HOST".into(), "127.0.0.1".into());
+        let worker_data_dir = fx.dir.join("selected/data");
+        env.insert(
+            "TOFU_DATA_DIR".into(),
+            worker_data_dir.to_string_lossy().into_owned(),
+        );
         let prepared = Prepared {
             environment: env,
             storage_plan: None,
@@ -901,6 +925,9 @@ mod tests {
         let pid = res.i64_of("launcherPid").expect("launcherPid returned");
         assert!(pid > 0);
         assert_eq!(s.state["worker"]["pid"], json!(pid));
+        assert_eq!(s.state["worker"]["dataDirectory"], json!(worker_data_dir));
+        assert!(s.state.obj_of("replacementRetry").is_empty());
+        assert_eq!(fx.mgr.worker_data_directory(&s), worker_data_dir);
         assert_eq!(s.state.str_of("observed"), "starting");
         assert_eq!(s.state.str_of("launchSource"), "manual-start");
         assert_eq!(s.state["lastRestart"]["outcome"], "spawned");
@@ -922,5 +949,6 @@ mod tests {
         assert_eq!(lines[2], "WORKER=1");
         assert_eq!(lines[3], "MANAGED=supervisor");
         assert_eq!(lines[4], format!("PROJECT={}", fx.mgr.project.display()));
+        assert_eq!(lines[5], format!("DATA={}", worker_data_dir.display()));
     }
 }

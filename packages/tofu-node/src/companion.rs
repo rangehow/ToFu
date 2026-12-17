@@ -608,12 +608,14 @@ impl TofuCliUpdateRunner {
 impl UpdateRunner for TofuCliUpdateRunner {
     fn run_tofu_update(&self, args: &[String]) -> Result<UpdateCommandOutput, String> {
         let bin = self.resolve_tofu_binary()?;
-        let out = Command::new(&bin)
-            .arg("update")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|err| format!("failed spawning {} update: {err}", bin.display()))?;
+        let mut cmd = Command::new(&bin);
+        cmd.arg("update").args(args).stdin(Stdio::null());
+        let out = crate::util::run_bounded_output_with_timeout(
+            cmd,
+            None,
+            crate::contract::limit("stream_bytes_floor"),
+        )
+        .map_err(|err| format!("failed spawning {} update: {err}", bin.display()))?;
         Ok(UpdateCommandOutput {
             exit_code: out.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1549,6 +1551,19 @@ fn extract_problem_detail(body: &Value, fallback: &str) -> String {
     fallback.to_owned()
 }
 
+fn read_local_first_run_token_in(data_dir: &Path) -> Option<String> {
+    let token_file = data_dir.join("first_run_token.txt");
+    let bytes = crate::util::read_regular_nofollow_bounded(
+        &token_file,
+        crate::contract::limit("stream_bytes_floor") as u64,
+    )
+    .ok()?;
+    String::from_utf8(bytes)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn read_local_first_run_token(project_root: Option<&Path>) -> Option<String> {
     let data_dir = std::env::var("TOFU_DATA_DIR")
         .ok()
@@ -1556,11 +1571,7 @@ fn read_local_first_run_token(project_root: Option<&Path>) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| project_root.map(|p| p.join("data")))?;
-    let token_file = data_dir.join("first_run_token.txt");
-    fs::read_to_string(token_file)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    read_local_first_run_token_in(&data_dir)
 }
 
 #[cfg(test)]
@@ -1879,5 +1890,77 @@ mod tests {
             unauth_bridge.ask_prompt("hi", None),
             Err(QuickAskError::Unauthorized(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_read_local_first_run_token_rejects_symlink_fifo_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let token_path = data_dir.join("first_run_token.txt");
+
+        let real = dir.path().join("real.txt");
+        fs::write(&real, "secret-token\n").unwrap();
+        std::os::unix::fs::symlink(&real, &token_path).unwrap();
+        assert_eq!(read_local_first_run_token_in(&data_dir), None);
+        fs::remove_file(&token_path).unwrap();
+
+        assert!(Command::new("mkfifo")
+            .arg(&token_path)
+            .status()
+            .unwrap()
+            .success());
+        let data_clone = data_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_local_first_run_token_in(&data_clone));
+        });
+        let tok = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&token_path);
+                let _ = handle.join();
+                panic!("read_local_first_run_token_in blocked on FIFO");
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(tok, None);
+        fs::remove_file(&token_path).unwrap();
+
+        let limit = crate::contract::limit("stream_bytes_floor");
+        fs::write(&token_path, vec![b'a'; limit + 1]).unwrap();
+        assert_eq!(read_local_first_run_token_in(&data_dir), None);
+
+        fs::write(&token_path, "valid-token\n").unwrap();
+        assert_eq!(
+            read_local_first_run_token_in(&data_dir).as_deref(),
+            Some("valid-token")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_run_tofu_update_caps_and_drains_streams_with_no_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-tofu");
+        let limit = crate::contract::limit("stream_bytes_floor");
+        let chunks = (limit / 65_536) + 2;
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=65536 count={chunks} >&2 2>/dev/null\ndd if=/dev/zero bs=65536 count={chunks} 2>/dev/null\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runner = TofuCliUpdateRunner::new(Some(fake_bin));
+        let out = runner.run_tofu_update(&["check".into()]).unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.len(), limit);
+        assert_eq!(out.stderr.len(), limit);
     }
 }

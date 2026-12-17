@@ -127,8 +127,18 @@ Automatic data layout keeps existing checkout data in place and otherwise uses
 the per-user data directory. Frontend build locks, supervisor records and their
 transport or cache files do not select the checkout. The manager resolves the
 data directory before preparation and passes the same absolute path to the
-managed processes. An explicit `TOFU_DATA_DIR` or `TOFU_DATA_LAYOUT` takes
-precedence over automatic selection.
+managed processes. It records that directory while startup waits for a storage
+lease and carries it through retries and manager reloads. Once a worker
+starts, its lock, heartbeat and storage diagnostics use the recorded launch
+directory. An explicit start of a stopped service or a restart can select a
+new location using `TOFU_DATA_DIR` or `TOFU_DATA_LAYOUT`.
+The manager also verifies that automatic retry and recovery still select the
+admitted backend or external connection file and owner or tenant. A changed
+selection appears as a conflict until the admitted configuration is restored
+or an explicit start or restart admits the new one. Older records acquire a
+selection when their next launch is prepared. Refreshing a connection document
+at its configured path is supported. If engine preparation fails, a retained
+storage host must match the selected directory, backend and scope.
 
 Foreground `tofu bootstrap`, its recovery page, and the bootstrap provider
 commands use the same data layout. They load the selected project's `.env`

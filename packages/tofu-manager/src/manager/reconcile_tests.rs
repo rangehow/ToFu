@@ -205,6 +205,139 @@ fn reconcile_desired_running_detects_foreign_host_owner_and_live_launcher_boot_g
 }
 
 #[test]
+fn deferred_start_keeps_its_lease_directory_across_configuration_changes_and_manager_load() {
+    let fx = ScratchManager::new("deferred-data-root");
+    let original = fx.dir.join("data");
+    let replacement = fx.dir.join("replacement/data");
+    let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+    let port = probe.local_addr().expect("addr").port();
+    drop(probe);
+    {
+        let mut s = fx.mgr.lock();
+        s.state.insert("port".into(), json!(port));
+    }
+    let hold_maintenance = |directory: &Path| {
+        std::fs::create_dir_all(directory).unwrap();
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(directory.join(".storage-sidecar.lock"))
+            .unwrap();
+        file.lock().unwrap();
+        std::fs::write(
+            directory.join(".storage-sidecar-lease.json"),
+            json!({"owner_kind": "offline_maintenance", "host": hostname()}).to_string(),
+        )
+        .unwrap();
+        file
+    };
+    let original_lease = hold_maintenance(&original);
+    let start = fx.mgr.start(None, None, "manual-start", true);
+    assert!(start.truthy("waitingForMaintenance"), "{start:?}");
+    std::fs::write(fx.dir.join(".env"), "TOFU_DATA_DIR=replacement/data\n").unwrap();
+
+    let resumed = LifecycleManager::new(&fx.dir, fx.dir.clone()).unwrap();
+    let status = resumed.status(false);
+    assert_eq!(status["workerDataDir"], json!(original));
+    assert_eq!(status["observed"], json!("maintenance"));
+    resumed.reconcile();
+    assert_eq!(resumed.state_snapshot()["observed"], "maintenance");
+
+    let replacement_lease = hold_maintenance(&replacement);
+    original_lease.unlock().unwrap();
+    drop(original_lease);
+    {
+        let mut s = resumed.lock();
+        s.state.insert("nextRetryAt".into(), json!(now() + 30.0));
+    }
+    resumed.reconcile();
+    assert!(resumed.state_snapshot().obj_of("storageBlocker").is_empty());
+    assert_eq!(resumed.status(false)["workerDataDir"], json!(original));
+
+    let explicit = resumed.start(None, None, "manual-start", true);
+    assert!(explicit.truthy("waitingForMaintenance"), "{explicit:?}");
+    assert_eq!(explicit["workerDataDir"], json!(replacement));
+    replacement_lease.unlock().unwrap();
+}
+
+#[test]
+fn deferred_start_requires_a_fresh_request_to_change_storage_authority_after_reload() {
+    for (name, initial, changed) in [
+        (
+            "backend",
+            "TOFU_PERSONAL_STORAGE_BACKEND=sqlite",
+            "TOFU_PERSONAL_STORAGE_BACKEND=tofudb",
+        ),
+        (
+            "external",
+            "TOFU_STORAGE_CONNECTION_FILE=original.json",
+            "TOFU_STORAGE_CONNECTION_FILE=replacement.json",
+        ),
+        (
+            "local-to-external",
+            "TOFU_PERSONAL_STORAGE_BACKEND=tofudb",
+            "TOFU_STORAGE_CONNECTION_FILE=replacement.json",
+        ),
+        ("owner", "TOFUDB_OWNER_ID=1", "TOFUDB_OWNER_ID=2"),
+    ] {
+        let fx = ScratchManager::new(name);
+        let data = fx.dir.join("data");
+        let write_environment = |storage| {
+            std::fs::write(
+                fx.dir.join(".env"),
+                format!(
+                    "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n{storage}\n",
+                    fx.dir.join("missing-server").display()
+                ),
+            )
+            .unwrap();
+        };
+        write_environment(initial);
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        fx.mgr.lock().state.insert("port".into(), json!(port));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(data.join(".storage-sidecar.lock"))
+            .unwrap();
+        lock_file.lock().unwrap();
+        std::fs::write(
+            data.join(".storage-sidecar-lease.json"),
+            json!({"owner_kind": "offline_maintenance", "host": hostname()}).to_string(),
+        )
+        .unwrap();
+        let start = fx.mgr.start(None, None, "manual-start", true);
+        assert!(start.truthy("waitingForMaintenance"), "{name}: {start:?}");
+
+        write_environment(changed);
+        let resumed = LifecycleManager::new(&fx.dir, fx.dir.clone()).unwrap();
+        lock_file.unlock().unwrap();
+        resumed.reconcile();
+        let state = resumed.state_snapshot();
+        assert_eq!(state["observed"], "conflict", "{name}: {state:?}");
+        assert!(state
+            .str_of("lastError")
+            .contains("storage authority selection changed"));
+        assert_eq!(state["consecutiveFailures"], 0);
+        assert!(state.obj_of("worker").is_empty());
+
+        lock_file.lock().unwrap();
+        let explicit = resumed.start(None, None, "manual-start", true);
+        assert!(
+            explicit.truthy("waitingForMaintenance"),
+            "{name}: {explicit:?}"
+        );
+        lock_file.unlock().unwrap();
+    }
+}
+
+#[test]
 fn reconcile_handles_storage_blocker_deferral_release_and_crashloop_transition() {
     let fx = ScratchManager::new("blocker-and-crashloop");
     let probe = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");

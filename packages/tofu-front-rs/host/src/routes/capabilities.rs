@@ -7,6 +7,7 @@
 //! - `GET` / `HEAD` `/api/v4/system-prompt/blocks`
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     now_seconds, query_param, require_owner_id, v4_conditional_read_response, v4_internal_error,
     v4_json_response, v4_unauthorized, NativeRoutes,
@@ -225,10 +226,10 @@ pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
 
 pub(crate) async fn read_features_flags_async(config_dir: &Path) -> Map<String, Value> {
     let features_path = config_dir.join("features.json");
-    let saved = tokio::fs::read_to_string(&features_path)
+    let saved = crate::spawn_blocking(move || read_features_file(&features_path))
         .await
         .ok()
-        .and_then(|text| serde_json::from_str::<Map<String, Value>>(&text).ok());
+        .flatten();
     resolve_features_flags(saved.as_ref())
 }
 
@@ -277,7 +278,8 @@ fn resolve_features_flags(saved: Option<&Map<String, Value>>) -> Map<String, Val
 }
 
 fn read_features_file(path: &Path) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text =
+        read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     serde_json::from_str(&text).ok()
 }
 
@@ -286,7 +288,9 @@ fn read_relay_summary_in_dir(config_dir: &Path, mode: &str) -> Value {
     let mut billing_enabled = true;
     let mut model_relay_enabled = true;
     let relay_path = config_dir.join("relay.json");
-    if let Ok(text) = std::fs::read_to_string(&relay_path) {
+    if let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&relay_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
             if let Some(v) = obj.get("signup_enabled").and_then(Value::as_bool) {
                 signup_enabled = v;
@@ -431,12 +435,18 @@ pub async fn handle(
             };
             payload.insert("generated_at".to_owned(), json!(now_seconds()));
             let config_path = routes.config_dir().join("server_config.json");
-            let saved_feats = tokio::fs::read_to_string(config_path)
-                .await
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v.get("features").and_then(Value::as_object).cloned())
-                .unwrap_or_default();
+            let saved_feats = crate::spawn_blocking(move || {
+                read_regular_nofollow_to_string_bounded(
+                    &config_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get("features").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
             if let Some(ref_obj) = payload.get_mut("reference").and_then(Value::as_object_mut) {
                 for (src_k, dst_k) in [
                     ("browserEnabled", "browser_enabled"),
@@ -590,5 +600,264 @@ mod tests {
                 .and_then(Value::as_str),
             Some("/api/v4/model-routing")
         );
+    }
+
+    struct StubStore;
+    impl crate::routes::ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    fn unblock_fifo_reader(fifo: &Path) {
+        let _ = rustix::fs::open(
+            fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_sync_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                let _ = handle.join();
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_async_without_blocking<T, F>(fifo: &Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                unblock_fifo_reader(fifo);
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    async fn tools_browser_enabled(data_dir: &Path) -> bool {
+        use http_body_util::BodyExt;
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(StubStore))
+            .with_data_dir(data_dir.to_path_buf());
+        let principal = crate::auth::local_admin_context();
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/tools",
+            None,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-tools",
+        )
+        .await
+        .expect("matched /api/v4/tools");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        body.pointer("/data/reference/browser_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_capabilities_reads_reject_oversize_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Owner gate on /api/v4/tools remains enforced.
+        let unauth_routes = NativeRoutes::with_store(std::sync::Arc::new(StubStore))
+            .with_data_dir(tmp.path().join("empty"));
+        let unauth = handle(
+            &unauth_routes,
+            &Method::GET,
+            "/api/v4/tools",
+            None,
+            &HeaderMap::new(),
+            None,
+            "req-unauth",
+        )
+        .await
+        .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing files preserve defaults.
+        let empty_data = tmp.path().join("empty");
+        let empty_cfg = empty_data.join("config");
+        assert_eq!(
+            read_features_flags_async(&empty_cfg).await["pptx_translate_enabled"],
+            json!(false)
+        );
+        assert!(read_features_file(&empty_cfg.join("features.json")).is_none());
+        assert_eq!(
+            read_relay_summary_in_dir(&empty_cfg, "open")["signup_enabled"],
+            json!(false)
+        );
+        assert!(!tools_browser_enabled(&empty_data).await);
+
+        // Normal regular files load cleanly.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let feats_ok = ok_cfg.join("features.json");
+        let relay_ok = ok_cfg.join("relay.json");
+        let sc_ok = ok_cfg.join("server_config.json");
+        std::fs::write(&feats_ok, r#"{"pptx_translate_enabled":true}"#).unwrap();
+        std::fs::write(&relay_ok, r#"{"signup_enabled":true}"#).unwrap();
+        std::fs::write(&sc_ok, r#"{"features":{"browserEnabled":true}}"#).unwrap();
+        assert_eq!(
+            read_features_flags_async(&ok_cfg).await["pptx_translate_enabled"],
+            json!(true)
+        );
+        assert!(read_features_file(&feats_ok).is_some());
+        assert_eq!(
+            read_relay_summary_in_dir(&ok_cfg, "open")["signup_enabled"],
+            json!(true)
+        );
+        assert!(tools_browser_enabled(&ok_data).await);
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) files fall back to defaults.
+        let big_len = crate::MAX_NATIVE_JSON_BODY_BYTES + 1;
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        std::fs::write(
+            big_cfg.join("features.json"),
+            padded_json(
+                r#"{"pptx_translate_enabled":true,"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("relay.json"),
+            padded_json(r#"{"signup_enabled":true,"pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("server_config.json"),
+            padded_json(
+                r#"{"features":{"browserEnabled":true},"pad":""#,
+                r#""}"#,
+                big_len,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            read_features_flags_async(&big_cfg).await["pptx_translate_enabled"],
+            json!(false)
+        );
+        assert!(read_features_file(&big_cfg.join("features.json")).is_none());
+        assert_eq!(
+            read_relay_summary_in_dir(&big_cfg, "open")["signup_enabled"],
+            json!(false)
+        );
+        assert!(!tools_browser_enabled(&big_data).await);
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&feats_ok, link_cfg.join("features.json")).unwrap();
+            std::os::unix::fs::symlink(&relay_ok, link_cfg.join("relay.json")).unwrap();
+            std::os::unix::fs::symlink(&sc_ok, link_cfg.join("server_config.json")).unwrap();
+            assert_eq!(
+                read_features_flags_async(&link_cfg).await["pptx_translate_enabled"],
+                json!(false)
+            );
+            assert!(read_features_file(&link_cfg.join("features.json")).is_none());
+            assert_eq!(
+                read_relay_summary_in_dir(&link_cfg, "open")["signup_enabled"],
+                json!(false)
+            );
+            assert!(!tools_browser_enabled(&link_data).await);
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let feats_fifo = fifo_cfg.join("features.json");
+            let relay_fifo = fifo_cfg.join("relay.json");
+            let sc_fifo = fifo_cfg.join("server_config.json");
+            make_fifo(&feats_fifo);
+            make_fifo(&relay_fifo);
+            make_fifo(&sc_fifo);
+            assert_eq!(
+                run_async_without_blocking(
+                    &feats_fifo,
+                    "read_features_flags_async",
+                    read_features_flags_async(&fifo_cfg),
+                )
+                .await["pptx_translate_enabled"],
+                json!(false)
+            );
+            let feats_fifo_bg = feats_fifo.clone();
+            assert!(
+                run_sync_without_blocking(&feats_fifo, "read_features_file", move || {
+                    read_features_file(&feats_fifo_bg)
+                },)
+                .is_none()
+            );
+            let fifo_cfg_bg = fifo_cfg.clone();
+            assert_eq!(
+                run_sync_without_blocking(&relay_fifo, "read_relay_summary_in_dir", move || {
+                    read_relay_summary_in_dir(&fifo_cfg_bg, "open")
+                })["signup_enabled"],
+                json!(false)
+            );
+            assert!(
+                !run_async_without_blocking(
+                    &sc_fifo,
+                    "tools server_config.json",
+                    tools_browser_enabled(&fifo_data),
+                )
+                .await
+            );
+        }
     }
 }

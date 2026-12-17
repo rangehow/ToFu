@@ -310,6 +310,16 @@ pub trait ToolPort: Send + Sync {
 
     /// Notify the tool host after the canonical completion event has committed.
     fn committed_result(&self, _event: &Value, _sequence: Option<u64>, _cancel: &CancelToken) {}
+
+    /// A consecutive successful repeat identified by the session's existing
+    /// cycle detector. Only a request projection may use this hint.
+    fn note_repeated_result(&self, _prior: &str, _call: &ToolCall, _text: &str, _digest: [u8; 32]) {
+    }
+
+    /// Project committed results on the provider's copy of the visible history.
+    /// Call identities, durable history and checkpoint messages stay intact.
+    fn project_tool_results(&self, _messages: &mut [Arc<Message>]) {}
+
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;

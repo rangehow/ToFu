@@ -364,6 +364,13 @@ search projection, backup closed store, restore and salvage targets).
   successful barrier, and creating a new shard also satisfies it. Read-only
   opens avoid both syncs. This handles an interrupted directory creation
   without scanning all the shards or rewriting any verified files.
+- A complete `store-format.v1` slot can remain visible after its sync
+  failed. Open checks that slot for reader compatibility. The first writer
+  needing an inherited newer format confirms the file and its parent
+  directory before publishing a block or payload segment. Subsequent
+  writes at the confirmed versions use the in-memory watermarks. On a VFS
+  supporting concurrent publication, the temporary file can sync alongside
+  the format update or confirmation. Rename waits for both to succeed.
 - Reads, presence and dedupe probes try the shard directory, then, only for an
   overflowed shard and only after a miss, the overflow leaf. Listings (online
   GC scan, offline GC, backup prune, verify, salvage, temporary-file planning)

@@ -20,9 +20,11 @@ use crate::generated_tofudb_ir::{
     MIN_PAYLOAD_SEGMENT_FILTER_BITS, PAYLOAD_SEGMENT_CACHE_BYTES,
     PAYLOAD_SEGMENT_FILTER_BITS_PER_BLOCK, PAYLOAD_SEGMENT_FILTER_HASH_ROUNDS,
 };
+#[cfg(test)]
+use crate::vfs::sync_all_barrier;
 use crate::vfs::{
-    sync_all_barrier, sync_directory_barrier, DirectoryEntry, FileKind, OpenRequest, RealVfs,
-    SharedReadFile, Vfs, VfsFile,
+    sync_directory_barrier, DirectoryEntry, FileKind, OpenRequest, RealVfs, SharedReadFile, Vfs,
+    VfsFile,
 };
 use crate::FORMAT_VERSION;
 
@@ -1283,9 +1285,8 @@ impl PayloadSegmentStore {
             file.write_all_at(index_offset, &index)?;
             let trailer = encode_trailer(&header, &index, index_offset);
             file.write_all_at(index_offset + index.len() as u64, &trailer)?;
-            sync_all_barrier(file.as_mut())?;
             self.store_format
-                .record_segment_version(version, &destination)?;
+                .sync_segment(file.as_mut(), version, &destination)?;
             self.vfs.rename(&temporary, &destination)?;
             sync_directory_barrier(self.vfs.as_ref(), &self.root)
         })();

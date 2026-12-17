@@ -81,6 +81,45 @@ it('keeps prose jumps working across lazy rich card mounting and replay', async 
   }
 });
 
+it('navigates the current outline by keyboard without taking over browser shortcuts', () => {
+  const toolbar = document.createElement('div'), body = document.createElement('div');
+  document.body.append(toolbar, body);
+  const ports = { renderSafeMarkdownHtml: (text: string) => text };
+  body.innerHTML = '<h1>Report</h1><h2>Findings</h2><h3>Details</h3>';
+  updateAnswerNavigation(toolbar, body, ports);
+  const outline = toolbar.querySelector('details')!;
+  const summary = outline.querySelector('summary')!;
+  const press = (key: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    document.activeElement!.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  summary.focus();
+  expect(press('Home')).toBe(false);
+  expect(press('ArrowDown')).toBe(true);
+  expect(outline.open).toBe(true);
+  expect(document.activeElement?.textContent).toBe('Report');
+  press('ArrowDown');
+  expect(document.activeElement?.textContent).toBe('Findings');
+  body.insertAdjacentHTML('beforeend', '<h2>Appendix</h2>');
+  updateAnswerNavigation(toolbar, body, ports);
+  expect(press('Tab')).toBe(false);
+  expect(press('End', { ctrlKey: true })).toBe(false);
+  expect(document.activeElement?.textContent).toBe('Findings');
+  press('End');
+  expect(document.activeElement?.textContent).toBe('Appendix');
+  press('ArrowDown');
+  expect(document.activeElement?.textContent).toBe('Report');
+  press('ArrowUp');
+  expect(document.activeElement?.textContent).toBe('Appendix');
+  press('Home');
+  expect(document.activeElement?.textContent).toBe('Report');
+  press('Escape');
+  expect(document.activeElement).toBe(summary);
+  press('ArrowUp');
+  expect(document.activeElement?.textContent).toBe('Appendix');
+});
+
 it('supports Escape, bounds long outlines and omits navigation for a short answer', () => {
   const toolbar = document.createElement('div'), body = document.createElement('div');
   document.body.append(toolbar, body);

@@ -393,7 +393,10 @@ instead of shifting a separate grid column. For at least three direct Markdown
 headings the answer toolbar carries a bounded **On this page** menu (at most 32
 headings). When a rich card loads, the menu follows the prose sections on both
 sides of the card. Card titles and headings inside quotes stay out of the menu.
-Navigation focuses the current heading and replay retains menu focus.
+Up and Down open the outline at either end and move between entries.
+Home and End jump to the first and last entries while the outline is open.
+Escape closes it and returns focus to the summary. Activating an entry
+focuses the current heading and replay retains menu focus.
 The first answer heading is 28px on desktop / 22px on phones, with 16px prose.
 The Answer title identifies settled authored content and never declares success.
 During generation every content block keeps the narration treatment,

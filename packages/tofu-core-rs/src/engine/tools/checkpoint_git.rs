@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,8 +25,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::fs_ops::{
-    atomic_write_file, atomic_write_file_with_mode, resolve_confined_path,
-    workspace_relative_display, FileEditMutex,
+    atomic_write_file, atomic_write_file_before_publish, atomic_write_file_with_mode,
+    resolve_confined_path, workspace_relative_display, FileEditMutex,
 };
 
 const DEFAULT_SHADOW_EXCLUDES: &str = "\
@@ -174,30 +175,90 @@ fn diff_repository(canonical_ws: &Path, store_dir: &Path, live: bool) -> Result<
 }
 
 fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, String> {
+    let repo = prepare_shadow_repo(canonical_ws, store_dir)?;
+    repo.publish(store_dir, None)?;
+    Ok(repo.git_dir)
+}
+
+struct PreparedShadowRepo {
+    git_dir: PathBuf,
+    metadata: Option<Vec<u8>>,
+    exclude: Option<fs::File>,
+}
+
+impl PreparedShadowRepo {
+    // The manifest is the only publication point. Its private temp file can
+    // sync concurrently with the owner sidecar and the regenerated rules.
+    // Always join before rename, including when a capture deduplicates.
+    fn publish(&self, store: &Path, manifest: Option<&[u8]>) -> Result<(), String> {
+        let path = store.join("checkpoints.json");
+        if self.metadata.is_none() && self.exclude.is_none() {
+            return match manifest {
+                Some(bytes) => atomic_write_file(&path, bytes)
+                    .map_err(|e| format!("failed saving checkpoint manifest: {e}")),
+                None => Ok(()),
+            };
+        }
+        let save_metadata = || {
+            if let Some(bytes) = &self.metadata {
+                atomic_write_file(&store.join(WORKSPACE_META_FILE), bytes)
+                    .map_err(|e| io::Error::other(format!("shadow workspace metadata: {e}")))?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let sync_rules = || {
+            if let Some(file) = &self.exclude {
+                file.sync_all()?;
+                if let Ok(dir) = fs::File::open(self.git_dir.join("info")) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        std::thread::scope(|scope| {
+            let meta = self.metadata.as_ref().and_then(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, save_metadata)
+                    .ok()
+            });
+            let rules = self.exclude.as_ref().and_then(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, sync_rules)
+                    .ok()
+            });
+            let ready = || {
+                let join = |h: std::thread::ScopedJoinHandle<'_, io::Result<()>>| {
+                    h.join()
+                        .map_err(|_| io::Error::other("shadow setup panicked"))?
+                };
+                let owner = meta.map_or_else(save_metadata, join);
+                let excludes = rules.map_or_else(sync_rules, join);
+                owner.and(excludes)
+            };
+            match manifest {
+                Some(bytes) => atomic_write_file_before_publish(&path, bytes, ready),
+                None => ready(),
+            }
+        })
+        .map_err(|e| format!("failed publishing shadow checkpoint: {e}"))
+    }
+}
+
+fn prepare_shadow_repo(
+    canonical_ws: &Path,
+    store_dir: &Path,
+) -> Result<PreparedShadowRepo, String> {
     let git_dir = store_dir.join("git");
     if !git_dir.join("HEAD").is_file() {
         fs::create_dir_all(&git_dir)
             .map_err(|err| format!("failed creating shadow store dir: {err}"))?;
-        // The sidecar and the bare repo live in disjoint paths. Overlap
-        // their durable writes only on cold creation. Both must complete
-        // before staging a single workspace file.
-        std::thread::scope(|scope| {
-            let meta = std::thread::Builder::new()
-                .spawn_scoped(scope, || record_workspace_metadata(canonical_ws, store_dir));
-            init_shadow_repo(&git_dir)?;
-            sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
-            match meta {
-                Ok(handle) => handle
-                    .join()
-                    .map_err(|_| "checkpoint metadata writer panicked")?,
-                Err(_) => record_workspace_metadata(canonical_ws, store_dir),
-            }
-        })?;
-    } else {
-        sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
-        record_workspace_metadata(canonical_ws, store_dir)?;
+        init_shadow_repo(&git_dir)?;
     }
-    Ok(git_dir)
+    Ok(PreparedShadowRepo {
+        metadata: workspace_metadata_update(canonical_ws, store_dir)?,
+        exclude: prepare_shadow_excludes(canonical_ws, store_dir, &git_dir)?,
+        git_dir,
+    })
 }
 
 fn init_shadow_repo(git_dir: &Path) -> Result<(), String> {
@@ -219,13 +280,16 @@ fn init_shadow_repo(git_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn record_workspace_metadata(canonical_ws: &Path, store_dir: &Path) -> Result<(), String> {
+fn workspace_metadata_update(
+    canonical_ws: &Path,
+    store_dir: &Path,
+) -> Result<Option<Vec<u8>>, String> {
     let workspace_str = canonical_ws.to_string_lossy();
     let meta_path = store_dir.join(WORKSPACE_META_FILE);
     if let Ok(raw) = fs::read_to_string(&meta_path) {
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
             if parsed.get("workspace").and_then(Value::as_str) == Some(workspace_str.as_ref()) {
-                return Ok(());
+                return Ok(None);
             }
         }
     }
@@ -235,15 +299,14 @@ fn record_workspace_metadata(canonical_ws: &Path, store_dir: &Path) -> Result<()
     });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|err| format!("failed serializing shadow workspace metadata: {err}"))?;
-    atomic_write_file(&meta_path, &bytes)
-        .map_err(|err| format!("failed writing shadow workspace metadata: {err}"))
+    Ok(Some(bytes))
 }
 
-fn sync_shadow_excludes(
+fn prepare_shadow_excludes(
     canonical_ws: &Path,
     store_dir: &Path,
     git_dir: &Path,
-) -> Result<(), String> {
+) -> Result<Option<fs::File>, String> {
     let info_dir = git_dir.join("info");
     fs::create_dir_all(&info_dir)
         .map_err(|err| format!("failed creating shadow info dir: {err}"))?;
@@ -279,11 +342,20 @@ fn sync_shadow_excludes(
     }
     let exclude_path = info_dir.join("exclude");
     let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    if existing != rules {
-        atomic_write_file(&exclude_path, rules.as_bytes())
-            .map_err(|err| format!("failed writing shadow exclude rules: {err}"))?;
+    if existing == rules {
+        return Ok(None);
     }
-    Ok(())
+    // Git needs this derived cache before staging. Make the complete rules
+    // visible atomically and retain the exact inode for the publication fence.
+    // After interruption the next capture always recomputes and compares them.
+    let install = || -> io::Result<fs::File> {
+        let mut tmp = tempfile::NamedTempFile::new_in(&info_dir)?;
+        tmp.write_all(rules.as_bytes())?;
+        tmp.persist(&exclude_path).map_err(|err| err.error)
+    };
+    install()
+        .map(Some)
+        .map_err(|e| format!("failed writing shadow exclude rules: {e}"))
 }
 
 // A previously staged file stays tracked after it becomes ignored. Discover
@@ -572,20 +644,21 @@ fn parse_tree_stats(diff: &[u8], prior_count: usize) -> Result<TreeStats, String
     Ok(stats)
 }
 
-fn load_manifest(store_dir: &Path) -> Vec<CheckpointRecord> {
+// A writer must never reset the sequence or replace the only history after
+// a read error. A dangling symlink also looks like NotFound to fs::read.
+fn read_manifest(store_dir: &Path) -> Result<Vec<CheckpointRecord>, String> {
     let manifest_path = store_dir.join("checkpoints.json");
-    let Ok(raw) = fs::read_to_string(&manifest_path) else {
-        return Vec::new();
+    match fs::symlink_metadata(&manifest_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot inspect checkpoint manifest: {e}")),
+        Ok(meta) if !meta.is_file() => {
+            return Err("checkpoint manifest must be a regular file".into())
+        }
+        Ok(_) => {}
     };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-fn save_manifest(store_dir: &Path, records: &[CheckpointRecord]) -> Result<(), String> {
-    let manifest_path = store_dir.join("checkpoints.json");
-    let bytes = serde_json::to_vec_pretty(records)
-        .map_err(|err| format!("failed serializing checkpoint manifest: {err}"))?;
-    atomic_write_file(&manifest_path, &bytes)
-        .map_err(|err| format!("failed saving checkpoint manifest: {err}"))
+    let raw =
+        fs::read(manifest_path).map_err(|e| format!("cannot read checkpoint manifest: {e}"))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("invalid checkpoint manifest: {e}"))
 }
 
 fn resolve_checkpoint_record<'a>(
@@ -769,8 +842,11 @@ pub fn tool_workspace_checkpoint(
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
     match action {
         "list" => {
-            // save_manifest atomically replaces the entire document.
-            let records = load_manifest(&store_dir);
+            // Publication atomically replaces the entire document.
+            let records = match read_manifest(&store_dir) {
+                Ok(records) => records,
+                Err(err) => return (format!("Error running workspace_checkpoint: {err}"), true),
+            };
             let payload = json!({
                 "workspace": canonical_ws.to_string_lossy(),
                 "count": records.len(),
@@ -848,7 +924,10 @@ pub fn tool_workspace_diff(
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
     let guard = to_sel.is_none().then(|| lock_store(&store_dir));
 
-    let records = load_manifest(&store_dir);
+    let records = match read_manifest(&store_dir) {
+        Ok(records) => records,
+        Err(err) => return (format!("Error running workspace_diff: {err}"), true),
+    };
     let (from_id, from_tree) = match resolve_checkpoint_tree(&records, from_sel) {
         Ok(v) => v,
         Err(err) => return (format!("Error running workspace_diff: {err}"), true),
@@ -1041,7 +1120,16 @@ pub fn tool_workspace_rewind_with_touched(
     let store_dir = shadow_store_dir(&canonical_ws, store_root);
     let _store_guard = lock_store(&store_dir);
 
-    let records = load_manifest(&store_dir);
+    let records = match read_manifest(&store_dir) {
+        Ok(records) => records,
+        Err(err) => {
+            return (
+                format!("Error running workspace_rewind: {err}"),
+                true,
+                Vec::new(),
+            )
+        }
+    };
     let (cp_id, target_tree) = match resolve_checkpoint_tree(&records, sel) {
         Ok(v) => v,
         Err(err) => {
@@ -1614,7 +1702,7 @@ impl ShadowGitCheckpointService {
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         let guard = matches!(compare, DiffCompareTarget::Workspace).then(|| lock_store(&store_dir));
 
-        let records = load_manifest(&store_dir);
+        let records = read_manifest(&store_dir)?;
         let target = resolve_checkpoint_record(&records, checkpoint_selector)?;
         let git_dir = diff_repository(&canonical_ws, &store_dir, guard.is_some())?;
 
@@ -1776,7 +1864,7 @@ impl ShadowGitCheckpointService {
             .map_err(|err| format!("workspace root unavailable: {err}"))?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
         let _guard = lock_store(&store_dir);
-        let records = load_manifest(&store_dir);
+        let records = read_manifest(&store_dir)?;
         let (_, target_tree) = resolve_checkpoint_tree(&records, checkpoint_selector)?;
         let git_dir = ensure_shadow_repo(&canonical_ws, &store_dir)?;
         let live_tree = capture_workspace_tree(&git_dir, &canonical_ws)?;
@@ -1792,12 +1880,14 @@ fn capture_checkpoint_locked(
     summary: Option<&str>,
     deduplicate: bool,
 ) -> Result<CheckpointRecord, String> {
-    let git_dir = ensure_shadow_repo(canonical_ws, store_dir)?;
-    let tree_oid = capture_workspace_tree(&git_dir, canonical_ws)?;
-    let mut records = load_manifest(store_dir);
+    let mut records = read_manifest(store_dir)?;
+    let repo = prepare_shadow_repo(canonical_ws, store_dir)?;
+    let git_dir = &repo.git_dir;
+    let tree_oid = capture_workspace_tree(git_dir, canonical_ws)?;
     if deduplicate {
         if let Some(last) = records.last() {
             if last.tree_oid == tree_oid {
+                repo.publish(store_dir, None)?;
                 return Ok(last.clone());
             }
         }
@@ -1824,17 +1914,12 @@ fn capture_checkpoint_locked(
         files,
         insertions,
         deletions,
-    } = compute_tree_diff_stats(&git_dir, records.last(), &tree_oid)?;
-    let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
+    } = compute_tree_diff_stats(git_dir, records.last(), &tree_oid)?;
+    let commit_oid = create_shadow_commit(git_dir, &tree_oid, prev_commit, &effective_label)?;
     let short = &tree_oid[..8.min(tree_oid.len())];
     let id = format!("cp-{seq:04}-{short}");
     let ref_name = format!("refs/tofu/checkpoints/{id}");
-    run_shadow_git(
-        &git_dir,
-        None,
-        None,
-        &["update-ref", &ref_name, &commit_oid],
-    )?;
+    run_shadow_git(git_dir, None, None, &["update-ref", &ref_name, &commit_oid])?;
     let changed_files = files.len();
     let record = CheckpointRecord {
         id,
@@ -1853,7 +1938,9 @@ fn capture_checkpoint_locked(
         files,
     };
     records.push(record.clone());
-    save_manifest(store_dir, &records)?;
+    let bytes = serde_json::to_vec_pretty(&records)
+        .map_err(|err| format!("failed serializing checkpoint manifest: {err}"))?;
+    repo.publish(store_dir, Some(&bytes))?;
     Ok(record)
 }
 
@@ -2067,7 +2154,7 @@ impl WorkspaceCheckpointPort for ShadowGitCheckpointService {
         let canonical_ws = fs::canonicalize(workspace)
             .map_err(|err| format!("workspace root unavailable: {err}"))?;
         let store_dir = shadow_store_dir(&canonical_ws, self.store_root.as_deref());
-        Ok(load_manifest(&store_dir))
+        read_manifest(&store_dir)
     }
 
     fn diff_checkpoint(
@@ -2410,6 +2497,72 @@ mod tests {
     }
 
     #[test]
+    fn pending_setup_failure_never_publishes_the_manifest_or_leaves_a_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("checkpoints.json");
+        fs::write(&manifest, "[]").unwrap();
+        let result =
+            super::super::fs_ops::atomic_write_file_before_publish(&manifest, b"[{}]", || {
+                assert_eq!(fs::read(&manifest)?, b"[]");
+                Err(std::io::Error::other("metadata sync failed"))
+            });
+        assert_eq!(result.unwrap_err().to_string(), "metadata sync failed");
+        assert_eq!(fs::read(&manifest).unwrap(), b"[]");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn setup_must_succeed_before_a_checkpoint_becomes_visible() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = shadow_store_dir(&ws.path().canonicalize().unwrap(), Some(root.path()));
+        let meta = store.join(WORKSPACE_META_FILE);
+        fs::create_dir_all(&meta).unwrap();
+        fs::write(ws.path().join("item"), "one").unwrap();
+        let service = ShadowGitCheckpointService::new(Some(root.path().into()));
+        let capture = || service.capture_checkpoint(ws.path(), "save", None, true);
+        assert!(capture().unwrap_err().contains("metadata"));
+        assert!(!store.join("checkpoints.json").exists());
+        fs::remove_dir(&meta).unwrap();
+        let first = capture().unwrap();
+        assert_eq!(first.file_count, 1);
+        fs::remove_file(&meta).unwrap();
+        fs::write(store.join("git/info/exclude"), "item\n").unwrap();
+        assert_eq!(capture().unwrap().id, first.id);
+        assert!(meta.is_file());
+        assert_eq!(service.list_checkpoints(ws.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn capture_never_replaces_an_unreadable_or_invalid_manifest() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = shadow_store_dir(&ws.path().canonicalize().unwrap(), Some(root.path()));
+        let manifest = store.join("checkpoints.json");
+        fs::create_dir_all(&store).unwrap();
+        let service = ShadowGitCheckpointService::new(Some(root.path().into()));
+        fs::write(ws.path().join("a"), "version").unwrap();
+        let capture = || service.capture_checkpoint(ws.path(), "next", None, false);
+        fs::write(&manifest, b"[{\"id\":\"cp-0001-").unwrap();
+        assert!(service.list_checkpoints(ws.path()).is_err());
+        assert!(capture().unwrap_err().contains("manifest"));
+        assert_eq!(fs::read(&manifest).unwrap(), b"[{\"id\":\"cp-0001-");
+        fs::remove_file(&manifest).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(capture().unwrap_err().contains("manifest"));
+        assert!(!store.join("git/refs/tofu").exists());
+        fs::remove_dir(&manifest).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nonexistent", &manifest).unwrap();
+            assert!(capture().unwrap_err().contains("manifest"));
+            assert!(manifest.is_symlink());
+            fs::remove_file(&manifest).unwrap();
+        }
+        assert_eq!(capture().unwrap().seq, 1);
+    }
+
+    #[test]
     fn checkpoint_does_not_publish_a_manifest_entry_if_the_ref_cannot_be_created() {
         let ws = make_temp_dir("checkpoint-ref-failure");
         let store = make_temp_dir("checkpoint-ref-store");
@@ -2424,7 +2577,7 @@ mod tests {
             outcome.is_err(),
             "a missing ref must not appear recoverable"
         );
-        assert!(load_manifest(&dir).is_empty());
+        assert!(read_manifest(&dir).unwrap().is_empty());
         let _ = fs::remove_dir_all(ws);
         let _ = fs::remove_dir_all(store);
     }

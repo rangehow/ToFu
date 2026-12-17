@@ -1468,17 +1468,8 @@ impl Completion {
                 cv.notify_all();
             });
             let (lock, cv) = &*exit_signal;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (next, _) = cv
-                    .wait_timeout(guard, deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next;
-            }
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = wait_slot_until(cv, guard, deadline);
             if let Some(res) = guard.take() {
                 drop(guard);
                 let _ = waiter.join();
@@ -1486,41 +1477,42 @@ impl Completion {
             }
             // Deadline reached while child remains unreaped inside `waiter` (reserving its pgid):
             // signal SIGTERM, wait event-driven up to REAP_GRACE_MS, then SIGKILL.
+            let reap_grace = Duration::from_millis(super::command::REAP_GRACE_MS);
             super::command::signal_process_group(pgid, libc::SIGTERM);
-            let grace_deadline =
-                Instant::now() + Duration::from_millis(super::command::REAP_GRACE_MS);
-            while guard.is_none() {
-                let now = Instant::now();
-                if now >= grace_deadline {
-                    break;
-                }
-                let (next, _) = cv
-                    .wait_timeout(guard, grace_deadline.saturating_duration_since(now))
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next;
+            let (guard, exited_on_term) = wait_slot_until(cv, guard, Instant::now() + reap_grace);
+            if !exited_on_term {
+                super::command::signal_process_group(pgid, libc::SIGKILL);
             }
-            super::command::signal_process_group(pgid, libc::SIGKILL);
-            while guard.is_none() {
-                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-            let res = guard.take();
-            drop(guard);
-            let _ = waiter.join();
-            (res.and_then(Result::ok), true)
+            let status = finish_exit_waiter(pgid, &exit_signal, guard, waiter, reap_grace);
+            (status, true)
         }
         #[cfg(not(unix))]
         {
+            let poll = Duration::from_millis(super::command::COMMAND_POLL_MS);
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => return (Some(status), false),
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        return (child.wait().ok(), true);
+                    Ok(None) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            let _ = child.kill();
+                            return (
+                                wait_child_for_reap_grace(&mut child, "command_background")
+                                    .ok()
+                                    .flatten(),
+                                true,
+                            );
+                        }
+                        thread::sleep(remaining.min(poll));
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(10)),
                     Err(_) => {
                         let _ = child.kill();
-                        return (child.wait().ok(), false);
+                        return (
+                            wait_child_for_reap_grace(&mut child, "command_background")
+                                .ok()
+                                .flatten(),
+                            false,
+                        );
                     }
                 }
             }
@@ -1697,6 +1689,217 @@ pub(super) fn publish_receipt(
     )
 }
 
+/// Bounded per-stream pipe capture limit reused from `tools::command::MAX_CAPTURE_BYTES`.
+pub(in crate::engine) const PIPE_CAPTURE_MAX_BYTES: usize = super::command::MAX_CAPTURE_BYTES;
+
+/// Poll `child.try_wait()` up to `grace` (using `COMMAND_POLL_MS` cadence), logging
+/// a warning and returning `Ok(None)` if the child remains unreaped past `grace`.
+pub(in crate::engine) fn wait_child_bounded(
+    child: &mut Child,
+    grace: Duration,
+    context: &str,
+) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + grace;
+    let poll = Duration::from_millis(super::command::COMMAND_POLL_MS);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            eprintln!(
+                "tofu-core-rs {context}: child pid={} did not exit within {}ms after kill; leaving unreaped",
+                child.id(),
+                grace.as_millis()
+            );
+            return Ok(None);
+        }
+        thread::sleep(remaining.min(poll));
+    }
+}
+
+/// Bound post-kill `child.try_wait()` reaping by `tools::command::REAP_GRACE_MS`.
+pub(in crate::engine) fn wait_child_for_reap_grace(
+    child: &mut Child,
+    context: &str,
+) -> std::io::Result<Option<ExitStatus>> {
+    wait_child_bounded(
+        child,
+        Duration::from_millis(super::command::REAP_GRACE_MS),
+        context,
+    )
+}
+
+/// Wait on `cv` until `*guard` becomes `Some` or `deadline` expires.
+pub(in crate::engine) fn wait_slot_until<'a, T>(
+    cv: &Condvar,
+    mut guard: std::sync::MutexGuard<'a, Option<T>>,
+    deadline: Instant,
+) -> (std::sync::MutexGuard<'a, Option<T>>, bool) {
+    while guard.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (guard, false);
+        }
+        let (next, _) = cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    (guard, true)
+}
+
+/// Read up to `max_bytes` from `reader`, then drain and discard any remaining
+/// bytes until EOF so a chatty subprocess cannot deadlock on a full pipe or OOM.
+pub(in crate::engine) fn read_pipe_bounded_and_drain<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    out.extend_from_slice(&buf[..n.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Background thread paired with a one-shot completion channel so responsive
+/// threads join immediately while wedged threads (e.g. a pipe held open by a
+/// detached descendant) can be detached past a reap deadline.
+pub(in crate::engine) struct JoinableTask<T> {
+    handle: JoinHandle<()>,
+    rx: std::sync::mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> JoinableTask<T> {
+    pub(in crate::engine) fn spawn(f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let value = f();
+            let _ = tx.send(value);
+        });
+        Self { handle, rx }
+    }
+
+    /// Wait unconditionally for completion.
+    pub(in crate::engine) fn join(self) -> Option<T> {
+        let value = self.rx.recv().ok();
+        let _ = self.handle.join();
+        value
+    }
+
+    /// Wait until `deadline` (waking immediately on completion), or log and detach.
+    pub(in crate::engine) fn join_until(
+        self,
+        deadline: Instant,
+        context: &str,
+        label: &str,
+    ) -> Option<T> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let res = if remaining.is_zero() {
+            self.rx.try_recv().map_err(|err| match err {
+                std::sync::mpsc::TryRecvError::Empty => std::sync::mpsc::RecvTimeoutError::Timeout,
+                std::sync::mpsc::TryRecvError::Disconnected => {
+                    std::sync::mpsc::RecvTimeoutError::Disconnected
+                }
+            })
+        } else {
+            self.rx.recv_timeout(remaining)
+        };
+        match res {
+            Ok(value) => {
+                let _ = self.handle.join();
+                Some(value)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = self.handle.join();
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "tofu-core-rs {context}: detached blocked {label} thread after reap grace elapsed"
+                );
+                drop(self.handle);
+                None
+            }
+        }
+    }
+
+    /// Wait for completion while observing `cancel` and an optional `deadline`.
+    /// When `cancel` fires, transitions to a bounded `reap_grace` drain before detaching.
+    pub(in crate::engine) fn join_with_cancel_or_deadline(
+        self,
+        deadline: Option<Instant>,
+        reap_grace: Duration,
+        cancel: &CancelToken,
+        context: &str,
+        label: &str,
+    ) -> Option<T> {
+        let poll = Duration::from_millis(super::command::COMMAND_POLL_MS);
+        loop {
+            if cancel.is_cancelled() {
+                return self.join_until(Instant::now() + reap_grace, context, label);
+            }
+            let step = match deadline {
+                Some(at) => {
+                    let remaining = at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return self.join_until(Instant::now(), context, label);
+                    }
+                    remaining.min(poll)
+                }
+                None => poll,
+            };
+            match self.rx.recv_timeout(step) {
+                Ok(value) => {
+                    let _ = self.handle.join();
+                    return Some(value);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = self.handle.join();
+                    return None;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn finish_exit_waiter(
+    pgid: libc::pid_t,
+    exit_signal: &Arc<(Mutex<Option<std::io::Result<ExitStatus>>>, Condvar)>,
+    guard: std::sync::MutexGuard<'_, Option<std::io::Result<ExitStatus>>>,
+    waiter: JoinHandle<()>,
+    reap_grace: Duration,
+) -> Option<ExitStatus> {
+    let (_, cv) = &**exit_signal;
+    let (mut guard, exited) = wait_slot_until(cv, guard, Instant::now() + reap_grace);
+    let res = guard.take();
+    drop(guard);
+    if exited {
+        let _ = waiter.join();
+        res.and_then(Result::ok)
+    } else {
+        eprintln!(
+            "tofu-core-rs command_background: child pgid={pgid} did not exit within {}ms after SIGKILL; detaching waiter",
+            reap_grace.as_millis()
+        );
+        drop(waiter);
+        None
+    }
+}
+
 fn terminate(child: &mut Child) -> std::io::Result<ExitStatus> {
     #[cfg(unix)]
     {
@@ -1705,7 +1908,17 @@ fn terminate(child: &mut Child) -> std::io::Result<ExitStatus> {
     #[cfg(not(unix))]
     {
         let _ = child.kill();
-        child.wait()
+        match wait_child_for_reap_grace(child, "command_background")? {
+            Some(status) => Ok(status),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "child pid={} did not exit within {}ms after kill",
+                    child.id(),
+                    super::command::REAP_GRACE_MS
+                ),
+            )),
+        }
     }
 }
 
@@ -2281,5 +2494,115 @@ mod tests {
         user.cancel("user_abort");
         assert!(cancel_precedes_quiesce(&user, false));
         assert!(cancel_precedes_quiesce(&user, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_exit_waiter_detaches_unreaped_child_after_reap_grace() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_w = Arc::clone(&gate);
+        let waiter = thread::spawn(move || {
+            let (lock, cv) = &*gate_w;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        });
+        let exit_signal = Arc::new((
+            Mutex::new(None::<std::io::Result<ExitStatus>>),
+            Condvar::new(),
+        ));
+        let signal_w = Arc::clone(&exit_signal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = thread::spawn(move || {
+            let (lock, _) = &*signal_w;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let status =
+                finish_exit_waiter(999_999, &signal_w, guard, waiter, Duration::from_millis(40));
+            let _ = tx.send(status);
+        });
+        let res = rx.recv_timeout(Duration::from_millis(600));
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            cv.notify_all();
+        }
+        match res {
+            Ok(status) => {
+                let _ = t.join();
+                assert_eq!(status, None);
+            }
+            Err(_) => {
+                drop(t);
+                panic!("finish_exit_waiter hung past reap grace");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_child_bounded_returns_none_for_unresponsive_child_within_grace() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let start = Instant::now();
+        let res = wait_child_bounded(&mut child, Duration::from_millis(30), "test")
+            .expect("try_wait succeeded");
+        let elapsed = start.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(res, None);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "wait_child_bounded exceeded grace bound: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn read_pipe_bounded_and_drain_caps_and_drains_excess() {
+        let payload = vec![b'x'; PIPE_CAPTURE_MAX_BYTES + 12_345];
+        let mut cursor = std::io::Cursor::new(payload);
+        let captured = read_pipe_bounded_and_drain(&mut cursor, PIPE_CAPTURE_MAX_BYTES);
+        assert_eq!(captured.len(), PIPE_CAPTURE_MAX_BYTES);
+        assert_eq!(
+            cursor.position() as usize,
+            PIPE_CAPTURE_MAX_BYTES + 12_345,
+            "excess bytes must be drained to EOF"
+        );
+    }
+
+    #[test]
+    fn joinable_task_joins_promptly_and_detaches_on_timeout() {
+        let fast = JoinableTask::spawn(|| 42u32);
+        assert_eq!(
+            fast.join_until(Instant::now() + Duration::from_secs(1), "test", "fast"),
+            Some(42)
+        );
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_w = Arc::clone(&gate);
+        let slow = JoinableTask::spawn(move || {
+            let (lock, cv) = &*gate_w;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+            7u32
+        });
+        let start = Instant::now();
+        let detached = slow.join_until(Instant::now() + Duration::from_millis(30), "test", "slow");
+        let elapsed = start.elapsed();
+        {
+            let (lock, cv) = &*gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            cv.notify_all();
+        }
+        assert_eq!(detached, None);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "join_until exceeded deadline: {elapsed:?}"
+        );
     }
 }

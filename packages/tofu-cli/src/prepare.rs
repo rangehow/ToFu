@@ -475,7 +475,9 @@ impl Drop for FrontendLockLease {
 }
 
 fn acquire_frontend_lock(project: &Path) -> Result<FrontendLockLease, String> {
-    let lock_path = project.join("data/.frontend-build.lock");
+    let lock_path = project
+        .join("data")
+        .join(tofu_manager::datapaths::FRONTEND_BUILD_LOCK_FILE);
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!("frontend artifact rebuild lock could not be created: {error}")

@@ -515,44 +515,32 @@ fn is_ipv4_private(ip: Ipv4Addr) -> bool {
         || (o[0] == 100 && (64..=127).contains(&o[1]))
 }
 
-fn is_ipv4_reserved(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    (o[0] >= 240) || ip.is_broadcast()
-}
-
-fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
-    (ip.segments()[0] & 0xffc0) == 0xfe80
-}
-
 fn is_ipv6_unique_local(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> bool {
-    let ip = match raw_ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
+fn is_private_or_mapped(ip: IpAddr) -> bool {
+    let unwrapped = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         v4 => v4,
     };
-    match ip {
-        IpAddr::V4(v4) => {
-            let blocked = v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || is_ipv4_reserved(v4);
-            blocked
-                || (block_loopback && v4.is_loopback())
-                || (block_private && is_ipv4_private(v4) && !v4.is_loopback())
-        }
-        IpAddr::V6(v6) => {
-            let blocked = is_ipv6_link_local(v6) || v6.is_multicast() || v6.is_unspecified();
-            blocked
-                || (block_loopback && v6.is_loopback())
-                || (block_private && is_ipv6_unique_local(v6) && !v6.is_loopback())
-        }
+    match unwrapped {
+        IpAddr::V4(v4) => is_ipv4_private(v4),
+        IpAddr::V6(v6) => is_ipv6_unique_local(v6),
     }
+}
+
+fn is_blocked_ip(raw_ip: IpAddr, block_loopback: bool, block_private: bool) -> bool {
+    if tofu_contracts::net::ip_is_public(raw_ip) {
+        return false;
+    }
+    if tofu_contracts::net::is_loopback_or_mapped(raw_ip) {
+        return block_loopback;
+    }
+    if is_private_or_mapped(raw_ip) {
+        return block_private;
+    }
+    true
 }
 
 fn env_truthy(env: &Env, key: &str) -> bool {
@@ -1345,6 +1333,55 @@ mod tests {
             check_ssrf_target("file:///etc/passwd", &env).unwrap_err(),
             "model endpoint must be an http(s) URL with a hostname"
         );
+        // Special-use and non-global-unicast ranges stay blocked even when
+        // loopback and private toggles are permissive.
+        for blocked in [
+            "0.1.2.3",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:0001::1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "fec0::1",
+            "100::1",
+            "::ffff:0:8.8.8.8",
+            "4000::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_blocked_ip(ip, false, false),
+                "expected {blocked} to be blocked even with permissive toggles"
+            );
+        }
+        // Preserve block_loopback and block_private toggles (including IPv4-mapped).
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(
+                !is_blocked_ip(ip, false, true),
+                "loopback {loopback} allowed"
+            );
+            assert!(
+                is_blocked_ip(ip, true, false),
+                "loopback {loopback} blocked"
+            );
+        }
+        for private in ["10.0.0.1", "100.64.0.1", "fc00::1", "::ffff:10.0.0.1"] {
+            let ip: IpAddr = private.parse().unwrap();
+            assert!(!is_blocked_ip(ip, true, false), "private {private} allowed");
+            assert!(is_blocked_ip(ip, false, true), "private {private} blocked");
+        }
+        assert!(!is_blocked_ip("1.1.1.1".parse().unwrap(), true, true));
+        assert!(!is_blocked_ip(
+            "2606:4700:4700::1111".parse().unwrap(),
+            true,
+            true
+        ));
     }
 
     #[test]

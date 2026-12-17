@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::net::{ip_is_public, is_loopback_or_mapped};
 use url::Url;
 
 use crate::channels::contracts::channels_contract;
@@ -1214,61 +1215,6 @@ pub fn telegram_normalize_update(update: &Value) -> Value {
 
 // ── Generic Webhook normalization & URL validation ─────────────────────────
 
-fn ip_is_public(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !v4.is_loopback()
-                && !v4.is_private()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_multicast()
-                && !v4.is_unspecified()
-                && !v4.is_documentation()
-                && !(o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-                && o[0] != 0
-                && o[0] < 240
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return ip_is_public(std::net::IpAddr::V4(mapped));
-            }
-            let seg = v6.segments();
-            if seg[0] == 0
-                && seg[1] == 0
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-                && (seg[6] != 0 || seg[7] > 1)
-            {
-                let v4 = std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    (seg[6] & 0xff) as u8,
-                    (seg[7] >> 8) as u8,
-                    (seg[7] & 0xff) as u8,
-                );
-                return ip_is_public(std::net::IpAddr::V4(v4));
-            }
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (seg[0] & 0xfe00) != 0xfc00 // ULA fc00::/7
-                && (seg[0] & 0xffc0) != 0xfe80 // link-local fe80::/10
-                && !(seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
-        }
-    }
-}
-
-fn ip_is_loopback(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback(),
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
 pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<String, RpcError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|_| {
@@ -1299,7 +1245,7 @@ pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<St
     let parsed_ip = host.parse::<std::net::IpAddr>().ok();
     let is_loopback = host == "localhost"
         || host.ends_with(".localhost")
-        || parsed_ip.is_some_and(ip_is_loopback);
+        || parsed_ip.is_some_and(is_loopback_or_mapped);
     let scheme_ok =
         parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
     if !scheme_ok {
@@ -1813,6 +1759,22 @@ mod webhook_url_security_tests {
             "https://[fc00::1]/hook",
             "https://100.64.0.1/hook",
             "https://0.0.0.0/hook",
+            "https://0.1.2.3/hook",
+            "https://192.0.0.1/hook",
+            "https://198.18.0.1/hook",
+            "https://240.0.0.1/hook",
+            "https://[2001::1]/hook",
+            "https://[2002:7f00:0001::1]/hook",
+            "https://[64:ff9b::127.0.0.1]/hook",
+            "https://[64:ff9b:1::1]/hook",
+            "https://[fec0::1]/hook",
+            "https://[100::1]/hook",
+            "https://[2001:2::1]/hook",
+            "https://[2001:10::1]/hook",
+            "https://[2001:20::1]/hook",
+            "https://[2001:db8::1]/hook",
+            "https://[::ffff:0:8.8.8.8]/hook",
+            "https://[4000::1]/hook",
             "https://service.local/hook",
             "https://metadata.google.internal/computeMetadata/v1/",
             "https://user:pass@hooks.example.com/hook",

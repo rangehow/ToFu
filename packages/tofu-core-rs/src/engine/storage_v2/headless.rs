@@ -20,6 +20,76 @@ use tofu_storage_client::StorageV2Client;
 use super::WorkerClaim;
 use crate::engine::ports::{DurableStore, StoreError};
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+/// `tofu-core-rs` keeps `tofu-db` as a dev-dependency only; a unit test pins parity.
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+enum HeadlessCommandOp<'a> {
+    Segment {
+        version: u64,
+        delta_digest_hex: &'a str,
+    },
+    Checkpoint {
+        version: u64,
+    },
+    SegmentDelete {
+        version: u64,
+    },
+    EventBatch {
+        start_sequence: u64,
+    },
+}
+
+/// Preserve the legacy readable `command_id` iff it fits within
+/// [`MAX_RECEIPT_COMMAND_ID_BYTES`] UTF-8 bytes and contains no ASCII control
+/// bytes; otherwise emit `headless-task:{owner}:{digest}` where `digest` is
+/// the 64-char lowercase SHA-256 hex of the canonical JSON array
+/// `[op_tag, owner, task_id, ...extra]`.
+///
+/// Using the distinct `HeadlessTaskStore` operation tag (`"segment"`,
+/// `"checkpoint"`, `"segment-delete"`, `"event-batch"`) as element 0 avoids
+/// colliding across operations or with `tofu-front-host`
+/// `bounded_receipt_command_id("headless-task", ...)` preimages.
+fn headless_command_id(owner: u64, task_id: &str, op: HeadlessCommandOp<'_>) -> String {
+    let candidate = match op {
+        HeadlessCommandOp::Segment {
+            version,
+            delta_digest_hex,
+        } => format!("headless-task:{task_id}:segment:{version}:{delta_digest_hex}"),
+        HeadlessCommandOp::Checkpoint { version } => {
+            format!("headless-task:{task_id}:checkpoint:{version}")
+        }
+        HeadlessCommandOp::SegmentDelete { version } => {
+            format!("headless-task:{task_id}:segment-delete:{version}")
+        }
+        HeadlessCommandOp::EventBatch { start_sequence } => {
+            format!("headless-task:{task_id}:event-batch:{start_sequence}")
+        }
+    };
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    let scope = match op {
+        HeadlessCommandOp::Segment {
+            version,
+            delta_digest_hex,
+        } => json!(["segment", owner, task_id, version, delta_digest_hex]),
+        HeadlessCommandOp::Checkpoint { version } => json!(["checkpoint", owner, task_id, version]),
+        HeadlessCommandOp::SegmentDelete { version } => {
+            json!(["segment-delete", owner, task_id, version])
+        }
+        HeadlessCommandOp::EventBatch { start_sequence } => {
+            json!(["event-batch", owner, task_id, start_sequence])
+        }
+    };
+    let encoded = serde_json::to_vec(&scope).unwrap_or_default();
+    let digest = tofu_bytes_util::sha256_hex(&encoded);
+    format!("headless-task:{owner}:{digest}")
+}
+
 pub struct HeadlessTaskStore {
     client: Arc<StorageV2Client>,
     task_id: String,
@@ -181,7 +251,18 @@ impl HeadlessTaskStore {
             // same version — a version-only ID would be a permanent
             // receipt conflict. The segment key stays version-only so
             // retries blindly overwrite.
-            let digest = Sha256::digest(serde_json::to_vec(&delta).unwrap_or_default());
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&delta).unwrap_or_default())
+            );
+            let command_id = headless_command_id(
+                self.client.owner_id(),
+                &self.task_id,
+                HeadlessCommandOp::Segment {
+                    version,
+                    delta_digest_hex: &digest,
+                },
+            );
             self.command(
                 "record.put",
                 &json!({
@@ -189,10 +270,7 @@ impl HeadlessTaskStore {
                     "key": format!("{}:{version:06}", self.task_id),
                     "value": delta,
                 }),
-                Some(&format!(
-                    "headless-task:{}:segment:{version}:{digest:x}",
-                    self.task_id
-                )),
+                Some(&command_id),
             )?;
             state.segment_versions.push(version);
         }
@@ -235,9 +313,12 @@ impl HeadlessTaskStore {
         if let Some(event) = event {
             payload["headless_event"] = event;
         }
-        let id = format!(
-            "headless-task:{}:checkpoint:{}",
-            self.task_id, state.version
+        let id = headless_command_id(
+            self.client.owner_id(),
+            &self.task_id,
+            HeadlessCommandOp::Checkpoint {
+                version: state.version,
+            },
         );
         let ack = self.command("task_results.checkpoint", &payload, Some(&id))?;
         let Some(next) = ack["version"]
@@ -253,16 +334,18 @@ impl HeadlessTaskStore {
             // deterministic delete command ids make a settle retry after
             // a mid-cleanup failure converge instead of conflicting.
             for version in std::mem::take(&mut state.segment_versions) {
+                let command_id = headless_command_id(
+                    self.client.owner_id(),
+                    &self.task_id,
+                    HeadlessCommandOp::SegmentDelete { version },
+                );
                 self.command(
                     "record.delete",
                     &json!({
                         "namespace": "task_results_segments",
                         "key": format!("{}:{version:06}", self.task_id),
                     }),
-                    Some(&format!(
-                        "headless-task:{}:segment-delete:{version}",
-                        self.task_id
-                    )),
+                    Some(&command_id),
                 )?;
             }
         }
@@ -365,7 +448,13 @@ impl DurableStore for HeadlessTaskStore {
                 payload[client_tools::EVENT_BATCH_SCOPE] = json!(true);
                 payload["tenant_id"] = json!("");
                 payload["user_id"] = json!(self.client.owner_id());
-                format!("headless-task:{}:event-batch:{start}", self.task_id)
+                headless_command_id(
+                    self.client.owner_id(),
+                    &self.task_id,
+                    HeadlessCommandOp::EventBatch {
+                        start_sequence: start,
+                    },
+                )
             });
             self.command("event.append_batch", &payload, command.as_deref())?
         };
@@ -446,5 +535,241 @@ fn protocol(message: &str) -> StoreError {
         message: message.into(),
         transient: false,
         not_dispatched: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn is_hex_64(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn headless_command_id_matches_receipt_limit_and_bounds_all_ops() {
+        assert_eq!(
+            MAX_RECEIPT_COMMAND_ID_BYTES,
+            tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+        let digest_hex = "a".repeat(64);
+
+        // Short ASCII IDs are preserved verbatim across all 4 operations.
+        assert_eq!(
+            headless_command_id(
+                7,
+                "task-1",
+                HeadlessCommandOp::Segment {
+                    version: 3,
+                    delta_digest_hex: &digest_hex,
+                },
+            ),
+            format!("headless-task:task-1:segment:3:{digest_hex}")
+        );
+        assert_eq!(
+            headless_command_id(7, "task-1", HeadlessCommandOp::Checkpoint { version: 3 }),
+            "headless-task:task-1:checkpoint:3"
+        );
+        assert_eq!(
+            headless_command_id(7, "task-1", HeadlessCommandOp::SegmentDelete { version: 3 }),
+            "headless-task:task-1:segment-delete:3"
+        );
+        assert_eq!(
+            headless_command_id(
+                7,
+                "task-1",
+                HeadlessCommandOp::EventBatch { start_sequence: 3 },
+            ),
+            "headless-task:task-1:event-batch:3"
+        );
+
+        // Exact 200-byte ASCII and UTF-8 candidates are preserved verbatim; 201-byte hashed.
+        let fixed_overhead = "headless-task:".len() + ":checkpoint:1".len();
+        let exact_ascii_task = "x".repeat(MAX_RECEIPT_COMMAND_ID_BYTES - fixed_overhead);
+        let exact_ascii = headless_command_id(
+            7,
+            &exact_ascii_task,
+            HeadlessCommandOp::Checkpoint { version: 1 },
+        );
+        assert_eq!(exact_ascii.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            exact_ascii,
+            format!("headless-task:{exact_ascii_task}:checkpoint:1")
+        );
+
+        let exact_utf8_task = format!("aa{}", "中".repeat(57));
+        assert_eq!(
+            exact_utf8_task.len(),
+            MAX_RECEIPT_COMMAND_ID_BYTES - fixed_overhead
+        );
+        let exact_utf8 = headless_command_id(
+            7,
+            &exact_utf8_task,
+            HeadlessCommandOp::Checkpoint { version: 1 },
+        );
+        assert_eq!(exact_utf8.len(), MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert_eq!(
+            exact_utf8,
+            format!("headless-task:{exact_utf8_task}:checkpoint:1")
+        );
+
+        for over_task in [
+            "x".repeat(MAX_RECEIPT_COMMAND_ID_BYTES - fixed_overhead + 1),
+            "中".repeat(58),
+        ] {
+            assert_eq!(
+                over_task.len() + fixed_overhead,
+                MAX_RECEIPT_COMMAND_ID_BYTES + 1
+            );
+            let out =
+                headless_command_id(7, &over_task, HeadlessCommandOp::Checkpoint { version: 1 });
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{out}");
+            assert!(!out.bytes().any(|b| b.is_ascii_control()));
+            let suffix = out
+                .strip_prefix("headless-task:7:")
+                .expect("expected headless-task:{owner}: prefix");
+            assert!(is_hex_64(suffix), "{out}");
+            assert!(tofu_db::receipt::command_receipt_key(&out).is_ok());
+        }
+
+        // Realistic overflow: 120-byte task_id + 64-hex digest for segment.
+        let task_120 = "t".repeat(120);
+        let seg_a = headless_command_id(
+            7,
+            &task_120,
+            HeadlessCommandOp::Segment {
+                version: 1,
+                delta_digest_hex: &digest_hex,
+            },
+        );
+        let seg_b = headless_command_id(
+            7,
+            &task_120,
+            HeadlessCommandOp::Segment {
+                version: 1,
+                delta_digest_hex: &digest_hex,
+            },
+        );
+        assert_eq!(seg_a, seg_b);
+        assert!(seg_a.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        let expected_seg_digest = tofu_bytes_util::sha256_hex(
+            &serde_json::to_vec(&json!(["segment", 7u64, task_120, 1u64, digest_hex]))
+                .expect("serialize canonical scope"),
+        );
+        assert_eq!(seg_a, format!("headless-task:7:{expected_seg_digest}"));
+        assert!(tofu_db::receipt::command_receipt_key(&seg_a).is_ok());
+
+        // Distinct delta digest changes segment command_id even when hashed.
+        let other_digest = "b".repeat(64);
+        let seg_other = headless_command_id(
+            7,
+            &task_120,
+            HeadlessCommandOp::Segment {
+                version: 1,
+                delta_digest_hex: &other_digest,
+            },
+        );
+        assert_ne!(seg_a, seg_other);
+
+        // Control bytes trigger hashing even when short.
+        for ctrl in [
+            "bad\rtask",
+            "bad\ntask",
+            "bad\r\ntask",
+            "bad\x001",
+            "bad\x1ftask",
+            "bad\x7ftask",
+        ] {
+            let out = headless_command_id(7, ctrl, HeadlessCommandOp::Checkpoint { version: 1 });
+            assert!(out.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{ctrl:?}");
+            assert!(!out.bytes().any(|b| b.is_ascii_control()), "{ctrl:?}");
+            let suffix = out
+                .strip_prefix("headless-task:7:")
+                .expect("expected hashed prefix for control byte");
+            assert!(is_hex_64(suffix), "{out}");
+            assert!(tofu_db::receipt::command_receipt_key(&out).is_ok());
+        }
+
+        // Distinct owner IDs (including u64::MAX) yield distinct IDs and distinct digests.
+        let long_task = "z".repeat(MAX_RECEIPT_COMMAND_ID_BYTES);
+        let o7 = headless_command_id(7, &long_task, HeadlessCommandOp::Checkpoint { version: 1 });
+        let o8 = headless_command_id(8, &long_task, HeadlessCommandOp::Checkpoint { version: 1 });
+        let omax = headless_command_id(
+            u64::MAX,
+            &long_task,
+            HeadlessCommandOp::Checkpoint { version: 1 },
+        );
+        assert_ne!(
+            o7.strip_prefix("headless-task:7:").unwrap(),
+            o8.strip_prefix("headless-task:8:").unwrap()
+        );
+        assert!(omax.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(tofu_db::receipt::command_receipt_key(&omax).is_ok());
+
+        // All 4 operation kinds yield distinct hashed IDs and cannot collide with
+        // tofu-front-host `bounded_receipt_command_id("headless-task", ...)` preimages.
+        let all_ops = [
+            headless_command_id(
+                7,
+                &long_task,
+                HeadlessCommandOp::Segment {
+                    version: 1,
+                    delta_digest_hex: &digest_hex,
+                },
+            ),
+            headless_command_id(7, &long_task, HeadlessCommandOp::Checkpoint { version: 1 }),
+            headless_command_id(
+                7,
+                &long_task,
+                HeadlessCommandOp::SegmentDelete { version: 1 },
+            ),
+            headless_command_id(
+                7,
+                &long_task,
+                HeadlessCommandOp::EventBatch { start_sequence: 1 },
+            ),
+        ];
+        let unique: HashSet<&str> = all_ops.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 4, "all 4 ops must be distinct: {all_ops:?}");
+
+        let front_host_stop_digest = tofu_bytes_util::sha256_hex(
+            &serde_json::to_vec(&json!(["headless-task", 7u64, long_task, "stop"]))
+                .expect("serialize stop scope"),
+        );
+        let front_host_stop = format!("headless-task:7:{front_host_stop_digest}");
+        assert!(!unique.contains(front_host_stop.as_str()));
+
+        let front_host_ckpt_digest = tofu_bytes_util::sha256_hex(
+            &serde_json::to_vec(&json!([
+                "headless-task",
+                7u64,
+                long_task,
+                "checkpoint",
+                1u64
+            ]))
+            .expect("serialize ckpt scope"),
+        );
+        let front_host_ckpt = format!("headless-task:7:{front_host_ckpt_digest}");
+        assert!(!unique.contains(front_host_ckpt.as_str()));
+
+        // Canonical JSON array prevents separator injection across fields.
+        let sep_a = headless_command_id(
+            7,
+            &format!("{long_task}:b"),
+            HeadlessCommandOp::Segment {
+                version: 1,
+                delta_digest_hex: "c",
+            },
+        );
+        let sep_b = headless_command_id(
+            7,
+            &long_task,
+            HeadlessCommandOp::Segment {
+                version: 1,
+                delta_digest_hex: "b:c",
+            },
+        );
+        assert_ne!(sep_a, sep_b);
     }
 }

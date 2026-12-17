@@ -427,6 +427,24 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
     }
 }
 
+fn read_oauth_refresh_body<R: std::io::Read>(
+    mut reader: R,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut resp_bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut reader, (max_body_bytes as u64).saturating_add(1)),
+        &mut resp_bytes,
+    )
+    .map_err(|err| format!("OAuth refresh response read failed: {err}"))?;
+    if resp_bytes.len() > max_body_bytes {
+        return Err(format!(
+            "OAuth refresh response body exceeded limit of {max_body_bytes} bytes"
+        ));
+    }
+    Ok(resp_bytes)
+}
+
 /// Route-aware OAuth refresh transport backed by the shared `OutboundRouteService`
 /// (`docs/NETWORK.md`) with subscription scope so refresh exchanges traverse the
 /// same admitted proxy/direct routes as model calls.
@@ -466,9 +484,8 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
             let mut stream = transport
                 .open_stream(&sealed, "oauth-refresh", &CancelToken::new())
                 .map_err(|err| format!("OAuth refresh request failed: {err:?}"))?;
-            let mut resp_bytes = Vec::new();
-            std::io::Read::read_to_end(&mut stream.reader, &mut resp_bytes)
-                .map_err(|err| format!("OAuth refresh response read failed: {err}"))?;
+            let resp_bytes =
+                read_oauth_refresh_body(&mut stream.reader, self.web_config.max_body_bytes)?;
             return Ok(OAuthHttpResponse {
                 status: stream.status,
                 body: String::from_utf8_lossy(&resp_bytes).into_owned(),
@@ -2035,5 +2052,70 @@ mod tests {
             borrowed_before
         );
         let _ = std::fs::remove_dir_all(&cfg);
+    }
+
+    #[test]
+    fn oauth_refresh_stream_body_respects_max_body_bytes() {
+        use std::io::Read;
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingCursor {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+
+        impl Read for CountingCursor {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let remaining = self.data.len().saturating_sub(self.pos);
+                let n = remaining.min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.bytes_read.fetch_add(n, Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let run = |data: Vec<u8>, limit: usize| -> (Result<Vec<u8>, String>, usize) {
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            let mut reader = CountingCursor {
+                data,
+                pos: 0,
+                bytes_read: Arc::clone(&bytes_read),
+            };
+            let res = read_oauth_refresh_body(&mut reader, limit);
+            (res, bytes_read.load(Ordering::SeqCst))
+        };
+
+        let limit = 256;
+        for over in [limit + 100, limit + 1] {
+            let (res, read) = run(vec![b'a'; over], limit);
+            let err = res.expect_err("oversized OAuth refresh body must fail");
+            assert!(
+                err.contains("OAuth refresh response"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(read, limit + 1, "over={over} consumed {read}");
+        }
+
+        for ok_len in [limit, limit - 10, 0] {
+            let payload = vec![b'b'; ok_len];
+            let (res, read) = run(payload.clone(), limit);
+            assert_eq!(res.expect("bounded body must succeed"), payload);
+            assert_eq!(read, ok_len);
+        }
+
+        // Zero-byte limit permits empty body and rejects 1 byte after reading 1 byte.
+        let (res, read) = run(Vec::new(), 0);
+        assert_eq!(res.expect("empty body at limit 0"), Vec::<u8>::new());
+        assert_eq!(read, 0);
+        let (res, read) = run(vec![b'z'; 10], 0);
+        assert!(res.is_err());
+        assert_eq!(read, 1);
+
+        // Extreme limit must saturate without overflowing or pre-allocating.
+        let (res, read) = run(b"hello".to_vec(), usize::MAX);
+        assert_eq!(res.expect("usize::MAX limit must succeed"), b"hello");
+        assert_eq!(read, 5);
     }
 }

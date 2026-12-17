@@ -125,7 +125,7 @@ pub fn merge_content_length_header(current: &mut Option<u64>, raw: &str) -> io::
 }
 
 /// Maximum error response body bytes captured into [`SyncHttpError::Status`].
-const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
 trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}

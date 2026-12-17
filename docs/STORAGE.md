@@ -89,6 +89,12 @@ The client encodes valid requests once and matches replies in caller order
 before replaying individual transient or unanswered reads from the same bytes.
 The synchronous pipeline sends a streamed upload separately.
 
+The async writer and synchronous pipeline encode inline requests directly
+from borrowed payloads. The protocol encoder counts the header with the same
+field writer and reserves space for the complete frame before appending it.
+This avoids reallocating a payload-sized buffer to append its checksum.
+Both transports borrow streamed upload chunks from the encoded body.
+
 ## Conversation data
 
 The authority stores the conversation header, Turn documents, event log,

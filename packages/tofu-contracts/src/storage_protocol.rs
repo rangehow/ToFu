@@ -863,29 +863,24 @@ pub fn write_blob_chunk_frame(
 /// avoiding intermediate `Request` and frame-body allocations when pipelining multiple reads.
 pub fn encode_request_frame_into(out: &mut Vec<u8>, request: &RequestRef<'_>) -> io::Result<usize> {
     request.validate()?;
-    let start = out.len();
-    out.extend_from_slice(&[0_u8; 4]);
-    request.encode_header_into(out);
-    let header_len = out.len() - start - 4;
-    let body_length = header_len
-        .checked_add(request.payload.len())
-        .ok_or_else(|| {
-            out.truncate(start);
-            invalid_input("storage.v2 frame body exceeds 8 MiB")
-        })?;
-    if body_length > MAX_FRAME_BODY_BYTES {
-        out.truncate(start);
+    // Count with the wire encoder before mutating a pipeline. Reserve the CRC
+    // too, so appending it cannot reallocate an entire payload-sized buffer.
+    let mut body = FrameBodyLength::default();
+    request.encode_header_into(&mut body);
+    body.extend_from_slice(request.payload);
+    if body.0 > MAX_FRAME_BODY_BYTES {
         return Err(invalid_input("storage.v2 frame body exceeds 8 MiB"));
     }
-    let length = u32::try_from(body_length).map_err(|_| {
-        out.truncate(start);
-        invalid_input("frame length overflow")
-    })?;
+    let length = u32::try_from(body.0).map_err(|_| invalid_input("frame length overflow"))?;
+    let frame_len = 8 + body.0;
+    out.reserve(frame_len);
+    out.extend_from_slice(&length.to_be_bytes());
+    let body_start = out.len();
+    request.encode_header_into(out);
     out.extend_from_slice(request.payload);
-    out[start..start + 4].copy_from_slice(&length.to_be_bytes());
-    let checksum = crc32c::crc32c(&out[start + 4..]).to_be_bytes();
+    let checksum = crc32c::crc32c(&out[body_start..]).to_be_bytes();
     out.extend_from_slice(&checksum);
-    Ok(8 + body_length)
+    Ok(frame_len)
 }
 
 pub fn write_frame(writer: &mut impl Write, message: &Message) -> io::Result<usize> {
@@ -2746,6 +2741,17 @@ mod tests {
                     encode_request_frame_into(&mut encoded_wire, &req.as_ref()).unwrap();
                 assert_eq!(owned_n, encoded_n);
                 assert_eq!(owned_wire, encoded_wire);
+
+                let appended = encode_request_frame_into(&mut encoded_wire, &req.as_ref()).unwrap();
+                assert_eq!(appended, owned_n);
+                assert_eq!(&encoded_wire[..owned_n], owned_wire);
+                assert_eq!(&encoded_wire[owned_n..], owned_wire);
+                let invalid = RequestRef {
+                    operation: "",
+                    ..req.as_ref()
+                };
+                assert!(encode_request_frame_into(&mut encoded_wire, &invalid).is_err());
+                assert_eq!(encoded_wire.len(), 2 * owned_n);
 
                 let decoded = read_frame(&mut borrowed_wire.as_slice()).unwrap();
                 assert_eq!(decoded, Message::Request(req));

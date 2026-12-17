@@ -29,8 +29,8 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use tofu_contracts::storage_protocol::{
-    derive_auth_token, read_frame, write_blob_chunk_frame, write_frame, write_request_frame, Hello,
-    Message, RequestRef, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
+    derive_auth_token, encode_request_frame_into, read_frame, write_blob_chunk_frame, write_frame,
+    Hello, Message, RequestRef, MAX_FRAME_BODY_BYTES, PROTOCOL_VERSION,
 };
 
 use crate::cancel::Cancellation;
@@ -774,7 +774,7 @@ fn build_request_frames(mut request: RequestRef<'_>) -> TransportResult<Vec<Vec<
         frames.push(raw);
     }
     let mut raw = Vec::new();
-    write_request_frame(&mut raw, &request, &mut scratch).map_err(codec)?;
+    encode_request_frame_into(&mut raw, &request).map_err(codec)?;
     frames.push(raw);
     Ok(frames)
 }

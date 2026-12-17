@@ -101,7 +101,6 @@ impl LifecycleManager {
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
         self.disable_legacy_guard();
-        let retain_storage = prepared.is_none() && self.storage_retention_active(s);
         let mut runtime = prepared
             .as_ref()
             .and_then(|prepared| prepared.runtime.clone());
@@ -121,11 +120,15 @@ impl LifecycleManager {
                 }
             }
         }
+        let had_storage_retention = prepared.is_none() && s.state.truthy("storageRetention");
+        let retain_storage = had_storage_retention && self.storage_retention_active(s, &env);
         let mut engine_preflight = None;
         if prepared.is_none() {
-            // An explicit replacement with no saved plan (e.g. after reload)
-            // must repeat storage admission before rediscovering its engine.
-            let parts = if (prepare_engine || retry.truthy("resetFailed")) && !retain_storage {
+            // Explicit replacements and invalidated retention both need storage
+            // admission before rediscovering the engine.
+            let parts = if !retain_storage
+                && (prepare_engine || retry.truthy("resetFailed") || had_storage_retention)
+            {
                 Parts::All
             } else {
                 Parts::Frontend

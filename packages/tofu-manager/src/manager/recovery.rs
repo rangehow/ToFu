@@ -332,7 +332,7 @@ impl LifecycleManager {
                     changed.join(", ")
                 )));
             }
-            if unentered_source_change && !self.storage_retention_active(s) {
+            if unentered_source_change && !self.storage_retention_active(s, &environment) {
                 let env = self
                     .worker_environment(&Self::server_env(s), self.port(s))
                     .map_err(ServiceError::Failed)?;

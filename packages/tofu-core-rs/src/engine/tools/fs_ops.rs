@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -438,9 +438,9 @@ pub fn atomic_write_file_with_mode(
 
 /// Read a file with `O_NOFOLLOW` (closing symlink TOCTOU escapes after
 /// [`resolve_confined_path`]) and one brief retry on FUSE rename-window `ENOENT`.
-fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+fn open_read_file(path: &Path) -> io::Result<File> {
     let mut attempt = 0;
-    let file = loop {
+    loop {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -455,22 +455,14 @@ fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> 
             opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         match opts.open(path) {
-            Ok(f) => break f,
+            Ok(f) => return Ok(f),
             Err(err) if err.kind() == io::ErrorKind::NotFound && attempt == 0 => {
                 attempt += 1;
                 thread::sleep(Duration::from_millis(5));
             }
             Err(err) => return Err(err),
         }
-    };
-    let mut buf = Vec::new();
-    file.take((limit as u64).saturating_add(1))
-        .read_to_end(&mut buf)?;
-    let truncated = buf.len() > limit;
-    if truncated {
-        buf.truncate(limit);
     }
-    Ok((buf, truncated))
 }
 
 // ── Exact fresh-unchanged read_file deduplication ────────────────────────────
@@ -501,6 +493,14 @@ impl ReadRangeKey {
 
     pub fn is_full_file(&self) -> bool {
         self.start_line.is_none() && self.end_line.is_none() && self.max_lines.is_none()
+    }
+
+    fn line_bounds(&self) -> (usize, usize) {
+        let start = self.start_line.unwrap_or(1).saturating_sub(1);
+        let end = self.end_line.unwrap_or_else(|| {
+            start.saturating_add(self.max_lines.unwrap_or(DEFAULT_READ_MAX_LINES))
+        });
+        (start, end)
     }
 
     pub fn format_label(&self) -> String {
@@ -830,42 +830,216 @@ fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
 
 struct ReadPayload {
     bytes: Vec<u8>,
+    skipped_lines: usize,
     truncated: bool,
     total_bytes: u64,
     local_meta: Option<(PathBuf, Option<i128>)>,
 }
 
+fn read_local_page(
+    workspace: &Path,
+    rel: &str,
+    range: &ReadRangeKey,
+) -> Result<ReadPayload, String> {
+    let resolved = resolve_confined_path(workspace, rel)?;
+    let read_error = |err: io::Error| format!("Error reading {rel}: {err}");
+    let file = match open_read_file(&resolved) {
+        Ok(file) => file,
+        Err(_) if resolved.is_dir() => return Err(format_directory_read_error(rel, &resolved)),
+        Err(err) => return Err(read_error(err)),
+    };
+    let metadata = file.metadata().map_err(read_error)?;
+    if metadata.is_dir() {
+        return Err(format_directory_read_error(rel, &resolved));
+    }
+    let total_bytes = metadata.len();
+    // Bound the scan to this descriptor's snapshot even if the experiment
+    // keeps appending. Never allocate a skipped line, however long it is.
+    let mut reader = BufReader::new(file.take(total_bytes));
+    let sample = reader.fill_buf().map_err(read_error)?;
+    let mut skipped_lines = 0;
+    let mut skipped_bytes = 0;
+    let mut bytes = Vec::new();
+    if detect_image_magic(sample).is_some() {
+        if total_bytes > MAX_INLINE_IMAGE_BYTES as u64 {
+            // The shared image handler will reject it from the header alone.
+            bytes.extend_from_slice(sample);
+        } else {
+            reader.read_to_end(&mut bytes).map_err(read_error)?;
+        }
+    } else {
+        if looks_binary(sample) {
+            return Err(format!(
+                "Error reading {rel}: binary file detected ({total_bytes} bytes)"
+            ));
+        }
+        if sample.len() as u64 == total_bytes {
+            // The initial buffer already contains the whole file. Preserve
+            // exact line totals and full-file deduplication for small reads.
+            bytes.extend_from_slice(sample);
+        } else {
+            let (start, end) = range.line_bounds();
+            while skipped_lines < start {
+                let n = reader.skip_until(b'\n').map_err(read_error)?;
+                if n == 0 {
+                    break;
+                }
+                skipped_bytes += n as u64;
+                skipped_lines += 1;
+            }
+            let mut page = reader.take(range.max_bytes as u64);
+            for _ in start..end {
+                if page.read_until(b'\n', &mut bytes).map_err(read_error)? == 0 {
+                    break;
+                }
+            }
+        }
+        super::lsp::warm_session_async(workspace, &resolved);
+    }
+    Ok(ReadPayload {
+        truncated: skipped_bytes + (bytes.len() as u64) < total_bytes,
+        bytes,
+        skipped_lines,
+        total_bytes,
+        local_meta: Some((resolved, metadata_mtime_ns(&metadata))),
+    })
+}
+
+fn render_text_page(
+    rel: &str,
+    range: &ReadRangeKey,
+    page: &ReadPayload,
+) -> Result<(String, bool), String> {
+    use std::fmt::Write as _;
+    let (start, end) = range.line_bounds();
+    let max_bytes = range.max_bytes;
+    let total_bytes = page.total_bytes;
+    let remote_prefix = page.local_meta.is_none() && page.truncated;
+    let partial_line = page.truncated && !page.bytes.is_empty() && !page.bytes.ends_with(b"\n");
+    let text = match std::str::from_utf8(&page.bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(e) if partial_line && e.error_len().is_none() => {
+            String::from_utf8_lossy(&page.bytes[..e.valid_up_to()])
+        }
+        Err(_) => String::from_utf8_lossy(&page.bytes),
+    };
+    // A cut through the first code point after a newline must not turn the
+    // previous complete line into a partial one.
+    let partial_line = partial_line && !text.ends_with('\n');
+    let available = page.skipped_lines + text.lines().count();
+    if start >= available || start >= end {
+        if remote_prefix {
+            return Err(format!(
+                "Error reading {rel}: requested lines unavailable in registered prefix ({} of {total_bytes} bytes)",
+                page.bytes.len()
+            ));
+        }
+        if page.truncated {
+            return Err(format!(
+                "Error reading {rel}: no complete text in requested range within {max_bytes} bytes"
+            ));
+        }
+        if range.is_full_file() {
+            return Ok((format!("[Showing 0 lines of {rel}]"), true));
+        }
+        return Ok((
+            format!("File: {rel} (0 lines in requested range; {available} total lines)"),
+            false,
+        ));
+    }
+
+    let mut out = String::new();
+    let mut shown_end = start;
+    let mut incomplete = false;
+    for line in text
+        .lines()
+        .skip(start - page.skipped_lines)
+        .take(end - start)
+    {
+        let number = shown_end + 1;
+        let partial = partial_line && number == available;
+        let before = out.len();
+        let _ = write!(out, "{number:>4}\t");
+        if before != 0 && (partial || out.len() + line.len() + 1 > max_bytes) {
+            out.truncate(before);
+            break;
+        }
+        // Preserve the first-line preview even when a single record exceeds
+        // the budget. Never advance a continuation past an incomplete line.
+        let mut len = line.len().min(max_bytes);
+        while !line.is_char_boundary(len) {
+            len -= 1;
+        }
+        incomplete = partial || len < line.len();
+        out.push_str(&line[..len]);
+        out.push('\n');
+        shown_end = number;
+    }
+    let complete = !page.truncated && !incomplete && shown_end == available;
+    let start_line = start + 1;
+    let _ = write!(out, "[Showing lines {start_line}-{shown_end} of ");
+    if page.truncated {
+        out.push_str(rel);
+    } else {
+        let _ = write!(out, "{available}");
+    }
+    let next = shown_end.saturating_add(1);
+    if remote_prefix {
+        let _ = write!(
+            out,
+            "; registered prefix of {} bytes, {total_bytes} bytes total",
+            page.bytes.len()
+        );
+    }
+    if incomplete {
+        let _ = write!(out, "; line {shown_end} incomplete");
+        if !remote_prefix {
+            out.push_str(" — inspect this line with run_command");
+        }
+    } else if !complete && !remote_prefix {
+        if range.is_full_file() || (range.end_line.is_none() && shown_end == end) {
+            let _ = write!(out, "; {total_bytes} bytes total — next start_line={next}; pass start_line/end_line to read more");
+        } else if shown_end < end {
+            let _ = write!(
+                out,
+                "; truncated at byte limit {max_bytes} — next start_line={next}"
+            );
+        }
+    }
+    out.push(']');
+    Ok((out, range.is_full_file() && complete))
+}
+
 fn read_single_file(
     rel: &str,
     args: &Value,
-    read: &impl Fn(&str, usize) -> Result<ReadPayload, String>,
+    read: &impl Fn(&str, usize, &ReadRangeKey) -> Result<ReadPayload, String>,
     dedup: Option<&ReadDedupContext<'_>>,
     staged_out: &mut Vec<ReadFileImageBlock>,
 ) -> Result<String, String> {
     let range_key = ReadRangeKey::from_args(args);
-    let max_bytes = range_key.max_bytes;
-    let start_line = range_key.start_line;
-    let end_line = range_key.end_line;
-    let max_lines = range_key.max_lines;
-
-    // If a line range beyond the default byte window is explicitly requested,
-    // allow reading up to HARD_READ_MAX_BYTES before slicing the requested lines.
-    let read_cap = if start_line.is_some() || end_line.is_some() {
+    // Registered workspaces expose a bounded prefix rather than a file handle.
+    let read_cap = if range_key.start_line.is_some() || range_key.end_line.is_some() {
         HARD_READ_MAX_BYTES
     } else {
-        max_bytes
+        range_key.max_bytes
     };
-    let mut payload = read(rel, read_cap)?;
-    if let Some(mut img_info) = detect_image_magic(&payload.bytes) {
+    let mut payload = read(rel, read_cap, &range_key)?;
+    if let Some(mut img_info) =
+        detect_image_magic(&payload.bytes).filter(|_| payload.skipped_lines == 0)
+    {
         if payload.total_bytes > MAX_INLINE_IMAGE_BYTES as u64 {
             return Err(format!(
                 "Error reading {rel}: image file ({}, {} bytes) exceeds {} byte inline image limit",
                 img_info.mime, payload.total_bytes, MAX_INLINE_IMAGE_BYTES
             ));
         }
+        if payload.truncated && payload.local_meta.is_some() {
+            return Err(format!("Error reading {rel}: image changed while reading"));
+        }
         if payload.truncated {
             let full_cap = usize::try_from(payload.total_bytes).unwrap_or(MAX_INLINE_IMAGE_BYTES);
-            payload = read(rel, full_cap)?;
+            payload = read(rel, full_cap, &range_key)?;
             if payload.truncated {
                 return Err(format!(
                     "Error reading {rel}: image file ({}, {} bytes) exceeds readable inline byte ceiling",
@@ -924,10 +1098,10 @@ fn read_single_file(
         ));
     }
 
-    let bytes = payload.bytes;
+    let bytes = &payload.bytes;
     let byte_truncated = payload.truncated;
     let total_bytes = payload.total_bytes;
-    if looks_binary(&bytes) {
+    if payload.local_meta.is_none() && looks_binary(bytes) {
         return Err(format!(
             "Error reading {rel}: binary file detected ({total_bytes} bytes)"
         ));
@@ -935,7 +1109,7 @@ fn read_single_file(
 
     let content_sha256: Option<[u8; 32]> =
         if dedup.is_some_and(|ctx| !ctx.mark_seen_only) && payload.local_meta.is_some() {
-            Some(Sha256::digest(&bytes).into())
+            Some(Sha256::digest(bytes).into())
         } else {
             None
         };
@@ -974,84 +1148,7 @@ fn read_single_file(
         }
     }
 
-    let text = String::from_utf8_lossy(&bytes);
-    let all_lines: Vec<&str> = text.lines().collect();
-    let total_lines = all_lines.len();
-
-    let (result_text, enclosing_full_file) = if range_key.is_full_file() {
-        if total_lines == 0 {
-            (format!("[Showing 0 lines of {rel}]"), !byte_truncated)
-        } else {
-            let max_end = total_lines.min(DEFAULT_READ_MAX_LINES);
-            let mut out = String::new();
-            let mut produced_bytes = 0usize;
-            let mut shown_lines = 0usize;
-            let mut line_truncated = false;
-            for (idx, line) in all_lines[..max_end].iter().enumerate() {
-                let formatted = format!("{:>4}\t{line}\n", idx + 1);
-                if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
-                    line_truncated = true;
-                    break;
-                }
-                out.push_str(&formatted);
-                produced_bytes += formatted.len();
-                shown_lines = idx + 1;
-            }
-            let complete = !byte_truncated && !line_truncated && shown_lines == total_lines;
-            if complete {
-                out.push_str(&format!("[Showing lines 1-{shown_lines} of {total_lines}]"));
-            } else {
-                let next_line = shown_lines.saturating_add(1);
-                out.push_str(&format!(
-                    "[Showing lines 1-{shown_lines} of {total_lines}; {total_bytes} bytes total — next start_line={next_line}; pass start_line/end_line to read more]"
-                ));
-            }
-            (out, complete)
-        }
-    } else {
-        let start_idx = start_line.unwrap_or(1).saturating_sub(1);
-        let end_idx = match (end_line, max_lines) {
-            (Some(end), _) => end.min(total_lines),
-            (None, Some(lim)) => start_idx.saturating_add(lim).min(total_lines),
-            (None, None) => start_idx
-                .saturating_add(DEFAULT_READ_MAX_LINES)
-                .min(total_lines),
-        };
-        if start_idx >= total_lines || start_idx >= end_idx {
-            (
-                format!("File: {rel} (0 lines in requested range; {total_lines} total lines)"),
-                false,
-            )
-        } else {
-            let mut out = String::new();
-            let mut produced_bytes = 0usize;
-            let mut shown_end = start_idx;
-            let mut line_truncated = false;
-            for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
-                let line_no = start_idx + offset + 1;
-                let formatted = format!("{:>4}\t{line}\n", line_no);
-                if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
-                    line_truncated = true;
-                    break;
-                }
-                out.push_str(&formatted);
-                produced_bytes += formatted.len();
-                shown_end = line_no;
-            }
-            let start_1 = start_idx + 1;
-            if line_truncated || byte_truncated {
-                let next_line = shown_end.saturating_add(1);
-                out.push_str(&format!(
-                    "[Showing lines {start_1}-{shown_end} of {total_lines}; truncated at byte limit {max_bytes} — next start_line={next_line}]"
-                ));
-            } else {
-                out.push_str(&format!(
-                    "[Showing lines {start_1}-{shown_end} of {total_lines}]"
-                ));
-            }
-            (out, false)
-        }
-    };
+    let (result_text, enclosing_full_file) = render_text_page(rel, &range_key, &payload)?;
 
     // Never emit a dedup receipt that is larger than (or equal to) the text it replaces.
     if let Some(receipt) = matched_dedup_receipt {
@@ -1154,28 +1251,11 @@ fn tool_read_file_multimodal_with(
 ) -> ReadFileOutput {
     read_files_with(
         args,
-        |rel, read_cap| {
+        |rel, read_cap, range| {
             if rel.starts_with(WORKSPACE_URI_PREFIX) {
                 return read_prefix(rel, read_cap, &registered_read);
             }
-            let resolved = resolve_confined_path(workspace, rel)?;
-            let metadata =
-                fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
-            if metadata.is_dir() {
-                return Err(format_directory_read_error(rel, &resolved));
-            }
-            let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
-                .map_err(|err| format!("Error reading {rel}: {err}"))?;
-            if !looks_binary(&bytes) {
-                super::lsp::warm_session_async(workspace, &resolved);
-            }
-            let mtime_ns = metadata_mtime_ns(&metadata);
-            Ok(ReadPayload {
-                bytes,
-                truncated,
-                total_bytes: metadata.len(),
-                local_meta: Some((resolved, mtime_ns)),
-            })
+            read_local_page(workspace, rel, range)
         },
         dedup,
     )
@@ -1187,7 +1267,7 @@ pub(super) fn tool_read_file_with_prefix(
 ) -> (String, bool) {
     let out = read_files_with(
         args,
-        |relative, limit| read_prefix(relative, limit, &reader),
+        |relative, limit, _| read_prefix(relative, limit, &reader),
         None,
     );
     (out.text, out.is_error)
@@ -1203,6 +1283,7 @@ fn read_prefix(
     let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
     Ok(ReadPayload {
         bytes: prefix.bytes,
+        skipped_lines: 0,
         truncated,
         total_bytes: prefix.total_bytes,
         local_meta: None,
@@ -1211,7 +1292,7 @@ fn read_prefix(
 
 fn read_files_with(
     args: &Value,
-    read: impl Fn(&str, usize) -> Result<ReadPayload, String>,
+    read: impl Fn(&str, usize, &ReadRangeKey) -> Result<ReadPayload, String>,
     dedup: Option<&ReadDedupContext<'_>>,
 ) -> ReadFileOutput {
     let mut staged_images = Vec::new();
@@ -3961,6 +4042,86 @@ mod behavioral_tests {
                 overwrite: false
             } if content == "fn main() {}"
         ));
+    }
+
+    #[test]
+    fn read_file_pages_through_log_lines_past_the_prefix_ceiling() {
+        let ws = TempWorkspace::new("log-tail");
+        let rows = HARD_READ_MAX_BYTES / 100;
+        let mut log = format!("{}\n", "x".repeat(99)).repeat(rows);
+        log.push_str(&"a".repeat(HARD_READ_MAX_BYTES - log.len() - 1));
+        log.push_str("实验完成\r\nfinal score = 0.91");
+        fs::write(ws.path().join("experiment.log"), log).unwrap();
+        let (out, err) = tool_read_file(
+            ws.path(),
+            &json!({"path":"experiment.log","start_line":rows+1,"end_line":rows+2}),
+        );
+        assert!(
+            !err && out.contains("实验完成\n") && out.contains("final score = 0.91"),
+            "{out}"
+        );
+        assert!(!out.contains("truncated"), "{out}");
+        let (tail, err) = tool_read_file(
+            ws.path(),
+            &json!({"path":"experiment.log","offset":rows+2,"limit":1}),
+        );
+        assert!(!err && tail.contains("final score = 0.91"), "{tail}");
+        assert!(tail.contains(&format!("of {}]", rows + 2)), "{tail}");
+    }
+
+    #[test]
+    fn read_file_pages_skip_oversized_lines_without_skipping_any_partial_line() {
+        let ws = TempWorkspace::new("huge-line");
+        let log = format!("first\n{}\nlast\n", "测".repeat(HARD_READ_MAX_BYTES));
+        fs::write(ws.path().join("huge.log"), log).unwrap();
+        for cap in [7, 40] {
+            let (out, err) = tool_read_file(ws.path(), &json!({"path":"huge.log","max_bytes":cap}));
+            assert!(
+                !err && out.contains("first") && out.contains("next start_line=2"),
+                "{out}"
+            );
+            assert!(!out.contains("测") && !out.contains('�'));
+        }
+        let (partial, err) = tool_read_file(
+            ws.path(),
+            &json!({"path":"huge.log","start_line":2,"max_bytes":7}),
+        );
+        assert!(
+            !err && partial.contains("测测\n") && partial.contains("line 2 incomplete"),
+            "{partial}"
+        );
+        assert!(!partial.contains("next start_line=3") && !partial.contains('�'));
+        let (tail, err) =
+            tool_read_file(ws.path(), &json!({"path":"huge.log","offset":3,"limit":1}));
+        assert!(!err && tail.contains("   3\tlast\n"), "{tail}");
+    }
+
+    #[test]
+    fn read_file_pages_report_registered_prefix_limits_instead_of_false_eof() {
+        let reader = |_: &str, _: usize| {
+            Ok(FilePrefix {
+                bytes: b"first\npartial".to_vec(),
+                total_bytes: 100,
+            })
+        };
+        let (out, err) =
+            tool_read_file_with_prefix(&json!({"path":"remote.log","start_line":3}), reader);
+        assert!(
+            err && out.contains("prefix") && !out.contains("0 lines"),
+            "{out}"
+        );
+        let (out, err) = tool_read_file_with_prefix(
+            &json!({"path":"remote.log","start_line":1,"end_line":2}),
+            reader,
+        );
+        assert!(
+            !err && out.contains("first") && out.contains("prefix"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("of 2") && !out.contains("next start_line=3"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -101,6 +101,19 @@ claim the process, the accepted transfer returns a background command id, and
 the process remains under server shutdown supervision. A composition without
 that registry returns a typed refusal; it never fabricates a background id.
 
+## Reading command logs
+
+Spilled experiments can run past the byte budget of a single tool response.
+For local `read_file` and `read_files` ranges, `tools/fs_ops.rs` opens one
+confined descriptor, skips earlier lines in a buffered stream and bounds
+the selected page by the existing byte and line limits. The descriptor's
+initial length bounds the scan even while a command appends output.
+An unfinished line stays available on the next page. A single oversized
+record gets an explicit incomplete-line notice. Registered workspaces
+expose a file prefix, so the reader reports unavailable ranges and only
+states a line total when it has reached EOF. Reading a fixed prefix for
+every local range would make the rest of a log unreachable.
+
 ## Persistence discipline
 
 - Every durable write carries an explicit owner id and an idempotency key.

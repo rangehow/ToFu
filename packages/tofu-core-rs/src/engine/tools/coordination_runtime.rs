@@ -2465,38 +2465,20 @@ pub(super) fn tool_delegate_project_work(
         .flatten();
         let ledger =
             super::resource_brief::load_supply_health(cc.storage.client, cc.storage.owner_user_id);
-        let routing_req = json!({
-            "owner_user_id": cc.storage.owner_user_id,
-            "tenant_id": "",
-        });
-        let routing_authority = cc
-            .storage
-            .client
-            .query("model_routing.get", routing_req.as_object(), None, None)
-            .ok();
-        let known_credentials = routing_authority
-            .as_ref()
-            .filter(|val| !val.is_null())
-            .map(known_credentials_from_routing_authority);
-        let empty_authority = Value::Object(serde_json::Map::new());
-        let units = super::resource_brief::collect_owner_supply_units_with_authority(
-            cc.storage.client,
-            cc.data_root,
-            cc.storage.owner_user_id,
-            Some(
-                routing_authority
-                    .as_ref()
-                    .filter(|val| !val.is_null())
-                    .unwrap_or(&empty_authority),
-            ),
-        );
+        let (units, known_credentials) =
+            super::resource_brief::collect_owner_supply_and_credentials_with_authority(
+                cc.storage.client,
+                cc.data_root,
+                cc.storage.owner_user_id,
+                None,
+            );
         let (planned_primary, planned_fallbacks) = select_native_supply_models(
             &units,
             effective_wc,
             charter.strategy,
             parent_family.as_deref(),
             &ledger,
-            known_credentials.as_ref(),
+            Some(&known_credentials),
             now_ms,
         );
         if matches!(
@@ -4734,23 +4716,6 @@ fn infer_worker_work_class(
         return WorkClass::DeepReasoning;
     }
     WorkClass::StandardCoding
-}
-
-fn known_credentials_from_routing_authority(
-    authority: &Value,
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    let mut known = std::collections::BTreeMap::new();
-    for provider in tofu_resource_fabric::supply::project_routing_provider_supply(authority, |_| {
-        (
-            tofu_resource_fabric::supply::RoutingProviderKind::Standalone,
-            None,
-        )
-    }) {
-        if !provider.credential_health_keys.is_empty() {
-            known.insert(provider.provider_id, provider.credential_health_keys);
-        }
-    }
-    known
 }
 
 fn select_native_supply_models(
@@ -10401,12 +10366,12 @@ mod supply_and_liveness_tests {
     use super::super::tool_role_policy::SessionRole;
     use super::{
         binding_key, enqueue_live_turn, find_assignment, infer_worker_work_class,
-        known_credentials_from_routing_authority, merge_enqueued_assignment_doc,
-        normalize_project_path, now_unix_ms, reconcile_orphaned_delegated_workers, record_put,
-        release_dependent_assignments, router_home_path, select_native_supply_models,
-        settle_delegated_worker_attempt, tool_get_conversation, tool_request_user_decision,
-        tool_send_project_message, worker_assignment_key, worker_wake_command_id,
-        CoordinationContext, COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
+        merge_enqueued_assignment_doc, normalize_project_path, now_unix_ms,
+        reconcile_orphaned_delegated_workers, record_put, release_dependent_assignments,
+        router_home_path, select_native_supply_models, settle_delegated_worker_attempt,
+        tool_get_conversation, tool_request_user_decision, tool_send_project_message,
+        worker_assignment_key, worker_wake_command_id, CoordinationContext,
+        COORDINATION_BINDING_NAMESPACE, WORKER_ASSIGNMENT_NAMESPACE,
     };
 
     const TENANT_ID: u64 = 1;
@@ -12268,7 +12233,23 @@ mod supply_and_liveness_tests {
                 ]
             }
         });
-        let known = known_credentials_from_routing_authority(&authority);
+        let client = StorageV2Client::new(ClientConfig::new(
+            "127.0.0.1",
+            1,
+            SECRET,
+            OWNER_ID,
+            Some(TENANT_ID),
+        ))
+        .expect("build unused client for preloaded authority");
+        let (projected_units, known) =
+            super::super::resource_brief::collect_owner_supply_and_credentials_with_authority(
+                &client,
+                None,
+                OWNER_ID,
+                Some(&authority),
+            );
+        assert!(projected_units.iter().any(|u| u.id == "provider:prov_a"));
+        assert!(projected_units.iter().any(|u| u.id == "provider:prov_b"));
         let mut ledger = SupplyHealthLedger::default();
         let now_ms = 1_000_000_i64;
         ledger.record_quota_exhausted_until(

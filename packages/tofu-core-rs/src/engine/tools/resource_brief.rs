@@ -371,7 +371,7 @@ pub fn collect_owner_supply_units_with_authority(
     .0
 }
 
-fn collect_owner_supply_and_credentials_with_authority(
+pub(super) fn collect_owner_supply_and_credentials_with_authority(
     client: &StorageV2Client,
     data_root: Option<&Path>,
     owner_user_id: u64,

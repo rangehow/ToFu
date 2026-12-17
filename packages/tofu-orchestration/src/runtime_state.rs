@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::events::py_round_2;
@@ -698,22 +697,18 @@ pub fn classifier_choice(verdict: &str, labels: &Map<String, Value>) -> Option<S
         }
         // Equivalent to Python's `(?<!\w)re.escape(label)(?!\w)` without lookaround:
         // scan occurrences and check adjacent chars for `char::is_alphanumeric() || c == '_'`.
-        let escaped = regex::escape(&label);
-        if let Ok(re) = Regex::new(&escaped) {
-            for m in re.find_iter(&text) {
-                let start = m.start();
-                let end = m.end();
-                let prev_is_word = text[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                let next_is_word = text[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
-                if !prev_is_word && !next_is_word {
-                    matches.push((target.clone(), start, end));
-                }
+        for (start, _) in text.match_indices(&label) {
+            let end = start + label.len();
+            let prev_is_word = text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let next_is_word = text[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !prev_is_word && !next_is_word {
+                matches.push((target.clone(), start, end));
             }
         }
     }
@@ -783,4 +778,74 @@ and produce a minimal DELTA to the existing plan — do not rewrite or grow it."
     }
     node_obj.insert("params".into(), Value::Object(filtered_params));
     (Value::Object(node_obj), context_parts.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_of(val: Value) -> Map<String, Value> {
+        val.as_object().expect("json object").clone()
+    }
+
+    #[test]
+    fn classifier_choice_handles_metacharacters_empty_labels_and_repeated_occurrences() {
+        let labels = map_of(json!({
+            "t_yes": "[yes]",
+            "t_plus": "a+b",
+            "t_ok": "(ok)",
+            "t_empty": "",
+            "t_space": "   ",
+        }));
+
+        // Literal metacharacters match case-insensitively and empty/blank labels are ignored.
+        assert_eq!(
+            classifier_choice("Pick [YES] please.", &labels),
+            Some("t_yes".to_string())
+        );
+        assert_eq!(
+            classifier_choice("Result is A+B.", &labels),
+            Some("t_plus".to_string())
+        );
+        assert_eq!(
+            classifier_choice("Status: (OK)!", &labels),
+            Some("t_ok".to_string())
+        );
+
+        // Regex metacharacters are NOT interpreted as patterns.
+        assert_eq!(classifier_choice("aaab", &labels), None);
+        assert_eq!(classifier_choice("y e s", &labels), None);
+        assert_eq!(classifier_choice("ok", &labels), None);
+
+        // Adjacent word characters suppress matches.
+        assert_eq!(classifier_choice("foo[yes]bar", &labels), None);
+        assert_eq!(classifier_choice("xa+by", &labels), None);
+        assert_eq!(classifier_choice("x(ok)1", &labels), None);
+
+        // Repeated occurrences of the same target remain unambiguous.
+        assert_eq!(
+            classifier_choice("[yes] — confirmed [YES] again [yes]!", &labels),
+            Some("t_yes".to_string())
+        );
+        assert_eq!(
+            classifier_choice("a+b then a+b", &labels),
+            Some("t_plus".to_string())
+        );
+
+        // Distinct matching targets remain ambiguous.
+        assert_eq!(classifier_choice("[yes] or (ok)", &labels), None);
+
+        // Longer enclosing label wins over contained shorter label.
+        let nested = map_of(json!({"short": "a+b", "long": "a+b+c"}));
+        assert_eq!(
+            classifier_choice("choose a+b+c now", &nested),
+            Some("long".to_string())
+        );
+        assert_eq!(classifier_choice("either a+b or a+b+c", &nested), None);
+
+        // Self-overlapping literal with repeated occurrences.
+        let overlap = map_of(json!({"pp": "++"}));
+        assert_eq!(classifier_choice("+++", &overlap), Some("pp".to_string()));
+        assert_eq!(classifier_choice("a++b", &overlap), None);
+    }
 }

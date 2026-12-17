@@ -1,8 +1,6 @@
 //! Desktop/mobile devices, MCP servers, resource fabric, browser, and skills routes.
 
-use super::{
-    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
-};
+use super::{route, v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
 const BROWSER_EXTENSION_PACKAGE: Owner = owner!("routes/browser/extension_package");
 const BROWSER_WITH_EXTENSION_PACKAGE: Owner =
@@ -34,35 +32,35 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&["legacy"], "Download the paired browser extension")
         .raw_success()
         .handler(BROWSER_EXTENSION_PACKAGE, "browser_download"),
-    route("DELETE", "/api/browser/file-transfers/<transfer_id>", Authenticated)
+    route("DELETE", "/api/browser/file-transfers/<transfer_id>", Require(&["agents:bridge"]))
         .operation("browser_browser_file_transfer_abort_delete")
         .openapi_path("/api/browser/file-transfers/{transfer_id}")
         .describe(&["legacy"], "browser.browser_file_transfer_abort")
         .undocumented()
         .bridge()
         .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_abort"),
-    route("PUT", "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>", Authenticated)
+    route("PUT", "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>", Require(&["agents:bridge"]))
         .operation("browser_browser_file_transfer_chunk_put")
         .openapi_path("/api/browser/file-transfers/{transfer_id}/chunks/{sequence}")
         .describe(&["legacy"], "browser.browser_file_transfer_chunk")
         .undocumented()
         .bridge()
         .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_chunk"),
-    route("POST", "/api/browser/file-transfers/<transfer_id>/complete", Authenticated)
+    route("POST", "/api/browser/file-transfers/<transfer_id>/complete", Require(&["agents:bridge"]))
         .operation("browser_browser_file_transfer_complete_post")
         .openapi_path("/api/browser/file-transfers/{transfer_id}/complete")
         .describe(&["legacy"], "browser.browser_file_transfer_complete")
         .undocumented()
         .bridge()
         .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_complete"),
-    route("POST", "/api/browser/file-transfers/<transfer_id>/start", Authenticated)
+    route("POST", "/api/browser/file-transfers/<transfer_id>/start", Require(&["agents:bridge"]))
         .operation("browser_browser_file_transfer_start_post")
         .openapi_path("/api/browser/file-transfers/{transfer_id}/start")
         .describe(&["legacy"], "browser.browser_file_transfer_start")
         .undocumented()
         .bridge()
         .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_start"),
-    route("POST", "/api/browser/poll", Authenticated)
+    route("POST", "/api/browser/poll", Require(&["agents:bridge"]))
         .operation("browser_browser_poll_post")
         .describe(&["legacy"], "browser.browser_poll")
         .undocumented()
@@ -78,7 +76,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_desktop_v4_desktop_pair_15_post")
         .describe(&["capabilities"], "Exchange a pairing code for a bridge token")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_pair"),
-    route("POST", "/api/desktop/poll", Authenticated)
+    route("POST", "/api/desktop/poll", Require(&["agents:bridge"]))
         .operation("desktop_desktop_poll_post")
         .describe(&["legacy"], "desktop.desktop_poll")
         .undocumented()
@@ -112,23 +110,23 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .scope(None)
         .bridge()
         .handler(DESKTOP_WORKSPACE, "stream"),
-    v4("GET", "/api/v4/browser/access", Authenticated)
+    v4("GET", "/api/v4/browser/access", Require(&["admin"]))
         .operation("api_v1_browser_v4_browser_access_get_3_get")
         .describe(&["browser"], "Get browser domain access policy")
         .handler(BROWSER_WITH_WS, "browser_access_get"),
-    v4("PUT", "/api/v4/browser/access", Authenticated)
+    v4("PUT", "/api/v4/browser/access", Require(&["admin"]))
         .operation("api_v1_browser_v4_browser_access_put_4_put")
         .describe(&["browser"], "Update browser domain access policy")
         .handler(BROWSER_WITH_WS, "browser_access_put"),
-    v4("GET", "/api/v4/browser/adapters", Authenticated)
+    v4("GET", "/api/v4/browser/adapters", Require(&["agents:browser"]))
         .operation("api_v1_browser_v4_browser_adapters_5_get")
         .describe(&["browser"], "List browser site adapters and health")
         .handler(BROWSER_WITH_WS, "browser_adapters"),
-    v4("GET", "/api/v4/browser/clients", Authenticated)
+    v4("GET", "/api/v4/browser/clients", Require(&["agents:browser"]))
         .operation("api_v1_browser_v4_browser_clients_1_get")
         .describe(&["capabilities"], "List connected browser extension clients")
         .handler(BROWSER_WITH_WS, "browser_clients"),
-    v4("GET", "/api/v4/browser/credit-hub-quota", Authenticated)
+    v4("GET", "/api/v4/browser/credit-hub-quota", Require(&["agents:browser"]))
         .operation("api_v1_browser_v4_browser_credit_hub_quota_2_get")
         .describe(&["capabilities"], "Latest CatPaw Credit-Hub quota snapshot")
         .handler(BROWSER_WITH_WS, "browser_credit_hub_quota"),
@@ -136,27 +134,27 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_browser_v4_browser_open_extensions_7_post")
         .describe(&["capabilities"], "Open the local Chromium-family browser at its extensions page")
         .handler(BROWSER_WITH_WS, "browser_open_extensions"),
-    v4("GET", "/api/v4/browser/status", Authenticated)
+    v4("GET", "/api/v4/browser/status", Require(&["agents:browser"]))
         .operation("api_v1_browser_v4_browser_status_0_get")
         .describe(&["capabilities"], "Browser-extension connection status")
         .handler(BROWSER_WITH_WS, "browser_status"),
-    v4("GET", "/api/v4/browser/test", Authenticated)
+    v4("GET", "/api/v4/browser/test", Require(&["agents:browser"]))
         .operation("api_v1_browser_v4_browser_test_6_get")
         .describe(&["capabilities"], "Browser bridge round-trip probe")
         .handler(BROWSER_WITH_WS, "browser_test"),
-    v4("GET", "/api/v4/desktop/build", Authenticated)
+    v4("GET", "/api/v4/desktop/build", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_build_6_get")
         .describe(&["capabilities"], "Inspect (GET) or kick (POST) an on-server desktop build")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_build"),
-    v4("POST", "/api/v4/desktop/build", Authenticated)
+    v4("POST", "/api/v4/desktop/build", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_build_6_post")
         .describe(&["capabilities"], "Inspect (GET) or kick (POST) an on-server desktop build")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_build"),
-    v4("GET", "/api/v4/desktop/client-diag", Authenticated)
+    v4("GET", "/api/v4/desktop/client-diag", Require(&["capabilities"]))
         .operation("api_v1_desktop_v4_desktop_client_diag_list_9_get")
         .describe(&["capabilities"], "List recent pasted agent-diagnostics bundles")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_client_diag_list"),
-    v4("POST", "/api/v4/desktop/client-diag", Authenticated)
+    v4("POST", "/api/v4/desktop/client-diag", Require(&["capabilities"]))
         .operation("api_v1_desktop_v4_desktop_client_diag_submit_8_post")
         .describe(&["capabilities"], "Store a pasted agent-diagnostics bundle")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_client_diag_submit"),
@@ -169,175 +167,175 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/desktop/device-waits/{wait_id}/cancel")
         .describe(&["capabilities"], "Cancel one of the caller's device waits")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_device_wait_cancel"),
-    v4("GET", "/api/v4/desktop/devices", Authenticated)
+    v4("GET", "/api/v4/desktop/devices", Require(&["capabilities"]))
         .operation("api_v1_desktop_v4_desktop_devices_11_get")
         .describe(&["capabilities"], "Devices page: the caller's agents + their bridge tokens")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_devices"),
-    v4("GET", "/api/v4/desktop/download/<path:filename>", Authenticated)
+    v4("GET", "/api/v4/desktop/download/<path:filename>", Require(&["capabilities"]))
         .operation("api_v1_desktop_v4_desktop_download_7_get")
         .openapi_path("/api/v4/desktop/download/{filename}")
         .describe(&["capabilities"], "Download a server-hosted desktop installer")
         .raw_success()
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_download"),
-    v4("GET", "/api/v4/desktop/nodes", Authenticated)
+    v4("GET", "/api/v4/desktop/nodes", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_nodes_1_get")
         .describe(&["capabilities"], "List the caller's nodes (this machine and other machines)")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_nodes"),
-    v4("DELETE", "/api/v4/desktop/nodes/<node_id>", Authenticated)
+    v4("DELETE", "/api/v4/desktop/nodes/<node_id>", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_node_remove_5_delete")
         .openapi_path("/api/v4/desktop/nodes/{node_id}")
         .describe(&["capabilities"], "Remove one of the caller's nodes")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_remove"),
-    v4("PATCH", "/api/v4/desktop/nodes/<node_id>", Authenticated)
+    v4("PATCH", "/api/v4/desktop/nodes/<node_id>", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_node_rename_4_patch")
         .openapi_path("/api/v4/desktop/nodes/{node_id}")
         .describe(&["capabilities"], "Rename one of the caller's nodes")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_rename"),
-    v4("POST", "/api/v4/desktop/nodes/<node_id>/confirm", Authenticated)
+    v4("POST", "/api/v4/desktop/nodes/<node_id>/confirm", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_node_confirm_2_post")
         .openapi_path("/api/v4/desktop/nodes/{node_id}/confirm")
         .describe(&["capabilities"], "Confirm a node that redeemed a pairing")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_confirm"),
-    v4("POST", "/api/v4/desktop/nodes/<node_id>/reject", Authenticated)
+    v4("POST", "/api/v4/desktop/nodes/<node_id>/reject", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_node_reject_3_post")
         .openapi_path("/api/v4/desktop/nodes/{node_id}/reject")
         .describe(&["capabilities"], "Reject a node that redeemed a pairing")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_reject"),
-    v4("POST", "/api/v4/desktop/pair-code", Authenticated)
+    v4("POST", "/api/v4/desktop/pair-code", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_pair_code_mint_14_post")
         .describe(&["capabilities"], "Mint a one-time pairing link (and its 6-digit code)")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_pair_code_mint"),
-    v4("GET", "/api/v4/desktop/status", Authenticated)
+    v4("GET", "/api/v4/desktop/status", Require(&["capabilities"]))
         .operation("api_v1_desktop_v4_desktop_status_0_get")
         .describe(&["capabilities"], "Node presence and setup status for the Local Control panel")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_status"),
-    v4("GET", "/api/v4/desktop/streams/<cmd_id>", Authenticated)
+    v4("GET", "/api/v4/desktop/streams/<cmd_id>", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_stream_10_get")
         .openapi_path("/api/v4/desktop/streams/{cmd_id}")
         .describe(&["v4"], "api_v1_desktop_v4.desktop_stream_10")
         .undocumented()
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_stream"),
-    v4("POST", "/api/v4/desktop/token", Authenticated)
+    v4("POST", "/api/v4/desktop/token", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_token_mint_16_post")
         .describe(&["capabilities"], "Mint a per-user bridge token (scope agents:bridge)")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_token_mint"),
-    v4("DELETE", "/api/v4/desktop/token/<key_id>", Authenticated)
+    v4("DELETE", "/api/v4/desktop/token/<key_id>", Require(&["admin"]))
         .operation("api_v1_desktop_v4_desktop_token_revoke_17_delete")
         .openapi_path("/api/v4/desktop/token/{key_id}")
         .describe(&["capabilities"], "Revoke one of the caller's OWN bridge tokens")
         .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_token_revoke"),
-    v4("PUT", "/api/v4/devices/<node_id>/ceiling", Authenticated)
+    v4("PUT", "/api/v4/devices/<node_id>/ceiling", Require(&["admin"]))
         .operation("api_v1_devices_v4_device_ceiling_1_put")
         .openapi_path("/api/v4/devices/{node_id}/ceiling")
         .describe(&["capabilities"], "Set the Home permission ceiling of one of the caller's devices")
         .handler(DEVICES, "device_ceiling"),
-    v4("GET", "/api/v4/devices/defaults", Authenticated)
+    v4("GET", "/api/v4/devices/defaults", Require(&["admin"]))
         .operation("api_v1_devices_v4_device_defaults_2_get")
         .describe(&["capabilities"], "The caller's default device per kind")
         .handler(DEVICES, "device_defaults"),
-    v4("PUT", "/api/v4/devices/defaults", Authenticated)
+    v4("PUT", "/api/v4/devices/defaults", Require(&["admin"]))
         .operation("api_v1_devices_v4_update_device_defaults_3_put")
         .describe(&["capabilities"], "Mark or clear the caller's default device per kind")
         .handler(DEVICES, "update_device_defaults"),
-    v4("GET", "/api/v4/devices/fabric", Authenticated)
+    v4("GET", "/api/v4/devices/fabric", Require(&["capabilities"]))
         .operation("api_v1_devices_v4_device_fabric_4_get")
         .describe(&["capabilities"], "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)")
         .handler(DEVICES_FABRIC, "get"),
-    v4("PUT", "/api/v4/devices/fabric/config", Authenticated)
+    v4("PUT", "/api/v4/devices/fabric/config", Require(&["admin"]))
         .operation("api_v1_devices_v4_update_device_fabric_config_5_put")
         .describe(&["capabilities"], "Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants, services, network exports)")
         .handler(DEVICES_FABRIC, "put"),
-    v4("POST", "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover", Authenticated)
+    v4("POST", "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover", Require(&["admin"]))
         .operation("api_v1_devices_v4_discover_ssh_host_6_post")
         .openapi_path("/api/v4/devices/fabric/ssh-hosts/{node_id}/discover")
         .describe(&["capabilities"], "Run basic read-only discovery on an owner-registered SSH host without installing ToFu")
         .handler(DEVICES_FABRIC, "discover_ssh_host"),
-    v4("GET", "/api/v4/devices/permissions", Authenticated)
+    v4("GET", "/api/v4/devices/permissions", Require(&["capabilities"]))
         .operation("api_v1_devices_v4_device_permissions_0_get")
         .describe(&["capabilities"], "The Home ceiling, device switch and effective permissions of the caller's devices")
         .handler(DEVICES, "device_permissions"),
-    v4("GET", "/api/v4/mcp/catalog", Authenticated)
+    v4("GET", "/api/v4/mcp/catalog", Require(&["admin"]))
         .operation("api_v1_mcp_v4_get_catalog_v1_7_get")
         .describe(&["mcp"], "Curated MCP server catalog")
         .handler(MCP, "get_catalog_v1"),
-    v4("POST", "/api/v4/mcp/catalog/install", Authenticated)
+    v4("POST", "/api/v4/mcp/catalog/install", Require(&["admin"]))
         .operation("api_v1_mcp_v4_install_from_catalog_v1_8_post")
         .describe(&["mcp"], "One-click install + connect")
         .handler(MCP, "install_from_catalog_v1"),
-    v4("GET", "/api/v4/mcp/catalog/install/status", Authenticated)
+    v4("GET", "/api/v4/mcp/catalog/install/status", Require(&["admin"]))
         .operation("api_v1_mcp_v4_install_status_v1_9_get")
         .describe(&["mcp"], "Poll an async catalog install")
         .handler(MCP, "install_status_v1"),
-    v4("POST", "/api/v4/mcp/catalog/uninstall", Authenticated)
+    v4("POST", "/api/v4/mcp/catalog/uninstall", Require(&["admin"]))
         .operation("api_v1_mcp_v4_uninstall_from_catalog_v1_10_post")
         .describe(&["mcp"], "Uninstall (soft by default)")
         .handler(MCP, "uninstall_from_catalog_v1"),
-    v4("POST", "/api/v4/mcp/connect", Authenticated)
+    v4("POST", "/api/v4/mcp/connect", Require(&["admin"]))
         .operation("api_v1_mcp_v4_connect_servers_v1_3_post")
         .describe(&["mcp"], "Connect MCP server(s)")
         .handler(MCP, "connect_servers_v1"),
-    v4("POST", "/api/v4/mcp/disconnect", Authenticated)
+    v4("POST", "/api/v4/mcp/disconnect", Require(&["admin"]))
         .operation("api_v1_mcp_v4_disconnect_servers_v1_4_post")
         .describe(&["mcp"], "Disconnect MCP server(s)")
         .handler(MCP, "disconnect_servers_v1"),
-    v4("GET", "/api/v4/mcp/servers", Authenticated)
+    v4("GET", "/api/v4/mcp/servers", Require(&["admin"]))
         .operation("api_v1_mcp_v4_list_servers_v1_0_get")
         .describe(&["mcp"], "List configured MCP servers")
         .handler(MCP, "list_servers_v1"),
-    v4("POST", "/api/v4/mcp/servers", Authenticated)
+    v4("POST", "/api/v4/mcp/servers", Require(&["admin"]))
         .operation("api_v1_mcp_v4_upsert_server_v1_1_post")
         .describe(&["mcp"], "Add or update a server config")
         .handler(MCP, "upsert_server_v1"),
-    v4("DELETE", "/api/v4/mcp/servers/<name>", Authenticated)
+    v4("DELETE", "/api/v4/mcp/servers/<name>", Require(&["admin"]))
         .operation("api_v1_mcp_v4_delete_server_v1_2_delete")
         .openapi_path("/api/v4/mcp/servers/{name}")
         .describe(&["mcp"], "Remove a server config (disconnects first)")
         .handler(MCP, "delete_server_v1"),
-    v4("PUT", "/api/v4/mcp/servers/<name>/tools", Authenticated)
+    v4("PUT", "/api/v4/mcp/servers/<name>/tools", Require(&["admin"]))
         .operation("api_v1_mcp_v4_set_server_tools_v1_6_put")
         .openapi_path("/api/v4/mcp/servers/{name}/tools")
         .describe(&["mcp"], "Set per-tool enable/disable on a server")
         .handler(MCP, "set_server_tools_v1"),
-    v4("GET", "/api/v4/mcp/tools", Authenticated)
+    v4("GET", "/api/v4/mcp/tools", Require(&["admin"]))
         .operation("api_v1_mcp_v4_list_tools_v1_5_get")
         .describe(&["mcp"], "List discovered MCP tools")
         .handler(MCP, "list_tools_v1"),
-    v4("GET", "/api/v4/mcp/updates", Authenticated)
+    v4("GET", "/api/v4/mcp/updates", Require(&["admin"]))
         .operation("api_v1_mcp_v4_check_updates_v1_11_get")
         .describe(&["mcp"], "Check installed servers for upstream updates")
         .handler(MCP, "check_updates_v1"),
-    v4("POST", "/api/v4/mcp/updates/apply", Authenticated)
+    v4("POST", "/api/v4/mcp/updates/apply", Require(&["admin"]))
         .operation("api_v1_mcp_v4_apply_update_v1_12_post")
         .describe(&["mcp"], "Pin a server to the latest upstream release and reconnect")
         .handler(MCP, "apply_update_v1"),
-    v4("GET", "/api/v4/mobile/android", Authenticated)
+    v4("GET", "/api/v4/mobile/android", Require(&["admin"]))
         .operation("api_v1_mobile_v4_mobile_android_page_v1_2_get")
         .describe(&["mobile"], "Scan-to-install page for the local Android APK")
         .raw_success()
         .handler(MOBILE, "mobile_android_page_v1"),
-    v4("GET", "/api/v4/mobile/android/apk", Authenticated)
+    v4("GET", "/api/v4/mobile/android/apk", Require(&["mobile:apk"]))
         .operation("api_v1_mobile_v4_mobile_android_apk_v1_0_get")
         .describe(&["mobile"], "Download the locally built Android APK")
         .raw_success()
         .handler(MOBILE, "mobile_android_apk_v1"),
-    v4("GET", "/api/v4/mobile/android/link", Authenticated)
+    v4("GET", "/api/v4/mobile/android/link", Require(&["admin"]))
         .operation("api_v1_mobile_v4_mobile_android_link_v1_1_get")
         .describe(&["mobile"], "Absolute download URL + QR for the local Android APK")
         .handler(MOBILE, "mobile_android_link_v1"),
-    v4("GET", "/api/v4/mobile/client-report", Authenticated)
+    v4("GET", "/api/v4/mobile/client-report", Require(&["admin"]))
         .operation("api_v1_client_support_v4_mobile_client_report_list_v1_1_get")
         .describe(&["mobile"], "List recent native client support reports")
         .handler(CLIENT_SUPPORT, "mobile_client_report_list_v1"),
-    v4("POST", "/api/v4/mobile/client-report", Authenticated)
+    v4("POST", "/api/v4/mobile/client-report", Require(&["admin"]))
         .operation("api_v1_client_support_v4_mobile_client_report_post_v1_0_post")
         .describe(&["mobile"], "Ingest a native client support report")
         .handler(CLIENT_SUPPORT, "mobile_client_report_post_v1"),
-    v4("GET", "/api/v4/mobile/connect", Authenticated)
+    v4("GET", "/api/v4/mobile/connect", Require(&["admin"]))
         .operation("api_v1_mobile_v4_mobile_connect_page_v1_4_get")
         .describe(&["mobile"], "Scan-to-connect page for this Tofu server")
         .raw_success()
         .handler(MOBILE, "mobile_connect_page_v1"),
-    v4("GET", "/api/v4/mobile/connect/link", Authenticated)
+    v4("GET", "/api/v4/mobile/connect/link", Require(&["admin"]))
         .operation("api_v1_mobile_v4_mobile_connect_link_v1_3_get")
         .describe(&["mobile"], "Build a Tofu connect deep link and QR for a server address")
         .handler(MOBILE, "mobile_connect_link_v1"),
@@ -541,58 +539,58 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("resource_workspace_move_recheck")
         .describe(&["capabilities"], "Recheck a pinned workspace move")
         .handler(DEVICES_FABRIC, "workspace_move_preflight"),
-    v4("GET", "/api/v4/skills", Authenticated)
+    v4("GET", "/api/v4/skills", Require(&["capabilities"]))
         .operation("api_v1_skills_v4_list_skills_v1_0_get")
         .describe(&["skills"], "List installed skill packages")
         .handler(SKILLS, "list_skills_v1"),
-    v4("DELETE", "/api/v4/skills/<skill_id>", Authenticated)
+    v4("DELETE", "/api/v4/skills/<skill_id>", Require(&["admin"]))
         .operation("api_v1_skills_v4_uninstall_skill_v1_1_delete")
         .openapi_path("/api/v4/skills/{skill_id}")
         .describe(&["skills"], "Uninstall a skill package")
         .handler(SKILLS, "uninstall_skill_v1"),
-    v4("GET", "/api/v4/skills/<skill_id>/env", Authenticated)
+    v4("GET", "/api/v4/skills/<skill_id>/env", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_env_status_v1_4_get")
         .openapi_path("/api/v4/skills/{skill_id}/env")
         .describe(&["skills"], "Skill env bindings status (redacted)")
         .handler(SKILLS, "skill_env_status_v1"),
-    v4("PUT", "/api/v4/skills/<skill_id>/env", Authenticated)
+    v4("PUT", "/api/v4/skills/<skill_id>/env", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_env_set_v1_5_put")
         .openapi_path("/api/v4/skills/{skill_id}/env")
         .describe(&["skills"], "Set a skill env binding (vault-backed)")
         .handler(SKILLS, "skill_env_set_v1"),
-    v4("DELETE", "/api/v4/skills/<skill_id>/env/<env_name>", Authenticated)
+    v4("DELETE", "/api/v4/skills/<skill_id>/env/<env_name>", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_env_delete_v1_6_delete")
         .openapi_path("/api/v4/skills/{skill_id}/env/{env_name}")
         .describe(&["skills"], "Delete a skill env binding")
         .handler(SKILLS, "skill_env_delete_v1"),
-    v4("GET", "/api/v4/skills/<skill_id>/files", Authenticated)
+    v4("GET", "/api/v4/skills/<skill_id>/files", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_files_v1_3_get")
         .openapi_path("/api/v4/skills/{skill_id}/files")
         .describe(&["skills"], "List files inside an installed skill package")
         .handler(SKILLS, "skill_files_v1"),
-    v4("POST", "/api/v4/skills/<skill_id>/scope", Authenticated)
+    v4("POST", "/api/v4/skills/<skill_id>/scope", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_scope_v1_7_post")
         .openapi_path("/api/v4/skills/{skill_id}/scope")
         .describe(&["skills"], "Move skill files to an explicit destination")
         .handler(SKILLS, "skill_scope_v1"),
-    v4("POST", "/api/v4/skills/<skill_id>/toggle", Authenticated)
+    v4("POST", "/api/v4/skills/<skill_id>/toggle", Require(&["admin"]))
         .operation("api_v1_skills_v4_toggle_skill_v1_2_post")
         .openapi_path("/api/v4/skills/{skill_id}/toggle")
         .describe(&["skills"], "Enable / disable a skill package")
         .handler(SKILLS, "toggle_skill_v1"),
-    v4("GET", "/api/v4/skills/catalog", Authenticated)
+    v4("GET", "/api/v4/skills/catalog", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_catalog_v1_9_get")
         .describe(&["skills"], "Curated skill catalog")
         .handler(SKILLS, "skill_catalog_v1"),
-    v4("POST", "/api/v4/skills/catalog/install", Authenticated)
+    v4("POST", "/api/v4/skills/catalog/install", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_catalog_install_v1_11_post")
         .describe(&["skills"], "Install or update a skill package from a verified catalog")
         .handler(SKILLS, "skill_catalog_install_v1"),
-    v4("GET", "/api/v4/skills/catalog/search", Authenticated)
+    v4("GET", "/api/v4/skills/catalog/search", Require(&["admin"]))
         .operation("api_v1_skills_v4_skill_catalog_search_v1_10_get")
         .describe(&["skills"], "Search the online skill catalog on demand")
         .handler(SKILLS, "skill_catalog_search_v1"),
-    v4("POST", "/api/v4/skills/install", Authenticated)
+    v4("POST", "/api/v4/skills/install", Require(&["admin"]))
         .operation("api_v1_skills_v4_install_skill_package_v1_8_post")
         .describe(&["skills"], "Install a skill package")
         .handler(SKILLS, "install_skill_package_v1"),

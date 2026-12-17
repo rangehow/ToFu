@@ -469,26 +469,12 @@ async fn read_ui_language_mirror(
     }))
 }
 
-async fn set_ui_language_mirror(
+async fn put_ui_language_mirror(
     routes: &NativeRoutes,
     owner_id: i64,
     language: &str,
     expected_revision: i64,
 ) -> Result<Value, RouteStorageError> {
-    let current = read_ui_language_mirror(routes, owner_id).await?;
-    let current_rev = current
-        .get("revision")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    if current_rev != expected_revision {
-        return Err(RouteStorageError::new(
-            "database_conflict",
-            "UI language revision changed",
-            false,
-            None,
-            None,
-        ));
-    }
     let cmd_suffix = random_hex(16).map_err(|msg| {
         RouteStorageError::new("database_unavailable", msg, true, Some(100), None)
     })?;
@@ -540,6 +526,29 @@ async fn set_ui_language_mirror(
         "ownerId": owner_id,
         "revision": expected_revision + 1,
     }))
+}
+
+async fn set_ui_language_mirror(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    language: &str,
+    expected_revision: i64,
+) -> Result<Value, RouteStorageError> {
+    let current = read_ui_language_mirror(routes, owner_id).await?;
+    let current_rev = current
+        .get("revision")
+        .and_then(Value::as_i64)
+        .unwrap_or(-1);
+    if current_rev != expected_revision {
+        return Err(RouteStorageError::new(
+            "database_conflict",
+            "UI language revision changed",
+            false,
+            None,
+            None,
+        ));
+    }
+    put_ui_language_mirror(routes, owner_id, language, expected_revision).await
 }
 
 async fn handle_read_ui_language(
@@ -623,7 +632,7 @@ async fn handle_write_ui_language(
             Ok(current) if current.get("revision").and_then(Value::as_i64).unwrap_or(0) != 0 => {
                 Ok(current)
             }
-            Ok(_) => match set_ui_language_mirror(routes, owner_id, language, 0).await {
+            Ok(_) => match put_ui_language_mirror(routes, owner_id, language, 0).await {
                 Ok(created) => Ok(created),
                 Err(error) if error.code == "database_conflict" => {
                     read_ui_language_mirror(routes, owner_id).await
@@ -1987,5 +1996,186 @@ mod tests {
             Some("usr_123".to_owned())
         );
         assert_eq!(match_user_id_path("/api/v4/users/usr_123/keys"), None);
+    }
+
+    #[tokio::test]
+    async fn ui_language_post_at_revision_zero_skips_redundant_preread_and_handles_conflict() {
+        use crate::routes::ApiStoragePort;
+        use http_body_util::BodyExt as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct UiLangStore {
+            record: Mutex<Option<(i64, Value)>>,
+            get_calls: AtomicUsize,
+            put_calls: AtomicUsize,
+            put_expected_versions: Mutex<Vec<i64>>,
+            inject_conflict_lang: Mutex<Option<String>>,
+            did_inject: AtomicBool,
+        }
+
+        impl ApiStoragePort for UiLangStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.get" {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some((ver, val)) = self.record.lock().unwrap().clone() {
+                        return Ok(json!({ "version": ver, "value": val }));
+                    }
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "record.put" {
+                    self.put_calls.fetch_add(1, Ordering::SeqCst);
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(-1);
+                    self.put_expected_versions.lock().unwrap().push(expected);
+                    let mut rec = self.record.lock().unwrap();
+                    if !self.did_inject.swap(true, Ordering::SeqCst) {
+                        if let Some(winner) = self.inject_conflict_lang.lock().unwrap().take() {
+                            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
+                            *rec = Some((1, json!({ "owner": owner, "language": winner })));
+                            return Err(RouteStorageError::new(
+                                "database_conflict",
+                                "concurrent insert",
+                                false,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    let cur = rec.as_ref().map(|(v, _)| *v).unwrap_or(0);
+                    if cur != expected {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version mismatch",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    *rec = Some((next, payload.get("value").cloned().unwrap_or(Value::Null)));
+                    return Ok(json!({ "version": next }));
+                }
+                Ok(Value::Null)
+            }
+        }
+
+        let make_principal = |owner: i64| AuthContext {
+            key_id: "k".to_owned(),
+            name: "n".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner),
+            account_user_id: format!("u{owner}"),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let principal = make_principal(7);
+
+        // 1. Fresh POST (`revision == 0`): strictly 1 `record.get` before `record.put(expected_version: 0)`.
+        let store = Arc::new(UiLangStore {
+            record: Mutex::new(None),
+            get_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            put_expected_versions: Mutex::new(Vec::new()),
+            inject_conflict_lang: Mutex::new(None),
+            did_inject: AtomicBool::new(false),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let resp = handle_write_ui_language(
+            &routes,
+            &Method::POST,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"zh"}"#,
+            Some(&principal),
+            "req-post-init",
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(
+            body["data"],
+            json!({ "language": "zh", "ownerId": 7, "revision": 1 })
+        );
+        assert_eq!(store.get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*store.put_expected_versions.lock().unwrap(), vec![0]);
+
+        // 2. Concurrent `database_conflict` on POST at `revision == 0` reads and returns winner.
+        let conflict_store = Arc::new(UiLangStore {
+            record: Mutex::new(None),
+            get_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+            put_expected_versions: Mutex::new(Vec::new()),
+            inject_conflict_lang: Mutex::new(Some("en".to_owned())),
+            did_inject: AtomicBool::new(false),
+        });
+        let conflict_routes = NativeRoutes::with_store(conflict_store.clone());
+        let resp_conflict = handle_write_ui_language(
+            &conflict_routes,
+            &Method::POST,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"zh"}"#,
+            Some(&principal),
+            "req-post-conflict",
+            false,
+        )
+        .await;
+        assert_eq!(resp_conflict.status(), StatusCode::OK);
+        let body_conflict: Value = serde_json::from_slice(
+            &resp_conflict
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            body_conflict["data"],
+            json!({ "language": "en", "ownerId": 7, "revision": 1 })
+        );
+        assert_eq!(conflict_store.get_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(conflict_store.put_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *conflict_store.put_expected_versions.lock().unwrap(),
+            vec![0]
+        );
+
+        // 3. PUT (`require_revision == true`) still validates expectedRevision and returns 409 on mismatch.
+        let resp_stale = handle_write_ui_language(
+            &routes,
+            &Method::PUT,
+            &headers,
+            br#"{"expectedOwnerId":7,"language":"en","expectedRevision":0}"#,
+            Some(&principal),
+            "req-put-stale",
+            true,
+        )
+        .await;
+        assert_eq!(resp_stale.status(), StatusCode::CONFLICT);
     }
 }

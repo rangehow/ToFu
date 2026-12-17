@@ -1,8 +1,6 @@
 //! Model providers, model routing, OAuth, billing, pricing, and experiments routes.
 
-use super::{
-    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
-};
+use super::{route, v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
 const OAUTH: Owner = owner!("routes/oauth", "routes/oauth_ext", "routes/oauth_device");
 const AUTH_SOURCES: Owner = owner!("routes/auth_sources");
@@ -22,61 +20,65 @@ const OAUTH_ACCOUNTS: Owner = owner!(
 const PAGES: Owner = owner!("routes/pages", "routes/non_v4", "routes/meta");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    route("GET", "/api/oauth/callback", Authenticated)
+    route("GET", "/api/oauth/callback", Require(&["admin"]))
         .operation("oauth_oauth_callback_get")
         .describe(&["legacy"], "oauth.oauth_callback")
         .undocumented()
         .handler(OAUTH, "oauth_callback"),
-    route("POST", "/api/oauth/callback", Authenticated)
+    route("POST", "/api/oauth/callback", Require(&["admin"]))
         .operation("oauth_oauth_callback_post")
         .describe(&["legacy"], "oauth.oauth_callback")
         .undocumented()
         .handler(OAUTH, "oauth_callback"),
-    route("GET", "/api/oauth/login", Authenticated)
+    route("GET", "/api/oauth/login", Require(&["admin"]))
         .operation("oauth_oauth_login_get")
         .describe(&["legacy"], "oauth.oauth_login")
         .undocumented()
         .handler(OAUTH, "oauth_login"),
-    route("POST", "/api/oauth/login", Authenticated)
+    route("POST", "/api/oauth/login", Require(&["admin"]))
         .operation("oauth_oauth_login_post")
         .describe(&["legacy"], "oauth.oauth_login")
         .undocumented()
         .handler(OAUTH, "oauth_login"),
-    route("GET", "/api/oauth/logout", Authenticated)
+    route("GET", "/api/oauth/logout", Require(&["admin"]))
         .operation("oauth_oauth_logout_get")
         .describe(&["legacy"], "oauth.oauth_logout")
         .undocumented()
         .handler(OAUTH, "oauth_logout"),
-    route("POST", "/api/oauth/logout", Authenticated)
+    route("POST", "/api/oauth/logout", Require(&["admin"]))
         .operation("oauth_oauth_logout_post")
         .describe(&["legacy"], "oauth.oauth_logout")
         .undocumented()
         .handler(OAUTH, "oauth_logout"),
-    route("POST", "/api/oauth/store-token", Authenticated)
+    route("POST", "/api/oauth/store-token", Require(&["admin"]))
         .operation("oauth_oauth_store_token_post")
         .describe(&["legacy"], "oauth.oauth_store_token")
         .undocumented()
         .handler(OAUTH, "oauth_store_token"),
-    v4("GET", "/api/v4/auth-sources", Authenticated)
+    v4("GET", "/api/v4/auth-sources", Require(&["admin"]))
         .operation("api_v1_auth_sources_v4_list_auth_sources_0_get")
         .describe(&["capabilities"], "List authenticated-fetch sources")
         .handler(AUTH_SOURCES, "list_auth_sources"),
-    v4("POST", "/api/v4/auth-sources", Authenticated)
+    v4("POST", "/api/v4/auth-sources", Require(&["admin"]))
         .operation("api_v1_auth_sources_v4_upsert_auth_source_1_post")
         .describe(
             &["capabilities"],
             "Create or update an authenticated-fetch source",
         )
         .handler(AUTH_SOURCES, "upsert_auth_source"),
-    v4("DELETE", "/api/v4/auth-sources/<domain>", Authenticated)
-        .operation("api_v1_auth_sources_v4_delete_auth_source_4_delete")
-        .openapi_path("/api/v4/auth-sources/{domain}")
-        .describe(&["capabilities"], "Delete an authenticated-fetch source")
-        .handler(AUTH_SOURCES, "delete_auth_source"),
+    v4(
+        "DELETE",
+        "/api/v4/auth-sources/<domain>",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_auth_sources_v4_delete_auth_source_4_delete")
+    .openapi_path("/api/v4/auth-sources/{domain}")
+    .describe(&["capabilities"], "Delete an authenticated-fetch source")
+    .handler(AUTH_SOURCES, "delete_auth_source"),
     v4(
         "GET",
         "/api/v4/auth-sources/<domain>/live-session",
-        Authenticated,
+        Require(&["admin"]),
     )
     .operation("api_v1_auth_sources_v4_auth_source_live_session_3_get")
     .openapi_path("/api/v4/auth-sources/{domain}/live-session")
@@ -85,18 +87,22 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         "Probe the user's real browser for a live login on this domain",
     )
     .handler(AUTH_SOURCES, "auth_source_live_session"),
-    v4("POST", "/api/v4/auth-sources/<domain>/login", Authenticated)
-        .operation("api_v1_auth_sources_v4_interactive_login_5_post")
-        .openapi_path("/api/v4/auth-sources/{domain}/login")
-        .describe(
-            &["capabilities"],
-            "Interactive login to auto-capture cookies (headful browser)",
-        )
-        .handler(AUTH_SOURCES, "interactive_login"),
+    v4(
+        "POST",
+        "/api/v4/auth-sources/<domain>/login",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_auth_sources_v4_interactive_login_5_post")
+    .openapi_path("/api/v4/auth-sources/{domain}/login")
+    .describe(
+        &["capabilities"],
+        "Interactive login to auto-capture cookies (headful browser)",
+    )
+    .handler(AUTH_SOURCES, "interactive_login"),
     v4(
         "POST",
         "/api/v4/auth-sources/<domain>/toggle",
-        Authenticated,
+        Require(&["admin"]),
     )
     .operation("api_v1_auth_sources_v4_toggle_auth_source_2_post")
     .openapi_path("/api/v4/auth-sources/{domain}/toggle")
@@ -105,10 +111,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         "Enable/disable an authenticated-fetch source",
     )
     .handler(AUTH_SOURCES, "toggle_auth_source"),
-    v4("POST", "/api/v4/billing/checkout", Authenticated)
-        .operation("api_v1_billing_v4_create_checkout_route_11_post")
-        .describe(&["billing"], "Create a checkout session")
-        .handler(BILLING, "create_checkout_route"),
+    v4(
+        "POST",
+        "/api/v4/billing/checkout",
+        Require(&["conversations"]),
+    )
+    .operation("api_v1_billing_v4_create_checkout_route_11_post")
+    .describe(&["billing"], "Create a checkout session")
+    .handler(BILLING, "create_checkout_route"),
     v4("POST", "/api/v4/billing/debit", Require(&["admin"]))
         .operation("api_v1_billing_v4_debit_route_6_post")
         .describe(&["billing"], "Admin: debit credits")
@@ -117,14 +127,18 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_billing_v4_deposit_route_5_post")
         .describe(&["billing"], "Admin: deposit credits")
         .handler(BILLING, "deposit_route"),
-    v4("GET", "/api/v4/billing/ledger", Authenticated)
+    v4("GET", "/api/v4/billing/ledger", Require(&["conversations"]))
         .operation("api_v1_billing_v4_get_ledger_route_3_get")
         .describe(&["billing"], "Read ledger entries")
         .handler(BILLING, "get_ledger_route"),
-    v4("GET", "/api/v4/billing/payments", Authenticated)
-        .operation("api_v1_billing_v4_list_payments_route_12_get")
-        .describe(&["billing"], "List payments")
-        .handler(BILLING, "list_payments_route"),
+    v4(
+        "GET",
+        "/api/v4/billing/payments",
+        Require(&["conversations"]),
+    )
+    .operation("api_v1_billing_v4_list_payments_route_12_get")
+    .describe(&["billing"], "List payments")
+    .handler(BILLING, "list_payments_route"),
     v4("GET", "/api/v4/billing/pricing", Public)
         .operation("api_v1_billing_v4_get_pricing_0_get")
         .describe(&["billing"], "Public price table")
@@ -133,10 +147,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_billing_v4_put_pricing_route_1_put")
         .describe(&["billing"], "Admin: set the relay margin")
         .handler(BILLING, "put_pricing_route"),
-    v4("POST", "/api/v4/billing/redeem", Authenticated)
-        .operation("api_v1_billing_v4_redeem_route_4_post")
-        .describe(&["billing"], "Redeem a top-up code")
-        .handler(BILLING, "redeem_route"),
+    v4(
+        "POST",
+        "/api/v4/billing/redeem",
+        Require(&["conversations"]),
+    )
+    .operation("api_v1_billing_v4_redeem_route_4_post")
+    .describe(&["billing"], "Redeem a top-up code")
+    .handler(BILLING, "redeem_route"),
     v4("GET", "/api/v4/billing/redeem-codes", Require(&["admin"]))
         .operation("api_v1_billing_v4_list_codes_route_8_get")
         .describe(&["billing"], "Admin: list redemption codes")
@@ -145,7 +163,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_billing_v4_mint_codes_route_7_post")
         .describe(&["billing"], "Admin: mint redemption codes")
         .handler(BILLING, "mint_codes_route"),
-    v4("GET", "/api/v4/billing/wallet", Authenticated)
+    v4("GET", "/api/v4/billing/wallet", Require(&["conversations"]))
         .operation("api_v1_billing_v4_get_wallet_route_2_get")
         .describe(&["billing"], "Read wallet balance")
         .handler(BILLING, "get_wallet_route"),
@@ -157,21 +175,29 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_billing_v4_stripe_webhook_route_9_post")
         .describe(&["billing"], "Stripe webhook receiver")
         .handler(BILLING, "stripe_webhook_route"),
-    v4("GET", "/api/v4/cost-experiments/report", Authenticated)
-        .operation("api_v1_config_v4_cost_experiment_report_2_get")
-        .describe(&["v4"], "api_v1_config_v4.cost_experiment_report_2")
-        .undocumented()
-        .handler(CONFIG_SURFACE, "cost_experiment_report"),
-    v4("GET", "/api/v4/experiments/capabilities", Authenticated)
-        .operation("api_v1_config_v4_experiment_capabilities_1_get")
-        .describe(&["v4"], "api_v1_config_v4.experiment_capabilities_1")
-        .undocumented()
-        .handler(CONFIG_SURFACE, "experiment_capabilities"),
-    v4("DELETE", "/api/v4/licensing/activate", Require(&[]))
+    v4(
+        "GET",
+        "/api/v4/cost-experiments/report",
+        Require(&["usage"]),
+    )
+    .operation("api_v1_config_v4_cost_experiment_report_2_get")
+    .describe(&["v4"], "api_v1_config_v4.cost_experiment_report_2")
+    .undocumented()
+    .handler(CONFIG_SURFACE, "cost_experiment_report"),
+    v4(
+        "GET",
+        "/api/v4/experiments/capabilities",
+        Require(&["capabilities"]),
+    )
+    .operation("api_v1_config_v4_experiment_capabilities_1_get")
+    .describe(&["v4"], "api_v1_config_v4.experiment_capabilities_1")
+    .undocumented()
+    .handler(CONFIG_SURFACE, "experiment_capabilities"),
+    v4("DELETE", "/api/v4/licensing/activate", Require(&["admin"]))
         .operation("licensing_deactivate")
         .describe(&["licensing"], "Deactivate the current license")
         .handler(LICENSING, "handle_deactivate"),
-    v4("POST", "/api/v4/licensing/activate", Require(&[]))
+    v4("POST", "/api/v4/licensing/activate", Require(&["admin"]))
         .operation("licensing_activate")
         .describe(&["licensing"], "Activate a license")
         .handler(LICENSING, "handle_activate"),
@@ -211,42 +237,66 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
     .operation("licensing_admin_unrevoke")
     .describe(&["licensing"], "Remove a license revocation")
     .handler(LICENSING, "handle_admin_set_revoked"),
-    v4("GET", "/api/v4/licensing/certificate", Require(&[]))
-        .operation("licensing_certificate")
-        .describe(&["licensing"], "Read the studio certificate")
-        .handler(LICENSING, "handle_certificate"),
-    v4("GET", "/api/v4/licensing/check", Require(&[]))
+    v4(
+        "GET",
+        "/api/v4/licensing/certificate",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_certificate")
+    .describe(&["licensing"], "Read the studio certificate")
+    .handler(LICENSING, "handle_certificate"),
+    v4("GET", "/api/v4/licensing/check", Require(&["capabilities"]))
         .operation("licensing_check")
         .describe(&["licensing"], "Check access to a licensed feature")
         .handler(LICENSING, "handle_check"),
-    v4("DELETE", "/api/v4/licensing/devices", Require(&[]))
+    v4("DELETE", "/api/v4/licensing/devices", Require(&["admin"]))
         .operation("licensing_revoke_device")
         .describe(&["licensing"], "Revoke a device")
         .handler(LICENSING, "handle_revoke_device"),
-    v4("GET", "/api/v4/licensing/devices", Require(&[]))
-        .operation("licensing_list_devices")
-        .describe(&["licensing"], "List registered devices")
-        .handler(LICENSING, "handle_list_devices"),
-    v4("POST", "/api/v4/licensing/devices", Require(&[]))
+    v4(
+        "GET",
+        "/api/v4/licensing/devices",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_list_devices")
+    .describe(&["licensing"], "List registered devices")
+    .handler(LICENSING, "handle_list_devices"),
+    v4("POST", "/api/v4/licensing/devices", Require(&["admin"]))
         .operation("licensing_register_device")
         .describe(&["licensing"], "Register a device")
         .handler(LICENSING, "handle_register_device"),
-    v4("POST", "/api/v4/licensing/export-gate", Require(&[]))
-        .operation("licensing_export_gate")
-        .describe(&["licensing"], "Evaluate and record a licensed export")
-        .handler(LICENSING, "handle_export_gate"),
-    v4("GET", "/api/v4/licensing/ledger", Require(&[]))
-        .operation("licensing_ledger")
-        .describe(&["licensing"], "Read the deliverable ledger")
-        .handler(LICENSING, "handle_ledger"),
-    v4("GET", "/api/v4/licensing/status", Require(&[]))
-        .operation("licensing_status")
-        .describe(&["licensing"], "Read the current license")
-        .handler(LICENSING, "handle_status"),
-    v4("GET", "/api/v4/licensing/workflows", Authenticated)
-        .operation("licensing_workflows")
-        .describe(&["licensing"], "Read the current subscriber workflows")
-        .handler(LICENSING, "handle_workflows"),
+    v4(
+        "POST",
+        "/api/v4/licensing/export-gate",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_export_gate")
+    .describe(&["licensing"], "Evaluate and record a licensed export")
+    .handler(LICENSING, "handle_export_gate"),
+    v4(
+        "GET",
+        "/api/v4/licensing/ledger",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_ledger")
+    .describe(&["licensing"], "Read the deliverable ledger")
+    .handler(LICENSING, "handle_ledger"),
+    v4(
+        "GET",
+        "/api/v4/licensing/status",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_status")
+    .describe(&["licensing"], "Read the current license")
+    .handler(LICENSING, "handle_status"),
+    v4(
+        "GET",
+        "/api/v4/licensing/workflows",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_workflows")
+    .describe(&["licensing"], "Read the current subscriber workflows")
+    .handler(LICENSING, "handle_workflows"),
     v4("GET", "/api/v4/model-routing", Require(&["providers"]))
         .operation("api_v1_providers_v4_get_model_routing_0_get")
         .describe(&["providers"], "Get the owner model-routing v2 authority")
@@ -438,39 +488,43 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         "Verify and record the Antigravity subscription account",
     )
     .handler(OAUTH, "oauth_antigravity_verify"),
-    v4("GET", "/api/v4/oauth/device-login", Authenticated)
+    v4("GET", "/api/v4/oauth/device-login", Require(&["admin"]))
         .operation("api_v1_oauth_v4_oauth_device_login_2_get")
         .describe(
             &["capabilities"],
             "Start a device-authorization login flow (Codex, Kimi Code)",
         )
         .handler(OAUTH, "oauth_device_login"),
-    v4("POST", "/api/v4/oauth/device-login", Authenticated)
+    v4("POST", "/api/v4/oauth/device-login", Require(&["admin"]))
         .operation("api_v1_oauth_v4_oauth_device_login_2_post")
         .describe(
             &["capabilities"],
             "Start a device-authorization login flow (Codex, Kimi Code)",
         )
         .handler(OAUTH, "oauth_device_login"),
-    v4("GET", "/api/v4/oauth/egress-agent", Authenticated)
+    v4("GET", "/api/v4/oauth/egress-agent", Require(&["admin"]))
         .operation("api_v1_oauth_v4_oauth_egress_agent_get_4_get")
         .describe(&["capabilities"], "Egress agent pin state + online agents")
         .handler(OAUTH, "oauth_egress_agent_get"),
-    v4("POST", "/api/v4/oauth/egress-agent", Authenticated)
+    v4("POST", "/api/v4/oauth/egress-agent", Require(&["admin"]))
         .operation("api_v1_oauth_v4_oauth_egress_agent_set_5_post")
         .describe(
             &["capabilities"],
             "Pin the desktop egress agent for this user",
         )
         .handler(OAUTH, "oauth_egress_agent_set"),
-    v4("POST", "/api/v4/oauth/reset-offer/consume", Authenticated)
-        .operation("api_v1_oauth_v4_oauth_reset_offer_consume_3_post")
-        .describe(
-            &["capabilities"],
-            "Redeem one earned Codex usage-limit reset",
-        )
-        .handler(OAUTH, "oauth_reset_offer_consume"),
-    v4("GET", "/api/v4/oauth/status", Authenticated)
+    v4(
+        "POST",
+        "/api/v4/oauth/reset-offer/consume",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_reset_offer_consume_3_post")
+    .describe(
+        &["capabilities"],
+        "Redeem one earned Codex usage-limit reset",
+    )
+    .handler(OAUTH, "oauth_reset_offer_consume"),
+    v4("GET", "/api/v4/oauth/status", Require(&["admin"]))
         .operation("api_v1_oauth_v4_oauth_status_0_get")
         .describe(&["capabilities"], "OAuth login status (per provider)")
         .handler(OAUTH, "oauth_status"),
@@ -508,17 +562,17 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
             OAUTH_ACCOUNTS,
             "register_accounts.<locals>.oauth_subscription_plan_quotas",
         ),
-    v4("GET", "/api/v4/pricing", Authenticated)
+    v4("GET", "/api/v4/pricing", Require(&["usage"]))
         .operation("api_v1_common_v4_pricing_data_2_get")
         .describe(&["v4"], "api_v1_common_v4.pricing_data_2")
         .undocumented()
         .handler(PAGES, "pricing_data"),
-    v4("GET", "/api/v4/pricing/data", Authenticated)
+    v4("GET", "/api/v4/pricing/data", Require(&["usage"]))
         .operation("api_v1_common_v4_pricing_data_1_get")
         .describe(&["v4"], "api_v1_common_v4.pricing_data_1")
         .undocumented()
         .handler(PAGES, "pricing_data"),
-    v4("POST", "/api/v4/pricing/refresh", Authenticated)
+    v4("POST", "/api/v4/pricing/refresh", Require(&["admin"]))
         .operation("api_v1_common_v4_pricing_refresh_3_post")
         .describe(&["v4"], "api_v1_common_v4.pricing_refresh_3")
         .undocumented()

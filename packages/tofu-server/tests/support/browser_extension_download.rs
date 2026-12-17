@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 const USER_KEY: &str = "tofu_live_browser_extension_fixture";
+const ADMIN_KEY: &str = "tofu_admin_browser_extension_fixture";
 const PATH: &str = "/api/browser/download?base=https%3A%2F%2Ftest%2Fproxy%2F15000";
 
 #[test]
@@ -28,14 +29,35 @@ fn check_download(sqlite: bool) {
         .map(|sidecar| &sidecar.authority)
         .or(native.as_ref())
         .unwrap();
-    let user = json!({
-        "owner_user_id":1,"tenant_id":"","credential_id":"browser-download-user",
-        "name":"Browser download user","prefix":"tofu_live_","scopes":["chat"],
-        "secret_hash":format!("{:x}",Sha256::digest(USER_KEY)),
-        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
-    });
+    let credentials = [
+        (
+            "browser-download-user",
+            "Browser download user",
+            "tofu_live_",
+            USER_KEY,
+            "chat",
+        ),
+        (
+            "browser-download-admin",
+            "Browser download admin",
+            "tofu_admin_",
+            ADMIN_KEY,
+            "admin",
+        ),
+    ];
     let connection = if let Some(sidecar) = &sidecar {
-        sidecar.seed("credential.create", user, "browser-download-user");
+        for (id, name, prefix, token, scope) in credentials {
+            sidecar.seed(
+                "credential.create",
+                json!({
+                    "owner_user_id":1,"tenant_id":"","credential_id":id,
+                    "name":name,"prefix":prefix,"scopes":[scope],
+                    "secret_hash":format!("{:x}",Sha256::digest(token)),
+                    "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
+                }),
+                id,
+            );
+        }
         json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
             "port":authority.port,"token":TOKEN,"ownerId":1})
     } else {
@@ -48,14 +70,17 @@ fn check_download(sqlite: bool) {
         ))
         .unwrap();
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-        client
-            .command(
-                "credential.create",
-                user.as_object(),
-                Some("browser-download-user"),
-                None,
-            )
-            .unwrap();
+        for (id, name, prefix, token, scope) in credentials {
+            let row = json!({
+                "owner_user_id":1,"tenant_id":"","credential_id":id,
+                "name":name,"prefix":prefix,"scopes":[scope],
+                "secret_hash":format!("{:x}",Sha256::digest(token)),
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":1,
+            });
+            client
+                .command("credential.create", row.as_object(), Some(id), None)
+                .unwrap();
+        }
         json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
     };
     let resident = (cfg!(target_os = "linux") && !sqlite).then(|| {
@@ -220,8 +245,9 @@ fn check_download(sqlite: bool) {
     .unwrap();
     let live_path =
         "/api/v4/auth-sources/fixture.invalid/live-session?clientId=downloaded-extension&refresh=1";
+    assert_status(&request("GET", live_path, Some(USER_KEY)), 403);
     thread::scope(|scope| {
-        let pending = scope.spawn(|| request("GET", live_path, Some(USER_KEY)));
+        let pending = scope.spawn(|| request("GET", live_path, Some(ADMIN_KEY)));
         let poll = bridge_poll(server.address, secret, json!([]));
         assert_status(&poll, 200);
         let envelope: Value = serde_json::from_slice(response_parts(&poll).1).unwrap();

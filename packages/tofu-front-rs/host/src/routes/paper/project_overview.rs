@@ -16,15 +16,14 @@ use crate::routes::{
 use base64::Engine as _;
 use http::header::{HeaderName, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
 use sha2::{Digest, Sha256};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use tofu_paper::project_overview::{
     analyze_paper_project_summary_with_manifest, analyze_paper_project_with_manifest,
-    apply_cached_review_hint, digest_watched_stamps, paper_asset_mime_type, stable_project_id,
-    watched_stamps_unchanged, CachedReviewHint, PaperFileStamp, PaperOverviewInput,
-    PaperProjectOverview, PaperProjectSummary, ProjectWatchManifest, RetainedBuildHint,
-    PAPER_GIT_PATHSPECS,
+    apply_cached_review_hint, digest_watched_stamps, git_tracked_status_digest,
+    git_untracked_files_digest, paper_asset_mime_type, stable_project_id, watched_stamps_unchanged,
+    CachedReviewHint, PaperFileStamp, PaperOverviewInput, PaperProjectOverview,
+    PaperProjectSummary, ProjectWatchManifest, RetainedBuildHint,
 };
 
 const MAX_PROJECT_ID_CHARS: usize = 4096;
@@ -154,31 +153,29 @@ fn capture_git_head_index_stamp(canon_root: &Path) -> Option<GitHeadIndexStamp> 
     })
 }
 
-fn git_untracked_paper_files_digest(canon_root: &Path) -> Option<[u8; 32]> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(canon_root)
-        .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
-        .args(PAPER_GIT_PATHSPECS)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| Sha256::digest(&output.stdout).into())
+#[cfg(test)]
+static TEST_GIT_VALIDATION_RUNS: OnceLock<std::sync::Mutex<HashMap<PathBuf, u64>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+fn bump_test_git_validation(canon_root: &Path) {
+    let mut guard = TEST_GIT_VALIDATION_RUNS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard.entry(canon_root.to_path_buf()).or_insert(0) += 1;
 }
 
-fn git_status_porcelain_digest(canon_root: &Path) -> Option<[u8; 32]> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(canon_root)
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| Sha256::digest(&output.stdout).into())
+fn validate_git_untracked_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    #[cfg(test)]
+    bump_test_git_validation(canon_root);
+    git_untracked_files_digest(canon_root)
+}
+
+fn validate_git_status_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    #[cfg(test)]
+    bump_test_git_validation(canon_root);
+    git_tracked_status_digest(canon_root)
 }
 
 fn digest_retained_builds(retained_builds: &[RetainedBuildHint]) -> [u8; 32] {
@@ -300,18 +297,19 @@ fn snapshot_is_valid<T>(
     {
         return false;
     }
-    if snapshot.manifest.used_git
-        && git_untracked_paper_files_digest(canon_path) != fp.untracked_files_digest
-    {
-        return false;
+    let check_untracked = snapshot.manifest.used_git;
+    let check_status = include_git_status && snapshot.manifest.captured_git_snapshot;
+    match (check_untracked, check_status) {
+        (true, true) => std::thread::scope(|s| {
+            let status_handle = s.spawn(|| validate_git_status_digest(canon_path));
+            let untracked = validate_git_untracked_digest(canon_path);
+            let status = status_handle.join().ok().flatten();
+            untracked == fp.untracked_files_digest && status == fp.git_status_digest
+        }),
+        (true, false) => validate_git_untracked_digest(canon_path) == fp.untracked_files_digest,
+        (false, true) => validate_git_status_digest(canon_path) == fp.git_status_digest,
+        (false, false) => true,
     }
-    if include_git_status
-        && snapshot.manifest.captured_git_snapshot
-        && git_status_porcelain_digest(canon_path) != fp.git_status_digest
-    {
-        return false;
-    }
-    true
 }
 
 fn insert_paper_cache<T>(
@@ -415,11 +413,9 @@ fn load_or_analyze_paper_summary_sync(
     }
     #[cfg(test)]
     bump_test_counter(&TEST_SUMMARY_SCAN_RUNS, &slot_key);
-    // Capture git metadata before scanning so concurrent edits trigger a miss next time.
+    // Capture git metadata before scanning so concurrent edits trigger a miss next time;
+    // reuse `manifest.untracked_files_digest` instead of spawning a duplicate pre-scan git call.
     let git_stamp = capture_git_head_index_stamp(&input.project_path);
-    let untracked_digest = git_stamp
-        .as_ref()
-        .and_then(|_| git_untracked_paper_files_digest(&input.project_path));
     let (summary, manifest) = analyze_paper_project_summary_with_manifest(&input);
     let fingerprint = build_paper_fingerprint(
         owner_id,
@@ -427,7 +423,7 @@ fn load_or_analyze_paper_summary_sync(
         &input,
         &manifest,
         git_stamp,
-        untracked_digest,
+        manifest.untracked_files_digest,
         None,
         retained_digest,
     );
@@ -479,12 +475,6 @@ fn load_or_analyze_paper_overview_sync(
     #[cfg(test)]
     bump_test_counter(&TEST_OVERVIEW_SCAN_RUNS, &slot_key);
     let git_stamp = capture_git_head_index_stamp(&input.project_path);
-    let untracked_digest = git_stamp
-        .as_ref()
-        .and_then(|_| git_untracked_paper_files_digest(&input.project_path));
-    let status_digest = git_stamp
-        .as_ref()
-        .and_then(|_| git_status_porcelain_digest(&input.project_path));
     let (overview, manifest) = analyze_paper_project_with_manifest(&input);
     let fingerprint = build_paper_fingerprint(
         owner_id,
@@ -492,8 +482,8 @@ fn load_or_analyze_paper_overview_sync(
         &input,
         &manifest,
         git_stamp,
-        untracked_digest,
-        status_digest,
+        manifest.untracked_files_digest,
+        manifest.git_status_digest,
         retained_digest,
     );
     let value = Arc::new(overview);
@@ -653,10 +643,20 @@ async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Ve
     let mut raw_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // 1. Recent projects owned by this user.
+    // 1. Recent projects owned by this user, fetched concurrently with the first
+    //    page of owned coordination bindings.
     let mut recent_q = Map::new();
     recent_q.insert("user_id".to_owned(), Value::from(owner_id));
-    if let Ok(Value::Array(items)) = routes.query("project.recent.list", recent_q).await {
+    let (recent_res, first_bindings_res) = tokio::join!(
+        routes.query("project.recent.list", recent_q),
+        router::coordination_binding_page_with_limit(
+            routes,
+            owner_id,
+            "",
+            router::RECORD_LIST_PROTOCOL_MAX_PAGE,
+        ),
+    );
+    if let Ok(Value::Array(items)) = recent_res {
         for item in items {
             if let Some(p) = item
                 .get("path")
@@ -674,15 +674,21 @@ async fn collect_owned_project_paths(routes: &NativeRoutes, owner_id: i64) -> Ve
 
     // 2. Owned coordination bindings (projects visible in `#/world` & Coordinator).
     let mut after_key = String::new();
+    let mut next_page = Some(first_bindings_res);
     loop {
-        let Ok(rows) = router::coordination_binding_page_with_limit(
-            routes,
-            owner_id,
-            &after_key,
-            router::RECORD_LIST_PROTOCOL_MAX_PAGE,
-        )
-        .await
-        else {
+        let page_res = match next_page.take() {
+            Some(first) => first,
+            None => {
+                router::coordination_binding_page_with_limit(
+                    routes,
+                    owner_id,
+                    &after_key,
+                    router::RECORD_LIST_PROTOCOL_MAX_PAGE,
+                )
+                .await
+            }
+        };
+        let Ok(rows) = page_res else {
             break;
         };
         let count = rows.len();
@@ -1043,19 +1049,22 @@ async fn lookup_cached_review_hint(
     .await
     .ok()??;
 
-    let report_futs = REVIEW_VENUES.iter().map(|&venue| {
-        let mut q = Map::new();
-        q.insert("user_id".to_owned(), Value::from(owner_id));
-        q.insert("paper_hash".to_owned(), Value::String(paper_hash.clone()));
-        q.insert(
-            "lang".to_owned(),
-            Value::String(format!("review:{venue}:en")),
-        );
-        routes.query("paper.report.get", q)
-    });
-    let results = futures_util::future::join_all(report_futs).await;
+    let payloads: Vec<Map<String, Value>> = REVIEW_VENUES
+        .iter()
+        .map(|&venue| {
+            let mut q = Map::new();
+            q.insert("user_id".to_owned(), Value::from(owner_id));
+            q.insert("paper_hash".to_owned(), Value::String(paper_hash.clone()));
+            q.insert(
+                "lang".to_owned(),
+                Value::String(format!("review:{venue}:en")),
+            );
+            q
+        })
+        .collect();
+    let results = routes.query_many("paper.report.get", payloads).await.ok()?;
     for (&venue, result) in REVIEW_VENUES.iter().zip(results) {
-        if let Ok(Value::Object(row)) = result {
+        if let Value::Object(row) = result {
             if let Some(body) = row
                 .get("content")
                 .or_else(|| row.get("report"))
@@ -1328,7 +1337,18 @@ pub(super) async fn handle_paper_project_asset(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use std::process::Command;
     use std::sync::Mutex;
+
+    fn git_validation_runs(canon: &Path) -> u64 {
+        TEST_GIT_VALIDATION_RUNS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .get(canon)
+            .copied()
+            .unwrap_or(0)
+    }
 
     fn sample_pdf(pages: usize, marker: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.5\n/Type /Pages\n".to_vec();
@@ -1628,5 +1648,187 @@ mod tests {
             store.queried_langs.lock().unwrap().len(),
             REVIEW_VENUES.len()
         );
+    }
+
+    #[test]
+    fn paper_overview_git_cache_hits_with_stat_dirty_index_and_invalidates_untracked_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let git_ok = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.email", "t@example.com"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.name", "T"])
+            .status();
+
+        let tex = |title: &str| {
+            format!("\\documentclass{{article}}\n\\title{{{title}}}\n\\begin{{document}}Hi\\end{{document}}\n")
+        };
+        std::fs::write(canon.join("main.tex"), tex("Main Paper")).unwrap();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "main.tex"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["commit", "-qm", "init"])
+            .status();
+
+        std::fs::create_dir_all(canon.join("drafts/empty_sub")).unwrap();
+        std::fs::write(canon.join("drafts/notes.txt"), "non-empty\n").unwrap();
+        std::fs::create_dir_all(canon.join("node_modules/pkg")).unwrap();
+        std::fs::write(canon.join("node_modules/pkg/d.tex"), tex("Ignored NM")).unwrap();
+        std::fs::create_dir_all(canon.join(".worktrees/w1")).unwrap();
+        std::fs::write(canon.join(".worktrees/w1/d.tex"), tex("Ignored WT")).unwrap();
+        std::fs::create_dir_all(canon.join("child/.git")).unwrap();
+        std::fs::write(canon.join("child/d.tex"), tex("Ignored Child")).unwrap();
+
+        // Make `.git/index` stat-dirty so `git status` without `--no-optional-locks` rewrites it.
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        std::fs::File::options()
+            .write(true)
+            .open(canon.join("main.tex"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let index_before = PaperFileStamp::from_symlink_path(&canon.join(".git/index"));
+
+        let make_input = || PaperOverviewInput {
+            project_id: "git-warm".to_owned(),
+            project_path: canon.clone(),
+            project_name: "git-warm".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let owner = 8_200_005;
+
+        let o1 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o1.manuscripts.len(), 1);
+        assert_eq!(overview_runs(owner, "t1", &canon), 1);
+        assert_eq!(
+            git_validation_runs(&canon),
+            0,
+            "cold overview scan must reuse manifest digests without duplicate pre-scan git calls"
+        );
+        assert_eq!(
+            PaperFileStamp::from_symlink_path(&canon.join(".git/index")),
+            index_before,
+            "cold overview scan must not rewrite .git/index"
+        );
+
+        let o2 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&o1, &o2), "expected warm cache hit");
+        assert_eq!(overview_runs(owner, "t1", &canon), 1);
+        assert_eq!(git_validation_runs(&canon), 2);
+
+        // Cold summary scan also reuses `manifest.untracked_files_digest` with zero pre-scan calls.
+        let s1 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert!(s1.is_some());
+        assert_eq!(git_validation_runs(&canon), 2);
+        let s2 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(git_validation_runs(&canon), 3);
+
+        // Adding a `.tex` inside an already-non-empty untracked dir invalidates via `watched_dirs`.
+        std::fs::write(canon.join("drafts/second.tex"), tex("Second Draft")).unwrap();
+        let o3 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o3.manuscripts.len(), 2);
+        assert_eq!(overview_runs(owner, "t1", &canon), 2);
+
+        // Adding a `.tex` inside a previously empty subdir of an untracked dir also invalidates.
+        std::fs::write(canon.join("drafts/empty_sub/third.tex"), tex("Third Draft")).unwrap();
+        let o4 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o4.manuscripts.len(), 3);
+        assert_eq!(overview_runs(owner, "t1", &canon), 3);
+
+        // Adding a nested `.gitignore` and later removing its exclusion invalidates via `watched_files`.
+        std::fs::write(canon.join("drafts/.gitignore"), "third.tex\n").unwrap();
+        let o5 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o5.manuscripts.len(), 2);
+        assert_eq!(overview_runs(owner, "t1", &canon), 4);
+
+        std::fs::write(canon.join("drafts/.gitignore"), "").unwrap();
+        let o6 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o6.manuscripts.len(), 3);
+        assert_eq!(overview_runs(owner, "t1", &canon), 5);
+    }
+
+    #[tokio::test]
+    async fn paper_overview_batches_review_lookups_via_query_many() {
+        struct BatchReviewStore {
+            project_path: String,
+            query_many_calls: std::sync::atomic::AtomicUsize,
+            single_report_queries: std::sync::atomic::AtomicUsize,
+        }
+
+        impl crate::routes::ApiStoragePort for BatchReviewStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "project.recent.list" => Ok(json!([{"path": self.project_path}])),
+                    "record.list" => Ok(json!({"items": []})),
+                    "paper.report.get" => {
+                        self.single_report_queries.fetch_add(1, Ordering::SeqCst);
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn query_many(
+                &self,
+                operation: &str,
+                payloads: Vec<Map<String, Value>>,
+            ) -> Result<Vec<Value>, RouteStorageError> {
+                if operation == "paper.report.get" {
+                    self.query_many_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(payloads.len(), REVIEW_VENUES.len());
+                }
+                Ok(vec![Value::Null; payloads.len()])
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let pdf = canon.join("paper.pdf");
+        std::fs::write(&pdf, sample_pdf(2, "batch review check")).unwrap();
+        let store = Arc::new(BatchReviewStore {
+            project_path: canon.to_string_lossy().into_owned(),
+            query_many_calls: std::sync::atomic::AtomicUsize::new(0),
+            single_report_queries: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path().join("data"));
+        let _ = lookup_cached_review_hint(&routes, 8_200_006, "", Some(&pdf), &canon).await;
+        assert_eq!(store.query_many_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.single_report_queries.load(Ordering::SeqCst), 0);
     }
 }

@@ -449,6 +449,9 @@ pub async fn handle(
 ) -> Option<Response<BoxBody>> {
     // GET /api/v4/auth-sources
     if path == "/api/v4/auth-sources" && matches!(method, &Method::GET | &Method::HEAD) {
+        if require_owner_id(principal).is_none() {
+            return Some(v4_unauthorized(method, path, request_id));
+        }
         let catalog = pack_auth_catalog(routes);
         let mut rows = read_merged_rows_async(store_path(routes), &catalog).await;
         rows.sort_by(|a, b| {
@@ -1482,5 +1485,41 @@ mod tests {
         assert_eq!(parsed[0]["value"], "测试值");
         assert_eq!(parsed[1]["name"], "theme");
         assert_eq!(parsed[1]["value"], "暗黑");
+    }
+
+    #[tokio::test]
+    async fn list_auth_sources_requires_owner_id() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(EmptyStore));
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/auth-sources",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            "req-anon",
+        )
+        .await
+        .expect("route matched");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -1,6 +1,6 @@
 //! Conversations, chat streaming, turns, context, and memory routes.
 
-use super::{route, v4, Access::Authenticated, Access::Require, Owner, RouteRegistration};
+use super::{route, v4, Access::Require, Owner, RouteRegistration};
 
 const CONVERSATIONS_EXT_STOP: Owner = owner!(
     "routes/conversations_ext/stop",
@@ -129,29 +129,29 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&["chat"], "api_v1_chat_v4.chat_tool_state_10")
         .undocumented()
         .handler(LLM_LIVE_WITH_TASKS, "chat_tool_state"),
-    v4("GET", "/api/v4/context", Authenticated)
+    v4("GET", "/api/v4/context", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_get_user_context_v1_11_get")
         .describe(&["memory"], "Get durable user context")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "get_user_context_v1"),
-    v4("POST", "/api/v4/context", Authenticated)
+    v4("POST", "/api/v4/context", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_create_user_context_v1_13_post")
         .describe(&["memory"], "Create one durable user-context item")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "create_user_context_v1"),
-    v4("PUT", "/api/v4/context", Authenticated)
+    v4("PUT", "/api/v4/context", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_put_user_context_v1_12_put")
         .describe(&["memory"], "Replace durable user context")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "put_user_context_v1"),
-    v4("DELETE", "/api/v4/context/<item_id>", Authenticated)
+    v4("DELETE", "/api/v4/context/<item_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_delete_user_context_v1_15_delete")
         .openapi_path("/api/v4/context/{item_id}")
         .describe(&["memory"], "Delete one durable user-context item")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "delete_user_context_v1"),
-    v4("PUT", "/api/v4/context/<item_id>", Authenticated)
+    v4("PUT", "/api/v4/context/<item_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_update_user_context_v1_14_put")
         .openapi_path("/api/v4/context/{item_id}")
         .describe(&["memory"], "Update one durable user-context item")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "update_user_context_v1"),
-    v4("POST", "/api/v4/context/changes/<change_id>/undo", Authenticated)
+    v4("POST", "/api/v4/context/changes/<change_id>/undo", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_undo_user_context_change_v1_16_post")
         .openapi_path("/api/v4/context/changes/{change_id}/undo")
         .describe(&["memory"], "Undo an assistant-learned context change")
@@ -506,7 +506,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_conversations_v4_dismiss_pending_resume_route_5_post")
         .describe(&["conversations"], "Dismiss the pending-resume boot hint")
         .handler(CONVERSATIONS_WITH_EXT, "dismiss_pending_resume_route"),
-    v4("GET", "/api/v4/conversations/search", Authenticated)
+    v4("GET", "/api/v4/conversations/search", Require(&["conversations"]))
         .operation("api_v1_conversations_v4_search_convs_19_get")
         .describe(&["conversations"], "api_v1_conversations_v4.search_convs_19")
         .undocumented()
@@ -515,11 +515,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_conversations_v4_resolve_settings_route_1_post")
         .describe(&["conversations"], "Resolve settings for persistence")
         .handler(CONVERSATIONS, "resolve_settings_route"),
-    v4("GET", "/api/v4/memory", Authenticated)
+    v4("GET", "/api/v4/memory", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_list_memories_v1_0_get")
         .describe(&["memory"], "List memories")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "list_memories_v1"),
-    v4("POST", "/api/v4/memory", Authenticated)
+    v4("POST", "/api/v4/memory", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_create_memory_v1_2_post")
         .describe(&["memory"], "Create a memory")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "create_memory_v1"),
@@ -532,35 +532,35 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .openapi_path("/api/v4/memory/{memory_id}/promote")
         .describe(&["memory"], "Promote repeated experience memory to a Skill or Rule")
         .handler(MEMORY_WITH_FLAT_CRUD, "promote_memory_v1"),
-    v4("DELETE", "/api/v4/memory/<memory_id>", Authenticated)
+    v4("DELETE", "/api/v4/memory/<memory_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_delete_memory_v1_4_delete")
         .openapi_path("/api/v4/memory/{memory_id}")
         .describe(&["memory"], "Delete a memory")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "delete_memory_v1"),
-    v4("GET", "/api/v4/memory/<memory_id>", Authenticated)
+    v4("GET", "/api/v4/memory/<memory_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_get_memory_v1_1_get")
         .openapi_path("/api/v4/memory/{memory_id}")
         .describe(&["memory"], "Get one memory")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "get_memory_v1"),
-    v4("PUT", "/api/v4/memory/<memory_id>", Authenticated)
+    v4("PUT", "/api/v4/memory/<memory_id>", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_update_memory_v1_3_put")
         .openapi_path("/api/v4/memory/{memory_id}")
         .describe(&["memory"], "Update a memory")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "update_memory_v1"),
-    v4("POST", "/api/v4/memory/<memory_id>/toggle", Authenticated)
+    v4("POST", "/api/v4/memory/<memory_id>/toggle", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_toggle_memory_v1_6_post")
         .openapi_path("/api/v4/memory/{memory_id}/toggle")
         .describe(&["memory"], "Enable / disable a memory")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "toggle_memory_v1"),
-    v4("GET", "/api/v4/memory/actions/clear", Authenticated)
+    v4("GET", "/api/v4/memory/actions/clear", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_preview_clear_memories_v1_7_get")
         .describe(&["memory"], "Preview clearing visible experience memories")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "preview_clear_memories_v1"),
-    v4("POST", "/api/v4/memory/actions/clear", Authenticated)
+    v4("POST", "/api/v4/memory/actions/clear", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_clear_memories_v1_8_post")
         .describe(&["memory"], "Clear visible experience memories")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "clear_memories_v1"),
-    v4("POST", "/api/v4/memory/merge", Authenticated)
+    v4("POST", "/api/v4/memory/merge", Require(&["agents:memory"]))
         .operation("api_v1_memory_v4_merge_memories_v1_5_post")
         .describe(&["memory"], "Merge multiple memories")
         .handler(MEMORY_WITH_FLAT_CRUD_WORKING_FACTS_HANDLERS, "merge_memories_v1"),

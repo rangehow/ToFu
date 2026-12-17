@@ -10,12 +10,12 @@
 //! - `GET` / `HEAD` `/api/v4/mobile/client-report` (owner-filtered JSONL read)
 //! - `POST` `/api/v4/mobile/client-report` (bounded JSONL intake + rotation)
 
-use crate::auth::AuthContext;
+use crate::auth::{AuthContext, ADMIN_SCOPE, MOBILE_APK_SCOPE};
 use crate::routes::{
     attachment_content_disposition, civil_from_unix_secs, local_utc_offset_seconds, now_millis,
     now_seconds, optional_str, parse_json_body, query_param, random_hex, require_owner_id,
     serve_conditional_file, sha256_hex, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_internal_error, v4_json_response,
+    v4_conditional_read_response, v4_forbidden, v4_internal_error, v4_json_response,
     v4_json_response_with_headers, v4_not_found, v4_payload_too_large, v4_unauthorized,
     NativeRoutes,
 };
@@ -175,7 +175,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 }
 
 const APK_DOWNLOAD_TOKEN_TTL_SECS: f64 = 3600.0;
-const APK_DOWNLOAD_TOKEN_SCOPE: &str = "mobile:apk";
 
 fn apk_path(routes: &NativeRoutes) -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_ANDROID_APK_PATH") {
@@ -291,8 +290,9 @@ async fn mint_apk_download_token(
     principal: Option<&AuthContext>,
 ) -> Option<String> {
     let ctx = principal?;
-    // Prevent an already-narrowed download-only token from re-minting tokens.
-    if !ctx.via_open_mode && ctx.scopes.is_empty() {
+    // Only admin principals (including AuthMode::Open local admin) may mint
+    // APK download tokens; narrowed download-only or scoped keys cannot.
+    if !ctx.has_scope(ADMIN_SCOPE) {
         return None;
     }
     let token_rand = random_hex(16).ok()?;
@@ -320,13 +320,13 @@ async fn mint_apk_download_token(
         "name".to_owned(),
         Value::String("Android APK download".to_owned()),
     );
-    // Scoped narrowly to `"mobile:apk"`: non-empty for storage credential
-    // admission, while `auth::normalise_scopes` strips it from API scopes so
-    // the token authenticates `GET /api/v4/mobile/android/apk` (`required_scopes: None`)
-    // and receives 403 Forbidden on every scoped API endpoint.
+    // Scoped strictly to `MOBILE_APK_SCOPE` (`"mobile:apk"`), preserved by
+    // `auth::normalise_scopes` and accepted only by `GET /api/v4/mobile/android/apk`
+    // under the default-deny authz boundary (403 on all other private routes,
+    // `/`, and `/api/push`).
     payload.insert(
         "scopes".to_owned(),
-        Value::Array(vec![Value::String(APK_DOWNLOAD_TOKEN_SCOPE.to_owned())]),
+        Value::Array(vec![Value::String(MOBILE_APK_SCOPE.to_owned())]),
     );
     payload.insert("rate_limit_rpm".to_owned(), Value::from(0));
     payload.insert("rate_limit_tpd".to_owned(), Value::from(0));
@@ -481,6 +481,14 @@ pub(crate) async fn handle(
 
     match route {
         MobileRoute::AndroidApk => {
+            if !principal.is_some_and(|ctx| ctx.has_scope(MOBILE_APK_SCOPE)) {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: mobile:apk",
+                    path,
+                    request_id,
+                ));
+            }
             let file = apk_path(routes);
             if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                 return Some(v4_not_found(
@@ -513,6 +521,14 @@ pub(crate) async fn handle(
             )
         }
         MobileRoute::AndroidLink => {
+            if !principal.is_some_and(|ctx| ctx.has_scope(ADMIN_SCOPE)) {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: admin",
+                    path,
+                    request_id,
+                ));
+            }
             let base = query_param(query, "base")
                 .map(|s| s.trim().to_owned())
                 .unwrap_or_default();
@@ -1813,5 +1829,89 @@ mod qr_tests {
         assert!(has_embedded_userinfo("中文//user@example.com/路径"));
         assert!(!has_embedded_userinfo("中文测试普通消息"));
         assert!(!has_embedded_userinfo("测试https://example.com/路径"));
+    }
+
+    #[tokio::test]
+    async fn android_link_and_apk_enforce_defensive_scope_guards() {
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(EmptyStore))
+            .with_project_root(tmp.path().to_path_buf());
+        let make_ctx = |scopes: &[&str]| AuthContext {
+            key_id: "k-mob".to_owned(),
+            name: "mob".to_owned(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let apk_only = make_ctx(&["mobile:apk"]);
+        let chat_only = make_ctx(&["chat"]);
+
+        let link_denied = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/link",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&apk_only),
+            "req-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(link_denied.status(), StatusCode::FORBIDDEN);
+
+        let apk_denied = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/apk",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&chat_only),
+            "req-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(apk_denied.status(), StatusCode::FORBIDDEN);
+
+        let apk_allowed = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/apk",
+            None,
+            &HeaderMap::new(),
+            b"",
+            None,
+            Some(&apk_only),
+            "req-3",
+        )
+        .await
+        .unwrap();
+        // No APK file on disk -> 404 (not 401/403).
+        assert_eq!(apk_allowed.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -1270,7 +1270,6 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
     for (method, path, status) in [
         ("GET", "/api/v4/licensing/status", 200),
         ("GET", "/api/v4/licensing/workflows", 403),
-        ("GET", "/api/v4/licensing/admin/overview", 200),
         ("GET", "/api/v4/licensing/admin/mint", 405),
     ] {
         let response = request(server.address, method, path);
@@ -1279,6 +1278,12 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
             "{response}"
         );
     }
+    for _ in 0..2 {
+        let open = get(server.address, "/api/v4/licensing/admin/overview");
+        assert!(open.starts_with("HTTP/1.1 403"), "{open}");
+        assert!(open.contains("license_private_issuer_required"), "{open}");
+        assert!(!open.contains("trusted_public_keys"));
+    }
     let denied = request_with_token(
         server.address,
         "GET",
@@ -1286,6 +1291,36 @@ fn licensing_routes_are_authenticated_and_reach_the_native_handlers() {
         Some("tofu_live_licensing_reader"),
     );
     assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+}
+
+#[test]
+fn licensing_routes_require_both_private_mode_and_admin_credentials() {
+    let path = "/api/v4/licensing/admin/overview";
+    for mode in ["open", "private"] {
+        let root = scratch("licensing-preflight");
+        let authority = fake_authority_for_project(Some(root.join("authority")));
+        let server = start_server_in(root.clone(), authority.port, |_, command| {
+            command.env("TOFU_AUTH_MODE", mode);
+        });
+        let key = std::fs::read_to_string(root.join("data/config/.first_run_token")).unwrap();
+        for _ in 0..2 {
+            let overview = request_with_token(server.address, "GET", path, Some(key.trim()));
+            let (status, body) = roundtrip_json(overview.as_bytes());
+            if mode == "open" {
+                assert_eq!(status, 403);
+                assert_eq!(body["code"], "license_private_issuer_required");
+            } else {
+                assert_eq!(status, 200);
+                let check = &body["data"]["preflight"];
+                assert_eq!(check["auth_mode"], "private");
+                assert_eq!(check["issuer"], "missing");
+                assert!(overview
+                    .to_ascii_lowercase()
+                    .contains("cache-control: private, no-store"));
+                assert!(get(server.address, path).starts_with("HTTP/1.1 401"));
+            }
+        }
+    }
 }
 
 #[test]

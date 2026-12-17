@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::OnceLock;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
@@ -11,6 +10,10 @@ use tofu_search_native::readability::{
 };
 
 use crate::engine::cancel::CancelToken;
+use crate::engine::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+use crate::engine::tools::command_background::{
+    read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask,
+};
 
 use super::http_wire::*;
 
@@ -386,28 +389,32 @@ pub(super) fn extract_ooxml_text_bytes(bytes: &[u8]) -> Option<String> {
 /// Extract readable text from a PDF byte buffer. Prefers `pdftotext` when
 /// installed, falling back to a pure-Rust PDF FlateDecode + `BT..ET` `Tj`/`TJ`
 /// operator extractor. Returns `None` when the PDF contains no readable text.
+#[cfg(test)]
 pub(super) fn extract_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
-    if !bytes.starts_with(b"%PDF-") {
+    extract_pdf_text_bytes_with_cancel(bytes, &CancelToken::new())
+}
+
+fn extract_pdf_text_bytes_with_cancel(bytes: &[u8], cancel: &CancelToken) -> Option<String> {
+    if cancel.is_cancelled() || !bytes.starts_with(b"%PDF-") {
         return None;
     }
-    if let Ok(mut child) = std::process::Command::new("pdftotext")
-        .args(["-enc", "UTF-8", "-", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
+    let mut cmd = std::process::Command::new("pdftotext");
+    cmd.args(["-enc", "UTF-8", "-", "-"]);
+    if let Some(stdout) = run_extract_command_stdout(
+        &mut cmd,
+        Some(bytes),
+        super::DEFAULT_HTTP_TIMEOUT,
+        super::DEFAULT_MAX_BODY_BYTES,
+        cancel,
+        "web_extract_pdftotext",
+    ) {
+        let text = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if !text.is_empty() {
+            return Some(text);
         }
-        if let Ok(out) = child.wait_with_output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !text.is_empty() {
-                    return Some(text);
-                }
-            }
-        }
+    }
+    if cancel.is_cancelled() {
+        return None;
     }
 
     fn extract_pdf_text_ops(stream_text: &str, out: &mut Vec<String>) {
@@ -457,6 +464,9 @@ pub(super) fn extract_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
     let mut pieces = Vec::new();
     let mut pos = 0usize;
     while let Some(rel) = bytes[pos..].windows(6).position(|w| w == b"stream") {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let mut start = pos + rel + 6;
         if bytes.get(start) == Some(&b'\r') {
             start += 1;
@@ -515,6 +525,91 @@ pub(super) fn find_headless_chromium_binary() -> Option<&'static str> {
     .as_deref()
 }
 
+fn run_extract_command_stdout(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    cancel: &CancelToken,
+    context: &str,
+) -> Option<Vec<u8>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut child = cmd
+        .stdin(if stdin_bytes.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdin_task = match (stdin_bytes, child.stdin.take()) {
+        (Some(bytes), Some(mut stdin)) => {
+            let owned = bytes.to_vec();
+            Some(JoinableTask::spawn(move || {
+                let _ = stdin.write_all(&owned);
+                let _ = stdin.flush();
+            }))
+        }
+        _ => None,
+    };
+    let stdout_task = child.stdout.take().map(|pipe| {
+        JoinableTask::spawn(move || read_pipe_bounded_and_drain(pipe, max_stdout_bytes))
+    });
+    let deadline = Instant::now() + timeout;
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
+    let mut killed = false;
+    let exited = loop {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            killed = true;
+            let _ = child.kill();
+            let _ = wait_child_for_reap_grace(&mut child, context);
+            break false;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(remaining.min(poll));
+            }
+            Err(_) => {
+                killed = true;
+                let _ = child.kill();
+                let _ = wait_child_for_reap_grace(&mut child, context);
+                break false;
+            }
+        }
+    };
+    if killed || !exited {
+        let join_deadline = Instant::now() + reap_grace;
+        if let Some(t) = stdin_task {
+            let _ = t.join_until(join_deadline, context, "stdin");
+        }
+        if let Some(t) = stdout_task {
+            let _ = t.join_until(join_deadline, context, "stdout");
+        }
+        return None;
+    }
+    let drain_deadline = Some(deadline.max(Instant::now() + reap_grace));
+    if let Some(t) = stdin_task {
+        let _ =
+            t.join_with_cancel_or_deadline(drain_deadline, reap_grace, cancel, context, "stdin");
+    }
+    let bytes = stdout_task
+        .and_then(|t| {
+            t.join_with_cancel_or_deadline(drain_deadline, reap_grace, cancel, context, "stdout")
+        })
+        .unwrap_or_default();
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Isolated Headless Chromium fallback reader for JS-rendered SPA pages when
 /// no browser extension is attached. Never runs on loopback/private URLs.
 pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> Option<String> {
@@ -539,47 +634,29 @@ pub(super) fn try_headless_chromium_render(url: &str, cancel: &CancelToken) -> O
             .unwrap_or(0)
     ));
     let _ = std::fs::create_dir_all(&tmp_profile);
-    let mut child = std::process::Command::new(bin)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-extensions",
-            "--virtual-time-budget=4000",
-            "--dump-dom",
-        ])
-        .arg(format!("--user-data-dir={}", tmp_profile.display()))
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut stdout_pipe = child.stdout.take();
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.take(4 * 1024 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let exited = loop {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break false;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => thread::sleep(Duration::from_millis(40)),
-            Err(_) => break false,
-        }
-    };
-    let bytes = reader.join().unwrap_or_default();
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args([
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--virtual-time-budget=4000",
+        "--dump-dom",
+    ])
+    .arg(format!("--user-data-dir={}", tmp_profile.display()))
+    .arg(url);
+    let bytes = run_extract_command_stdout(
+        &mut cmd,
+        None,
+        Duration::from_secs(12),
+        4 * 1024 * 1024,
+        cancel,
+        "web_extract_chromium",
+    );
     let _ = std::fs::remove_dir_all(&tmp_profile);
-    if !exited || bytes.is_empty() {
+    let bytes = bytes?;
+    if bytes.is_empty() {
         return None;
     }
     let dom = String::from_utf8_lossy(&bytes).into_owned();
@@ -611,13 +688,16 @@ pub(in crate::engine::tools) fn readable_page(
     // Extract readable text from PDF and Office OpenXML (DOCX/PPTX/XLSX) URLs
     // before falling through to binary rejection.
     if resp.body.starts_with(b"%PDF-") || content_type == "application/pdf" {
-        if let Some(pdf_text) = extract_pdf_text_bytes(&resp.body) {
+        if let Some(pdf_text) = extract_pdf_text_bytes_with_cancel(&resp.body, cancel) {
             return Ok(ReadablePage {
                 title: None,
                 published: String::new(),
                 text: pdf_text,
                 is_html: false,
             });
+        }
+        if cancel.is_cancelled() {
+            return Err("__cancelled__".into());
         }
     }
     let is_ooxml_ct = content_type.starts_with("application/vnd.openxmlformats-officedocument.");
@@ -706,4 +786,124 @@ pub(in crate::engine::tools) fn readable_page(
         text,
         is_html,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_command_detaches_grandchild_stdout_on_timeout_and_cancel() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-web-extract-gc-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let gp = dir.join("grandchild.pid");
+        let script = format!(
+            "sleep 4 & echo $! > '{}'.tmp && mv '{}'.tmp '{}'; exec sleep 4",
+            gp.display(),
+            gp.display(),
+            gp.display()
+        );
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+            let res = run_extract_command_stdout(
+                &mut cmd,
+                Some(b"%PDF-1.7\n"),
+                Duration::from_secs(10),
+                super::super::DEFAULT_MAX_BODY_BYTES,
+                &cancel_worker,
+                "test_extract",
+            );
+            let _ = tx.send(res);
+        });
+        let start = Instant::now();
+        while !gp.is_file() && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gp.is_file(), "grandchild pid marker not created");
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1200));
+        if let Ok(raw) = std::fs::read_to_string(&gp) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        match received {
+            Ok(res) => {
+                let _ = handle.join();
+                assert!(res.is_none(), "expected None when cancelled, got {res:?}");
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("run_extract_command_stdout hung waiting on grandchild stdout pipe");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_command_returns_none_on_timeout_with_large_stdin_and_caps_stdout() {
+        let cancel = CancelToken::new();
+        let big_stdin = vec![b'z'; 256 * 1024];
+        let mut slow = std::process::Command::new("/bin/sleep");
+        slow.arg("4");
+        let start = Instant::now();
+        let res = run_extract_command_stdout(
+            &mut slow,
+            Some(&big_stdin),
+            Duration::from_millis(50),
+            1024,
+            &cancel,
+            "test_extract_timeout",
+        );
+        assert!(res.is_none(), "expected None on timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "large stdin or timeout wait stalled: {:?}",
+            start.elapsed()
+        );
+
+        let mut chatty = std::process::Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'b'",
+        ]);
+        let out = run_extract_command_stdout(
+            &mut chatty,
+            None,
+            Duration::from_secs(5),
+            4096,
+            &cancel,
+            "test_extract_cap",
+        )
+        .expect("chatty command exits cleanly");
+        assert_eq!(out.len(), 4096);
+    }
+
+    #[test]
+    fn extract_pdf_text_bytes_with_cancel_returns_none_when_cancelled() {
+        let cancel = CancelToken::new();
+        cancel.cancel("user_stop");
+        assert!(extract_pdf_text_bytes_with_cancel(
+            b"%PDF-1.4\nstream\nBT (Hello cancelled world) Tj ET\nendstream",
+            &cancel,
+        )
+        .is_none());
+    }
 }

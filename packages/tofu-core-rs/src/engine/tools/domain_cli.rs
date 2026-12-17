@@ -10,8 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -101,10 +102,135 @@ fn remote_error_from_map(map: Map<String, Value>) -> DomainCliError {
     }
 }
 
+fn timeout_error(domain: DomainKind, op: &str, timeout: Duration) -> DomainCliError {
+    DomainCliError::Remote {
+        error_type: "Timeout".to_owned(),
+        message: format!(
+            "domain tool {}::{op} timed out after {}ms",
+            domain.crate_name(),
+            timeout.as_millis()
+        ),
+    }
+}
+
+fn run_domain_command(
+    cmd: &mut Command,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+) -> std::io::Result<std::process::Output> {
+    use super::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+    use super::command_background::{
+        read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask,
+        PIPE_CAPTURE_MAX_BYTES,
+    };
+
+    if cancel.is_cancelled() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "domain command cancelled",
+        ));
+    }
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "domain command timed out",
+        ));
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout_task = child.stdout.take().map(|out| {
+        JoinableTask::spawn(move || read_pipe_bounded_and_drain(out, PIPE_CAPTURE_MAX_BYTES))
+    });
+    let stderr_task = child.stderr.take().map(|err| {
+        JoinableTask::spawn(move || read_pipe_bounded_and_drain(err, PIPE_CAPTURE_MAX_BYTES))
+    });
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
+    let status_res = loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = wait_child_for_reap_grace(&mut child, "domain_cli");
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "domain command cancelled",
+            ));
+        }
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            let _ = child.kill();
+            let _ = wait_child_for_reap_grace(&mut child, "domain_cli");
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "domain command timed out",
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let wait = deadline
+                    .map(|at| at.saturating_duration_since(Instant::now()).min(poll))
+                    .unwrap_or(poll);
+                thread::sleep(wait);
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = wait_child_for_reap_grace(&mut child, "domain_cli");
+                break Err(err);
+            }
+        }
+    };
+    match status_res {
+        Ok(status) => {
+            let drain_deadline = deadline.map(|at| at.max(Instant::now() + reap_grace));
+            let stdout = stdout_task
+                .and_then(|t| {
+                    t.join_with_cancel_or_deadline(
+                        drain_deadline,
+                        reap_grace,
+                        cancel,
+                        "domain_cli",
+                        "stdout",
+                    )
+                })
+                .unwrap_or_default();
+            let stderr = stderr_task
+                .and_then(|t| {
+                    t.join_with_cancel_or_deadline(
+                        drain_deadline,
+                        reap_grace,
+                        cancel,
+                        "domain_cli",
+                        "stderr",
+                    )
+                })
+                .unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(err) => {
+            let join_deadline = Instant::now() + reap_grace;
+            if let Some(t) = stdout_task {
+                let _ = t.join_until(join_deadline, "domain_cli", "stdout");
+            }
+            if let Some(t) = stderr_task {
+                let _ = t.join_until(join_deadline, "domain_cli", "stderr");
+            }
+            Err(err)
+        }
+    }
+}
+
 fn dispatch_in_process(
     domain: DomainKind,
     op: &str,
     payload: &Value,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
 ) -> Result<Value, DomainCliError> {
     if matches!(op, "version" | "ping") {
         return Ok(json!({
@@ -191,7 +317,7 @@ fn dispatch_in_process(
                 message: err.message,
             })
         }
-        DomainKind::MediaStudio => dispatch_media_studio(op, payload),
+        DomainKind::MediaStudio => dispatch_media_studio(op, payload, cancel, deadline),
         DomainKind::Paper => super::paper_domain::dispatch_paper(op, payload),
         DomainKind::Research => dispatch_research(op, payload),
         DomainKind::KnowledgeStudio => dispatch_knowledge_studio(op, payload),
@@ -431,7 +557,12 @@ fn resolve_motion_job_dir(payload: &Value) -> Result<PathBuf, DomainCliError> {
     Ok(ws.join(".tofu").join("motion_video").join(tid))
 }
 
-fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+fn dispatch_media_studio(
+    op: &str,
+    payload: &Value,
+    cancel: &CancelToken,
+    deadline: Option<Instant>,
+) -> Result<Value, DomainCliError> {
     let media_err = |message: String| DomainCliError::Remote {
         error_type: "MediaStudioError".to_owned(),
         message,
@@ -1069,7 +1200,14 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
             )
             .unwrap_or_else(|| PathBuf::from("hyperframes"));
 
-            let mut run_cmd = |cmd: &mut Command| cmd.output();
+            let map_motion_err = |e: std::io::Error| {
+                if e.kind() == std::io::ErrorKind::Interrupted || cancel.is_cancelled() {
+                    DomainCliError::Cancelled
+                } else {
+                    media_err(e.to_string())
+                }
+            };
+            let mut run_cmd = |cmd: &mut Command| run_domain_command(cmd, cancel, deadline);
 
             match edit_op {
                 "set_subtitle_style" => {
@@ -1105,9 +1243,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                         tofu_media_studio::motion::subtitle_revision::revise_subtitles(
                             &req,
                             &mut run_cmd,
-                            || false,
+                            || cancel.is_cancelled(),
                         )
-                        .map_err(|e| media_err(e.to_string()))?;
+                        .map_err(map_motion_err)?;
                     Ok(json!({
                         "ok": true,
                         "op": "set_subtitle_style",
@@ -1162,9 +1300,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                             &req,
                             &mut run_cmd,
                             &mut |_manifest, _text| Ok(pre_wav.clone()),
-                            || true,
+                            || !cancel.is_cancelled(),
                         )
-                        .map_err(|e| media_err(e.to_string()))?;
+                        .map_err(map_motion_err)?;
                     Ok(json!({
                         "ok": true,
                         "op": "set_narration",
@@ -1234,9 +1372,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                         &req,
                         &mut run_cmd,
                         &mut |_| Err(std::io::Error::other("author unused for swap_asset")),
-                        || false,
+                        || cancel.is_cancelled(),
                     )
-                    .map_err(|e| media_err(e.to_string()))?;
+                    .map_err(map_motion_err)?;
                     Ok(json!({
                         "ok": revised.applied,
                         "op": "swap_asset",
@@ -1287,9 +1425,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                         &req,
                         &mut run_cmd,
                         &mut |_input| Ok(new_html.to_owned()),
-                        || false,
+                        || cancel.is_cancelled(),
                     )
-                    .map_err(|e| media_err(e.to_string()))?;
+                    .map_err(map_motion_err)?;
                     Ok(json!({
                         "ok": revised.applied,
                         "op": "rewrite",
@@ -1353,7 +1491,14 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                 "hyperframes",
             )
             .unwrap_or_else(|| PathBuf::from("hyperframes"));
-            let mut run_cmd = |cmd: &mut Command| cmd.output();
+            let map_motion_err = |e: std::io::Error| {
+                if e.kind() == std::io::ErrorKind::Interrupted || cancel.is_cancelled() {
+                    DomainCliError::Cancelled
+                } else {
+                    media_err(e.to_string())
+                }
+            };
+            let mut run_cmd = |cmd: &mut Command| run_domain_command(cmd, cancel, deadline);
             let req = tofu_media_studio::motion::scene_revision::SceneRevisionRequest {
                 workdir: &workdir,
                 attempt_id,
@@ -1369,9 +1514,9 @@ fn dispatch_media_studio(op: &str, payload: &Value) -> Result<Value, DomainCliEr
                 &req,
                 &mut run_cmd,
                 &mut |_| Err(std::io::Error::other("author unused for revert_video")),
-                || false,
+                || cancel.is_cancelled(),
             )
-            .map_err(|e| media_err(e.to_string()))?;
+            .map_err(map_motion_err)?;
             Ok(json!({
                 "ok": revised.applied,
                 "scene": scene_id,
@@ -2217,9 +2362,34 @@ fn dispatch_browser_domain(op: &str, payload: &Value) -> Result<Value, DomainCli
     }
 }
 
+type SharedOpSlot = Arc<(Mutex<Option<Result<Value, DomainCliError>>>, Condvar)>;
+
+struct PanicNotifyGuard {
+    state: SharedOpSlot,
+    armed: bool,
+    label: String,
+}
+
+impl Drop for PanicNotifyGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(Err(DomainCliError::Remote {
+                    error_type: "Panic".to_owned(),
+                    message: format!("domain tool {} panicked during execution", self.label),
+                }));
+            }
+            cv.notify_all();
+        }
+    }
+}
+
 /// Thread-safe in-process dispatcher for linked pure-Rust domain tools.
 pub struct DomainCliPool {
     closed: AtomicBool,
+    close_token: CancelToken,
 }
 
 impl DomainCliPool {
@@ -2227,6 +2397,7 @@ impl DomainCliPool {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             closed: AtomicBool::new(false),
+            close_token: CancelToken::new(),
         })
     }
 
@@ -2235,7 +2406,162 @@ impl DomainCliPool {
         Self::new()
     }
 
-    /// Invoke `op` with `payload` for `domain` directly in-process.
+    fn execute_bounded<F>(
+        &self,
+        domain: DomainKind,
+        op: &str,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+        work: F,
+    ) -> (Result<Value, DomainCliError>, bool)
+    where
+        F: FnOnce(CancelToken, Option<Instant>) -> Result<Value, DomainCliError> + Send + 'static,
+    {
+        if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+            return (Err(DomainCliError::Cancelled), false);
+        }
+        let deadline = match timeout {
+            Some(dur) if dur.is_zero() => return (Err(timeout_error(domain, op, dur)), false),
+            Some(dur) => Some(Instant::now() + dur),
+            None => None,
+        };
+        let label = format!("{}::{op}", domain.crate_name());
+        let state: SharedOpSlot = Arc::new((Mutex::new(None), Condvar::new()));
+        let op_cancel = CancelToken::new();
+
+        // Register wakeup hooks before waiting so a concurrent cancel or pool close
+        // cannot slip past the check before `cv.wait`.
+        let wake_for_cancel = Arc::clone(&state);
+        let op_cancel_for_cancel = op_cancel.clone();
+        let _cancel_guard = cancel.on_cancel(move || {
+            let (lock, cv) = &*wake_for_cancel;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
+            drop(_guard);
+            op_cancel_for_cancel.cancel("cancelled");
+        });
+        let wake_for_close = Arc::clone(&state);
+        let op_cancel_for_close = op_cancel.clone();
+        let _close_guard = self.close_token.on_cancel(move || {
+            let (lock, cv) = &*wake_for_close;
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cv.notify_all();
+            drop(_guard);
+            op_cancel_for_close.cancel("domain_cli_pool_closed");
+        });
+
+        let worker_state = Arc::clone(&state);
+        let worker_cancel = op_cancel.clone();
+        let worker_label = label.clone();
+        let worker = thread::spawn(move || {
+            let mut panic_guard = PanicNotifyGuard {
+                state: Arc::clone(&worker_state),
+                armed: true,
+                label: worker_label,
+            };
+            let res = work(worker_cancel, deadline);
+            let (lock, cv) = &*worker_state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(res);
+            panic_guard.armed = false;
+            cv.notify_all();
+        });
+
+        let reap_grace = Duration::from_millis(super::command::REAP_GRACE_MS);
+        let (lock, cv) = &*state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let timed_out = loop {
+            if guard.is_some() || cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+                break false;
+            }
+            match deadline {
+                Some(at) => {
+                    let remaining = at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break true;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                }
+                None => {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+        if let Some(res) = guard.take() {
+            drop(guard);
+            let _ = worker.join();
+            return (res, true);
+        }
+        drop(guard);
+        let reason = if timed_out {
+            "domain_cli_timeout"
+        } else {
+            "cancelled"
+        };
+        op_cancel.cancel(reason);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut guard, finished) =
+            super::command_background::wait_slot_until(cv, guard, Instant::now() + reap_grace);
+        let finished_res = guard.take();
+        drop(guard);
+        if finished {
+            let _ = worker.join();
+            if let Some(res) = finished_res {
+                if timed_out && matches!(res, Err(DomainCliError::Cancelled)) {
+                    return (
+                        Err(timeout_error(domain, op, timeout.unwrap_or_default())),
+                        true,
+                    );
+                }
+                return (res, true);
+            }
+        } else {
+            eprintln!(
+                "tofu-core-rs domain_cli: detached non-cooperative {label} worker after {}ms ({reason})",
+                reap_grace.as_millis()
+            );
+            drop(worker);
+        }
+        if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+            (Err(DomainCliError::Cancelled), true)
+        } else {
+            (
+                Err(timeout_error(domain, op, timeout.unwrap_or_default())),
+                true,
+            )
+        }
+    }
+
+    fn call_inner(
+        &self,
+        domain: DomainKind,
+        op: &str,
+        payload: &Value,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+    ) -> (Result<Value, DomainCliError>, bool) {
+        if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
+            return (Err(DomainCliError::Cancelled), false);
+        }
+        if let Some(dur) = timeout {
+            if dur.is_zero() {
+                return (Err(timeout_error(domain, op, dur)), false);
+            }
+        }
+        if matches!(op, "version" | "ping") {
+            return (dispatch_in_process(domain, op, payload, cancel, None), true);
+        }
+        let op_owned = op.to_owned();
+        let payload_owned = payload.clone();
+        self.execute_bounded(domain, op, timeout, cancel, move |op_cancel, deadline| {
+            dispatch_in_process(domain, &op_owned, &payload_owned, &op_cancel, deadline)
+        })
+    }
+
+    /// Invoke `op` with `payload` for `domain` directly in-process, honoring cancellation.
     pub fn call(
         &self,
         domain: DomainKind,
@@ -2243,22 +2569,20 @@ impl DomainCliPool {
         payload: &Value,
         cancel: &CancelToken,
     ) -> Result<Value, DomainCliError> {
-        if cancel.is_cancelled() || self.closed.load(Ordering::SeqCst) {
-            return Err(DomainCliError::Cancelled);
-        }
-        dispatch_in_process(domain, op, payload)
+        self.call_inner(domain, op, payload, None, cancel).0
     }
 
-    /// Invoke `op` directly in-process, honoring cancellation.
+    /// Invoke `op` directly in-process, honoring `timeout`, cancellation, and pool close.
     pub fn call_with_timeout(
         &self,
         domain: DomainKind,
         op: &str,
         payload: &Value,
-        _timeout: Duration,
+        timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<Value, DomainCliError> {
-        self.call(domain, op, payload, cancel)
+        self.call_inner(domain, op, payload, Some(timeout), cancel)
+            .0
     }
 
     /// Invoke a domain tool operation and format its output as a [`ToolRun`].
@@ -2269,7 +2593,8 @@ impl DomainCliPool {
         payload: &Value,
         cancel: &CancelToken,
     ) -> ToolRun {
-        match self.call(domain, op, payload, cancel) {
+        let (result, entered) = self.call_inner(domain, op, payload, None, cancel);
+        match result {
             Ok(result) => {
                 let output = match result {
                     Value::String(s) => s,
@@ -2282,7 +2607,7 @@ impl DomainCliPool {
                     is_error: false,
                 }
             }
-            Err(DomainCliError::Cancelled) => ToolRun::Cancelled { entered: false },
+            Err(DomainCliError::Cancelled) => ToolRun::Cancelled { entered },
             Err(err) => ToolRun::Finished {
                 output: format!("Error invoking {}::{op}: {err}", domain.crate_name()),
                 is_error: true,
@@ -2290,9 +2615,10 @@ impl DomainCliPool {
         }
     }
 
-    /// Mark the dispatcher closed so subsequent calls fail with [`DomainCliError::Cancelled`].
+    /// Mark the dispatcher closed so subsequent and in-flight calls fail with [`DomainCliError::Cancelled`].
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.close_token.cancel("domain_cli_pool_closed");
     }
 }
 
@@ -2592,5 +2918,216 @@ mod tests {
         assert_eq!(listed_after["count"], 0);
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn call_with_timeout_zero_rejects_with_timeout() {
+        let pool = DomainCliPool::new();
+        let cancel = CancelToken::new();
+        let err = pool
+            .call_with_timeout(
+                DomainKind::Project,
+                "ping",
+                &json!({}),
+                Duration::ZERO,
+                &cancel,
+            )
+            .expect_err("zero timeout must fail");
+        assert!(
+            matches!(err, DomainCliError::Remote { ref error_type, .. } if error_type == "Timeout"),
+            "expected Timeout error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn execute_bounded_honors_timeout_and_mid_call_cancel_and_close() {
+        use std::sync::{Condvar, Mutex};
+
+        let make_gate = || Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let release = |gate: &Arc<(Mutex<(bool, bool)>, Condvar)>| {
+            let (lock, cv) = &**gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.1 = true;
+            cv.notify_all();
+        };
+        let wait_entered = |gate: &Arc<(Mutex<(bool, bool)>, Condvar)>| {
+            let (lock, cv) = &**gate;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !g.0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "worker never entered");
+                g = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        };
+
+        // 1. Timeout returns promptly even when work is non-cooperative.
+        let pool = DomainCliPool::new();
+        let gate = make_gate();
+        let gate_w = Arc::clone(&gate);
+        let pool_w = Arc::clone(&pool);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let res = pool_w.execute_bounded(
+                DomainKind::Project,
+                "slow",
+                Some(Duration::from_millis(30)),
+                &CancelToken::new(),
+                move |_, _| {
+                    let (lock, cv) = &*gate_w;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = true;
+                    cv.notify_all();
+                    while !g.1 {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(json!({"ok": true}))
+                },
+            );
+            let _ = tx.send(res);
+        });
+        wait_entered(&gate);
+        let res = rx.recv_timeout(Duration::from_millis(1000));
+        release(&gate);
+        let _ = t.join();
+        let (outcome, entered) = res.expect("execute_bounded hung past timeout");
+        assert!(entered);
+        assert!(
+            matches!(outcome, Err(DomainCliError::Remote { ref error_type, .. }) if error_type == "Timeout"),
+            "expected Timeout, got {outcome:?}"
+        );
+
+        // 2. Mid-call cancel returns Cancelled promptly.
+        let gate2 = make_gate();
+        let gate2_w = Arc::clone(&gate2);
+        let pool_w2 = Arc::clone(&pool);
+        let cancel = CancelToken::new();
+        let cancel_w = cancel.clone();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            let res = pool_w2.execute_bounded(
+                DomainKind::Project,
+                "slow",
+                None,
+                &cancel_w,
+                move |op_cancel, _| {
+                    let (lock, cv) = &*gate2_w;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = true;
+                    cv.notify_all();
+                    while !g.1 {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(json!({"cancelled_seen": op_cancel.is_cancelled()}))
+                },
+            );
+            let _ = tx2.send(res);
+        });
+        wait_entered(&gate2);
+        cancel.cancel("user_stop");
+        let res2 = rx2.recv_timeout(Duration::from_millis(1000));
+        release(&gate2);
+        let _ = t2.join();
+        let (outcome2, entered2) = res2.expect("execute_bounded hung past cancel");
+        assert!(entered2);
+        assert_eq!(outcome2, Err(DomainCliError::Cancelled));
+
+        // 3. Pool close cancels in-flight call promptly.
+        let gate3 = make_gate();
+        let gate3_w = Arc::clone(&gate3);
+        let pool_w3 = Arc::clone(&pool);
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let t3 = std::thread::spawn(move || {
+            let res = pool_w3.execute_bounded(
+                DomainKind::Project,
+                "slow",
+                None,
+                &CancelToken::new(),
+                move |_, _| {
+                    let (lock, cv) = &*gate3_w;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = true;
+                    cv.notify_all();
+                    while !g.1 {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    Ok(json!({"ok": true}))
+                },
+            );
+            let _ = tx3.send(res);
+        });
+        wait_entered(&gate3);
+        pool.close();
+        let res3 = rx3.recv_timeout(Duration::from_millis(1000));
+        release(&gate3);
+        let _ = t3.join();
+        let (outcome3, entered3) = res3.expect("execute_bounded hung past pool.close()");
+        assert!(entered3);
+        assert_eq!(outcome3, Err(DomainCliError::Cancelled));
+    }
+
+    #[test]
+    fn execute_bounded_reports_worker_panic_without_hanging() {
+        let pool = DomainCliPool::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool_w = Arc::clone(&pool);
+        let t = thread::spawn(move || {
+            let res = pool_w.execute_bounded(
+                DomainKind::Project,
+                "boom",
+                None,
+                &CancelToken::new(),
+                |_, _| panic!("synthetic domain panic"),
+            );
+            let _ = tx.send(res);
+        });
+        let (outcome, entered) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panic must wake execute_bounded");
+        let _ = t.join();
+        assert!(entered);
+        assert!(
+            matches!(outcome, Err(DomainCliError::Remote { ref error_type, .. }) if error_type == "Panic"),
+            "expected Panic error, got {outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_domain_command_cancels_and_times_out_promptly() {
+        let cancel = CancelToken::new();
+        let cancel_w = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("4");
+            let _ = tx.send(run_domain_command(&mut cmd, &cancel_w, None));
+        });
+        thread::sleep(Duration::from_millis(25));
+        cancel.cancel("user_stop");
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_domain_command hung past cancel");
+        let _ = t.join();
+        assert_eq!(
+            res.expect_err("expected interrupted").kind(),
+            std::io::ErrorKind::Interrupted
+        );
+
+        let mut slow = Command::new("/bin/sleep");
+        slow.arg("4");
+        let start = Instant::now();
+        let err = run_domain_command(
+            &mut slow,
+            &CancelToken::new(),
+            Some(Instant::now() + Duration::from_millis(40)),
+        )
+        .expect_err("expected timeout");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout wait stalled: {:?}",
+            start.elapsed()
+        );
     }
 }

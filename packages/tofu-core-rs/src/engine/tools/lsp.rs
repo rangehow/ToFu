@@ -32,7 +32,12 @@ use serde_json::{json, Map, Value};
 use super::ast_parser::{
     check_syntax_for_path, extract_doc_comment, parse_file, Language, SymbolNode,
 };
-use super::command::{default_toolchain_tmp_roots, execute_native_program_with_env};
+use super::command::{
+    default_toolchain_tmp_roots, execute_native_program_with_env, COMMAND_POLL_MS, REAP_GRACE_MS,
+};
+use super::command_background::{
+    read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
+};
 use super::fs_ops::{
     atomic_write_file, looks_binary, resolve_confined_path, workspace_relative_display,
     FileEditMutex,
@@ -939,10 +944,9 @@ fn progress_token_key(val: &Value) -> Option<String> {
 
 impl Drop for LspSession {
     fn drop(&mut self) {
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = child.kill();
+        let _ = wait_child_for_reap_grace(&mut child, "lsp_session_drop");
     }
 }
 
@@ -1907,49 +1911,61 @@ fn run_program_with_stdin_timeout(
     let child_stderr = child.stderr.take();
 
     let input_owned = stdin_bytes.to_vec();
-    let stdin_handle = thread::spawn(move || {
+    let stdin_handle = JoinableTask::spawn(move || {
         if let Some(mut sin) = child_stdin.take() {
             let _ = sin.write_all(&input_owned);
             let _ = sin.flush();
         }
     });
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = child_stdout {
-            let _ = out.read_to_end(&mut buf);
-        }
+    let stdout_handle = JoinableTask::spawn(move || {
+        let Some(out) = child_stdout else {
+            return String::new();
+        };
+        let buf = read_pipe_bounded_and_drain(out, PIPE_CAPTURE_MAX_BYTES);
         String::from_utf8_lossy(&buf).into_owned()
     });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut err) = child_stderr {
-            let _ = err.read_to_end(&mut buf);
-        }
+    let stderr_handle = JoinableTask::spawn(move || {
+        let Some(err) = child_stderr else {
+            return String::new();
+        };
+        let buf = read_pipe_bounded_and_drain(err, PIPE_CAPTURE_MAX_BYTES);
         String::from_utf8_lossy(&buf).into_owned()
     });
 
     let deadline = Instant::now() + timeout;
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = wait_child_for_reap_grace(&mut child, "lsp");
                     break None;
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(remaining.min(poll));
             }
             Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = wait_child_for_reap_grace(&mut child, "lsp");
                 break None;
             }
         }
     };
-    let _ = stdin_handle.join();
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    let join_deadline = if status.is_some() {
+        deadline.max(Instant::now() + reap_grace)
+    } else {
+        Instant::now() + reap_grace
+    };
+    let _ = stdin_handle.join_until(join_deadline, "lsp", "stdin");
+    let stdout = stdout_handle
+        .join_until(join_deadline, "lsp", "stdout")
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .join_until(join_deadline, "lsp", "stderr")
+        .unwrap_or_default();
     let st = status?;
     let code = st.code().map(i64::from).unwrap_or(1);
     Some((code, stdout, stderr))
@@ -4605,5 +4621,69 @@ done
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_program_with_stdin_timeout_detaches_grandchild_pipe_readers() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tofu-lsp-gc-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let gp = dir.join("grandchild.pid");
+        let script = format!(
+            "sleep 4 & echo $! > '{}'.tmp && mv '{}'.tmp '{}'; exec sleep 4",
+            gp.display(),
+            gp.display(),
+            gp.display()
+        );
+        let dir_worker = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let res = run_program_with_stdin_timeout(
+                Path::new("/bin/sh"),
+                &["-c".to_owned(), script],
+                &dir_worker,
+                &BTreeMap::new(),
+                b"hello",
+                Duration::from_millis(60),
+            );
+            let _ = tx.send(res);
+        });
+        let received = rx.recv_timeout(Duration::from_millis(1200));
+        if let Ok(raw) = fs::read_to_string(&gp) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        match received {
+            Ok(res) => {
+                let _ = handle.join();
+                assert!(res.is_none(), "expected None on timeout, got {res:?}");
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("run_program_with_stdin_timeout hung waiting on grandchild pipe reader");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_program_with_stdin_timeout_returns_output_on_normal_exit() {
+        let res = run_program_with_stdin_timeout(
+            Path::new("/bin/cat"),
+            &[],
+            Path::new("/"),
+            &BTreeMap::new(),
+            b"ok-line\n",
+            Duration::from_secs(2),
+        )
+        .expect("cat completes");
+        assert_eq!(res, (0, "ok-line\n".to_owned(), String::new()));
     }
 }

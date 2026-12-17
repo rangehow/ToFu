@@ -370,72 +370,151 @@ fn capture_shared_file(
     expected_identity: Option<[u64; 2]>,
     limit: usize,
 ) -> Result<SharedFileCapture, &'static str> {
+    use std::io::Read;
+
     let resolved_root = std::fs::canonicalize(root)
         .map_err(|_| "Shared-file root must be canonical and not symlinked")?;
     if resolved_root.to_string_lossy() != root {
         return Err("Shared-file root must be canonical and not symlinked");
     }
-    let root_meta =
-        std::fs::symlink_metadata(root).map_err(|_| "Shared-file root must be a real directory")?;
-    if !root_meta.is_dir() {
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let Some((&leaf, parents)) = parts.split_last() else {
         return Err("Shared-file root must be a real directory");
-    }
-    #[cfg(unix)]
-    let root_id = {
-        use std::os::unix::fs::MetadataExt;
-        [root_meta.dev(), root_meta.ino()]
     };
-    #[cfg(not(unix))]
-    let root_id = [0u64, 0u64];
 
-    if let Some(exp) = expected_identity {
-        if root_id != exp {
+    #[cfg(unix)]
+    let (root_id, file) = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+        use rustix::io::Errno;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut cur = std::fs::File::from(
+            open(root, dir_flags, Mode::empty())
+                .map_err(|_| "Shared-file root must be a real directory")?,
+        );
+        let root_meta = cur
+            .metadata()
+            .map_err(|_| "Shared-file root must be a real directory")?;
+        if !root_meta.is_dir() {
+            return Err("Shared-file root must be a real directory");
+        }
+        let root_id = [root_meta.dev(), root_meta.ino()];
+        if let Some(exp) = expected_identity {
+            if root_id != exp {
+                return Ok((root_id, "unsafe", None));
+            }
+        }
+        if leaf.is_empty() {
             return Ok((root_id, "unsafe", None));
         }
-    }
+        for &seg in parents {
+            cur = match openat(&cur, seg, dir_flags, Mode::empty()) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(Errno::NOENT) => return Ok((root_id, "missing", None)),
+                Err(Errno::LOOP | Errno::NOTDIR) => return Ok((root_id, "unsafe", None)),
+                Err(_) => return Ok((root_id, "unavailable", None)),
+            };
+        }
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match openat(&cur, leaf, file_flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::NOENT) => return Ok((root_id, "missing", None)),
+            Err(Errno::LOOP | Errno::NOTDIR | Errno::ISDIR) => {
+                return Ok((root_id, "unsafe", None));
+            }
+            Err(_) => return Ok((root_id, "unavailable", None)),
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => return Ok((root_id, "unavailable", None)),
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Ok((root_id, "unsafe", None));
+        }
+        if meta.len() > limit_u64 {
+            return Ok((root_id, "oversized", None));
+        }
+        (root_id, file)
+    };
 
-    // Walk every path segment with `symlink_metadata` to ensure no symlink traversal.
-    let mut cursor = PathBuf::from(root);
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    for (idx, seg) in parts.iter().enumerate() {
-        cursor.push(seg);
-        let meta = match std::fs::symlink_metadata(&cursor) {
+    #[cfg(not(unix))]
+    let (root_id, file) = {
+        let root_meta = std::fs::symlink_metadata(root)
+            .map_err(|_| "Shared-file root must be a real directory")?;
+        if !root_meta.is_dir() {
+            return Err("Shared-file root must be a real directory");
+        }
+        let root_id = [0u64, 0u64];
+        if let Some(exp) = expected_identity {
+            if root_id != exp {
+                return Ok((root_id, "unsafe", None));
+            }
+        }
+        if leaf.is_empty() {
+            return Ok((root_id, "unsafe", None));
+        }
+        let mut cursor = PathBuf::from(root);
+        for &seg in parents {
+            cursor.push(seg);
+            let meta = match std::fs::symlink_metadata(&cursor) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok((root_id, "missing", None));
+                }
+                Err(_) => return Ok((root_id, "unavailable", None)),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok((root_id, "unsafe", None));
+            }
+        }
+        cursor.push(leaf);
+        let lmeta = match std::fs::symlink_metadata(&cursor) {
             Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((root_id, "missing", None));
             }
             Err(_) => return Ok((root_id, "unavailable", None)),
         };
-        if meta.file_type().is_symlink() {
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
             return Ok((root_id, "unsafe", None));
         }
-        if idx + 1 < parts.len() {
-            if !meta.is_dir() {
-                return Ok((root_id, "unsafe", None));
+        let file = match std::fs::File::open(&cursor) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((root_id, "missing", None));
             }
-        } else {
-            if !meta.is_file() {
-                return Ok((root_id, "unsafe", None));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() != 1 {
-                    return Ok((root_id, "unsafe", None));
-                }
-            }
-            if meta.len() as usize > limit {
-                return Ok((root_id, "oversized", None));
-            }
+            Err(_) => return Ok((root_id, "unavailable", None)),
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => return Ok((root_id, "unavailable", None)),
+        };
+        if !meta.is_file() {
+            return Ok((root_id, "unsafe", None));
         }
-    }
-    let bytes = match std::fs::read(&cursor) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((root_id, "missing", None));
+        if meta.len() > limit_u64 {
+            return Ok((root_id, "oversized", None));
         }
-        Err(_) => return Ok((root_id, "unavailable", None)),
+        (root_id, file)
     };
+
+    let mut bytes = Vec::new();
+    if let Err(err) = file
+        .take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        return Ok((
+            root_id,
+            if err.kind() == std::io::ErrorKind::NotFound {
+                "missing"
+            } else {
+                "unavailable"
+            },
+            None,
+        ));
+    }
     if bytes.len() > limit {
         return Ok((root_id, "oversized", None));
     }
@@ -1419,4 +1498,61 @@ pub(super) async fn handle_coordination_shared_files_register(
         path,
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_shared_file_rejects_symlink_hardlink_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = std::fs::canonicalize(dir.path().join(".")).unwrap();
+        let root = root_path.to_str().unwrap();
+
+        let ok_file = root_path.join("notes.txt");
+        std::fs::write(&ok_file, b"hello shared").unwrap();
+        let (_rid, status, bytes) = capture_shared_file(root, "notes.txt", None, 12).unwrap();
+        assert_eq!(status, "current");
+        assert_eq!(bytes.as_deref(), Some(b"hello shared".as_slice()));
+
+        let over = root_path.join("oversized.txt");
+        std::fs::File::create(&over).unwrap().set_len(13).unwrap();
+        let (_rid, status, bytes) = capture_shared_file(root, "oversized.txt", None, 12).unwrap();
+        assert_eq!(status, "oversized");
+        assert!(bytes.is_none());
+
+        // Exceeds u32::MAX so a 32-bit `meta.len() as usize` cast would truncate below `limit`.
+        let huge = root_path.join("huge.txt");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(u64::from(u32::MAX) + 2)
+            .unwrap();
+        let (_rid, status, bytes) = capture_shared_file(root, "huge.txt", None, 12).unwrap();
+        assert_eq!(status, "oversized");
+        assert!(bytes.is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root_path.join("link.txt");
+            std::os::unix::fs::symlink(&ok_file, &link).unwrap();
+            let (_rid, status, bytes) = capture_shared_file(root, "link.txt", None, 128).unwrap();
+            assert_eq!(status, "unsafe");
+            assert!(bytes.is_none());
+
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("ext.txt"), b"ext").unwrap();
+            std::os::unix::fs::symlink(outside.path(), root_path.join("sub")).unwrap();
+            let (_rid, status, bytes) =
+                capture_shared_file(root, "sub/ext.txt", None, 128).unwrap();
+            assert_eq!(status, "unsafe");
+            assert!(bytes.is_none());
+
+            let hard = root_path.join("hard.txt");
+            std::fs::hard_link(&ok_file, &hard).unwrap();
+            let (_rid, status, bytes) = capture_shared_file(root, "hard.txt", None, 128).unwrap();
+            assert_eq!(status, "unsafe");
+            assert!(bytes.is_none());
+        }
+    }
 }

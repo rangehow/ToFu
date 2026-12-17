@@ -40,7 +40,9 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use tofu_channels_router::channels::{model as channel_model, outbox, platforms, registry};
+use tofu_channels_router::channels::{
+    attachments, model as channel_model, outbox, platforms, registry,
+};
 
 pub mod egress;
 pub mod feishu_bridge;
@@ -2053,10 +2055,77 @@ fn attachment_bytes_response(method: &Method, bytes: Vec<u8>, mime: &str) -> Res
 }
 
 /// Read one queued workspace attachment without following the final symlink.
-/// The canonical file must stay under the project or data root.
+/// The canonical file must stay under the project or data root and remain
+/// strictly below the shared channel attachment size limit.
 fn read_workspace_attachment(file: &Path, roots: &[PathBuf]) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let limit = u64::try_from(attachments::size_below_bytes())
+        .ok()?
+        .checked_sub(1)?;
+    let max_usize = usize::try_from(limit).ok()?;
+    let opened = open_workspace_attachment(file, roots, limit)?;
+    let mut bytes = Vec::new();
+    opened
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_usize {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[cfg(unix)]
+fn open_workspace_attachment(file: &Path, roots: &[PathBuf], limit: u64) -> Option<std::fs::File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = std::fs::File::from(open(file, file_flags, Mode::empty()).ok()?);
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let canonical = file.canonicalize().ok()?;
+    let (canon_root, rel) = roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .find_map(|root| {
+            Some((
+                root.clone(),
+                canonical.strip_prefix(&root).ok()?.to_path_buf(),
+            ))
+        })?;
+    let segments: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(seg) => Some(seg),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (leaf, parents) = segments.split_last()?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = std::fs::File::from(open(&canon_root, dir_flags, Mode::empty()).ok()?);
+    for seg in parents {
+        cur = std::fs::File::from(openat(&cur, *seg, dir_flags, Mode::empty()).ok()?);
+    }
+    let verified = std::fs::File::from(openat(&cur, *leaf, file_flags, Mode::empty()).ok()?);
+    let verified_meta = verified.metadata().ok()?;
+    if !verified_meta.is_file()
+        || verified_meta.dev() != meta.dev()
+        || verified_meta.ino() != meta.ino()
+    {
+        return None;
+    }
+    Some(opened)
+}
+
+#[cfg(not(unix))]
+fn open_workspace_attachment(file: &Path, roots: &[PathBuf], limit: u64) -> Option<std::fs::File> {
     let metadata = std::fs::symlink_metadata(file).ok()?;
-    if !metadata.file_type().is_file() {
+    if !metadata.file_type().is_file() || metadata.len() > limit {
         return None;
     }
     let canonical = file.canonicalize().ok()?;
@@ -2067,7 +2136,12 @@ fn read_workspace_attachment(file: &Path, roots: &[PathBuf]) -> Option<Vec<u8>> 
     {
         return None;
     }
-    std::fs::read(canonical).ok()
+    let opened = std::fs::File::open(&canonical).ok()?;
+    let meta = opened.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    Some(opened)
 }
 
 async fn handle_outbox_attachment(
@@ -3873,6 +3947,50 @@ mod tests {
                 parsed["detail"],
                 json!("Inbound event processing failed"),
                 "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_workspace_attachment_rejects_symlink_and_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let valid = root.join("ok.png");
+        std::fs::write(&valid, b"png-bytes").unwrap();
+        assert_eq!(
+            read_workspace_attachment(&valid, std::slice::from_ref(&root)),
+            Some(b"png-bytes".to_vec())
+        );
+
+        let limit =
+            u64::try_from(tofu_channels_router::channels::attachments::size_below_bytes()).unwrap();
+        let oversized = root.join("oversized.png");
+        std::fs::File::create(&oversized)
+            .unwrap()
+            .set_len(limit)
+            .unwrap();
+        assert!(read_workspace_attachment(&oversized, std::slice::from_ref(&root)).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_inside = root.join("link.png");
+            std::os::unix::fs::symlink(&valid, &link_inside).unwrap();
+            assert_eq!(
+                read_workspace_attachment(&link_inside, std::slice::from_ref(&root)),
+                None
+            );
+
+            let secret = outside.join("secret.png");
+            std::fs::write(&secret, b"secret").unwrap();
+            let escape_dir = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape_dir).unwrap();
+            assert_eq!(
+                read_workspace_attachment(&escape_dir.join("secret.png"), &[root]),
+                None
             );
         }
     }

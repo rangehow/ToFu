@@ -21,7 +21,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,10 @@ use serde_json::{json, Value};
 use super::cancel::CancelToken;
 use super::ports::{HarnessHook, HookDecision, SettleDecision};
 use super::tools::checkpoint_git::is_workspace_mutating_tool;
+use super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+use super::tools::command_background::{
+    read_pipe_bounded_and_drain, wait_child_bounded, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
+};
 use super::types::ToolCall;
 
 /// Fixed protocol liveness bound for one declarative hook subprocess when the
@@ -900,7 +904,11 @@ impl HarnessHook for DeclarativeHookRunner {
                 "final_text": final_text,
                 "workspace": self.workspace.to_string_lossy(),
             });
-            let outcome = execute_hook_rule(rule, &self.workspace, &payload, None, None);
+            let outcome =
+                execute_hook_rule_with_cancel(rule, &self.workspace, &payload, None, None, cancel);
+            if cancel.is_cancelled() {
+                return SettleDecision::Accept;
+            }
             if outcome.decision == HookDecisionKind::Deny {
                 if let Some(detail) = outcome
                     .feedback
@@ -999,7 +1007,39 @@ fn execute_hook_rule(
     tool_name: Option<String>,
     tool_call_id: Option<String>,
 ) -> HookFeedback {
+    execute_hook_rule_with_cancel(
+        rule,
+        workspace,
+        payload,
+        tool_name,
+        tool_call_id,
+        &CancelToken::new(),
+    )
+}
+
+fn execute_hook_rule_with_cancel(
+    rule: &HookRule,
+    workspace: &Path,
+    payload: &Value,
+    tool_name: Option<String>,
+    tool_call_id: Option<String>,
+    cancel: &CancelToken,
+) -> HookFeedback {
+    if cancel.is_cancelled() {
+        return HookFeedback {
+            event: rule.event,
+            tool_name,
+            tool_call_id,
+            decision: HookDecisionKind::Allow,
+            reason: None,
+            feedback: Some(format!("hook `{}` cancelled", rule.command)),
+            additional_context: None,
+            command: rule.command.clone(),
+        };
+    }
     let timeout = Duration::from_secs(rule.timeout_seconds.unwrap_or(DEFAULT_HOOK_LIVENESS_SECS));
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
     let mut cmd = if rule.args.is_empty() {
         #[cfg(unix)]
         {
@@ -1045,23 +1085,22 @@ fn execute_hook_rule(
     };
 
     let payload_bytes = serde_json::to_vec(payload).unwrap_or_default();
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload_bytes);
-        let _ = stdin.write_all(b"\n");
-        let _ = stdin.flush();
-    }
-
-    let stdout_handle = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        JoinableTask::spawn(move || {
+            let _ = stdin.write_all(&payload_bytes);
+            let _ = stdin.write_all(b"\n");
+            let _ = stdin.flush();
+        })
+    });
+    let stdout_handle = child.stdout.take().map(|out| {
+        JoinableTask::spawn(move || {
+            let buf = read_pipe_bounded_and_drain(out, PIPE_CAPTURE_MAX_BYTES);
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
+    let stderr_handle = child.stderr.take().map(|err| {
+        JoinableTask::spawn(move || {
+            let buf = read_pipe_bounded_and_drain(err, PIPE_CAPTURE_MAX_BYTES);
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
@@ -1069,35 +1108,99 @@ fn execute_hook_rule(
     let deadline = Instant::now() + timeout;
     let mut exit_code: Option<i32> = None;
     let mut timed_out = false;
+    let mut cancelled = false;
+    let mut wait_failed = false;
     loop {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            let _ = child.kill();
+            let _ = wait_child_bounded(&mut child, reap_grace, "hooks_declarative");
+            break;
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
                 break;
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     timed_out = true;
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = wait_child_bounded(&mut child, reap_grace, "hooks_declarative");
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(remaining.min(poll));
             }
             Err(_) => {
+                wait_failed = true;
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = wait_child_bounded(&mut child, reap_grace, "hooks_declarative");
                 break;
             }
         }
     }
 
-    let stdout_text = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (stdout_text, stderr_text) = if timed_out || cancelled || wait_failed {
+        let join_deadline = Instant::now() + reap_grace;
+        if let Some(h) = stdin_handle {
+            let _ = h.join_until(join_deadline, "hooks_declarative", "stdin");
+        }
+        let stdout_text = stdout_handle
+            .and_then(|h| h.join_until(join_deadline, "hooks_declarative", "stdout"))
+            .unwrap_or_default();
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join_until(join_deadline, "hooks_declarative", "stderr"))
+            .unwrap_or_default();
+        (stdout_text, stderr_text)
+    } else {
+        let drain_deadline = Some(deadline.max(Instant::now() + reap_grace));
+        if let Some(h) = stdin_handle {
+            let _ = h.join_with_cancel_or_deadline(
+                drain_deadline,
+                reap_grace,
+                cancel,
+                "hooks_declarative",
+                "stdin",
+            );
+        }
+        let stdout_text = stdout_handle
+            .and_then(|h| {
+                h.join_with_cancel_or_deadline(
+                    drain_deadline,
+                    reap_grace,
+                    cancel,
+                    "hooks_declarative",
+                    "stdout",
+                )
+            })
+            .unwrap_or_default();
+        let stderr_text = stderr_handle
+            .and_then(|h| {
+                h.join_with_cancel_or_deadline(
+                    drain_deadline,
+                    reap_grace,
+                    cancel,
+                    "hooks_declarative",
+                    "stderr",
+                )
+            })
+            .unwrap_or_default();
+        (stdout_text, stderr_text)
+    };
+
+    if cancelled {
+        return HookFeedback {
+            event: rule.event,
+            tool_name,
+            tool_call_id,
+            decision: HookDecisionKind::Allow,
+            reason: None,
+            feedback: Some(format!("hook `{}` cancelled", rule.command)),
+            additional_context: None,
+            command: rule.command.clone(),
+        };
+    }
 
     if timed_out {
         return HookFeedback {
@@ -1482,5 +1585,148 @@ mod tests {
         assert!(discover_turn_hooks(&ws, &enabled_explicit, ToolProfile::MinimalCoding).is_some());
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    fn kill_pid_file(path: &Path) {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_file(path: &Path, timeout: Duration) {
+        let start = Instant::now();
+        while !path.is_file() && start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.is_file(), "expected marker file {}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_hook_before_settle_cancels_promptly_with_grandchild_holding_stdout() {
+        let ws = temp_workspace("stop-cancel-gc");
+        let gp = ws.join("grandchild.pid");
+        let script = format!(
+            "sleep 4 & echo $! > '{}'.tmp && mv '{}'.tmp '{}'; exec sleep 4",
+            gp.display(),
+            gp.display(),
+            gp.display()
+        );
+        let cfg = DeclarativeHookConfig {
+            rules: vec![HookRule {
+                event: HookEventKind::Stop,
+                matcher: None,
+                tools: Vec::new(),
+                paths: Vec::new(),
+                command: script,
+                args: Vec::new(),
+                timeout_seconds: Some(10),
+                source: ws.join(".tofu/hooks.json"),
+            }],
+            loaded_sources: Vec::new(),
+        };
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let decision = runner.before_settle(1, "done", &cancel_worker);
+            let _ = tx.send(decision);
+        });
+        wait_for_file(&gp, Duration::from_secs(2));
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1200));
+        kill_pid_file(&gp);
+        let _ = std::fs::remove_dir_all(&ws);
+        match received {
+            Ok(decision) => {
+                let _ = handle.join();
+                assert_eq!(decision, SettleDecision::Accept);
+            }
+            Err(_) => {
+                drop(handle);
+                panic!(
+                    "before_settle did not abort promptly on cancel with grandchild holding stdout"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_timeout_detaches_grandchild_stdout_reader() {
+        let ws = temp_workspace("timeout-gc");
+        let gp = ws.join("grandchild.pid");
+        let rule = HookRule {
+            event: HookEventKind::PreToolUse,
+            matcher: None,
+            tools: Vec::new(),
+            paths: Vec::new(),
+            command: format!(
+                "sleep 5 & echo $! > '{}'.tmp && mv '{}'.tmp '{}'; exec sleep 5",
+                gp.display(),
+                gp.display(),
+                gp.display()
+            ),
+            args: Vec::new(),
+            timeout_seconds: Some(1),
+            source: ws.join(".tofu/hooks.json"),
+        };
+        let ws_worker = ws.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let out = execute_hook_rule(&rule, &ws_worker, &json!({}), None, None);
+            let _ = tx.send(out);
+        });
+        let received = rx.recv_timeout(Duration::from_millis(2200));
+        kill_pid_file(&gp);
+        let _ = std::fs::remove_dir_all(&ws);
+        match received {
+            Ok(outcome) => {
+                let _ = handle.join();
+                assert!(
+                    outcome
+                        .feedback
+                        .as_deref()
+                        .is_some_and(|f| f.contains("timed out")),
+                    "expected timeout feedback, got {outcome:?}"
+                );
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("execute_hook_rule hung past timeout waiting on grandchild stdout pipe");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_stdout_capture_is_bounded_and_drains_excess() {
+        let ws = temp_workspace("stdout-cap");
+        let rule = HookRule {
+            event: HookEventKind::PreToolUse,
+            matcher: None,
+            tools: Vec::new(),
+            paths: Vec::new(),
+            command: "dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\\0' 'a'".into(),
+            args: Vec::new(),
+            timeout_seconds: Some(5),
+            source: ws.join(".tofu/hooks.json"),
+        };
+        let outcome = execute_hook_rule(&rule, &ws, &json!({}), None, None);
+        let _ = std::fs::remove_dir_all(&ws);
+        let captured = outcome.additional_context.unwrap_or_default();
+        assert_eq!(
+            captured.len(),
+            PIPE_CAPTURE_MAX_BYTES,
+            "expected bounded {}B capture while draining 1 MiB stdout, got {} bytes",
+            PIPE_CAPTURE_MAX_BYTES,
+            captured.len()
+        );
     }
 }

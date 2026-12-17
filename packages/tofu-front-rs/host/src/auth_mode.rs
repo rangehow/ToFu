@@ -6,6 +6,7 @@
 //! `private`/`multi-user` require a credential, and cross-site unsafe requests
 //! never receive the open-mode grant.
 
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use http::HeaderMap;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
@@ -81,8 +82,12 @@ impl AuthMode {
 }
 
 fn read_file_state() -> Option<AuthModeState> {
-    let path = auth_config_path();
-    let text = std::fs::read_to_string(path).ok()?;
+    read_file_state_from_path(&auth_config_path())
+}
+
+fn read_file_state_from_path(path: &std::path::Path) -> Option<AuthModeState> {
+    let text =
+        read_regular_nofollow_to_string_bounded(path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     let document: Value = serde_json::from_str(&text).ok()?;
     let obj = document.as_object()?;
     let mode = obj
@@ -258,5 +263,79 @@ mod tests {
             HeaderValue::from_static("http://example.test"),
         );
         assert!(!browser_request_is_cross_site(&headers, "example.test"));
+    }
+
+    #[test]
+    fn read_file_state_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_file_state_from_path(&tmp.path().join("missing.json")),
+            None
+        );
+
+        let normal = tmp.path().join("auth.json");
+        std::fs::write(
+            &normal,
+            r#"{"mode":"private","since":42.5,"set_by":"owner"}"#,
+        )
+        .unwrap();
+        let loaded = read_file_state_from_path(&normal).expect("regular auth.json loads");
+        assert_eq!(loaded.mode, AuthMode::Private);
+        assert_eq!(loaded.source, "file");
+        assert_eq!(loaded.set_by, "owner");
+
+        let oversized = tmp.path().join("oversized.json");
+        let prefix = r#"{"mode":"private","pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert_eq!(
+            read_file_state_from_path(&oversized),
+            None,
+            "oversized auth.json must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("auth-link.json");
+            std::os::unix::fs::symlink(&normal, &link).unwrap();
+            assert_eq!(
+                read_file_state_from_path(&link),
+                None,
+                "symlinked auth.json must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_state_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("auth.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_file_state_from_path(&fifo_bg).is_none());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_none) => assert!(is_none, "FIFO auth.json must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("read_file_state_from_path blocked on FIFO");
+            }
+        }
     }
 }

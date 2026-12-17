@@ -19,6 +19,7 @@
 //! update; tracked source edits always do.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::http_client::request_bytes;
 use crate::routes::update_release;
 use crate::routes::{
@@ -919,13 +920,18 @@ fn prepared_runtime(project_root: &Path, checkout_head: &str, running_head: &str
     let path = project_root
         .join("target/tofu-managed-server")
         .join("generation.json");
-    let prewarm = std::fs::read_to_string(project_root.join("data/server-manager-state.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|state| state.get("prewarm").cloned())
-        .unwrap_or(Value::Null);
+    let prewarm = read_regular_nofollow_to_string_bounded(
+        &project_root.join("data/server-manager-state.json"),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .ok()
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    .and_then(|state| state.get("prewarm").cloned())
+    .unwrap_or(Value::Null);
     let serving = !running_head.is_empty() && running_head == checkout_head;
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return json!({
             "ready": serving,
             "revision": Value::Null,
@@ -1056,7 +1062,9 @@ fn write_apply_state(path: &Path, state: Value) {
 /// names stay readable so an apply started by a previous build still projects.
 fn enrich_with_apply_state(routes: &NativeRoutes, payload: &mut Value) {
     let path = update_state_path(routes);
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return;
     };
     let Ok(state) = serde_json::from_str::<Value>(&text) else {
@@ -1136,11 +1144,14 @@ fn enrich_with_apply_state(routes: &NativeRoutes, payload: &mut Value) {
 }
 
 fn read_project_version(project_root: &Path) -> String {
-    std::fs::read_to_string(project_root.join("VERSION"))
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "0.0.0".to_owned())
+    read_regular_nofollow_to_string_bounded(
+        &project_root.join("VERSION"),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .ok()
+    .map(|text| text.trim().to_owned())
+    .filter(|text| !text.is_empty())
+    .unwrap_or_else(|| "0.0.0".to_owned())
 }
 
 fn changed_paths(repo: &Path, old_commit: &str, new_commit: &str) -> Option<Vec<String>> {
@@ -2346,5 +2357,196 @@ mod tests {
         assert_eq!(out.stderr.len(), cap);
         assert!(out.stdout.iter().all(|&b| b == b'a'));
         assert!(out.stderr.iter().all(|&b| b == b'b'));
+    }
+
+    struct UpdateStubStore;
+    impl crate::routes::ApiStoragePort for UpdateStubStore {
+        fn query(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn oversized_json(prefix: &str, suffix: &str) -> String {
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[test]
+    fn update_metadata_readers_reject_symlink_and_oversized_and_preserve_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(read_project_version(root), "0.0.0");
+
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_ver = real_dir.join("VERSION");
+        std::fs::write(&real_ver, "1.2.3\n").unwrap();
+        let real_mgr = real_dir.join("server-manager-state.json");
+        std::fs::write(&real_mgr, r#"{"prewarm":{"state":"warm"}}"#).unwrap();
+        let real_gen = real_dir.join("generation.json");
+        std::fs::write(
+            &real_gen,
+            r#"{"sourceRevision":"aaaaaaaaaaaa","generation":"gen-1"}"#,
+        )
+        .unwrap();
+        let real_apply = real_dir.join("update_apply_state.json");
+        std::fs::write(
+            &real_apply,
+            r#"{"status":"done","needs_restart":true,"new_version":"2.0.0"}"#,
+        )
+        .unwrap();
+
+        // Normal reads succeed.
+        let normal = root.join("normal");
+        std::fs::create_dir_all(normal.join("data")).unwrap();
+        std::fs::create_dir_all(normal.join("target/tofu-managed-server")).unwrap();
+        std::fs::copy(&real_ver, normal.join("VERSION")).unwrap();
+        std::fs::copy(&real_mgr, normal.join("data/server-manager-state.json")).unwrap();
+        std::fs::copy(
+            &real_gen,
+            normal.join("target/tofu-managed-server/generation.json"),
+        )
+        .unwrap();
+        std::fs::copy(&real_apply, normal.join("data/update_apply_state.json")).unwrap();
+        assert_eq!(read_project_version(&normal), "1.2.3");
+        let prep = prepared_runtime(&normal, "aaaaaaaaaaaa", "000000000000");
+        assert_eq!(prep["ready"], true);
+        assert_eq!(prep["prewarm"]["state"], "warm");
+        let routes =
+            NativeRoutes::with_store(Arc::new(UpdateStubStore)).with_data_dir(normal.join("data"));
+        let mut payload = json!({"current": "1.2.3"});
+        enrich_with_apply_state(&routes, &mut payload);
+        assert_eq!(payload["pending_restart"]["new_version"], "2.0.0");
+
+        // Oversized files fall back to defaults.
+        let big = root.join("big");
+        std::fs::create_dir_all(big.join("data")).unwrap();
+        std::fs::create_dir_all(big.join("target/tofu-managed-server")).unwrap();
+        std::fs::write(
+            big.join("VERSION"),
+            format!("1.2.3{}", " ".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1)),
+        )
+        .unwrap();
+        std::fs::write(
+            big.join("data/server-manager-state.json"),
+            oversized_json(r#"{"prewarm":{"state":"warm"},"pad":""#, r#""}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            big.join("target/tofu-managed-server/generation.json"),
+            oversized_json(
+                r#"{"sourceRevision":"aaaaaaaaaaaa","generation":"gen-1","pad":""#,
+                r#""}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            big.join("data/update_apply_state.json"),
+            oversized_json(
+                r#"{"status":"done","needs_restart":true,"new_version":"2.0.0","pad":""#,
+                r#""}"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_project_version(&big), "0.0.0");
+        let big_prep = prepared_runtime(&big, "aaaaaaaaaaaa", "000000000000");
+        assert_eq!(big_prep["ready"], false);
+        assert!(big_prep["revision"].is_null());
+        assert!(big_prep["prewarm"].is_null());
+        let big_routes =
+            NativeRoutes::with_store(Arc::new(UpdateStubStore)).with_data_dir(big.join("data"));
+        let mut big_payload = json!({"current": "1.2.3"});
+        enrich_with_apply_state(&big_routes, &mut big_payload);
+        assert!(big_payload.get("pending_restart").is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::fs::create_dir_all(link.join("data")).unwrap();
+            std::fs::create_dir_all(link.join("target/tofu-managed-server")).unwrap();
+            std::os::unix::fs::symlink(&real_ver, link.join("VERSION")).unwrap();
+            std::os::unix::fs::symlink(&real_mgr, link.join("data/server-manager-state.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                &real_gen,
+                link.join("target/tofu-managed-server/generation.json"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&real_apply, link.join("data/update_apply_state.json"))
+                .unwrap();
+            assert_eq!(read_project_version(&link), "0.0.0");
+            let link_prep = prepared_runtime(&link, "aaaaaaaaaaaa", "000000000000");
+            assert_eq!(link_prep["ready"], false);
+            assert!(link_prep["revision"].is_null());
+            assert!(link_prep["prewarm"].is_null());
+            let link_routes = NativeRoutes::with_store(Arc::new(UpdateStubStore))
+                .with_data_dir(link.join("data"));
+            let mut link_payload = json!({"current": "1.2.3"});
+            enrich_with_apply_state(&link_routes, &mut link_payload);
+            assert!(link_payload.get("pending_restart").is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_metadata_readers_reject_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cases: [(&str, &str); 4] = [
+            ("version", "VERSION"),
+            ("mgr", "data/server-manager-state.json"),
+            ("gen", "target/tofu-managed-server/generation.json"),
+            ("apply", "data/update_apply_state.json"),
+        ];
+        for (kind, rel) in cases {
+            let root = tmp.path().join(kind);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("target/tofu-managed-server")).unwrap();
+            let fifo = root.join(rel);
+            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(status.success(), "mkfifo failed for {kind}");
+            let root_bg = root.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let ok = match kind {
+                    "version" => read_project_version(&root_bg) == "0.0.0",
+                    "mgr" => prepared_runtime(&root_bg, "aaa", "bbb")["prewarm"].is_null(),
+                    "gen" => prepared_runtime(&root_bg, "aaa", "bbb")["revision"].is_null(),
+                    _ => {
+                        let routes = NativeRoutes::with_store(Arc::new(UpdateStubStore))
+                            .with_data_dir(root_bg.join("data"));
+                        let mut payload = json!({"current": "1.0.0"});
+                        enrich_with_apply_state(&routes, &mut payload);
+                        payload.get("pending_restart").is_none()
+                    }
+                };
+                let _ = tx.send(ok);
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(ok) => assert!(ok, "FIFO {kind} must fall back to default"),
+                Err(_) => {
+                    let _ = open(
+                        &fifo,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("update reader {kind} blocked on FIFO");
+                }
+            }
+        }
     }
 }

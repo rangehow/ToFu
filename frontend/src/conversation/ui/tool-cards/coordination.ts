@@ -18,7 +18,7 @@ import type {
 import { genericFieldsHtml, readableKey } from './generic';
 import {
   checkRowHtml, chipHtml, disclosureHtml, escape, fieldHtml, leadHtml, listHtml,
-  openConversationHtml, sectionHtml, translatedTextHtml, verdictHtml, type MarkKind,
+  openConversationHtml, sectionHtml, proseHtml, verdictHtml, type MarkKind,
 } from './markup';
 import { CHECKLIST_ICONS } from '../checklist-card/items';
 import { count, isRecord, list, record, text, type ToolView, type UnknownRecord } from './values';
@@ -127,20 +127,6 @@ function chipsHtml(values: readonly ToolChip[]): string {
 
 function strings(value: unknown): readonly string[] {
   return list(value).map(text).filter(Boolean);
-}
-
-/**
- * Model-authored free text under the conversation's translation setting: the
- * translation when there is one, the original behind a toggle. `inline` keeps
- * short text (check evidence) as escaped text instead of Markdown.
- */
-function proseHtml(context: ToolPresenterContext, source: string, inline = false): string {
-  if (!source) return '';
-  const { shown, original, pending } = context.freeText(source);
-  const render = (value: string): string => (inline ? escape(value)
-    : `<div class="ptool-coord-prose md-content">${context.markdown(value)}</div>`);
-  return translatedTextHtml(render(shown), original ? render(original) : '',
-    { original: context.t('toolCard.original'), translating: context.t('toolCard.translating') }, pending);
 }
 
 function markdownSection(context: ToolPresenterContext, label: string, source: string, open = false): string {

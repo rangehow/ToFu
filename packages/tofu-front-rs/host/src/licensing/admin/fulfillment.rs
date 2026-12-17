@@ -1,10 +1,15 @@
 //! Operator-confirmed events. No external message or money movement.
 use super::{
-    write_json_atomic, AdminError, AdminMintRequest, AdminOverview, IssuedLicenseRecord,
-    LicenseStore, LicenseSubject, StoredIssuedRegistry, ISSUED_REGISTRY_SCHEMA,
+    is_revoked_record, write_json_atomic, AdminError, AdminMintRequest, AdminOverview,
+    IssuedLicenseRecord, LicenseStore, LicenseSubject, StoredIssuedRegistry,
+    ISSUED_REGISTRY_SCHEMA,
 };
-use crate::licensing::{crypto::verify_and_evaluate_for_tenant, LicenseStatus};
+use crate::licensing::{
+    crypto::{normalize_tenant, verify_and_evaluate_for_tenant},
+    LicenseStatus,
+};
 use serde::Deserialize;
+use std::collections::HashSet;
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -34,10 +39,10 @@ fn paid(record: &IssuedLicenseRecord) -> bool {
             .is_some_and(|s| !s.trim().is_empty())
 }
 
-fn has_successor(records: &[IssuedLicenseRecord], id: &str) -> bool {
+fn has_successor(records: &[IssuedLicenseRecord], id: &str, revoked: &HashSet<&str>) -> bool {
     records
         .iter()
-        .any(|r| r.renewed_from.as_deref() == Some(id) && r.refunded_at.is_none())
+        .any(|r| r.renewed_from.as_deref() == Some(id) && !is_revoked_record(r, revoked))
 }
 
 impl LicenseStore {
@@ -56,6 +61,12 @@ impl LicenseStore {
             .iter()
             .find(|r| r.license_id == id)
             .ok_or_else(|| invalid("Unknown prior license"))?;
+        let revoked: HashSet<String> = self
+            .read_registry_list("revoked.json")?
+            .into_iter()
+            .collect();
+        let revoked_set: HashSet<&str> = revoked.iter().map(String::as_str).collect();
+        let normalized_tenant = normalize_tenant(tenant);
         if !paid(old)
             || old.refunded_at.is_some()
             || old.revoked
@@ -65,17 +76,13 @@ impl LicenseStore {
             || req.days.unwrap_or(0) == 0
             || old.tier != req.tier
             || old.seats != seats
-            || old.tenant_id.as_deref() != tenant
-            || has_successor(records, id)
+            || normalize_tenant(old.tenant_id.as_deref()) != normalized_tenant
+            || has_successor(records, id, &revoked_set)
         {
             return Err(invalid(
                 "Use the latest paid license, same plan and a new paid term",
             ));
         }
-        let revoked = self
-            .read_registry_list("revoked.json")?
-            .into_iter()
-            .collect();
         let keys = self.trusted_public_keys_snapshot();
         let refs: Vec<_> = keys.iter().map(String::as_str).collect();
         let report = verify_and_evaluate_for_tenant(
@@ -83,7 +90,7 @@ impl LicenseStore {
             &refs,
             &revoked,
             old.issued_at,
-            tenant,
+            normalized_tenant,
             LicenseSubject::personal(&old.owner_user_id),
         );
         if report.status != LicenseStatus::Active
@@ -112,15 +119,19 @@ impl LicenseStore {
             let _lock = self.admin_mutation_lock();
             let _file_lock = self.lock_registry()?;
             let mut records = self.read_issued_records()?;
-            let successor = has_successor(&records, id);
-            let item = records
-                .iter_mut()
-                .find(|r| r.license_id == id)
+            let idx = records
+                .iter()
+                .position(|r| r.license_id == id)
                 .ok_or_else(|| invalid("Unknown license"))?;
-            if !paid(item) {
+            if !paid(&records[idx]) {
                 return Err(invalid("Only paid orders can be fulfilled or refunded"));
             }
             let mut revoked = self.read_registry_list("revoked.json")?;
+            let successor = {
+                let revoked_set: HashSet<&str> = revoked.iter().map(String::as_str).collect();
+                has_successor(&records, id, &revoked_set)
+            };
+            let item = &mut records[idx];
             match action {
                 Action::Delivered if item.delivered_at.is_some() => {}
                 Action::Delivered => {

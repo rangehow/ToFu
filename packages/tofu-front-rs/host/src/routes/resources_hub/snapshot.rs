@@ -1,7 +1,7 @@
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
-    browser, colab, devices, gdrive, mcp, now_millis, parse_query_pairs, remote_access,
-    v4_bad_request, v4_conditional_read_response, NativeRoutes,
+    browser, colab, devices, gdrive, load_owner_supply_health, mcp, now_millis, parse_query_pairs,
+    remote_access, v4_bad_request, v4_conditional_read_response, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -12,11 +12,10 @@ use tofu_resource_fabric::hub::{
     HubHighlights, HubMetric, HubResourceItem, HubSnapshot, HubSourceKind, HUB_CONTRACT,
 };
 use tofu_resource_fabric::supply::{
-    build_waterfall_with_credentials, project_routing_provider_supply, ResourceOpportunity,
-    RoutingProviderKind, SupplyUnit,
+    build_waterfall_with_credentials, ResourceOpportunity, SupplyUnit,
 };
 
-use super::charter_supply::{load_charter, load_routing_doc, load_supply_health_ledger};
+use super::charter_supply::{load_charter, load_routing_doc};
 use super::custom_items::list_custom_records;
 use super::snapshot_infra::{collect_browsers_and_proxies, collect_fabric_and_storage};
 use super::snapshot_services::collect_cloud_services;
@@ -31,6 +30,7 @@ pub(super) struct SnapshotAccumulator {
     pub(super) supply_units: Vec<SupplyUnit>,
     pub(super) highlights: HubHighlights,
     pub(super) aggregate_rev: i64,
+    pub(super) known_credentials: Option<BTreeMap<String, Vec<String>>>,
 }
 
 pub(super) async fn handle_snapshot(
@@ -93,7 +93,7 @@ pub(super) async fn handle_snapshot(
         browser::bridge_status(routes, owner),
         load_routing_doc(routes, principal, owner),
         load_charter(routes, owner, None),
-        load_supply_health_ledger(routes, owner),
+        load_owner_supply_health(routes, owner),
         cloud_ops::collect_knowledge_item(routes, owner),
         cloud_ops::collect_channel_items(routes, owner),
         mcp::load_config_async(routes, owner),
@@ -113,10 +113,6 @@ pub(super) async fn handle_snapshot(
     collect_fabric_and_storage(routes, fabric_res, home_disk, home_cpus, &mut acc);
     collect_cloud_services(colab_res, gdrive_res, remote_res, &mut acc);
     collect_browsers_and_proxies(routes, browser_res, &mut acc);
-    let known_credentials = routing_res
-        .as_ref()
-        .ok()
-        .map(|(_, doc)| project_known_credential_keys(&Value::Object(doc.clone())));
     collect_model_supply(
         routes,
         owner,
@@ -135,6 +131,7 @@ pub(super) async fn handle_snapshot(
         supply_units,
         mut highlights,
         mut aggregate_rev,
+        known_credentials,
     } = acc;
 
     // 7. MCP Connectors (including cloud drive / external tool MCPs)
@@ -327,20 +324,9 @@ pub(super) async fn handle_snapshot(
     v4_conditional_read_response(method, headers, &value, request_id)
 }
 
-fn project_known_credential_keys(doc: &Value) -> BTreeMap<String, Vec<String>> {
-    let mut known = BTreeMap::new();
-    for provider in
-        project_routing_provider_supply(doc, |_| (RoutingProviderKind::Standalone, None))
-    {
-        if !provider.credential_health_keys.is_empty() {
-            known.insert(provider.provider_id, provider.credential_health_keys);
-        }
-    }
-    known
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::snapshot_supply::append_provider_supply_from_doc;
     use super::*;
     use serde_json::json;
     use tofu_resource_fabric::supply::{SupplyHealthLedger, SupplyTier};
@@ -359,22 +345,13 @@ mod tests {
                 { "credential_id": "cred_2", "provider_access_id": "pa_a", "kind": "api_key", "enabled": true }
             ]
         });
-        let known = project_known_credential_keys(&doc);
-        let units = vec![SupplyUnit {
-            id: "provider:prov_a".into(),
-            label: "Provider A".into(),
-            provider: "Provider A".into(),
-            tier: SupplyTier::PaidByo,
-            runtime: Some("tofu_native".into()),
-            model_id: None,
-            family: Some("prov_a".into()),
-            local_only: false,
-            enabled: true,
-            resets_at_ms: None,
-            expires_at_ms: None,
-            used_percent: None,
-            unit_cost_usd_per_mtok: None,
-        }];
+        let mut acc = SnapshotAccumulator::default();
+        append_provider_supply_from_doc(&doc, &mut acc);
+        let known = acc
+            .known_credentials
+            .as_ref()
+            .expect("known credentials populated during supply projection");
+        let units = &acc.supply_units;
         let mut ledger = SupplyHealthLedger::default();
         let now_ms = 1_000_000_i64;
         ledger.record_quota_exhausted_until(
@@ -385,7 +362,7 @@ mod tests {
         );
 
         let wf_partial =
-            build_waterfall_with_credentials(&units, &ledger, Some(&known), now_ms + 1_000);
+            build_waterfall_with_credentials(units, &ledger, Some(known), now_ms + 1_000);
         let paid_partial = wf_partial
             .iter()
             .find(|t| t.tier == SupplyTier::PaidByo)
@@ -399,8 +376,7 @@ mod tests {
             Some(now_ms + 86_400_000),
             now_ms,
         );
-        let wf_all =
-            build_waterfall_with_credentials(&units, &ledger, Some(&known), now_ms + 1_000);
+        let wf_all = build_waterfall_with_credentials(units, &ledger, Some(known), now_ms + 1_000);
         let paid_all = wf_all
             .iter()
             .find(|t| t.tier == SupplyTier::PaidByo)

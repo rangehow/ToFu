@@ -10,7 +10,11 @@ import { featureRegistry, readLiveRuntimeBinding } from '../feature-registry';
 import { goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace } from '../application-shell/page-host';
 import { rememberLanding } from '../application-shell/landing';
 import { mountWorld, type WorldShell } from './world/app';
+import { createWorldArt, type WorldArt } from './world/art';
 import type { PushFrame, PushPort } from './world/live';
+import { withOfficeMountLease } from './world/office';
+import { createSceneLayerStore, type SceneLayerStore } from './world/scene-layers';
+import { watchTheme, worldTheme, type WorldTheme } from './world/skin';
 import type { ChoicePorts } from '../rich-response/choices';
 import { cancelPendingReveal, openConversationTurn } from './lead-deliverables/open';
 import { apiTransport } from '../api/transport';
@@ -62,12 +66,123 @@ type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordin
 type AnswerPorts = (conversationId: string, turnId: string,
   options?: { deferDisplayTranslation?: boolean }) => ChoicePorts;
 
+/** Warm-asset cache retained across `#/world -> #/chat -> #/world` round trips.
+ *  `WorldArt` depends solely on `WorldTheme` (2x shipped WebP + ART_SCALE SVGs);
+ *  `SceneLayerStore` caches offscreen canvases keyed internally by layout/shapeKey,
+ *  theme, hour, teamColorsKey, and mip `layerLevel`, and is also cleared when DPR
+ *  changes. Neither stores text/fonts. Direct `createWorldArt`/`createSceneLayerStore`
+ *  callers retain immediate disposal contracts. */
+interface WarmWorldAssets {
+  theme: WorldTheme;
+  dpr: number;
+  art: WorldArt;
+  layers: SceneLayerStore;
+  setArtOnLoad(listener: (() => void) | null): void;
+}
+
 let activeWorldPage: ReturnType<typeof mountWorld> | null = null;
+let warmAssets: WarmWorldAssets | null = null;
+let warmAssetsMounted = false;
+let stopWarmThemeWatch: (() => void) | null = null;
+let warmPageHideBound = false;
+
+function currentDpr(): number {
+  return window.devicePixelRatio || 1;
+}
+
+function detachWarmThemeWatch(): void {
+  stopWarmThemeWatch?.();
+  stopWarmThemeWatch = null;
+}
+
+function handleWarmPageHide(event: PageTransitionEvent): void {
+  if (!event.persisted) evictWarmWorldAssets();
+}
+
+function syncWarmPageHide(active: boolean): void {
+  if (active && !warmPageHideBound) {
+    window.addEventListener('pagehide', handleWarmPageHide);
+    warmPageHideBound = true;
+  } else if (!active && warmPageHideBound) {
+    window.removeEventListener('pagehide', handleWarmPageHide);
+    warmPageHideBound = false;
+  }
+}
+
+/** Evicts and truly disposes any retained world art bitmaps and baked scene-layer canvases. */
+export function evictWarmWorldAssets(): void {
+  detachWarmThemeWatch();
+  syncWarmPageHide(false);
+  const entry = warmAssets;
+  warmAssets = null;
+  warmAssetsMounted = false;
+  if (!entry) return;
+  entry.setArtOnLoad(null);
+  entry.art.dispose();
+  entry.layers.clear();
+}
+
+function acquireWarmWorldAssets(theme: WorldTheme, dpr: number): WarmWorldAssets {
+  detachWarmThemeWatch();
+  if (warmAssets) {
+    if (warmAssets.theme !== theme) {
+      evictWarmWorldAssets();
+    } else {
+      if (warmAssets.dpr !== dpr) {
+        warmAssets.layers.clear();
+        warmAssets.dpr = dpr;
+      }
+      warmAssetsMounted = true;
+      syncWarmPageHide(true);
+      return warmAssets;
+    }
+  }
+  let onLoad: (() => void) | null = null;
+  const entry: WarmWorldAssets = {
+    theme,
+    dpr,
+    art: createWorldArt(() => { onLoad?.(); }),
+    layers: createSceneLayerStore(),
+    setArtOnLoad(listener) { onLoad = listener; },
+  };
+  warmAssets = entry;
+  warmAssetsMounted = true;
+  syncWarmPageHide(true);
+  return entry;
+}
+
+function parkWarmWorldAssets(entry: WarmWorldAssets): void {
+  if (warmAssets !== entry) return;
+  entry.setArtOnLoad(null);
+  warmAssetsMounted = false;
+  const theme = worldTheme();
+  const dpr = currentDpr();
+  if (entry.theme !== theme) {
+    if (entry.art.theme() !== theme) {
+      evictWarmWorldAssets();
+      return;
+    }
+    entry.theme = theme;
+  } else if (entry.dpr !== dpr) {
+    entry.dpr = dpr;
+    entry.layers.clear();
+  }
+  detachWarmThemeWatch();
+  stopWarmThemeWatch = watchTheme(() => {
+    if (!warmAssetsMounted) evictWarmWorldAssets();
+  });
+  syncWarmPageHide(true);
+}
 
 export function openWorld(): void {
   // Arriving in the office (the classic top bar's link, an address or the landing) makes it the landing view.
   rememberLanding('world');
   if (hasMountedWorkspace('world')) { showWorkspace('world'); return; }
+  // Read --font-ui before workspace/mode DOM mutations so createOffice does not force
+  // a synchronous style recalculation immediately after showWorkspace('world').
+  const fontFamily = getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim() || 'sans-serif';
+  const theme = worldTheme();
+  const dpr = currentDpr();
   if (activeWorldPage) {
     activeWorldPage.dispose();
     activeWorldPage = null;
@@ -186,7 +301,22 @@ export function openWorld(): void {
     },
     push: pushPort(),
   };
-  page = mountWorld(root, shell);
+  const assets = acquireWarmWorldAssets(theme, dpr);
+  try {
+    page = withOfficeMountLease(
+      {
+        fontFamily,
+        art: assets.art,
+        layers: assets.layers,
+        setArtOnLoad: assets.setArtOnLoad,
+        onDestroy: () => parkWarmWorldAssets(assets),
+      },
+      () => mountWorld(root, shell),
+    );
+  } catch (error) {
+    evictWarmWorldAssets();
+    throw error;
+  }
   activeWorldPage = page;
   // The dock belongs to the office: leaving it leaves no dock behind in the next workspace.
   mountWorkspacePage(() => {

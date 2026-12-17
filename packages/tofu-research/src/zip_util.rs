@@ -29,6 +29,14 @@ pub struct ParsedZip {
 const DOS_TIME_1980: u16 = 0x0000;
 const DOS_DATE_1980: u16 = (1 << 5) | 1; // month=1, day=1, year=0 (1980)
 
+/// Default total uncompressed byte ceiling for `read_zip_bytes`, matching the
+/// 64 MiB archive ceiling enforced by `fetch_pinned_archive` in
+/// `packages/tofu-core-rs/src/engine/serve/research_document.rs` and
+/// `MAX_ARXIV_ARCHIVE_BYTES` in
+/// `packages/tofu-core-rs/src/engine/tools/paper_domain.rs` (`tofu-research`
+/// cannot import `tofu-core-rs` without a dependency cycle).
+pub const MAX_RESEARCH_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Build a deterministic ZIP archive matching Python `zipfile.ZipFile` conventions
 /// (1980-01-01 00:00:00 timestamp, explicit external_attr and create_system).
 pub fn build_deterministic_zip(entries: &[ZipEntryOut]) -> ResearchResult<Vec<u8>> {
@@ -140,75 +148,197 @@ pub fn build_deterministic_zip(entries: &[ZipEntryOut]) -> ResearchResult<Vec<u8
     Ok(out)
 }
 
-/// Read a standard ZIP archive (STORED or DEFLATED) into comment + ordered entries.
-pub fn read_zip_bytes(data: &[u8]) -> Result<ParsedZip, String> {
+struct EocdRecord<'a> {
+    eocd_pos: usize,
+    total_entries: usize,
+    cd_size: usize,
+    cd_offset: usize,
+    comment: &'a [u8],
+}
+
+fn parse_eocd(data: &[u8]) -> Result<EocdRecord<'_>, String> {
     if data.len() < 22 {
         return Err("File is not a zip file".into());
     }
-    // Find EOCD signature scanning backwards from end (up to 65557 bytes).
-    let min_pos = data.len().saturating_sub(22 + 65535);
+    // Find EOCD signature scanning backwards from end (up to 65557 bytes per PKWARE APPNOTE).
+    let min_pos = data.len().saturating_sub(22 + 65_535);
     let mut eocd_pos = None;
     for pos in (min_pos..=data.len() - 22).rev() {
         if read_u32_le(data, pos) == Some(EOCD_SIG) {
-            let comment_len = read_u16_le(data, pos + 20).unwrap_or(0) as usize;
-            if pos + 22 + comment_len == data.len() {
+            let comment_len = pos
+                .checked_add(20)
+                .and_then(|off| read_u16_le(data, off))
+                .unwrap_or(0) as usize;
+            let expected_end = pos
+                .checked_add(22)
+                .and_then(|off| off.checked_add(comment_len));
+            if expected_end == Some(data.len()) {
                 eocd_pos = Some(pos);
                 break;
             }
         }
     }
     let eocd = eocd_pos.ok_or_else(|| "File is not a zip file".to_string())?;
-    let total_entries = read_u16_le(data, eocd + 10).ok_or("Truncated EOCD")? as usize;
-    let cd_size = read_u32_le(data, eocd + 12).ok_or("Truncated EOCD")? as usize;
-    let cd_offset = read_u32_le(data, eocd + 16).ok_or("Truncated EOCD")? as usize;
-    let comment_len = read_u16_le(data, eocd + 20).ok_or("Truncated EOCD")? as usize;
+    let total_entries = eocd
+        .checked_add(10)
+        .and_then(|off| read_u16_le(data, off))
+        .ok_or("Truncated EOCD")? as usize;
+    let cd_size_u32 = eocd
+        .checked_add(12)
+        .and_then(|off| read_u32_le(data, off))
+        .ok_or("Truncated EOCD")?;
+    let cd_size =
+        usize::try_from(cd_size_u32).map_err(|_| "ZIP central directory size overflow")?;
+    let cd_offset_u32 = eocd
+        .checked_add(16)
+        .and_then(|off| read_u32_le(data, off))
+        .ok_or("Truncated EOCD")?;
+    let cd_offset =
+        usize::try_from(cd_offset_u32).map_err(|_| "ZIP central directory offset overflow")?;
+    let comment_len = eocd
+        .checked_add(20)
+        .and_then(|off| read_u16_le(data, off))
+        .ok_or("Truncated EOCD")? as usize;
+    let comment_start = eocd.checked_add(22).ok_or("Truncated ZIP comment")?;
+    let comment_end = comment_start
+        .checked_add(comment_len)
+        .ok_or("Truncated ZIP comment")?;
     let comment = data
-        .get(eocd + 22..eocd + 22 + comment_len)
-        .ok_or("Truncated ZIP comment")?
-        .to_vec();
+        .get(comment_start..comment_end)
+        .ok_or("Truncated ZIP comment")?;
+    Ok(EocdRecord {
+        eocd_pos: eocd,
+        total_entries,
+        cd_size,
+        cd_offset,
+        comment,
+    })
+}
 
-    if cd_offset + cd_size > eocd {
+/// Read only the uncompressed EOCD comment from a standard ZIP archive without
+/// parsing the central directory or inflating any entry.
+pub fn read_zip_comment(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(parse_eocd(data)?.comment.to_vec())
+}
+
+/// Read a standard ZIP archive (STORED or DEFLATED) into comment + ordered entries,
+/// bounded by [`MAX_RESEARCH_ARCHIVE_BYTES`] and each entry's declared `uncomp_size`.
+pub fn read_zip_bytes(data: &[u8]) -> Result<ParsedZip, String> {
+    read_zip_bytes_bounded(data, MAX_RESEARCH_ARCHIVE_BYTES)
+}
+
+/// Read a standard ZIP archive (STORED or DEFLATED) into comment + ordered entries,
+/// capping cumulative uncompressed output across all entries at `max_bytes` and
+/// verifying every entry matches its central-directory declared `uncomp_size`.
+pub fn read_zip_bytes_bounded(data: &[u8], max_bytes: usize) -> Result<ParsedZip, String> {
+    let eocd = parse_eocd(data)?;
+    let comment = eocd.comment.to_vec();
+    let cd_end = eocd
+        .cd_offset
+        .checked_add(eocd.cd_size)
+        .ok_or("Invalid central directory bounds")?;
+    if cd_end > eocd.eocd_pos {
         return Err("Invalid central directory bounds".into());
     }
 
-    let mut entries = Vec::with_capacity(total_entries);
-    let mut cursor = cd_offset;
-    for _ in 0..total_entries {
+    let mut entries = Vec::with_capacity(eocd.total_entries.min(eocd.cd_size / 46));
+    let mut total_uncompressed: usize = 0;
+    let mut cursor = eocd.cd_offset;
+    for _ in 0..eocd.total_entries {
+        let name_start = cursor.checked_add(46).ok_or("Truncated CD header")?;
+        if name_start > cd_end {
+            return Err("Truncated CD header".into());
+        }
         if read_u32_le(data, cursor) != Some(CENTRAL_DIR_HEADER_SIG) {
             return Err("Invalid central directory header signature".into());
         }
         let method = read_u16_le(data, cursor + 10).ok_or("Truncated CD header")?;
         let crc = read_u32_le(data, cursor + 16).ok_or("Truncated CD header")?;
-        let comp_size = read_u32_le(data, cursor + 20).ok_or("Truncated CD header")? as usize;
+        let comp_size =
+            usize::try_from(read_u32_le(data, cursor + 20).ok_or("Truncated CD header")?)
+                .map_err(|_| "ZIP entry compressed size overflow")?;
+        let uncomp_size =
+            usize::try_from(read_u32_le(data, cursor + 24).ok_or("Truncated CD header")?)
+                .map_err(|_| "ZIP entry uncompressed size overflow")?;
         let name_len = read_u16_le(data, cursor + 28).ok_or("Truncated CD header")? as usize;
         let extra_len = read_u16_le(data, cursor + 30).ok_or("Truncated CD header")? as usize;
         let cmt_len = read_u16_le(data, cursor + 32).ok_or("Truncated CD header")? as usize;
-        let local_off = read_u32_le(data, cursor + 42).ok_or("Truncated CD header")? as usize;
+        let local_off =
+            usize::try_from(read_u32_le(data, cursor + 42).ok_or("Truncated CD header")?)
+                .map_err(|_| "ZIP local header offset overflow")?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&end| end <= cd_end)
+            .ok_or("Truncated entry name")?;
+        let extra_end = name_end
+            .checked_add(extra_len)
+            .ok_or("Truncated CD header")?;
+        let next_cursor = extra_end
+            .checked_add(cmt_len)
+            .filter(|&end| end <= cd_end)
+            .ok_or("Truncated CD header")?;
         let name_bytes = data
-            .get(cursor + 46..cursor + 46 + name_len)
+            .get(name_start..name_end)
             .ok_or("Truncated entry name")?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
-        cursor += 46 + name_len + extra_len + cmt_len;
+        cursor = next_cursor;
+
+        let remaining = max_bytes.saturating_sub(total_uncompressed);
+        if uncomp_size > remaining {
+            return Err(format!(
+                "ZIP entry {name} declared size {uncomp_size} exceeds limit {max_bytes}"
+            ));
+        }
 
         if read_u32_le(data, local_off) != Some(LOCAL_FILE_HEADER_SIG) {
             return Err(format!("Invalid local header for {name}"));
         }
+        let local_end = local_off
+            .checked_add(30)
+            .filter(|&end| end <= data.len())
+            .ok_or("Truncated local header")?;
         let l_name_len =
             read_u16_le(data, local_off + 26).ok_or("Truncated local header")? as usize;
         let l_extra_len =
             read_u16_le(data, local_off + 28).ok_or("Truncated local header")? as usize;
-        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_start = local_end
+            .checked_add(l_name_len)
+            .and_then(|off| off.checked_add(l_extra_len))
+            .ok_or_else(|| format!("ZIP offset overflow for {name}"))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| format!("Truncated payload for {name}"))?;
         let raw_slice = data
-            .get(data_start..data_start + comp_size)
+            .get(data_start..data_end)
             .ok_or_else(|| format!("Truncated payload for {name}"))?;
 
         let content = match method {
-            0 => raw_slice.to_vec(),
+            0 => {
+                if raw_slice.len() != uncomp_size {
+                    return Err(format!(
+                        "ZIP entry {name} size {} does not match declared size {uncomp_size}",
+                        raw_slice.len()
+                    ));
+                }
+                raw_slice.to_vec()
+            }
             8 => {
-                let mut dec = DeflateDecoder::new(raw_slice);
-                let mut out = Vec::new();
+                let limit = uncomp_size.min(remaining);
+                let mut dec = DeflateDecoder::new(raw_slice).take((limit as u64).saturating_add(1));
+                let mut out = Vec::with_capacity(limit.min(raw_slice.len()));
                 dec.read_to_end(&mut out)
                     .map_err(|e| format!("Deflate decode failed for {name}: {e}"))?;
+                if out.len() > limit {
+                    return Err(format!(
+                        "ZIP entry {name} inflated output exceeds limit {limit} (declared {uncomp_size})"
+                    ));
+                }
+                if out.len() != uncomp_size {
+                    return Err(format!(
+                        "ZIP entry {name} inflated size {} does not match declared size {uncomp_size}",
+                        out.len()
+                    ));
+                }
                 out
             }
             other => {
@@ -220,6 +350,9 @@ pub fn read_zip_bytes(data: &[u8]) -> Result<ParsedZip, String> {
         if crc32fast::hash(&content) != crc {
             return Err(format!("CRC-32 mismatch for {name}"));
         }
+        total_uncompressed = total_uncompressed
+            .checked_add(content.len())
+            .ok_or("ZIP uncompressed size overflow")?;
         entries.push((name, content));
     }
 
@@ -258,5 +391,198 @@ mod tests {
             parsed.entries[1].1,
             b"\\section{Test}\nSome repeated text text text."
         );
+    }
+
+    fn build_single_raw_zip(
+        name: &str,
+        method: u16,
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        payload: &[u8],
+        comment: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&DOS_TIME_1980.to_le_bytes());
+        out.extend_from_slice(&DOS_DATE_1980.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(payload);
+
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&DOS_TIME_1980.to_le_bytes());
+        out.extend_from_slice(&DOS_DATE_1980.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(0o644u32 << 16).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        let cd_size = out.len() as u32 - cd_offset;
+
+        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
+    fn deflate_zeros(total_len: usize) -> (Vec<u8>, u32) {
+        let chunk = [0u8; 65_536];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let mut hasher = crc32fast::Hasher::new();
+        let mut remaining = total_len;
+        while remaining > 0 {
+            let take = remaining.min(chunk.len());
+            enc.write_all(&chunk[..take]).unwrap();
+            hasher.update(&chunk[..take]);
+            remaining -= take;
+        }
+        (enc.finish().unwrap(), hasher.finalize())
+    }
+
+    #[test]
+    fn test_read_zip_rejects_forged_and_oversized_deflate() {
+        let bomb_size = 100 * 1024 * 1024usize;
+        let (compressed, crc) = deflate_zeros(bomb_size);
+
+        // Forged small uncomp_size rejected even when caller cap is 64 MiB.
+        let forged = build_single_raw_zip(
+            "bomb.bin",
+            8,
+            crc,
+            compressed.len() as u32,
+            16,
+            &compressed,
+            b"comment-ok",
+        );
+        let err = read_zip_bytes_bounded(&forged, MAX_RESEARCH_ARCHIVE_BYTES)
+            .map(|p| p.entries.len())
+            .expect_err("forged uncomp_size must be rejected");
+        assert!(
+            err.contains("declared") && err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
+        assert!(read_zip_bytes(&forged).is_err());
+
+        // Honest large uncomp_size exceeding caller cap rejected without allocating bomb.
+        let honest = build_single_raw_zip(
+            "bomb.bin",
+            8,
+            crc,
+            compressed.len() as u32,
+            bomb_size as u32,
+            &compressed,
+            b"",
+        );
+        let cap_err = read_zip_bytes_bounded(&honest, 1024)
+            .map(|p| p.entries.len())
+            .expect_err("oversized entry must be rejected");
+        assert!(
+            cap_err.contains("exceeds limit 1024"),
+            "unexpected: {cap_err}"
+        );
+
+        // Over-declared uncomp_size (inflated output shorter than declared) rejected.
+        let (small_comp, small_crc) = deflate_zeros(16);
+        let over_declared = build_single_raw_zip(
+            "short.bin",
+            8,
+            small_crc,
+            small_comp.len() as u32,
+            64,
+            &small_comp,
+            b"",
+        );
+        let short_err = read_zip_bytes_bounded(&over_declared, 1024)
+            .map(|p| p.entries.len())
+            .expect_err("over-declared uncomp_size must be rejected");
+        assert!(
+            short_err.contains("does not match declared size 64"),
+            "{short_err}"
+        );
+
+        // Exact boundary and empty deflated entry succeed.
+        let exact = build_single_raw_zip(
+            "exact.bin",
+            8,
+            small_crc,
+            small_comp.len() as u32,
+            16,
+            &small_comp,
+            b"",
+        );
+        assert_eq!(
+            read_zip_bytes_bounded(&exact, 16).unwrap().entries[0]
+                .1
+                .len(),
+            16
+        );
+
+        let (empty_comp, empty_crc) = deflate_zeros(0);
+        let empty = build_single_raw_zip(
+            "empty.bin",
+            8,
+            empty_crc,
+            empty_comp.len() as u32,
+            0,
+            &empty_comp,
+            b"",
+        );
+        assert_eq!(
+            read_zip_bytes_bounded(&empty, 0).unwrap().entries[0]
+                .1
+                .len(),
+            0
+        );
+
+        // Cumulative cap across multiple entries enforced.
+        let two = build_deterministic_zip(&[
+            ZipEntryOut {
+                name: "a.bin".into(),
+                data: vec![1u8; 600],
+                compress_deflate: true,
+                create_system: 3,
+                external_attr: 0o600 << 16,
+            },
+            ZipEntryOut {
+                name: "b.bin".into(),
+                data: vec![2u8; 600],
+                compress_deflate: true,
+                create_system: 3,
+                external_attr: 0o600 << 16,
+            },
+        ])
+        .unwrap();
+        assert!(read_zip_bytes_bounded(&two, 1000).is_err());
+        assert_eq!(read_zip_bytes_bounded(&two, 1200).unwrap().entries.len(), 2);
+
+        // read_zip_comment reads only uncompressed EOCD comment (ignores corrupt payload).
+        let corrupt = build_single_raw_zip("bad.bin", 8, 0, 4, 10, &[0xFF; 4], b"abc123\n");
+        assert_eq!(read_zip_comment(&corrupt).unwrap(), b"abc123\n");
+        assert!(read_zip_comment(b"not-a-zip").is_err());
     }
 }

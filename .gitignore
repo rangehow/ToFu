@@ -340,8 +340,11 @@ static/posters/
 # chunks, arbitrary key order). `npm run build:frontend`, or
 # `tofu ctl prepare-frontend` in a source checkout, regenerates it in place.
 /static/vite
-# Interrupted Vite builds leave temporary siblings beside the final output.
+# Interrupted Vite builds and atomic `tofu-xtask ship` frontend swaps leave
+# temporary sibling directories beside the final output.
 /static/.vite-build-*/
+/static/.vite-restore-*/
+/static/.vite-old-*/
 /static/tmp/
 
 # ── Desktop build artifacts ──

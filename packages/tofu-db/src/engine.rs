@@ -3993,10 +3993,7 @@ impl Engine {
             || self.blocks.background_packer_running()
             || self.blocks.background_pack_active()?
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "online maintenance owns checkpoint publication",
-            ));
+            return Err(checkpoint_busy());
         }
         Ok(())
     }
@@ -4010,12 +4007,7 @@ impl Engine {
         self.require_embedded_checkpoint()?;
         let snapshot = match self.try_prepare_rotation_checkpoint()? {
             RotationCheckpointPreparation::Empty => return Ok(self.state.checkpoint_sequence),
-            RotationCheckpointPreparation::Busy => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "rotation in progress",
-                ));
-            }
+            RotationCheckpointPreparation::Busy => return Err(checkpoint_busy()),
             RotationCheckpointPreparation::Ready(snapshot) => snapshot,
         };
         // Always return the snapshot to the installer, including on failure.
@@ -4039,10 +4031,7 @@ impl Engine {
         if self.rotation_in_flight {
             // A prepared rotation owns the history pipeline; synchronous
             // callers defer exactly like a catalog publication lane hit.
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "tofu-db rotation checkpoint in flight; defer checkpoint",
-            ));
+            return Err(checkpoint_busy());
         }
         if self.committed.is_empty() {
             return Err(io::Error::new(
@@ -5584,6 +5573,15 @@ pub(crate) fn prestage_rotation_wal(prepared: &PreparedRotationCheckpoint) -> io
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Shared by raw and entity writers. Maintenance owns the checkpoint lane
+/// before any of this caller's publication work has begun.
+pub(crate) fn checkpoint_busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "tofu-db checkpoint deferred because maintenance owns publication",
+    )
 }
 
 /// Whether an error is the background pack's in-flight publication owning

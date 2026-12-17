@@ -485,6 +485,33 @@ impl SupplyHealthLedger {
         )
     }
 
+    /// Parse a canonical `cred:<provider>:<credential_id>:<account_id>` supply
+    /// health identifier, preserving `local_cli:<vendor>` provider IDs that
+    /// contain an embedded colon, colons within `account_id`, and empty or
+    /// omitted trailing `account_id` segments.
+    pub fn parse_credential_supply_id(supply_id: &str) -> Option<(&str, &str, &str)> {
+        let rest = supply_id.strip_prefix("cred:")?;
+        let (provider, tail) = if let Some(after_cli) = rest.strip_prefix(LOCAL_CLI_PROVIDER_PREFIX)
+        {
+            let (cli_name, tail) = after_cli.split_once(':')?;
+            if cli_name.is_empty() {
+                return None;
+            }
+            (
+                &rest[..LOCAL_CLI_PROVIDER_PREFIX.len() + cli_name.len()],
+                tail,
+            )
+        } else {
+            let (provider, tail) = rest.split_once(':')?;
+            if provider.is_empty() {
+                return None;
+            }
+            (provider, tail)
+        };
+        let (cred_id, acct_id) = tail.split_once(':').unwrap_or((tail, ""));
+        Some((provider, cred_id, acct_id))
+    }
+
     /// Record an upstream-declared quota exhaustion until the exact upstream
     /// reset timestamp (`exact_reset_at_ms`), preserving multi-day/monthly reset
     /// horizons without client-invented backoff caps. Falls back to the
@@ -2069,5 +2096,80 @@ mod tests {
         let wf2 = build_waterfall_with_credentials(&units, &ledger, Some(&known), now + 1_000);
         let byo2 = wf2.iter().find(|t| t.tier == SupplyTier::PaidByo).unwrap();
         assert_eq!((byo2.total, byo2.healthy, byo2.cooled), (1, 0, 1));
+    }
+
+    #[test]
+    fn parse_credential_supply_id_handles_local_cli_standard_and_malformed_inputs() {
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:antigravity:c1:a1"),
+            Some(("local_cli:antigravity", "c1", "a1"))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:opencode:c1:"),
+            Some(("local_cli:opencode", "c1", ""))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:local_cli:opencode:c1"),
+            Some(("local_cli:opencode", "c1", ""))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id(
+                "cred:local_cli:antigravity:c1:acct:with:colon"
+            ),
+            Some(("local_cli:antigravity", "c1", "acct:with:colon"))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:openai:c2:a2"),
+            Some(("openai", "c2", "a2"))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:openai:c2:"),
+            Some(("openai", "c2", ""))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id("cred:openai:c2"),
+            Some(("openai", "c2", ""))
+        );
+        assert_eq!(
+            SupplyHealthLedger::parse_credential_supply_id(
+                "cred:bailian_token_plan:cred-tp:bailian_token_plan:cred-tp"
+            ),
+            Some((
+                "bailian_token_plan",
+                "cred-tp",
+                "bailian_token_plan:cred-tp"
+            ))
+        );
+        for (provider, cred_id, acct_id) in [
+            ("local_cli:antigravity", "c1", "a1"),
+            ("local_cli:opencode", "c1", ""),
+            ("openai", "c2", "a2"),
+            ("oauth_codex", "shared", "acct-1"),
+        ] {
+            let formatted = SupplyHealthLedger::credential_supply_id(provider, cred_id, acct_id);
+            assert_eq!(
+                SupplyHealthLedger::parse_credential_supply_id(&formatted),
+                Some((provider, cred_id, acct_id)),
+                "round-trip failed for {formatted}"
+            );
+        }
+        for malformed in [
+            "",
+            "cred",
+            "cred:",
+            "cred:openai",
+            "cred::c1:a1",
+            "cred:local_cli:",
+            "cred:local_cli:antigravity",
+            "cred:local_cli::c1:a1",
+            "provider:openai:c2:a2",
+            "openai:c2:a2",
+        ] {
+            assert_eq!(
+                SupplyHealthLedger::parse_credential_supply_id(malformed),
+                None,
+                "expected None for malformed supply_id {malformed:?}"
+            );
+        }
     }
 }

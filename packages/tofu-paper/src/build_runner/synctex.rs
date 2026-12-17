@@ -11,6 +11,7 @@ use super::contract::validate;
 use super::sources::{read_source, suffix_lower, SourceSnapshot};
 use super::toolchain::split_lines;
 use super::{realpath, Fault, Outcome};
+use crate::project_overview::MAX_SYNCTEX_DECOMPRESSED_BYTES;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
@@ -18,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -29,19 +30,30 @@ fn invalid() -> Fault {
     Fault::build("synctex_invalid", "Cannot decode build SyncTeX")
 }
 
-/// The raw lines of a gzip stream, each with its `\n`.
-fn gzip_lines(path: &Path) -> Outcome<Vec<Vec<u8>>> {
+/// Stream the raw lines of a gzip stream, each retaining its trailing `\n`,
+/// rejecting streams whose decompressed length exceeds `limit` bytes.
+fn for_each_gzip_line<F>(path: &Path, limit: usize, mut visit: F) -> Outcome<()>
+where
+    F: FnMut(&[u8]) -> Outcome<()>,
+{
     let file = fs::File::open(path).map_err(|_| invalid())?;
-    let mut reader = BufReader::new(MultiGzDecoder::new(file));
-    let mut lines = Vec::new();
+    let limited = MultiGzDecoder::new(file).take((limit as u64).saturating_add(1));
+    let mut reader = BufReader::new(limited);
+    let mut line = Vec::new();
+    let mut total: usize = 0;
     loop {
-        let mut line = Vec::new();
-        if reader.read_until(b'\n', &mut line).map_err(|_| invalid())? == 0 {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line).map_err(|_| invalid())?;
+        if read == 0 {
             break;
         }
-        lines.push(line);
+        total = total.saturating_add(read);
+        if total > limit {
+            return Err(invalid());
+        }
+        visit(&line)?;
     }
-    Ok(lines)
+    Ok(())
 }
 
 /// Rewrite every `Input:` label to its manifest path, or `@toolchain/<tag>`.
@@ -54,7 +66,6 @@ pub(crate) fn normalize(
 ) -> Outcome<()> {
     let known: HashSet<&str> = source_files.iter().map(String::as_str).collect();
     let root = realpath(source_root);
-    let lines = gzip_lines(source)?;
     let parent = destination.parent().unwrap_or(Path::new("."));
     let staged = parent.join(format!(
         ".synctex-normalize-{}",
@@ -64,12 +75,11 @@ pub(crate) fn normalize(
         let file = fs::File::create(&staged).map_err(|_| invalid())?;
         let mut encoder: GzEncoder<fs::File> =
             GzBuilder::new().mtime(0).write(file, Compression::best());
-        for raw in lines {
-            let mut raw = raw;
+        for_each_gzip_line(source, MAX_SYNCTEX_DECOMPRESSED_BYTES, |raw| {
             if raw.starts_with(b"Input:") {
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                let text = text.trim_end_matches(['\r', '\n']);
-                let mut parts = text.splitn(3, ':');
+                let text = String::from_utf8_lossy(raw);
+                let trimmed = text.trim_end_matches(['\r', '\n']);
+                let mut parts = trimmed.splitn(3, ':');
                 let (_, tag, label) = match (parts.next(), parts.next(), parts.next()) {
                     (Some(a), Some(b), Some(c)) => (a, b, c),
                     _ => return Err(invalid()),
@@ -84,10 +94,11 @@ pub(crate) fn normalize(
                 } else {
                     format!("@toolchain/{tag}")
                 };
-                raw = format!("Input:{tag}:{normalized}\n").into_bytes();
+                writeln!(encoder, "Input:{tag}:{normalized}").map_err(|_| invalid())
+            } else {
+                encoder.write_all(raw).map_err(|_| invalid())
             }
-            encoder.write_all(&raw).map_err(|_| invalid())?;
-        }
+        })?;
         let file = encoder.finish().map_err(|_| invalid())?;
         file.sync_all().map_err(|_| invalid())?;
         fs::rename(&staged, destination).map_err(|_| invalid())
@@ -127,41 +138,45 @@ fn box_pattern() -> &'static Regex {
     })
 }
 
-fn parse(lines: &[String]) -> Parsed {
-    let mut parsed = Parsed::default();
-    let mut page: Option<i64> = None;
-    for line in lines {
+#[derive(Default)]
+struct Parser {
+    parsed: Parsed,
+    page: Option<i64>,
+}
+
+impl Parser {
+    fn push_line(&mut self, line: &str) {
         let line = line.strip_suffix('\n').unwrap_or(line);
         let Some(c) = line.chars().next() else {
-            continue;
+            return;
         };
         match c {
             'I' => {
                 if let Some(m) = input_pattern().captures(line) {
                     if let Ok(tag) = m[1].parse() {
-                        parsed.inputs.insert(tag, m[2].trim().to_string());
+                        self.parsed.inputs.insert(tag, m[2].trim().to_string());
                     }
                 }
-                continue;
+                return;
             }
             '{' => {
                 let number = line[1..].trim();
                 if !number.is_empty() && number.chars().all(|d| d.is_ascii_digit()) {
-                    page = number.parse().ok();
+                    self.page = number.parse().ok();
                 }
-                continue;
+                return;
             }
             '}' => {
-                page = None;
-                continue;
+                self.page = None;
+                return;
             }
             _ => {}
         }
-        let Some(page) = page else {
-            continue;
+        let Some(page) = self.page else {
+            return;
         };
         let Some(m) = box_pattern().captures(line) else {
-            continue;
+            return;
         };
         let field = |index: usize| m[index].parse::<i64>().unwrap_or(0);
         let (tag, number) = (field(1), field(2));
@@ -174,18 +189,25 @@ fn parse(lines: &[String]) -> Parsed {
             height: (ht + d) as f64 * SP_TO_BP,
         };
         let key = (tag, number);
-        if let std::collections::hash_map::Entry::Vacant(slot) = parsed.by_line.entry(key) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.parsed.by_line.entry(key) {
             slot.insert(record);
-            parsed.lines_by_tag.entry(tag).or_default().push(number);
+            self.parsed
+                .lines_by_tag
+                .entry(tag)
+                .or_default()
+                .push(number);
         }
         if c == '(' || c == 'h' {
-            parsed.hbox_last_by_line.insert(key, record);
+            self.parsed.hbox_last_by_line.insert(key, record);
         }
     }
-    for lines in parsed.lines_by_tag.values_mut() {
-        lines.sort_unstable();
+
+    fn finish(mut self) -> Parsed {
+        for lines in self.parsed.lines_by_tag.values_mut() {
+            lines.sort_unstable();
+        }
+        self.parsed
     }
-    parsed
 }
 
 /// `os.path.normpath` of a relative label, with `/` separators.
@@ -224,11 +246,13 @@ fn locate(path: &Path, build_id: &str, file: &str, line: i64) -> Outcome<Value> 
     let mut result =
         json!({"build_id": build_id, "file": file, "line": line, "page": null, "rects": []});
     if path.is_file() {
-        let lines: Vec<String> = gzip_lines(path)?
-            .iter()
-            .map(|raw| String::from_utf8_lossy(raw).into_owned())
-            .collect();
-        let parsed = parse(&lines);
+        let mut parser = Parser::default();
+        for_each_gzip_line(path, MAX_SYNCTEX_DECOMPRESSED_BYTES, |raw| {
+            let line = String::from_utf8_lossy(raw);
+            parser.push_line(&line);
+            Ok(())
+        })?;
+        let parsed = parser.finish();
         let labels: Vec<i64> = parsed
             .inputs
             .iter()
@@ -329,6 +353,41 @@ pub fn build_location(
 mod tests {
     use super::*;
 
+    fn write_gzip_chunked(path: &Path, header: &[u8], chunk: &[u8], total_bytes: usize) {
+        let mut encoder =
+            GzBuilder::new().write(fs::File::create(path).unwrap(), Compression::fast());
+        let mut written = 0usize;
+        if !header.is_empty() {
+            encoder.write_all(header).unwrap();
+            written += header.len();
+        }
+        while written < total_bytes {
+            let take = (total_bytes - written).min(chunk.len());
+            encoder.write_all(&chunk[..take]).unwrap();
+            written += take;
+        }
+        encoder.finish().unwrap();
+    }
+
+    fn has_staged_normalize_file(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".synctex-normalize-")
+            })
+    }
+
+    fn read_gzip_to_string(path: &Path) -> String {
+        let mut decoder = MultiGzDecoder::new(fs::File::open(path).unwrap());
+        let mut out = String::new();
+        decoder.read_to_string(&mut out).unwrap();
+        out
+    }
+
     #[test]
     fn needle_lines_and_labels() {
         let text = "a\nb\nunique text\nb\n";
@@ -354,5 +413,175 @@ mod tests {
         assert!(found["rects"][0]["h"].as_f64().unwrap() > 71.0);
         let missing = locate(&path, &"a".repeat(32), "other.tex", 4).unwrap();
         assert_eq!(missing["page"], Value::Null);
+    }
+
+    #[test]
+    fn normalize_round_trip_and_multi_member_locate() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let sec_dir = src_root.join("sec");
+        fs::create_dir_all(&sec_dir).unwrap();
+        let main_tex = src_root.join("main.tex");
+        let intro_tex = sec_dir.join("intro.tex");
+        fs::write(&main_tex, "\\documentclass{article}\n").unwrap();
+        fs::write(&intro_tex, "hello\n").unwrap();
+        let external = dir.path().join("article.cls");
+        fs::write(&external, "% class\n").unwrap();
+
+        let source = dir.path().join("multi.synctex.gz");
+        let member1 = format!(
+            "SyncTeX Version:1\nInput:1:{}\nInput:2:./sec/../sec/intro.tex\nInput:3:{}\n",
+            main_tex.display(),
+            external.display()
+        );
+        let member2 = "{1\nh1,3:4736286,9830400:21178368,655360,0\n(2,7:4736286,9830400:21178368,655360,0\n}1\n";
+        let mut gz_bytes = Vec::new();
+        for member in [member1.as_bytes(), member2.as_bytes()] {
+            let mut encoder = GzBuilder::new().write(Vec::new(), Compression::fast());
+            encoder.write_all(member).unwrap();
+            gz_bytes.extend_from_slice(&encoder.finish().unwrap());
+        }
+        fs::write(&source, gz_bytes).unwrap();
+
+        let files = vec!["main.tex".to_string(), "sec/intro.tex".to_string()];
+        let dest = dir.path().join("document.synctex.gz");
+        normalize(&source, &dest, &src_root, &files, &src_root).unwrap();
+        assert!(!has_staged_normalize_file(dir.path()));
+
+        let expected = "SyncTeX Version:1\nInput:1:main.tex\nInput:2:sec/intro.tex\nInput:3:@toolchain/3\n{1\nh1,3:4736286,9830400:21178368,655360,0\n(2,7:4736286,9830400:21178368,655360,0\n}1\n";
+        assert_eq!(read_gzip_to_string(&dest), expected);
+
+        let build_id = "b".repeat(32);
+        let from_multi = locate(&source, &build_id, "sec/intro.tex", 7).unwrap();
+        assert_eq!(from_multi["page"], json!(1));
+        let from_normalized = locate(&dest, &build_id, "main.tex", 3).unwrap();
+        assert_eq!(from_normalized["page"], json!(1));
+        let from_intro = locate(&dest, &build_id, "sec/intro.tex", 7).unwrap();
+        assert_eq!(from_intro["page"], json!(1));
+    }
+
+    #[test]
+    fn rejects_oversized_multiline_gzip_and_preserves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("bomb-lines.synctex.gz");
+        let mut line_chunk = vec![b'0'; 4096];
+        line_chunk[4095] = b'\n';
+        write_gzip_chunked(
+            &source,
+            b"SyncTeX Version:1\n",
+            &line_chunk,
+            MAX_SYNCTEX_DECOMPRESSED_BYTES + 1024 * 1024,
+        );
+        let original_source = fs::read(&source).unwrap();
+
+        let locate_err = locate(&source, &"c".repeat(32), "main.tex", 1).unwrap_err();
+        assert_eq!(locate_err.code(), Some("synctex_invalid"));
+
+        let dest = dir.path().join("existing.synctex.gz");
+        fs::write(&dest, b"keep-existing-destination").unwrap();
+        let norm_err = normalize(&source, &dest, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(norm_err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-existing-destination");
+        assert!(!has_staged_normalize_file(dir.path()));
+
+        let inplace_err = normalize(&source, &source, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(inplace_err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&source).unwrap(), original_source);
+        assert!(!has_staged_normalize_file(dir.path()));
+    }
+
+    #[test]
+    fn rejects_oversized_single_line_gzip_without_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("bomb-single-line.synctex.gz");
+        let chunk = vec![b'0'; 64 * 1024];
+        write_gzip_chunked(&source, b"", &chunk, MAX_SYNCTEX_DECOMPRESSED_BYTES + 1);
+
+        let locate_err = locate(&source, &"d".repeat(32), "main.tex", 1).unwrap_err();
+        assert_eq!(locate_err.code(), Some("synctex_invalid"));
+
+        let dest = dir.path().join("existing.synctex.gz");
+        fs::write(&dest, b"keep-existing-single").unwrap();
+        let norm_err = normalize(&source, &dest, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(norm_err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-existing-single");
+        assert!(!has_staged_normalize_file(dir.path()));
+    }
+
+    #[test]
+    fn for_each_gzip_line_enforces_exact_limit_and_trailer() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.gz");
+        let mut gz = Vec::new();
+        for member in [&b"abcd\n"[..], &b"efgh\n"[..]] {
+            let mut encoder = GzBuilder::new().write(Vec::new(), Compression::fast());
+            encoder.write_all(member).unwrap();
+            gz.extend_from_slice(&encoder.finish().unwrap());
+        }
+        fs::write(&exact, &gz).unwrap();
+
+        let mut seen = Vec::new();
+        for_each_gzip_line(&exact, 10, |line| {
+            seen.push(line.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![b"abcd\n".to_vec(), b"efgh\n".to_vec()]);
+
+        seen.clear();
+        let err = for_each_gzip_line(&exact, 9, |line| {
+            seen.push(line.to_vec());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), Some("synctex_invalid"));
+        assert_eq!(seen, vec![b"abcd\n".to_vec()]);
+
+        let single = dir.path().join("single.gz");
+        write_gzip_chunked(&single, b"", b"x", 11);
+        seen.clear();
+        let err = for_each_gzip_line(&single, 10, |line| {
+            seen.push(line.to_vec());
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), Some("synctex_invalid"));
+        assert!(seen.is_empty());
+
+        let corrupt = dir.path().join("corrupt-trailer.gz");
+        let mut encoder = GzBuilder::new().write(Vec::new(), Compression::fast());
+        encoder.write_all(b"0123456789").unwrap();
+        let mut bad = encoder.finish().unwrap();
+        let crc_idx = bad.len() - 8;
+        bad[crc_idx] ^= 0xff;
+        fs::write(&corrupt, &bad).unwrap();
+        let err = for_each_gzip_line(&corrupt, 10, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code(), Some("synctex_invalid"));
+    }
+
+    #[test]
+    fn normalize_preserves_target_on_malformed_input_and_corrupt_gzip() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("existing.synctex.gz");
+        fs::write(&dest, b"keep-me").unwrap();
+
+        let malformed = dir.path().join("malformed.synctex.gz");
+        let mut encoder =
+            GzBuilder::new().write(fs::File::create(&malformed).unwrap(), Compression::fast());
+        encoder
+            .write_all(b"SyncTeX Version:1\nInput:missing-label\n")
+            .unwrap();
+        encoder.finish().unwrap();
+        let err = normalize(&malformed, &dest, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        assert!(!has_staged_normalize_file(dir.path()));
+
+        let corrupt = dir.path().join("corrupt.synctex.gz");
+        fs::write(&corrupt, b"not-a-gzip-stream").unwrap();
+        let err = normalize(&corrupt, &dest, dir.path(), &[], dir.path()).unwrap_err();
+        assert_eq!(err.code(), Some("synctex_invalid"));
+        assert_eq!(fs::read(&dest).unwrap(), b"keep-me");
+        assert!(!has_staged_normalize_file(dir.path()));
     }
 }

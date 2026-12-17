@@ -310,11 +310,10 @@ pub(crate) async fn handle(
             let ledger = super::load_owner_supply_health(routes, owner_user_id).await;
             let mut providers = Map::new();
             for (supply_id, rec) in &ledger.entries {
-                let provider_key = if let Some(rest) = supply_id.strip_prefix("cred:") {
-                    rest.split(':').next().unwrap_or(supply_id).to_owned()
-                } else {
-                    supply_id.split(':').next().unwrap_or(supply_id).to_owned()
-                };
+                let provider_key = super::parse_credential_supply_id(supply_id)
+                    .map(|(provider, _, _)| provider)
+                    .unwrap_or_else(|| supply_id.split(':').next().unwrap_or(supply_id))
+                    .to_owned();
                 let bucket = providers
                     .entry(provider_key)
                     .or_insert_with(|| Value::Object(Map::new()));
@@ -348,7 +347,10 @@ pub(crate) async fn handle(
             let namespace = format!("owner:{owner_user_id}:");
             let today = today_iso_local();
             let mut providers = Map::new();
-            if let Ok(text) = std::fs::read_to_string(routes.config_dir().join("key_stats.json")) {
+            let key_stats_path = routes.config_dir().join("key_stats.json");
+            if let Ok(Ok(text)) =
+                crate::spawn_blocking(move || std::fs::read_to_string(key_stats_path)).await
+            {
                 if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) {
                     if root.get("day").and_then(Value::as_str) == Some(today.as_str()) {
                         let mut payload = root.clone();
@@ -390,5 +392,138 @@ pub(crate) async fn handle(
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::{Arc, Mutex};
+    use tofu_resource_fabric::supply::{SupplyHealthLedger, SUPPLY_HEALTH_NAMESPACE};
+
+    struct LedgerStore {
+        records: Mutex<HashMap<(String, String), Value>>,
+    }
+
+    impl ApiStoragePort for LedgerStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            if operation == "record.get" {
+                let ns = payload["namespace"].as_str().unwrap_or("").to_owned();
+                let key = payload["key"].as_str().unwrap_or("").to_owned();
+                if let Some(val) = self.records.lock().unwrap().get(&(ns.clone(), key.clone())) {
+                    return Ok(json!({ "namespace": ns, "key": key, "value": val, "version": 1 }));
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    fn owner_ctx(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: format!("k-{owner_id}"),
+            name: format!("u-{owner_id}"),
+            scopes: BTreeSet::from(["admin".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn model_health_buckets_local_cli_supply_ids_by_vendor() {
+        let now_ms = super::super::now_millis();
+        let mut ledger = SupplyHealthLedger::default();
+        let ag_id = "cred:local_cli:antigravity:c1:";
+        let oc_id = "cred:local_cli:opencode:c2:";
+        let oa_id = "cred:openai:c3:";
+        let bare_id = "opencode:gpt-free";
+        for id in [ag_id, oc_id, oa_id, bare_id] {
+            ledger.record_quota_exhausted_until(id, "exhausted", Some(now_ms + 60_000), now_ms);
+        }
+        let store = Arc::new(LedgerStore {
+            records: Mutex::new(HashMap::from([(
+                (
+                    SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                    SupplyHealthLedger::storage_key(1),
+                ),
+                serde_json::to_value(&ledger).unwrap(),
+            )])),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let ctx = owner_ctx(1);
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/dispatch/model-health",
+            &HeaderMap::new(),
+            &[],
+            Some(&ctx),
+            "req-dispatch-health",
+        )
+        .await
+        .expect("model-health handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let providers = body["data"]["providers"]
+            .as_object()
+            .expect("providers map");
+        assert!(
+            !providers.contains_key("local_cli"),
+            "must not collapse local_cli vendors under 'local_cli': {providers:?}"
+        );
+        assert!(
+            providers
+                .get("local_cli:antigravity")
+                .and_then(|v| v.get(ag_id))
+                .is_some(),
+            "expected {ag_id} under 'local_cli:antigravity', got {providers:?}"
+        );
+        assert!(
+            providers
+                .get("local_cli:opencode")
+                .and_then(|v| v.get(oc_id))
+                .is_some(),
+            "expected {oc_id} under 'local_cli:opencode', got {providers:?}"
+        );
+        assert!(providers.get("openai").and_then(|v| v.get(oa_id)).is_some());
+        assert!(providers
+            .get("opencode")
+            .and_then(|v| v.get(bare_id))
+            .is_some());
+
+        // Exercise GET /api/v4/dispatch/key-stats off-thread file read when absent and present.
+        let stats_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/dispatch/key-stats",
+            &HeaderMap::new(),
+            &[],
+            Some(&ctx),
+            "req-dispatch-stats",
+        )
+        .await
+        .expect("key-stats handled");
+        assert_eq!(stats_resp.status(), StatusCode::OK);
     }
 }

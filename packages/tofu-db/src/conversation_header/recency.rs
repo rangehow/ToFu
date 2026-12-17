@@ -417,13 +417,47 @@ pub(crate) fn note_remove(
     })
 }
 
+fn non_timestamp_unfiltered(request: &ListRequest) -> bool {
+    let ListRequest {
+        project_path,
+        title_contains,
+        ids,
+        updated_at_gte: _,
+        updated_at_gt: _,
+        created_at_lt: _,
+        order: _,
+        settings_keys: _,
+        include_messages: _,
+        limit: _,
+    } = request;
+    project_path.is_none() && title_contains.is_none() && ids.is_none()
+}
+
 fn unfiltered(request: &ListRequest) -> bool {
-    request.project_path.is_none()
-        && request.title_contains.is_none()
-        && request.ids.is_none()
+    non_timestamp_unfiltered(request)
         && request.updated_at_gte.is_none()
         && request.updated_at_gt.is_none()
         && request.created_at_lt.is_none()
+}
+
+fn matches_updated_lower_bound(updated_at_ms: u64, request: &ListRequest) -> bool {
+    let updated_at = i128::from(updated_at_ms);
+    request
+        .updated_at_gte
+        .is_none_or(|bound| updated_at >= i128::from(bound))
+        && request
+            .updated_at_gt
+            .is_none_or(|bound| updated_at > i128::from(bound))
+}
+
+fn directory_covers_list(live_count: u64, entries: &[Entry], request: &ListRequest) -> bool {
+    let holds_all_live = usize::try_from(live_count).is_ok_and(|count| entries.len() == count);
+    let strictly_bounds_lower = entries.last().is_some_and(|(oldest_updated_at, _)| {
+        !matches_updated_lower_bound(*oldest_updated_at, request)
+    });
+    holds_all_live
+        || strictly_bounds_lower
+        || (unfiltered(request) && request.limit <= entries.len())
 }
 
 /// The owner's live count and newest-first entries when the directory state,
@@ -448,11 +482,12 @@ pub(crate) fn covered_entries(
     Ok(Some((live_count, entries)))
 }
 
-/// Serve an updated-descending unfiltered list from the directory, or
-/// return `None` so the caller takes the exact legacy path. Every coverage
-/// gate from `docs/TOFUDB_RECENCY_DIRECTORY.md` is checked: request shape,
-/// state, live-count agreement, page depth, and per-row timestamp equality
-/// after hydration.
+/// Serve an updated-descending list covered by the directory, or return
+/// `None` so the caller takes the exact legacy path. Every coverage gate
+/// from `docs/TOFUDB_RECENCY_DIRECTORY.md` is checked: request shape (no
+/// non-timestamp filters), state, live-count agreement, full-owner /
+/// strict lower-timestamp / unfiltered-window coverage, and per-row
+/// identity and timestamp equality after hydration.
 #[cfg(test)]
 pub(crate) fn try_directory_list(
     database: &AuthorityDatabase,
@@ -472,16 +507,14 @@ pub(crate) fn try_directory_list_encoded(
     request: &ListRequest,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Option<crate::response_json::EncodedResponse>> {
-    if !matches!(request.order, ListOrder::UpdatedDescending) || !unfiltered(request) {
+    if !matches!(request.order, ListOrder::UpdatedDescending) || !non_timestamp_unfiltered(request)
+    {
         return Ok(None);
     }
-    if request.limit > MAX_RECENCY_DIRECTORY_ENTRIES {
-        return Ok(None);
-    }
-    let Some((_, entries)) = covered_entries(database, transaction)? else {
+    let Some((live_count, entries)) = covered_entries(database, transaction)? else {
         return Ok(None);
     };
-    if request.limit > entries.len() {
+    if !directory_covers_list(live_count, &entries, request) {
         return Ok(None);
     }
     let maximum_bytes = if request.include_messages {
@@ -491,16 +524,33 @@ pub(crate) fn try_directory_list_encoded(
     };
     let mut builder = crate::response_json::EncodedArrayBuilder::new(
         maximum_bytes,
-        request.limit.saturating_mul(256).min(64 * 1024),
+        request
+            .limit
+            .min(entries.len())
+            .saturating_mul(256)
+            .min(64 * 1024),
     );
-    for (updated_at_ms, conversation_id) in entries.iter().take(request.limit) {
+    for (updated_at_ms, conversation_id) in &entries {
+        if builder.len() >= request.limit || !matches_updated_lower_bound(*updated_at_ms, request) {
+            break;
+        }
         let conversation_id = std::str::from_utf8(conversation_id)
             .map_err(|_| invalid_data("conversation recency directory id is not UTF-8"))?;
         let Some((header, _)) = load_header(database, transaction, conversation_id)? else {
             return Ok(None);
         };
-        if header.get("updated_at").and_then(Value::as_u64) != Some(*updated_at_ms) {
+        if header.get("updated_at").and_then(Value::as_u64) != Some(*updated_at_ms)
+            || header.get("id").and_then(Value::as_str) != Some(conversation_id)
+        {
             return Ok(None);
+        }
+        if let Some(bound) = request.created_at_lt {
+            let Some(created_at_ms) = header.get("created_at").and_then(Value::as_u64) else {
+                return Ok(None);
+            };
+            if i128::from(created_at_ms) >= i128::from(bound) {
+                continue;
+            }
         }
         let mut document = project_header(header, request.settings_keys.as_deref())?;
         if request.include_messages {
@@ -1657,5 +1707,342 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn create_with_timestamps(
+        database: &mut AuthorityDatabase,
+        id: &str,
+        created_at_ms: u64,
+        updated_at_ms: u64,
+        settings: Value,
+    ) {
+        let mut tx = database
+            .begin_with_identity_claim_scopes(TENANT, OWNER)
+            .unwrap();
+        let mut request = make_create(id, updated_at_ms);
+        request.created_at_ms = created_at_ms;
+        request.settings_json = serde_json::to_vec(&settings).unwrap();
+        super::super::create(database, &mut tx, &request).unwrap();
+        database.commit(tx).unwrap();
+    }
+
+    fn list_answers(
+        database: &AuthorityDatabase,
+        request: &ListRequest,
+    ) -> (Option<Vec<u8>>, Vec<u8>, Vec<u8>) {
+        let mut tx = database.begin(TENANT, OWNER).unwrap();
+        let directory = try_directory_list_encoded(database, &mut tx, request, &mut || false)
+            .unwrap()
+            .map(crate::response_json::EncodedResponse::into_bytes);
+        let public = super::super::list(database, &mut tx, request, &mut || false).unwrap();
+        let legacy = super::super::document_list_encoded(database, &mut tx, request, &mut || false)
+            .unwrap()
+            .into_bytes();
+        (directory, public, legacy)
+    }
+
+    fn oldest_directory_timestamp(database: &AuthorityDatabase) -> u64 {
+        let mut tx = database.begin(TENANT, OWNER).unwrap();
+        let (_, entries) = covered_entries(database, &mut tx).unwrap().unwrap();
+        entries.last().unwrap().0
+    }
+
+    #[test]
+    fn truncated_directory_serves_strictly_bounded_timestamp_lists_with_large_limit() {
+        let mut database = authority();
+        let live = MAX_RECENCY_DIRECTORY_ENTRIES + 20;
+        for index in 0..live as u64 {
+            // Pair timestamps so slot 128 and evicted slot 129+ share `oldest`.
+            let updated_at = 1_000 + (index / 2) * 10;
+            let created_at = 500 + index;
+            create_with_timestamps(
+                &mut database,
+                &format!("conv-{index:03}"),
+                created_at,
+                updated_at,
+                json!({"projectPath": "/repo", "model": format!("m{index}"), "extra": true}),
+            );
+        }
+        // Conversation created before the window and updated inside it.
+        bump(&mut database, "conv-000", 5_000);
+        // Conversation created at/after day_end and updated inside the window.
+        create_with_timestamps(
+            &mut database,
+            "conv-future-created",
+            9_000,
+            5_100,
+            json!({"projectPath": "/repo", "model": "late"}),
+        );
+        // Conversation created before day_end and updated between the two above.
+        create_with_timestamps(
+            &mut database,
+            "conv-in-window",
+            8_999,
+            5_050,
+            json!({"projectPath": "/repo", "model": "mid"}),
+        );
+        assert_eq!(state_of(&database), DirectoryState::Complete);
+        let oldest = oldest_directory_timestamp(&database);
+
+        // updated_at_gte > oldest with limit = 10_000 and created_at_lt + settings_keys.
+        let mut request = list_request(10_000);
+        request.updated_at_gte = Some((oldest + 1) as i64);
+        request.created_at_lt = Some(9_000);
+        request.settings_keys = Some(vec!["model".to_owned()]);
+        let (directory, public, legacy) = list_answers(&database, &request);
+        let directory = directory.expect("strict updated_at_gte must be served from directory");
+        assert_eq!(directory, legacy);
+        assert_eq!(public, legacy);
+        let rows: Value = serde_json::from_slice(&directory).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.len() < MAX_RECENCY_DIRECTORY_ENTRIES);
+        assert_eq!(rows[0]["metadata"]["id"], "conv-in-window");
+        assert_eq!(rows[1]["metadata"]["id"], "conv-000");
+
+        // Small limit must apply after created_at_lt filtering, not before.
+        let mut small = request.clone();
+        small.limit = 2;
+        let (directory, _, legacy) = list_answers(&database, &small);
+        assert_eq!(directory.as_deref(), Some(legacy.as_slice()));
+        let small_rows: Value = serde_json::from_slice(&legacy).unwrap();
+        let ids: Vec<_> = small_rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["metadata"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["conv-in-window", "conv-000"]);
+
+        // updated_at_gte strictly above every conversation yields an empty array from directory.
+        let mut above_all = list_request(10_000);
+        above_all.updated_at_gte = Some(10_000);
+        let (directory, _, legacy) = list_answers(&database, &above_all);
+        assert_eq!(directory.as_deref(), Some(b"[]".as_slice()));
+        assert_eq!(legacy, b"[]");
+
+        // Zero limit on a strictly bounded request returns empty array from directory.
+        let mut zero = request.clone();
+        zero.limit = 0;
+        let (directory, _, legacy) = list_answers(&database, &zero);
+        assert_eq!(directory.as_deref(), Some(b"[]".as_slice()));
+        assert_eq!(legacy, b"[]");
+
+        // Unfiltered request within the directory window still uses the directory; beyond falls back.
+        let (directory, _, legacy) = list_answers(&database, &list_request(50));
+        assert_eq!(directory.as_deref(), Some(legacy.as_slice()));
+        let (directory, public, legacy) = list_answers(&database, &list_request(10_000));
+        assert!(directory.is_none());
+        assert_eq!(public, legacy);
+    }
+
+    #[test]
+    fn truncated_directory_enforces_strict_lower_bound_for_gte_and_gt() {
+        let mut database = authority();
+        let live = MAX_RECENCY_DIRECTORY_ENTRIES + 12;
+        for index in 0..live as u64 {
+            // Multiple conversations share every timestamp so ties cross slot 128.
+            let updated_at = 2_000 + (index / 4) * 5;
+            create_with_timestamps(
+                &mut database,
+                &format!("tie-{index:03}"),
+                1_000 + index,
+                updated_at,
+                json!({}),
+            );
+        }
+        let oldest = oldest_directory_timestamp(&database);
+
+        // updated_at_gte == oldest must fall back (equal-timestamp rows may be evicted).
+        for (limit, gte) in [
+            (10_000, oldest as i64),
+            (10, oldest as i64),
+            (10_000, (oldest - 1) as i64),
+            (10_000, -1),
+        ] {
+            let mut request = list_request(limit);
+            request.updated_at_gte = Some(gte);
+            let (directory, public, legacy) = list_answers(&database, &request);
+            assert!(
+                directory.is_none(),
+                "expected fallback for limit={limit} updated_at_gte={gte} oldest={oldest}"
+            );
+            assert_eq!(public, legacy);
+        }
+
+        // updated_at_gt == oldest strictly excludes all evicted rows (<= oldest) -> served.
+        let mut gt_eq = list_request(10_000);
+        gt_eq.updated_at_gt = Some(oldest as i64);
+        gt_eq.created_at_lt = Some(1_135);
+        let (directory, public, legacy) = list_answers(&database, &gt_eq);
+        assert_eq!(
+            directory.as_deref(),
+            Some(legacy.as_slice()),
+            "updated_at_gt == oldest must serve from directory"
+        );
+        assert_eq!(public, legacy);
+
+        // Combined gte == oldest and gt == oldest is strictly bounded by gt -> served.
+        let mut combined = gt_eq.clone();
+        combined.updated_at_gte = Some(oldest as i64);
+        let (directory, _, legacy) = list_answers(&database, &combined);
+        assert_eq!(directory.as_deref(), Some(legacy.as_slice()));
+
+        // updated_at_gt < oldest must fall back.
+        for gt in [(oldest - 1) as i64, 0, -5] {
+            let mut request = list_request(10_000);
+            request.updated_at_gt = Some(gt);
+            let (directory, public, legacy) = list_answers(&database, &request);
+            assert!(
+                directory.is_none(),
+                "expected fallback for updated_at_gt={gt} oldest={oldest}"
+            );
+            assert_eq!(public, legacy);
+        }
+
+        // created_at_lt alone without a lower updated_at bound must fall back.
+        let mut created_only = list_request(10);
+        created_only.created_at_lt = Some(1_050);
+        let (directory, public, legacy) = list_answers(&database, &created_only);
+        assert!(directory.is_none());
+        assert_eq!(public, legacy);
+    }
+
+    #[test]
+    fn full_directory_serves_small_and_empty_owners_with_large_limit() {
+        let mut database = authority();
+        // Fresh owner with Absent state keeps falling back until Complete.
+        let mut request = list_request(10_000);
+        request.updated_at_gte = Some(0);
+        request.created_at_lt = Some(5_000);
+        let (directory, public, legacy) = list_answers(&database, &request);
+        assert!(directory.is_none());
+        assert_eq!(public, b"[]");
+        assert_eq!(legacy, b"[]");
+
+        // Owner with live_count == 0 and Complete state (created then deleted) serves empty list.
+        create(&mut database, "ephemeral", 100);
+        remove_conversation(&mut database, "ephemeral", 200);
+        assert_eq!(state_of(&database), DirectoryState::Complete);
+        let (directory, public, legacy) = list_answers(&database, &request);
+        assert_eq!(directory.as_deref(), Some(b"[]".as_slice()));
+        assert_eq!(public, b"[]");
+        assert_eq!(legacy, b"[]");
+
+        // Owner at exactly MAX_RECENCY_DIRECTORY_ENTRIES (128) holds all live conversations.
+        for index in 0..MAX_RECENCY_DIRECTORY_ENTRIES as u64 {
+            create_with_timestamps(
+                &mut database,
+                &format!("full-{index:03}"),
+                if index % 3 == 0 { 6_000 } else { 100 + index },
+                1_000 + index,
+                json!({"tag": index}),
+            );
+        }
+        assert_eq!(state_of(&database), DirectoryState::Complete);
+
+        // Even when updated_at_gte <= oldest (or negative or None), the directory holds all live rows.
+        for gte in [None, Some(-100), Some(0), Some(1_000), Some(1_050)] {
+            let mut windowed = list_request(10_000);
+            windowed.updated_at_gte = gte;
+            windowed.created_at_lt = Some(5_000);
+            let (directory, public, legacy) = list_answers(&database, &windowed);
+            assert_eq!(
+                directory.as_deref(),
+                Some(legacy.as_slice()),
+                "full directory should serve gte={gte:?}"
+            );
+            assert_eq!(public, legacy);
+        }
+
+        // Unfiltered request with limit = 10_000 on a full directory is also served.
+        let (directory, public, legacy) = list_answers(&database, &list_request(10_000));
+        assert_eq!(directory.as_deref(), Some(legacy.as_slice()));
+        assert_eq!(public, legacy);
+    }
+
+    #[test]
+    fn non_timestamp_filters_and_non_updated_order_always_fall_back() {
+        let mut database = authority();
+        for index in 0..6_u64 {
+            create_with_timestamps(
+                &mut database,
+                &format!("filt-{index}"),
+                100 + index,
+                200 + index,
+                json!({"projectPath": format!("/p{}", index % 2)}),
+            );
+        }
+        let base = || {
+            let mut request = list_request(10_000);
+            request.updated_at_gte = Some(204);
+            request
+        };
+
+        let mut by_project = base();
+        by_project.project_path = Some("/p0".to_owned());
+        let mut by_title = base();
+        by_title.title_contains = Some("filt".to_owned());
+        let mut by_ids = base();
+        by_ids.ids = Some(["filt-5".to_owned()].into_iter().collect());
+        let mut by_id_order = base();
+        by_id_order.order = ListOrder::IdAscending;
+
+        for (label, request) in [
+            ("project_path", by_project),
+            ("title_contains", by_title),
+            ("ids", by_ids),
+            ("id_asc", by_id_order),
+        ] {
+            let (directory, public, legacy) = list_answers(&database, &request);
+            assert!(directory.is_none(), "{label} must fall back");
+            if matches!(request.order, ListOrder::UpdatedDescending) {
+                assert_eq!(public, legacy, "{label} fallback must match legacy");
+            } else {
+                assert!(
+                    !public.is_empty(),
+                    "{label} fallback must still return rows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_directory_timestamp_mismatch_falls_back_on_timestamp_filtered_list() {
+        let mut database = authority();
+        for index in 0..(MAX_RECENCY_DIRECTORY_ENTRIES as u64 + 5) {
+            create_with_timestamps(
+                &mut database,
+                &format!("stale-{index:03}"),
+                500 + index,
+                1_000 + index,
+                json!({}),
+            );
+        }
+        let oldest = oldest_directory_timestamp(&database);
+
+        let mut request = list_request(10_000);
+        request.updated_at_gte = Some((oldest + 1) as i64);
+        // Even if created_at_lt would exclude entries[0], the stale timestamp must trigger fallback.
+        request.created_at_lt = Some(550);
+        let (before, _, legacy_before) = list_answers(&database, &request);
+        assert_eq!(
+            before.as_deref(),
+            Some(legacy_before.as_slice()),
+            "request must hit the directory before introducing skew"
+        );
+
+        // Skew the newest directory entry's recorded updated_at without touching its header.
+        let mut tx = database
+            .begin_with_identity_claim_scopes(TENANT, OWNER)
+            .unwrap();
+        let (live_count, mut entries) = load_directory(&database, &mut tx).unwrap();
+        entries[0].0 += 1;
+        store_directory(&database, &mut tx, live_count, &entries).unwrap();
+        database.commit(tx).unwrap();
+
+        let (directory, public, legacy) = list_answers(&database, &request);
+        assert!(directory.is_none(), "stale header timestamp must fall back");
+        assert_eq!(public, legacy);
     }
 }

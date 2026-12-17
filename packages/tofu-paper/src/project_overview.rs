@@ -179,8 +179,10 @@ const PREVIEWABLE_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "
 /// Graphic extensions searched when resolving `\includegraphics{stem}` without extension.
 const GRAPHICS_SEARCH_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "pdf", "eps"];
 
-/// Protocol limit shared with `packages/tofu-front-rs/host/src/routes/paper/synctex.rs`.
-const MAX_SYNCTEX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+/// Single-authority decompressed SyncTeX size limit shared across
+/// `project_overview`, `build_runner::synctex`, and
+/// `packages/tofu-front-rs/host/src/routes/paper/synctex.rs`.
+pub const MAX_SYNCTEX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Exact filesystem metadata stamp used by callers for TTL-free cache invalidation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

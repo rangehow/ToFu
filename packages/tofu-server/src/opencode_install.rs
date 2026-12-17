@@ -15,10 +15,15 @@ use std::{
 };
 
 #[cfg(unix)]
+use std::io::Read;
+
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
+use tofu_core_utils::self_update::archive::MAX_EXTRACTED_BYTES;
+use tofu_knowledge_studio::skills::zip_safe::{MAX_ARCHIVE_ENTRIES, MAX_CENTRAL_DIRECTORY_BYTES};
 use tofu_knowledge_studio::zip_util::ZipReader;
 use tofu_oauth::opencode::find_cli;
 use tokio::{io::AsyncWriteExt, time::Instant};
@@ -240,7 +245,15 @@ async fn fetch_and_publish(
         .map_err(|_| "checksum_mismatch")?;
     let expected = parse_sha256sums(&sums, asset_name).ok_or("checksum_mismatch")?;
     let payload = staging.scratch.path().join("payload");
-    let actual = download(&fetch, release.url.clone(), &payload, deadline, None).await?;
+    let max_payload = usize::try_from(MAX_EXTRACTED_BYTES).unwrap_or(usize::MAX);
+    let actual = download(
+        &fetch,
+        release.url.clone(),
+        &payload,
+        deadline,
+        Some(max_payload),
+    )
+    .await?;
     if actual != expected {
         return Err("checksum_mismatch");
     }
@@ -341,20 +354,48 @@ fn is_binary_member(path: &[u8]) -> bool {
 
 #[cfg(unix)]
 fn copy_executable_tar(payload: &Path, staged: &mut NamedTempFile) -> InstallResult<()> {
+    copy_executable_tar_with_limit(payload, staged, MAX_EXTRACTED_BYTES)
+}
+
+#[cfg(unix)]
+fn copy_executable_tar_with_limit(
+    payload: &Path,
+    staged: &mut NamedTempFile,
+    max_bytes: u64,
+) -> InstallResult<()> {
     let input = File::open(payload).map_err(|_| "install_failed")?;
-    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(input)));
+    let stream_cap = max_bytes.saturating_add(1);
+    let limited = GzDecoder::new(BufReader::new(input)).take(stream_cap);
+    let mut archive = tar::Archive::new(limited);
     let mut found = false;
-    for entry in archive.entries().map_err(|_| "archive_invalid")? {
-        let mut entry = entry.map_err(|_| "archive_invalid")?;
-        if is_binary_member(entry.path_bytes().as_ref()) {
-            if found || !entry.header().entry_type().is_file() {
-                return Err("archive_invalid");
+    let scan_result: InstallResult<()> = (|| {
+        for entry in archive.entries().map_err(|_| "archive_invalid")? {
+            let mut entry = entry.map_err(|_| "archive_invalid")?;
+            if is_binary_member(entry.path_bytes().as_ref()) {
+                if found || !entry.header().entry_type().is_file() || entry.size() > max_bytes {
+                    return Err("archive_invalid");
+                }
+                let mut bounded_entry = (&mut entry).take(stream_cap);
+                let written =
+                    io::copy(&mut bounded_entry, staged).map_err(|_| "archive_invalid")?;
+                if written > max_bytes {
+                    return Err("archive_invalid");
+                }
+                found = true;
             }
-            io::copy(&mut entry, staged).map_err(|_| "archive_invalid")?;
-            found = true;
         }
+        Ok(())
+    })();
+    let mut limited = archive.into_inner();
+    if stream_cap.saturating_sub(limited.limit()) > max_bytes {
+        return Err("archive_invalid");
     }
-    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|_| "archive_invalid")?;
+    scan_result?;
+    let drain_result = io::copy(&mut limited, &mut io::sink());
+    if stream_cap.saturating_sub(limited.limit()) > max_bytes {
+        return Err("archive_invalid");
+    }
+    drain_result.map_err(|_| "archive_invalid")?;
     found.then_some(()).ok_or("archive_invalid")
 }
 
@@ -364,10 +405,27 @@ fn copy_executable_tar(_payload: &Path, _staged: &mut NamedTempFile) -> InstallR
 }
 
 fn copy_executable_zip(payload: &Path, staged: &mut NamedTempFile) -> InstallResult<()> {
+    copy_executable_zip_with_limits(
+        payload,
+        staged,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_CENTRAL_DIRECTORY_BYTES,
+        MAX_EXTRACTED_BYTES,
+    )
+}
+
+fn copy_executable_zip_with_limits(
+    payload: &Path,
+    staged: &mut NamedTempFile,
+    max_entries: u64,
+    max_cd_bytes: u64,
+    max_uncompressed: u64,
+) -> InstallResult<()> {
     // Extract in-process with the pure-Rust ZIP reader so tofu-server never
     // spawns an external `unzip` subprocess (enforced by server_binary).
     let file = File::open(payload).map_err(|_| "archive_invalid")?;
-    let mut archive = ZipReader::open(file, None, None).map_err(|_| "archive_invalid")?;
+    let mut archive = ZipReader::open(file, Some(max_entries), Some(max_cd_bytes))
+        .map_err(|_| "archive_invalid")?;
     let mut matching_indices = archive
         .entries
         .iter()
@@ -378,8 +436,12 @@ fn copy_executable_zip(payload: &Path, staged: &mut NamedTempFile) -> InstallRes
     if matching_indices.next().is_some() {
         return Err("archive_invalid");
     }
+    let entry = archive.entries.get(idx).ok_or("archive_invalid")?;
+    if entry.uncomp_size > max_uncompressed {
+        return Err("archive_invalid");
+    }
     let extracted = archive
-        .read_entry_bytes(idx, None)
+        .read_entry_bytes(idx, Some(max_uncompressed))
         .map_err(|_| "archive_invalid")?;
     if extracted.is_empty() {
         return Err("archive_invalid");
@@ -552,5 +614,149 @@ mod tests {
             }
             Preparation::Existing(_) => panic!("expected ready staging"),
         }
+    }
+
+    fn build_stored_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let crc = {
+                let mut c = 0xffff_ffffu32;
+                for &b in data {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 {
+                            (c >> 1) ^ 0xedb8_8320
+                        } else {
+                            c >> 1
+                        };
+                    }
+                }
+                !c
+            };
+            let local_offset = zip.len() as u32;
+            zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&crc.to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(name);
+            zip.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name);
+        }
+        let cd_offset = zip.len() as u32;
+        let cd_size = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_oversized_tar_gz_decompression() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = root.path().join("bomb.tar.gz");
+        {
+            let mut raw = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut raw);
+                let data = b"fake-opencode";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o755);
+                builder
+                    .append_data(&mut hdr, "opencode", &data[..])
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            raw.resize(raw.len() + 16384, 0);
+            let file = File::create(&payload).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            enc.write_all(&raw).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut staged = NamedTempFile::new_in(root.path()).unwrap();
+        assert_eq!(
+            copy_executable_tar_with_limit(&payload, &mut staged, 4096),
+            Err("archive_invalid")
+        );
+
+        let payload2 = root.path().join("big-bin.tar.gz");
+        {
+            let file = File::create(&payload2).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let data = vec![b'x'; 8192];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o755);
+            builder
+                .append_data(&mut hdr, "opencode", &data[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let mut staged2 = NamedTempFile::new_in(root.path()).unwrap();
+        assert_eq!(
+            copy_executable_tar_with_limit(&payload2, &mut staged2, 4096),
+            Err("archive_invalid")
+        );
+    }
+
+    #[test]
+    fn rejects_zip_exceeding_entry_cd_or_size_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = root.path().join("two.zip");
+        let zip = build_stored_zip(&[(b"opencode", &[b'a'; 128]), (b"README", b"hi")]);
+        fs::write(&payload, &zip).unwrap();
+
+        let mut staged = NamedTempFile::new_in(root.path()).unwrap();
+        assert_eq!(
+            copy_executable_zip_with_limits(&payload, &mut staged, 1, 1024, 1024),
+            Err("archive_invalid"),
+            "entry count bound must reject"
+        );
+        assert_eq!(
+            copy_executable_zip_with_limits(&payload, &mut staged, 10, 16, 1024),
+            Err("archive_invalid"),
+            "central directory size bound must reject"
+        );
+        assert_eq!(
+            copy_executable_zip_with_limits(&payload, &mut staged, 10, 1024, 64),
+            Err("archive_invalid"),
+            "uncompressed entry size bound must reject"
+        );
+        copy_executable_zip_with_limits(&payload, &mut staged, 2, 1024, 128)
+            .expect("zip within bounds must succeed");
     }
 }

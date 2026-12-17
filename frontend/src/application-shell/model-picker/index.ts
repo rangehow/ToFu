@@ -44,11 +44,16 @@ export interface PopulateModelPickerOptions {
   readonly disabledProviders?: readonly DisabledProviderSummary[];
 }
 
+export interface ModelPickerFailureOptions {
+  readonly keepCatalog?: boolean;
+  readonly onRetry: () => void;
+  readonly label?: string;
+}
+
 const GROUP_MODE_STORAGE_KEY = 'tofu_model_picker_group_mode';
 const PREFERRED_POPOVER_WIDTH = 448;
 const PREFERRED_POPOVER_MAX_HEIGHT = 580;
 const MIN_POPOVER_ABOVE_HEIGHT = 260;
-const RETRY_BUTTON_SELECTOR = 'button.ps-dd-loading[data-i18n="toolbar.retryLoadingModels"]';
 
 function readStoredGroupMode(win: Window): PickerGroupMode {
   try {
@@ -123,6 +128,9 @@ export function createModelPicker(ports: ModelPickerPorts) {
   let catalog: PickerModel[] | null = null, recentKey: string | null = null, coordinatorMode: boolean | null = null;
   let dirty = false;
   let lastOptions: PopulateModelPickerOptions = {};
+  let failureState: { readonly keepCatalog: boolean; readonly onRetry: () => void; readonly label?: string } | null = null;
+  let failureGeneration = 0;
+  let failureRendered = false;
   let groupMode: PickerGroupMode = readStoredGroupMode(ports.window);
   let activeFilter: PickerQuickFilter = 'all';
   let controlsEl: HTMLElement | null = null;
@@ -390,7 +398,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
     if (!root) return [];
     const candidates = Array.from(
       root.querySelectorAll<HTMLElement>(
-        '.ps-dd-model-choice:not(:disabled), button.ps-dd-hint, .ps-dd-disabled-notice, .ps-dd-filter-reset, .ps-dd-empty button',
+        '.ps-dd-model-choice:not(:disabled), button.ps-dd-hint, .ps-dd-disabled-notice, .ps-dd-filter-reset, .ps-dd-empty button, button.ps-dd-loading:not(:disabled)',
       ),
     );
     return candidates.filter(el => isElementVisible(el));
@@ -466,6 +474,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
     deferredFolds = [];
     filter = createModelPickerFilter();
     filterEmptyEl = null;
+    failureRendered = false;
   }
 
   function applyCurrentFilter(query = search?.value || ''): number {
@@ -640,17 +649,49 @@ export function createModelPicker(ports: ModelPickerPorts) {
     }
   }
 
+  function createRetryButton(
+    state: { readonly onRetry: () => void; readonly label?: string },
+    version: number,
+  ): HTMLButtonElement {
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'ps-dd-loading';
+    retry.dataset.i18n = 'toolbar.retryLoadingModels';
+    retry.textContent = state.label ?? ports.text('toolbar.retryLoadingModels');
+    retry.addEventListener('click', event => {
+      event.stopPropagation();
+      if (scope.signal.aborted || version !== failureGeneration) return;
+      state.onRetry();
+    }, { once: true });
+    return retry;
+  }
+
+  function appendFailureButton(
+    target: ParentNode,
+    state: { readonly onRetry: () => void; readonly label?: string },
+  ): void {
+    target.querySelectorAll('.ps-dd-loading').forEach(row => row.remove());
+    target.append(createRetryButton(state, failureGeneration));
+    failureRendered = true;
+  }
+
   function refreshOnOpen() {
     const nextCoordinatorMode = Boolean(ports.isCoordinatorConversation?.());
-    // Preserve an externally injected startup/refresh retry button rather than
-    // overwriting it with a deferred (potentially 401/403-revoked) catalog.
-    const hasFailureRetry = Boolean(root?.querySelector(RETRY_BUTTON_SELECTOR));
     if (
       catalog
-      && !hasFailureRetry
       && (dirty || JSON.stringify(ports.recentIds()) !== recentKey || nextCoordinatorMode !== coordinatorMode)
     ) {
       populateInternal(catalog, lastOptions, '');
+    } else if (failureState && !failureRendered && root) {
+      if (catalog && failureState.keepCatalog) {
+        appendFailureButton(root, failureState);
+      } else {
+        const searchWrap = document.getElementById('presetDropdownSearch');
+        if (searchWrap) searchWrap.style.display = 'none';
+        if (controlsEl) controlsEl.style.display = 'none';
+        root.replaceChildren(createRetryButton(failureState, failureGeneration));
+        failureRendered = true;
+      }
     }
     refreshSelection();
   }
@@ -709,6 +750,9 @@ export function createModelPicker(ports: ModelPickerPorts) {
     openObserver?.disconnect();
     cancelBadgeMeasure();
     generation++;
+    failureState = null;
+    failureGeneration++;
+    failureRendered = false;
     dirty = false;
     close();
     views = [];
@@ -1126,6 +1170,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
       frag.append(notice);
     }
 
+    if (failureState) appendFailureButton(frag, failureState);
     root.replaceChildren(frag);
 
     // Principle 5: no magic >10 threshold — show search, mode toggle, filter pills & settings link whenever models exist.
@@ -1137,8 +1182,48 @@ export function createModelPicker(ports: ModelPickerPorts) {
     refreshSelection();
   }
 
+  function showFailure(options: ModelPickerFailureOptions) {
+    if (scope.signal.aborted || !root) return;
+    const keepCatalog = Boolean(options.keepCatalog && catalog !== null);
+    failureState = { keepCatalog, onRetry: options.onRetry, label: options.label };
+    failureGeneration++;
+    failureRendered = false;
+    if (!keepCatalog) {
+      catalog = null;
+      lastOptions = {};
+      dirty = false;
+      recentKey = null;
+      coordinatorMode = null;
+      resetRenderedState();
+      if (root.hasChildNodes()) root.replaceChildren();
+      const searchWrap = document.getElementById('presetDropdownSearch');
+      if (searchWrap) searchWrap.style.display = 'none';
+      if (controlsEl) controlsEl.style.display = 'none';
+      refreshSelection();
+      if (!isDeferredClosed()) {
+        root.replaceChildren(createRetryButton(failureState, failureGeneration));
+        failureRendered = true;
+        if (wrapper?.classList.contains('open')) scheduleReposition();
+      }
+      return;
+    }
+    if (isDeferredClosed()) {
+      root.querySelectorAll('.ps-dd-loading').forEach(row => row.remove());
+      return;
+    }
+    if (dirty && catalog) {
+      populateInternal(catalog, lastOptions, search?.value || '');
+    } else {
+      appendFailureButton(root, failureState);
+    }
+    if (wrapper?.classList.contains('open')) scheduleReposition();
+  }
+
   function populate(models: PickerModel[], options: PopulateModelPickerOptions = {}) {
     if (scope.signal.aborted || !root || !Array.isArray(models)) return;
+    failureState = null;
+    failureGeneration++;
+    failureRendered = false;
     if (isDeferredClosed()) {
       catalog = models.slice();
       lastOptions = options;
@@ -1158,6 +1243,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   return {
     populate,
+    showFailure,
     refreshSelection,
     filter: (query: string) => applyCurrentFilter(query),
     groupMode: () => groupMode,

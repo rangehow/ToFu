@@ -308,6 +308,7 @@ pub(super) fn append_provider_supply_from_doc(doc: &Value, acc: &mut SnapshotAcc
     let items = &mut acc.items;
     let supply_units = &mut acc.supply_units;
     let highlights = &mut acc.highlights;
+    let known_credentials = acc.known_credentials.get_or_insert_default();
     let plan_ids = known_plan_subscription_ids();
     let projected = project_routing_provider_supply(doc, |pid_lower| {
         let (role, linked_sub) = classify_provider(pid_lower, &plan_ids);
@@ -460,6 +461,9 @@ pub(super) fn append_provider_supply_from_doc(doc: &Value, acc: &mut SnapshotAcc
             free_quota: (free_model_count > 0 || local).then_some(true),
             meta: Some(json!({ "provider_id": pid, "free_model_count": free_model_count })),
         });
+        if !provider.credential_health_keys.is_empty() {
+            known_credentials.insert(provider.provider_id, provider.credential_health_keys);
+        }
     }
 }
 

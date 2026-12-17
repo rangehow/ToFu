@@ -3565,10 +3565,10 @@ enum PooledTransportStream {
 }
 
 impl PooledTransportStream {
-    fn try_clone_socket(&self) -> io::Result<TcpStream> {
+    fn socket(&self) -> &TcpStream {
         match self {
-            Self::Plain(tcp) => tcp.try_clone(),
-            Self::Tls(tls) => tls.get_ref().try_clone(),
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => tls.get_ref(),
         }
     }
 }
@@ -4568,6 +4568,22 @@ impl HttpStreamingTransport {
         Ok((pooled, guard))
     }
 
+    fn take_idle_http1(&self, key: &KeepAliveKey) -> Option<PooledTransportStream> {
+        loop {
+            let mut stream = self.pool.lock().ok()?.pop(key)?;
+            // A peer may close after a complete response. Probe outside the pool
+            // lock and through TLS so close_notify and buffered plaintext count.
+            // Only WouldBlock means idle. EOF, errors or unsolicited bytes make
+            // this socket unusable before we commit the next POST to it.
+            stream.socket().set_nonblocking(true).ok()?;
+            let probe = stream.read(&mut [0]);
+            stream.socket().set_nonblocking(false).ok()?;
+            if matches!(probe, Err(err) if err.kind() == io::ErrorKind::WouldBlock) {
+                return Some(stream);
+            }
+        }
+    }
+
     fn send_on_stream(
         &self,
         mut stream: PooledTransportStream,
@@ -4714,7 +4730,8 @@ impl HttpStreamingTransport {
 
         if let Some(stream) = fallback_tls_stream {
             let cancel_socket = stream
-                .try_clone_socket()
+                .socket()
+                .try_clone()
                 .map_err(|err| TransportFailure::Internal(format!("socket clone failed: {err}")))?;
             let guard = cancel.on_cancel(move || {
                 let _ = cancel_socket.shutdown(Shutdown::Both);
@@ -4734,9 +4751,8 @@ impl HttpStreamingTransport {
         }
 
         // 1. Try reusing a warm keep-alive TCP/TLS (or proxied tunnel) connection from the pool.
-        let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
-        if let Some(stream) = cached {
-            if let Ok(cancel_socket) = stream.try_clone_socket() {
+        if let Some(stream) = self.take_idle_http1(&pool_key) {
+            if let Ok(cancel_socket) = stream.socket().try_clone() {
                 let guard = cancel.on_cancel(move || {
                     let _ = cancel_socket.shutdown(Shutdown::Both);
                 });
@@ -5082,9 +5098,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
             // Reuse keep-alive stream for direct and proxied routes keyed by
             // (scheme, host, port, proxy identity). Only redial before writing.
             if fallback_tls_stream.is_none() {
-                let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
-                if let Some(stream) = cached {
-                    if let Ok(cancel_socket) = stream.try_clone_socket() {
+                if let Some(stream) = self.take_idle_http1(&pool_key) {
+                    if let Ok(cancel_socket) = stream.socket().try_clone() {
                         let guard = cancel.on_cancel(move || {
                             let _ = cancel_socket.shutdown(Shutdown::Both);
                         });
@@ -5118,7 +5133,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
 
             // Only proven pre-write connection-setup failures advance to another route.
             let (stream, guard) = if let Some(stream) = fallback_tls_stream {
-                let cancel_socket = stream.try_clone_socket().map_err(|err| {
+                let cancel_socket = stream.socket().try_clone().map_err(|err| {
                     TransportFailure::Internal(format!("socket clone failed: {err}"))
                 })?;
                 let guard = cancel.on_cancel(move || {

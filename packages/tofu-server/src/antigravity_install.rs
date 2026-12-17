@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -15,6 +15,7 @@ use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use tempfile::{NamedTempFile, TempDir};
+use tofu_core_utils::self_update::archive::MAX_EXTRACTED_BYTES;
 use tofu_oauth::antigravity::find_cli;
 use tofu_oauth::flow_manager::parse_antigravity_release;
 use tokio::{io::AsyncWriteExt, time::Instant};
@@ -165,6 +166,7 @@ async fn fetch_and_publish(
         &manifest,
         deadline,
         Some(MANIFEST_LIMIT),
+        "manifest_invalid",
     )
     .await?;
     let raw = tokio::fs::read_to_string(manifest)
@@ -173,7 +175,16 @@ async fn fetch_and_publish(
     let release = parse_antigravity_release(&raw).map_err(|_| "manifest_invalid")?;
     let archive = release.url.ends_with(".tar.gz");
     let payload = staging.scratch.path().join("payload");
-    let actual = download(&fetch, release.url, &payload, deadline, None).await?;
+    let max_payload = usize::try_from(MAX_EXTRACTED_BYTES).unwrap_or(usize::MAX);
+    let actual = download(
+        &fetch,
+        release.url,
+        &payload,
+        deadline,
+        Some(max_payload),
+        "download_failed",
+    )
+    .await?;
     if actual != release.sha512 {
         return Err("checksum_mismatch");
     }
@@ -192,6 +203,7 @@ async fn download(
     destination: &Path,
     deadline: Instant,
     limit: Option<usize>,
+    over_limit_error: &'static str,
 ) -> InstallResult<String> {
     let next_deadline = || (Instant::now() + DOWNLOAD_IO_TIMEOUT).min(deadline);
     if Instant::now() >= deadline {
@@ -218,7 +230,7 @@ async fn download(
         }
         size = size.checked_add(chunk.len()).ok_or("download_failed")?;
         if limit.is_some_and(|limit| size > limit) {
-            return Err("manifest_invalid");
+            return Err(over_limit_error);
         }
         tokio::time::timeout_at(deadline, output.write_all(&chunk))
             .await
@@ -241,7 +253,12 @@ fn publish(payload: &Path, staging: &Staging, compressed: bool) -> InstallResult
     if compressed {
         copy_executable(input, &mut staged)?;
     } else {
-        io::copy(&mut BufReader::new(input), &mut staged).map_err(|_| "install_failed")?;
+        let cap = MAX_EXTRACTED_BYTES.saturating_add(1);
+        let copied = io::copy(&mut BufReader::new(input).take(cap), &mut staged)
+            .map_err(|_| "install_failed")?;
+        if copied > MAX_EXTRACTED_BYTES {
+            return Err("install_failed");
+        }
     }
     if staged
         .as_file()
@@ -270,19 +287,47 @@ fn publish(payload: &Path, staging: &Staging, compressed: bool) -> InstallResult
 
 #[cfg(unix)]
 fn copy_executable(input: File, staged: &mut NamedTempFile) -> InstallResult<()> {
-    let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(input)));
+    copy_executable_with_limit(input, staged, MAX_EXTRACTED_BYTES)
+}
+
+#[cfg(unix)]
+fn copy_executable_with_limit(
+    input: File,
+    staged: &mut NamedTempFile,
+    max_bytes: u64,
+) -> InstallResult<()> {
+    let stream_cap = max_bytes.saturating_add(1);
+    let limited = GzDecoder::new(BufReader::new(input)).take(stream_cap);
+    let mut archive = tar::Archive::new(limited);
     let mut found = false;
-    for entry in archive.entries().map_err(|_| "archive_invalid")? {
-        let mut entry = entry.map_err(|_| "archive_invalid")?;
-        if entry.path_bytes().as_ref() == b"antigravity" {
-            if found || !entry.header().entry_type().is_file() {
-                return Err("archive_invalid");
+    let scan_result: InstallResult<()> = (|| {
+        for entry in archive.entries().map_err(|_| "archive_invalid")? {
+            let mut entry = entry.map_err(|_| "archive_invalid")?;
+            if entry.path_bytes().as_ref() == b"antigravity" {
+                if found || !entry.header().entry_type().is_file() || entry.size() > max_bytes {
+                    return Err("archive_invalid");
+                }
+                let mut bounded_entry = (&mut entry).take(stream_cap);
+                let written =
+                    io::copy(&mut bounded_entry, staged).map_err(|_| "archive_invalid")?;
+                if written > max_bytes {
+                    return Err("archive_invalid");
+                }
+                found = true;
             }
-            io::copy(&mut entry, staged).map_err(|_| "archive_invalid")?;
-            found = true;
         }
+        Ok(())
+    })();
+    let mut limited = archive.into_inner();
+    if stream_cap.saturating_sub(limited.limit()) > max_bytes {
+        return Err("archive_invalid");
     }
-    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|_| "archive_invalid")?;
+    scan_result?;
+    let drain_result = io::copy(&mut limited, &mut io::sink());
+    if stream_cap.saturating_sub(limited.limit()) > max_bytes {
+        return Err("archive_invalid");
+    }
+    drain_result.map_err(|_| "archive_invalid")?;
     found.then_some(()).ok_or("archive_invalid")
 }
 

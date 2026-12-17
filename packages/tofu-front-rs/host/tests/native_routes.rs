@@ -1564,6 +1564,10 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
     )
     .await;
     assert_eq!(rounds.status, 200);
+    assert_eq!(
+        rounds.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
     assert_eq!(rounds.json()["ok"], true);
     assert_eq!(rounds.json()["syncSeq"], 6);
     assert_eq!(rounds.json()["entries"][0]["turnId"], "turn-1");
@@ -1589,6 +1593,10 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
     )
     .await;
     assert_eq!(history.status, 200);
+    assert_eq!(
+        history.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
     let hb = history.json();
     assert_eq!(hb["contract"], "tofu.conversation-sync.turn-page/v1");
     assert_eq!(hb["syncSeq"], 6);
@@ -1607,6 +1615,13 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
     )
     .await;
     assert_eq!(reference_history.status, 200);
+    assert_eq!(
+        reference_history
+            .headers
+            .get("cache-control")
+            .map(String::as_str),
+        Some("private, no-store")
+    );
     assert_eq!(reference_history.json()["cursor"], hb["cursor"]);
     assert_eq!(
         reference_history.json()["turns"][0]["projection"]["content"],
@@ -1659,6 +1674,50 @@ async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() 
             assert!(uid > 0, "missing explicit user_id on {}", q.operation);
         }
     }
+}
+
+#[tokio::test]
+async fn conversation_sync_snapshot_emits_private_no_store_cache_control() {
+    let store = MockApiStore::new();
+    store.push_override(
+        "turn.sync.snapshot",
+        Ok(json!({
+            "conversation": {
+                "id": "conv-1",
+                "title": "Private transcript",
+                "settings": {}
+            },
+            "settings": {},
+            "syncSequence": 6,
+            "authorityEpoch": EPOCH_A,
+            "headDigest": DIGEST_6,
+            "turns": [],
+            "lanes": [{"laneId": "main", "label": "Main"}],
+            "queuedMessages": [],
+            "hasMoreTurns": false,
+            "totalTurns": 0
+        })),
+    );
+    let mut tokens = HashMap::new();
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["conversations", "chat"]),
+    );
+    let server = spawn_host(Arc::clone(&store), AuthMode::Private, tokens).await;
+
+    let sync = send(
+        server.addr,
+        "GET",
+        "/api/v4/conversations/conv-1/sync",
+        &[("Authorization", "Bearer tofu_live_owner1")],
+    )
+    .await;
+    assert_eq!(sync.status, 200);
+    assert_eq!(
+        sync.headers.get("cache-control").map(String::as_str),
+        Some("private, no-store")
+    );
+    assert_eq!(sync.json()["heartbeatIntervalMs"], 15000);
 }
 
 fn unique_scratch_dir(label: &str) -> PathBuf {

@@ -3383,3 +3383,35 @@ fn production_tool_port_drains_and_discards_read_file_and_pending_images() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn installed_catalog_is_borrowed_and_inventory_guidance_tracks_the_execution_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut port = ProductionToolPort::new(dir.path().into(), 3, "inventory", None, None);
+    port.executable_catalog
+        .push(json!({"type":"function","function":{
+            "name":"mcp__archive__list_records", "description":"List records",
+            "parameters":{"type":"object","properties":{}}
+        }}));
+    let ns = json!({"namespace":"archive"});
+    let inventory = port.search_tools_value(&ns);
+    assert_eq!(inventory["tool_names"], json!(["list_records"]));
+    let guide = inventory["workflow_guide"]
+        .as_str()
+        .expect("MCP inventory guidance");
+    assert!(guide.contains("tools.status()") && guide.contains("tools.plan"));
+    assert!(std::ptr::eq(
+        port.effective_search_catalog().as_ptr(),
+        port.executable_catalog.as_ptr()
+    ));
+    assert!(port
+        .search_tools_value_ptc(&ns)
+        .get("workflow_guide")
+        .is_none());
+    assert!(port
+        .search_tools_value(&json!({"describe":"mcp__archive__list_records"}))
+        .get("workflow_guide")
+        .is_none());
+    port.ptc_enabled = false;
+    assert!(port.search_tools_value(&ns).get("workflow_guide").is_none());
+}

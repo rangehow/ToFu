@@ -240,6 +240,17 @@ fn tool_profile_minimal_and_coding_with_search_meet_pi_budgets_and_determinism()
         resource_brief_str.len()
     );
     let exec_str = serde_json::to_string(&execute_schema(true)).unwrap();
+    for term in [
+        "catalog.search",
+        "verified outcomes",
+        "tools.invoke",
+        "stops",
+        "tools.call(",
+        "status",
+        "tools.value",
+    ] {
+        assert!(exec_str.contains(term), "missing failure semantics: {term}");
+    }
     assert!(
         exec_str.len() <= 950 && !exec_str.contains("Promise.all"),
         "execute schema must not eagerly embed the 1,450B JS PTC manual, got {} B",

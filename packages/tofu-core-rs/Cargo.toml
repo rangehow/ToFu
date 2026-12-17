@@ -17,6 +17,8 @@ flate2.workspace = true
 hex.workspace = true
 base64.workspace = true
 regex.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+indexmap = "2"
 unicode-general-category = "1"
 libc = "0.2"
 tofu-channels-router = { path = "../tofu-channels-router" }

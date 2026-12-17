@@ -381,12 +381,24 @@ pub(crate) async fn resolve_claude_bearer(
 ) -> Option<ResolvedOAuthBearer> {
     let tenant = tenant_id_str(Some(ctx));
     let allow_host_files = super::oauth::can_use_host_oauth_files(routes, ctx);
+    resolve_claude_bearer_for_owner(routes, owner, &tenant, allow_host_files, document).await
+}
+
+/// Owner/tenant-scoped Claude OAuth bearer resolution shared by live quota
+/// probing and background/tool-invoked execution paths without an HTTP
+/// [`AuthContext`].
+pub(crate) async fn resolve_claude_bearer_for_owner(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    allow_host_files: bool,
+    document: Option<&Map<String, Value>>,
+) -> Option<ResolvedOAuthBearer> {
     if allow_host_files {
         if let Some(tok) = read_local_token(routes, "claude") {
-            if let Some(active) = resolve_service_or_borrowed_record(
-                routes, owner, &tenant, "claude", None, true, tok,
-            )
-            .await
+            if let Some(active) =
+                resolve_service_or_borrowed_record(routes, owner, tenant, "claude", None, true, tok)
+                    .await
             {
                 let token = active
                     .get("access_token")
@@ -411,13 +423,12 @@ pub(crate) async fn resolve_claude_bearer(
     }
     refs.push(super::oauth_ext::oauth_token_secret_reference("claude"));
     for reference in refs {
-        if let Some(secret) =
-            read_stored_oauth_secret_json(routes, owner, &tenant, &reference).await
+        if let Some(secret) = read_stored_oauth_secret_json(routes, owner, tenant, &reference).await
         {
             let Some(active) = resolve_service_or_borrowed_record(
                 routes,
                 owner,
-                &tenant,
+                tenant,
                 "claude",
                 Some(&reference),
                 allow_host_files,
@@ -983,5 +994,12 @@ mod tests {
         );
         assert!(resolve_codex_bearer(&routes, 7, &ctx, None).await.is_none());
         assert_eq!(exec.codex_calls.load(Ordering::SeqCst), 1);
+
+        // `resolve_claude_bearer_for_owner` resolves owner/tenant-scoped Claude bearer without AuthContext.
+        let claude_owner = resolve_claude_bearer_for_owner(&routes, 7, "t1", false, None)
+            .await
+            .unwrap();
+        assert_eq!(claude_owner.access_token, "claude-at2");
+        assert_eq!(exec.claude_calls.load(Ordering::SeqCst), 1);
     }
 }

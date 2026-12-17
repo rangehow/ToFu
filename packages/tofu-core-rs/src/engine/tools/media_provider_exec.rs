@@ -638,6 +638,7 @@ fn generate_single_modality_sync(
         reference_image_uris: ref_uris,
         first_frame_uri: first_frame_uri.clone(),
         last_frame_uri,
+        ..Default::default()
     };
     let out = execute_with_candidate_overflow(
         web_cfg,
@@ -864,11 +865,7 @@ fn generate_speech_sync(
     let mut cache_hits = 0usize;
     let mut last_out: Option<UnifiedAttemptOutput> = None;
     let mut last_persisted: Option<(String, MediaAsset)> = None;
-    let empty_inputs = ResolvedMediaInputs {
-        reference_image_uris: Vec::new(),
-        first_frame_uri: None,
-        last_frame_uri: None,
-    };
+    let empty_inputs = ResolvedMediaInputs::default();
 
     for seg in &seg_reqs {
         let mut h = Sha256::new();

@@ -663,7 +663,6 @@ fn spawn_manager(
     {
         for (key, name) in [
             ("TOFU_SERVER_BINARY", "tofu-server"),
-            ("TOFUDB_BIN", "tofu-db"),
             ("TOFU_CORE_RS_BIN", "tofu-engine"),
             ("TOFU_SQL_AUTHORITY_BIN", "tofu-sql-authority"),
         ] {
@@ -1039,7 +1038,14 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
-    if let Err(error) = crate::bootstrap_install::native_source::initialize_storage(&project, &env)
+    #[cfg(windows)]
+    if env.get("TOFUDB_BIN").is_none_or(String::is_empty) {
+        if let Some(path) = discover_from_project(&project, "tofu-db", None) {
+            env.insert("TOFUDB_BIN".into(), path.to_string_lossy().into_owned());
+        }
+    }
+    if let Err(error) =
+        crate::bootstrap_install::native_source::initialize_storage(&project, &env, None)
     {
         eprintln!("[desktop] storage initialization failed: {error}");
         return 1;

@@ -194,11 +194,14 @@ it('reports fold changes and offers only the explicit task history', () => {
   render({ kind: 'board', board }, a);
   card.open = false; card.dispatchEvent(new Event('toggle'));
   expect(p.toggle).toHaveBeenCalledWith(false);
+  card.open = true; card.dispatchEvent(new Event('toggle'));
   const fold = card.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
   fold.open = true; fold.dispatchEvent(new Event('toggle'));
   expect(p.toggleFinished).toHaveBeenCalledWith(true);
-  // The finished fold stays as the reader left it across live updates.
+  // The finished fold stays as the reader left it across live updates (including while folded).
+  card.open = false; card.dispatchEvent(new Event('toggle'));
   render({ kind: 'board', board: { ...board, revision: 3 } }, a);
+  card.open = true; card.dispatchEvent(new Event('toggle'));
   expect(card.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')?.open).toBe(true);
   const buttons = visibleButtons(card);
   expect(buttons.map(button => button.textContent)).toEqual(['coordinatorProgress.history']);
@@ -753,11 +756,13 @@ it('displays exact prune breakdown counts, archive preview list, and instant inl
     ['stale', 'coordinatorProgress.pruneCount.stale:{"count":1}'],
   ]);
 
-  // Archive preview disclosure is collapsed by default and lists every task that will move to Task history.
+  // Archive preview disclosure is collapsed by default and lists every task that will move to Task history once opened.
   const preview = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-prune-preview')!;
   expect(preview).not.toBeNull();
   expect(preview.open).toBe(false);
   expect(preview.querySelector('summary')?.textContent).toBe('coordinatorProgress.prunePreviewToggle:{"count":3}');
+  expect(preview.querySelector('.coordinator-progress-prune-preview-body')).toBeNull();
+  preview.open = true; preview.dispatchEvent(new Event('toggle'));
   const previewTitles = [...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent);
   expect(previewTitles).toEqual(['Orphaned worker row', 'Shipped feature', 'Dropped prototype']);
 
@@ -914,4 +919,60 @@ it('classifies all pending wait categories transparently, flags dangling decisio
   expect(limitChip?.textContent).toBe('coordinatorProgress.pruneCount.limits:{"count":1}');
   card.el.querySelector<HTMLButtonElement>('[data-action="prune-board"]')!.click();
   await vi.waitFor(() => expect(prunePort).toHaveBeenCalledWith({ includeLimits: true }));
+});
+
+it('leaves .coordinator-progress-content empty while folded, keeps footer mounted, and populates tasks on toggle open', () => {
+  const footer = document.createElement('div');
+  footer.className = 'router-worker-model';
+  const p = ports({ open: false, footer });
+  const a = actions();
+  const card = createCoordinatorProgress(p);
+  card.render({ kind: 'board', board, translation }, a);
+
+  expect(card.el.open).toBe(false);
+  expect(card.el.querySelector('.coordinator-progress-summary')?.textContent).toBe('两项进行中，一项已完成。');
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent)
+    .toBe('coordinatorProgress.sidebar.active:{"count":2} · coordinatorProgress.sidebar.waiting:{"count":1}');
+  expect(card.el.querySelector('.coordinator-progress-updated')).not.toBeNull();
+  const content = card.el.querySelector<HTMLElement>('.coordinator-progress-content')!;
+  expect(content.childNodes).toHaveLength(0);
+  expect(card.el.querySelector('.coordinator-progress-actions > .router-worker-model')).toBe(footer);
+  const originalToggle = [...card.el.querySelectorAll<HTMLButtonElement>('.coordinator-progress-commands > button')]
+    .find(button => button.textContent === 'chat.bilingualOriginal')!;
+  expect(originalToggle.hidden).toBe(false);
+
+  // Opening the card synchronously mounts the full task list without waiting for another render call.
+  card.el.open = true;
+  card.el.dispatchEvent(new Event('toggle'));
+  expect(p.toggle).toHaveBeenCalledWith(true);
+  expect(titles(content)).toEqual(['调研民宿', 'Stop the page flicker', 'Summarize the article']);
+  expect(card.el.querySelector('.coordinator-progress-actions > .router-worker-model')).toBe(footer);
+
+  // Folding and receiving a newer snapshot clears task DOM while keeping head and footer intact.
+  card.el.open = false;
+  card.el.dispatchEvent(new Event('toggle'));
+  card.render({ kind: 'board', board: { ...board, revision: 3, summary: 'Updated while folded.' } }, a);
+  expect(content.childNodes).toHaveLength(0);
+  expect(card.el.querySelector('.coordinator-progress-summary')?.textContent).toBe('Updated while folded.');
+  expect(originalToggle.hidden).toBe(true);
+  expect(card.el.querySelector('.coordinator-progress-actions > .router-worker-model')).toBe(footer);
+  // Re-opening renders the updated snapshot immediately.
+  card.el.open = true;
+  card.el.dispatchEvent(new Event('toggle'));
+  expect(titles(content)).toEqual(['Research homestays', 'Stop the page flicker', 'Summarize the article']);
+});
+
+it('defers prune preview body DOM until the preview disclosure is opened', () => {
+  const card = createCoordinatorProgress(ports({ open: true }));
+  card.render({ kind: 'board', board, projectPath: '/repo/lazy-preview' }, { ...actions(), prune: vi.fn() });
+  const preview = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-prune-preview')!;
+  expect(preview.open).toBe(false);
+  expect(preview.querySelector('.coordinator-progress-prune-preview-body')).toBeNull();
+  expect(preview.querySelectorAll('.coordinator-progress-prune-preview-item')).toHaveLength(0);
+
+  preview.open = true;
+  preview.dispatchEvent(new Event('toggle'));
+  expect(preview.querySelector('.coordinator-progress-prune-preview-body')).not.toBeNull();
+  expect([...preview.querySelectorAll('.coordinator-progress-prune-preview-title')].map(n => n.textContent))
+    .toEqual(['Fix the folder dialog', 'Old spike']);
 });

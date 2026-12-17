@@ -3,6 +3,9 @@
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::OnceLock;
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+use crate::json_store::read_regular_nofollow_bounded;
 
 #[cfg(unix)]
 pub mod lock;
@@ -16,7 +19,7 @@ pub fn static_document() -> &'static Value {
 }
 
 pub fn read_saved(directory: &Path) -> Map<String, Value> {
-    std::fs::read(directory.join("server_config.json"))
+    read_regular_nofollow_bounded(&directory.join("server_config.json"), MAX_FRAME_BODY_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -116,6 +119,35 @@ mod tests {
             std::os::unix::fs::symlink(&target, sym_cfg.with_extension("json.lock")).unwrap();
             let err = lock::acquire(&sym_cfg).unwrap_err();
             assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+
+    #[test]
+    fn read_saved_rejects_oversized_symlink_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("server_config.json");
+        let mut oversized = br#"{"models":{"LLM_MODEL":"too-big"}}"#.to_vec();
+        oversized.resize(MAX_FRAME_BODY_BYTES + 1, b' ');
+        std::fs::write(&cfg_path, &oversized).unwrap();
+        assert!(read_saved(dir.path()).is_empty());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            std::fs::write(&real, r#"{"models":{"LLM_MODEL":"via-link"}}"#).unwrap();
+            std::fs::remove_file(&cfg_path).unwrap();
+            std::os::unix::fs::symlink(&real, &cfg_path).unwrap();
+            assert!(read_saved(dir.path()).is_empty());
+
+            std::fs::remove_file(&cfg_path).unwrap();
+            crate::json_store::test_make_fifo(&cfg_path);
+            let dir_path = dir.path().to_path_buf();
+            let saved = crate::json_store::test_run_nonblocking(
+                &cfg_path,
+                "server_config::read_saved",
+                move || read_saved(&dir_path),
+            );
+            assert!(saved.is_empty());
         }
     }
 }

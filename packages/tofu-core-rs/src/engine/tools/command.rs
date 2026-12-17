@@ -2142,6 +2142,42 @@ pub(super) fn execute_registered_checker_with_cancel(
     }
 }
 
+fn validate_changed_json_file(path: &Path, name: &str) -> tofu_project::error::ProjectResult<()> {
+    use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+    use tofu_project::error::ProjectError;
+
+    let (file, meta) =
+        super::media_provider_exec::open_regular_file_nofollow(path, "changed JSON file").map_err(
+            |detail| {
+                if detail.starts_with("changed JSON file must not be a symlink") {
+                    ProjectError::value(format!("{name}: must not be a symlink"))
+                } else if detail.starts_with("changed JSON file must be a regular file") {
+                    ProjectError::value(format!("{name}: must be a regular file"))
+                } else {
+                    ProjectError::value("Cannot open a changed JSON file")
+                }
+            },
+        )?;
+    let limit = MAX_FRAME_BODY_BYTES as u64;
+    if meta.len() > limit {
+        return Err(ProjectError::value(format!(
+            "{name}: exceeds maximum size of {MAX_FRAME_BODY_BYTES} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| ProjectError::value("Cannot read a changed JSON file"))?;
+    if buf.len() > MAX_FRAME_BODY_BYTES {
+        return Err(ProjectError::value(format!(
+            "{name}: exceeds maximum size of {MAX_FRAME_BODY_BYTES} bytes"
+        )));
+    }
+    serde_json::from_slice::<serde_json::Value>(&buf)
+        .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+    Ok(())
+}
+
 /// Validate a precise Git delta under the same policy for a queued writer,
 /// canonical-history reconciliation, and stable promotion.
 #[allow(clippy::too_many_arguments)]
@@ -2193,10 +2229,7 @@ pub fn verify_project_integration_gate(
                     ));
                 }
                 if name.ends_with(".json") {
-                    let file = std::fs::File::open(path)
-                        .map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
-                    serde_json::from_reader::<_, serde_json::Value>(file)
-                        .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+                    validate_changed_json_file(&path, name)?;
                 } else {
                     check_javascript_syntax(checkout, &path, name, idx, cancel)?;
                 }
@@ -5001,5 +5034,84 @@ mod stdin_tests {
         })
         .expect_err("should propagate non-timeout try_wait errors");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+}
+
+#[cfg(test)]
+mod w30_changed_json_tests {
+    use super::*;
+
+    #[test]
+    fn w30_validate_changed_json_file_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("ok.json");
+        std::fs::write(&valid, r#"{"ok":true}"#).unwrap();
+        validate_changed_json_file(&valid, "ok.json").expect("valid JSON passes");
+
+        let invalid = dir.path().join("bad.json");
+        std::fs::write(&invalid, r#"{"ok":}"#).unwrap();
+        validate_changed_json_file(&invalid, "bad.json").expect_err("invalid JSON fails");
+
+        let max_bytes = tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+        let big = dir.path().join("big.json");
+        let mut payload = vec![b' '; max_bytes + 1];
+        payload[0] = b'{';
+        payload[max_bytes] = b'}';
+        std::fs::write(&big, &payload).unwrap();
+        let err = validate_changed_json_file(&big, "big.json")
+            .expect_err("JSON exceeding MAX_FRAME_BODY_BYTES must fail");
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w30_validate_changed_json_file_rejects_symlink_and_fifo() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, r#"{"ok":true}"#).unwrap();
+        let link = dir.path().join("link.json");
+        symlink(&target, &link).unwrap();
+        let err =
+            validate_changed_json_file(&link, "link.json").expect_err("symlinked JSON must fail");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err}"
+        );
+
+        let fifo = dir.path().join("pipe.json");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(validate_changed_json_file(&fifo_clone, "pipe.json"));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(r) => {
+                handle.join().unwrap();
+                r
+            }
+            Err(_) => {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
+                let _ = handle.join();
+                panic!("validate_changed_json_file blocked on FIFO");
+            }
+        };
+        let err = res.expect_err("FIFO JSON must fail");
+        assert!(
+            err.to_string().contains("regular file"),
+            "unexpected error: {err}"
+        );
     }
 }

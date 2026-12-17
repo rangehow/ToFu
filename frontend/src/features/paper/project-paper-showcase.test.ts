@@ -21,6 +21,7 @@ import {
   fetchPaperProjectsList,
   fetchProjectPaperOverview,
   fetchProjectPaperOverviewResult,
+  fetchProjectPaperSourceText,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
   type PaperProjectSummary,
@@ -29,6 +30,7 @@ import {
   clearActiveProjectPaper,
   consumePendingProjectHandoff,
   getActiveProjectPaper,
+  openActiveProjectSource,
   openProjectInPaperMode,
   refreshActiveProjectPaper,
   resetProjectPaperBridgeMemory,
@@ -55,6 +57,8 @@ import {
   syncPageNavUI,
   syncZoomUI,
 } from './pdf-viewer';
+import { createPdfReader } from './pdf-reader';
+import type { PdfJsModule } from './pdf-loader';
 
 const registry = featureRegistry as unknown as Record<string, unknown>;
 
@@ -1097,5 +1101,291 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     showProjectSourceOnlyLanding(makeManuscript({ compile_status: 'source_only', pdf_url: null, page_count: 0 }));
     expect(registry._paperTotalPages).toBe(0);
     expect(document.querySelector('[data-project-source-only="true"]')).not.toBeNull();
+  });
+
+  it('deduplicates concurrent fetchProjectPaperSourceText calls with isolated caller aborts and clears settled/aborted entries', async ({ onTestFinished }) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    onTestFinished(() => warn.mockRestore());
+
+    const pending: Array<{
+      url: string;
+      signal: AbortSignal | null | undefined;
+      resolve: (res: Response) => void;
+    }> = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      pending.push({ url, signal: init?.signal, resolve });
+      const rejectAbort = () => reject(new DOMException('signal is aborted without reason', 'AbortError'));
+      if (init?.signal?.aborted) {
+        rejectAbort();
+        return;
+      }
+      init?.signal?.addEventListener('abort', rejectAbort, { once: true });
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Pre-aborted caller returns null without firing fetch
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(fetchProjectPaperSourceText('/proj/paper', 'sections/a.tex', preAborted.signal)).resolves.toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Two concurrent normalized callers share one network fetch; aborting A leaves B resolving cleanly
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = fetchProjectPaperSourceText('/proj/paper/', ' sections/a.tex ', ctrlA.signal);
+    const pB = fetchProjectPaperSourceText('/proj/paper', 'sections/a.tex', ctrlB.signal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    ctrlA.abort();
+    await expect(pA).resolves.toBeNull();
+    expect(pending[0]!.signal?.aborted).toBe(false);
+    pending[0]!.resolve(new Response('hello tex', { status: 200 }));
+    await expect(pB).resolves.toBe('hello tex');
+
+    // After completion, inflight entry is cleared so a follow-up issues a fresh fetch
+    const pNext = fetchProjectPaperSourceText('/proj/paper', 'sections/a.tex');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    pending[1]!.resolve(new Response('updated tex', { status: 200 }));
+    await expect(pNext).resolves.toBe('updated tex');
+
+    // Aborting ALL waiters aborts the underlying fetch and releases the inflight entry immediately
+    const ctrlC = new AbortController();
+    const ctrlD = new AbortController();
+    const pC = fetchProjectPaperSourceText('/proj/paper', 'sections/b.tex', ctrlC.signal);
+    const pD = fetchProjectPaperSourceText('/proj/paper', 'sections/b.tex', ctrlD.signal);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    ctrlC.abort();
+    expect(pending[2]!.signal?.aborted).toBe(false);
+    ctrlD.abort();
+    expect(pending[2]!.signal?.aborted).toBe(true);
+    const pAfterAbort = fetchProjectPaperSourceText('/proj/paper', 'sections/b.tex');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await expect(pC).resolves.toBeNull();
+    await expect(pD).resolves.toBeNull();
+    pending[3]!.resolve(new Response('fresh b', { status: 200 }));
+    await expect(pAfterAbort).resolves.toBe('fresh b');
+
+    // After failure, inflight entry is cleared so retry issues a fresh fetch
+    const pFail = fetchProjectPaperSourceText('/proj/paper', 'sections/c.tex');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    pending[4]!.resolve(new Response('missing', { status: 404 }));
+    await expect(pFail).resolves.toBeNull();
+    const pRetry = fetchProjectPaperSourceText('/proj/paper', 'sections/c.tex');
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    pending[5]!.resolve(new Response('recovered c', { status: 200 }));
+    await expect(pRetry).resolves.toBe('recovered c');
+  });
+
+  it('reads all layout geometry before writing scrollTop and scrollLeft in PdfReader.restore', async ({ onTestFinished }) => {
+    const getCtx = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+    onTestFinished(() => getCtx.mockRestore());
+    vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    const fakePage = {
+      getViewport: ({ scale }: { scale: number }) => ({ width: 600 * scale, height: 800 * scale }),
+      render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+      getTextContent: async () => ({ items: [], styles: {} }),
+      getAnnotations: async () => [],
+      cleanup: vi.fn(),
+    };
+    const fakePdfJs = {
+      getDocument: () => ({
+        promise: Promise.resolve({
+          numPages: 2,
+          getPage: async () => fakePage,
+          destroy: async () => {},
+        }),
+        destroy: async () => {},
+      }),
+      TextLayer: class {
+        render() { return Promise.resolve(); }
+        cancel() {}
+      },
+    } as unknown as PdfJsModule;
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    Object.defineProperty(container, 'clientWidth', { configurable: true, value: 500 });
+    Object.defineProperty(container, 'clientHeight', { configurable: true, value: 700 });
+
+    const reader = createPdfReader(container, { loadPdfJs: async () => fakePdfJs });
+    onTestFinished(() => reader.destroy());
+    await reader.load({
+      id: 'doc-1',
+      url: '/doc.pdf',
+      initialView: { page: 1, fraction: 0, horizontal: 0.5, scale: 1, fit: false },
+    });
+
+    const ops: string[] = [];
+    let scrollTop = 0;
+    let scrollLeft = 20;
+    Object.defineProperty(container, 'clientWidth', {
+      configurable: true,
+      get: () => { ops.push('read:container.clientWidth'); return 500; },
+    });
+    Object.defineProperty(container, 'clientHeight', {
+      configurable: true,
+      get: () => { ops.push('read:container.clientHeight'); return 700; },
+    });
+    Object.defineProperty(container, 'scrollTop', {
+      configurable: true,
+      get: () => { ops.push('read:container.scrollTop'); return scrollTop; },
+      set: (value: number) => { ops.push('write:container.scrollTop'); scrollTop = value; },
+    });
+    Object.defineProperty(container, 'scrollLeft', {
+      configurable: true,
+      get: () => { ops.push('read:container.scrollLeft'); return scrollLeft; },
+      set: (value: number) => { ops.push('write:container.scrollLeft'); scrollLeft = value; },
+    });
+    vi.spyOn(container, 'getBoundingClientRect').mockImplementation(() => {
+      ops.push('read:container.rect');
+      return { left: 100, width: 500, top: 0, height: 700, right: 600, bottom: 700, x: 100, y: 0, toJSON() { return {}; } } as DOMRect;
+    });
+
+    const tree = container.querySelector<HTMLElement>('.paper-reader-pages')!;
+    const page2 = container.querySelector<HTMLElement>('.paper-reader-page[data-page="2"]')!;
+    Object.defineProperty(tree, 'offsetTop', {
+      configurable: true,
+      get: () => { ops.push('read:tree.offsetTop'); return 16; },
+    });
+    Object.defineProperty(page2, 'offsetTop', {
+      configurable: true,
+      get: () => { ops.push('read:page.offsetTop'); return 820; },
+    });
+    vi.spyOn(page2, 'getBoundingClientRect').mockImplementation(() => {
+      ops.push('read:page.rect');
+      return { left: 40, width: 600, top: 0, height: 800, right: 640, bottom: 800, x: 40, y: 0, toJSON() { return {}; } } as DOMRect;
+    });
+
+    reader.goToPage(2, 0.25);
+
+    const firstWrite = ops.findIndex(op => op.startsWith('write:'));
+    expect(firstWrite).toBeGreaterThan(0);
+    for (let i = firstWrite; i < ops.length; i++) {
+      expect(ops[i]!.startsWith('read:')).toBe(false);
+    }
+    expect(scrollTop).toBe(1036);
+    expect(scrollLeft).toBe(10);
+  });
+
+  it('defers Fast-Read Guide highlight scroll to one requestAnimationFrame, guards abort, avoids duplicate scrollIntoView, and falls back synchronously without rAF', async ({ onTestFinished }) => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    }));
+    const cancelRaf = vi.fn((id: number) => { frames.delete(id); });
+    vi.stubGlobal('cancelAnimationFrame', cancelRaf);
+
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollIntoView = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    onTestFinished(() => { HTMLElement.prototype.scrollIntoView = origScrollIntoView; });
+
+    let resolveSource!: (value: string) => void;
+    const load = vi.spyOn(overviewClient, 'fetchProjectPaperSourceText')
+      .mockImplementation(() => new Promise<string>(resolve => { resolveSource = resolve; }));
+    onTestFinished(() => load.mockRestore());
+
+    setActiveProjectPaper(makePaperOverview());
+    renderGuide();
+    const button = document.querySelector<HTMLButtonElement>('button[data-source-file]')!;
+    button.click();
+    await Promise.resolve();
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    const box = document.querySelector<HTMLElement>('.pfr-source-code')!;
+    let clientHeightReads = 0;
+    let scrollTopWrites = 0;
+    let boxScrollTop = 0;
+    Object.defineProperty(box, 'clientHeight', {
+      configurable: true,
+      get: () => { clientHeightReads++; return 100; },
+    });
+    Object.defineProperty(box, 'scrollTop', {
+      configurable: true,
+      get: () => boxScrollTop,
+      set: (value: number) => { scrollTopWrites++; boxScrollTop = value; },
+    });
+
+    resolveSource('line 1\nline 2\nline 3\n');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const highlighted = box.querySelector<HTMLElement>('[data-highlight]')!;
+    expect(highlighted).not.toBeNull();
+    expect(clientHeightReads).toBe(0);
+    expect(scrollTopWrites).toBe(0);
+    expect(frames.size).toBe(1);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(highlighted, 'offsetTop', { configurable: true, value: 200 });
+    Object.defineProperty(highlighted, 'offsetHeight', { configurable: true, value: 20 });
+    const [frameId, runFrame] = [...frames.entries()][0]!;
+    frames.delete(frameId);
+    runFrame(16);
+
+    expect(boxScrollTop).toBe(160);
+    expect(scrollTopWrites).toBe(1);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    // Disposing/aborting before the rAF runs cancels it and keeps invoking the callback a no-op
+    button.click(); // close
+    button.click(); // reopen
+    await Promise.resolve();
+    const box2 = document.querySelector<HTMLElement>('.pfr-source-code')!;
+    let box2Writes = 0;
+    Object.defineProperty(box2, 'scrollTop', {
+      configurable: true,
+      get: () => 0,
+      set: () => { box2Writes++; },
+    });
+    resolveSource('line 1\nline 2\n');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(frames.size).toBe(1);
+    const [abortedId, abortedCb] = [...frames.entries()][0]!;
+    disposeProjectFastReadGuide();
+    expect(cancelRaf).toHaveBeenCalledWith(abortedId);
+    abortedCb(32);
+    expect(box2Writes).toBe(0);
+
+    // When panel was detached during initial microtask, scrollIntoView still runs once after attaching & focusing
+    scrollIntoView.mockClear();
+    setActiveProjectPaper(makePaperOverview());
+    openActiveProjectSource('paper/sections/intro.tex', 2);
+    const detachedFrag = document.createDocumentFragment();
+    renderProjectFastReadGuide(detachedFrag, { onRerender() {}, onSwitchManuscript() {}, onRefreshed() {} });
+    await Promise.resolve();
+    expect(scrollIntoView).toHaveBeenCalledTimes(0);
+    document.body.replaceChildren(detachedFrag);
+    document.querySelector<HTMLButtonElement>('.pfr-source-drawer button')!.focus();
+    resolveSource('line 1\nline 2\n');
+    await Promise.resolve();
+    await Promise.resolve();
+    for (const cb of [...frames.values()]) cb(48);
+    frames.clear();
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    // Falls back synchronously when requestAnimationFrame is unavailable
+    vi.stubGlobal('requestAnimationFrame', undefined);
+    setActiveProjectPaper(makePaperOverview());
+    renderGuide();
+    document.querySelector<HTMLButtonElement>('button[data-source-file]')!.click();
+    await Promise.resolve();
+    const syncBox = document.querySelector<HTMLElement>('.pfr-source-code')!;
+    let syncWrites = 0;
+    Object.defineProperty(syncBox, 'scrollTop', {
+      configurable: true,
+      get: () => 0,
+      set: () => { syncWrites++; },
+    });
+    resolveSource('line 1\nline 2\n');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(syncWrites).toBe(1);
   });
 });

@@ -178,15 +178,13 @@ function releaseCanvasMap(map: Map<string, HTMLCanvasElement>): void {
 }
 
 /** Owns the scene's cached canvas layers, repeating floor/room patterns, mipmapped sprite sheets, and layout caches. */
-export function createSceneLayerStore() {
+function createSceneLayerStoreImpl() {
   const podLayers = new Map<string, HTMLCanvasElement>();
   const windowLayers = new Map<string, HTMLCanvasElement>();
-  const sheetLayers = new Map<string, HTMLCanvasElement>();
   const sheetCells = new Map<string, HTMLCanvasElement>();
   const roomPatterns = new Map<string, CanvasPattern | null>();
   let podGeneration = '';
   let windowGeneration = '';
-  let sheetGeneration = '';
   let sheetCellGeneration = '';
   let cellScratch: HTMLCanvasElement | null = null;
   let roomPatternGeneration = '';
@@ -505,45 +503,6 @@ export function createSceneLayerStore() {
     ctx.drawImage(source, 0, 0);
   }
 
-  /** A sheet at the pod layers' resolution (`level`, at most the art's own), painted once per sheet and level like a
-   * mip level. Skips the intermediate downsample pass completely when `scale === own`. The layer also gives every
-   * figure its die-cut sticker edge, a cream outline that separates people from any floor in either theme. */
-  function sheetLayer(url: string, sheet: CanvasImageSource & { width: number; height: number }, level: number): CanvasImageSource {
-    const isDark = url.includes('.dark.');
-    const gen = `${isDark ? 'dark' : 'light'}|${level}`;
-    if (sheetGeneration !== gen) {
-      releaseCanvasMap(sheetLayers);
-      sheetGeneration = gen;
-    }
-    const own = sheet.width / (CELL.w * CELL.columns);
-    const scale = Math.min(level, own);
-    const key = `${url}|${scale}`;
-    let layer = sheetLayers.get(key);
-    if (layer) return layer;
-    const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(CELL.w * CELL.columns * scale)));
-    const height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(sheet.height * scale / own)));
-    layer = document.createElement('canvas');
-    layer.width = width; layer.height = height;
-    const ctx = layer.getContext('2d');
-    if (!ctx) { releaseCanvas(layer); return sheet; }
-    const needsResample = scale !== own || width !== sheet.width || height !== sheet.height;
-    if (!needsResample) {
-      paintStickerOutline(ctx, sheet, width, height, scale, isDark);
-      sheetLayers.set(key, layer);
-      return layer;
-    }
-    const plain = document.createElement('canvas');
-    plain.width = width; plain.height = height;
-    const plainCtx = plain.getContext('2d');
-    if (!plainCtx) { releaseCanvas(plain); releaseCanvas(layer); return sheet; }
-    plainCtx.imageSmoothingQuality = 'high';
-    plainCtx.drawImage(sheet, 0, 0, width, height);
-    paintStickerOutline(ctx, plain, width, height, scale, isDark);
-    releaseCanvas(plain);
-    sheetLayers.set(key, layer);
-    return layer;
-  }
-
   /** Lazily resamples and outlines only the single `(column, row)` sprite cell being drawn instead of all 60 cells
    * of a 15-row sheet, cutting reveal and zoom-crossing outline work by ~30-60x while reusing one scratch canvas. */
   function sheetCell(
@@ -758,7 +717,6 @@ export function createSceneLayerStore() {
     },
     promoteFurnitureIntoFloor,
     drawGradeLayer,
-    sheetLayer,
     sheetCell,
     paintFloor,
     paintFloorFurniture,
@@ -769,12 +727,11 @@ export function createSceneLayerStore() {
     clear() {
       releaseCanvasMap(podLayers);
       releaseCanvasMap(windowLayers);
-      releaseCanvasMap(sheetLayers);
       releaseCanvasMap(sheetCells);
       releaseCanvas(cellScratch);
       cellScratch = null;
       roomPatterns.clear();
-      podGeneration = windowGeneration = sheetGeneration = sheetCellGeneration = roomPatternGeneration = '';
+      podGeneration = windowGeneration = sheetCellGeneration = roomPatternGeneration = '';
       patterns = null;
       zoneByKey.clear();
       zoneCacheLayout = null;
@@ -789,4 +746,34 @@ export function createSceneLayerStore() {
   };
 }
 
-export type SceneLayerStore = ReturnType<typeof createSceneLayerStore>;
+export type SceneLayerStore = ReturnType<typeof createSceneLayerStoreImpl>;
+
+let retainedLayerStoreLease: SceneLayerStore | null = null;
+
+/** Lends `store` to the next synchronous `createSceneLayerStore()` call.
+ *  The borrowed handle's `clear()` drops only the transient fade-in furniture buffer so
+ *  baked floor/pod/window/sprite canvases stay warm across `#/world` round trips until
+ *  the owner explicitly calls `store.clear()`. */
+export function withRetainedSceneLayerStore<T>(store: SceneLayerStore, fn: () => T): T {
+  const previous = retainedLayerStoreLease;
+  retainedLayerStoreLease = store;
+  try {
+    return fn();
+  } finally {
+    retainedLayerStoreLease = previous;
+  }
+}
+
+export function createSceneLayerStore(): SceneLayerStore {
+  if (retainedLayerStoreLease) {
+    const borrowed = retainedLayerStoreLease;
+    retainedLayerStoreLease = null;
+    return {
+      ...borrowed,
+      clear() {
+        borrowed.releaseFurnitureLayer();
+      },
+    };
+  }
+  return createSceneLayerStoreImpl();
+}

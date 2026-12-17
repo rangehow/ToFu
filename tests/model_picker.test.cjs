@@ -420,21 +420,22 @@ test('setGroupMode while closed marks dirty without rendering and applies on ope
   picker.destroy(); f.dom.window.close();
 });
 
-test('opening preserves an externally injected retry button after closed populate until a fresh populate arrives', () => {
+test('showFailure(keepCatalog: false) clears catalog and defers retry button until open; populate clears failure state', () => {
   const f = fixture();
   const picker = createModelPicker(f.ports);
   const event = { stopPropagation() {} };
+  let retries = 0;
   picker.populate([{ model_id: 'stale' }]);
-  const retry = f.d.createElement('button');
-  retry.type = 'button';
-  retry.className = 'ps-dd-loading';
-  retry.dataset.i18n = 'toolbar.retryLoadingModels';
-  retry.textContent = 'Retry';
-  f.ports.list.appendChild(retry);
+  picker.showFailure({ keepCatalog: false, label: 'Retry', onRetry: () => { retries++; } });
+  assert.equal(f.ports.list.childElementCount, 0);
 
   picker.toggle(event);
-  assert.equal(f.ports.list.querySelector('button.ps-dd-loading'), retry);
+  const retry = f.ports.list.querySelector('button.ps-dd-loading[data-i18n="toolbar.retryLoadingModels"]');
+  assert.ok(retry);
+  assert.equal(retry.textContent, 'Retry');
   assert.equal(f.ports.list.querySelectorAll('.preset-dropdown-item').length, 0);
+  retry.click();
+  assert.equal(retries, 1);
 
   // Recovery while closed removes the retry button and materializes the fresh catalog on open.
   picker.close();
@@ -443,6 +444,37 @@ test('opening preserves an externally injected retry button after closed populat
   picker.toggle(event);
   assert.equal(f.ports.list.querySelectorAll('.preset-dropdown-item').length, 1);
   assert.equal(f.ports.list.querySelector('.preset-dropdown-item').dataset.value, 'fresh');
+
+  picker.destroy(); f.dom.window.close();
+});
+
+test('showFailure(keepCatalog: true) retains cached rows alongside retry CTA across open and closed transitions', () => {
+  const f = fixture();
+  const picker = createModelPicker(f.ports);
+  const event = { stopPropagation() {} };
+  let retries = 0;
+  picker.populate([{ model_id: 'cached' }]);
+  picker.toggle(event);
+  picker.close();
+
+  // Failure while closed after rows were already rendered attaches the retry button on next open without duplicating it.
+  picker.showFailure({ keepCatalog: true, onRetry: () => { retries++; } });
+  assert.equal(f.ports.list.querySelector('button.ps-dd-loading'), null);
+  picker.toggle(event);
+  assert.equal(f.ports.list.querySelectorAll('.preset-dropdown-item').length, 1);
+  const retry = f.ports.list.querySelector('button.ps-dd-loading[data-i18n="toolbar.retryLoadingModels"]');
+  assert.ok(retry);
+  assert.equal(retry.textContent, 'toolbar.retryLoadingModels');
+  retry.click();
+  assert.equal(retries, 1);
+
+  // Reopening does not duplicate the retry button; populate() clears it cleanly.
+  picker.close();
+  picker.toggle(event);
+  assert.equal(f.ports.list.querySelectorAll('button.ps-dd-loading').length, 1);
+  picker.populate([{ model_id: 'updated' }]);
+  assert.equal(f.ports.list.querySelector('button.ps-dd-loading'), null);
+  assert.equal(f.ports.list.querySelector('.preset-dropdown-item').dataset.value, 'updated');
 
   picker.destroy(); f.dom.window.close();
 });

@@ -16,8 +16,9 @@
 .submenu-arrow{display:inline-flex;align-items:center;opacity:.45;transition:transform .2s ease}
 .submenu-trigger.open .submenu-arrow{transform:rotate(180deg)}
 
-.submenu-dropdown{position:absolute;bottom:calc(100% + var(--space-2));left:50%;min-width:236px;background:var(--bg-secondary);border:1px solid var(--border-light);border-radius:14px;box-shadow:var(--submenu-shadow,var(--submenu-shadow-default));padding:var(--space-1-5);z-index:100;opacity:0;visibility:hidden;transform:translateX(-50%) translateY(6px) scale(.97);transform-origin:bottom center;transition:opacity .16s ease,transform .18s cubic-bezier(0.16,1,0.3,1),visibility .16s ease}
-.toolbar-submenu.open .submenu-dropdown{opacity:1;visibility:visible;transform:translateX(-50%) translateY(0) scale(1)}
+.submenu-dropdown{display:none;position:absolute;bottom:calc(100% + var(--space-2));left:50%;min-width:236px;background:var(--bg-secondary);border:1px solid var(--border-light);border-radius:14px;box-shadow:var(--submenu-shadow,var(--submenu-shadow-default));padding:var(--space-1-5);z-index:100;transform:translateX(-50%) translateY(0) scale(1);transform-origin:bottom center;transition:opacity .16s ease,transform .18s cubic-bezier(0.16,1,0.3,1)}
+.toolbar-submenu.open .submenu-dropdown{display:block;opacity:1}
+@starting-style{.toolbar-submenu.open .submenu-dropdown{opacity:0;transform:translateX(-50%) translateY(6px) scale(.97)}}
 /* Pointer caret — anchors the popover to its trigger so it reads as an
  * attached menu, not a detached floating rectangle. */
 .submenu-dropdown::after{content:'';position:absolute;bottom:calc(-1 * var(--space-1-5));left:50%;width:10px;height:10px;background:var(--bg-secondary);border-right:1px solid var(--border-light);border-bottom:1px solid var(--border-light);border-bottom-right-radius:2px;transform:translateX(-50%) rotate(45deg);pointer-events:none}

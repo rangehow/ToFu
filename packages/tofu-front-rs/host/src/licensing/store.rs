@@ -255,7 +255,8 @@ impl LicenseStore {
         }
 
         let mut public_keys = self.static_public_keys.clone();
-        if keys_stamp.exists {
+        // Commercial distributions only trust the configured issuer set.
+        if public_keys.is_empty() && keys_stamp.exists {
             if let Ok(raw) = fs::read_to_string(&keys_path) {
                 if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
                     for key in parsed {
@@ -769,6 +770,8 @@ mod tests {
         let minted = store
             .admin_mint(
                 crate::licensing::admin::AdminMintRequest {
+                    payment: None,
+                    payment_source: Default::default(),
                     tier: CommercialTier::Pro,
                     owner_prefix: "test_pro".to_owned(),
                     display_name: None,

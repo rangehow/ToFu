@@ -6101,6 +6101,7 @@
   "settings.editionCertCopied": "Zertifikat kopiert.",
   "settings.editionCopyCert": "Zertifikat kopieren",
   "settings.editionCopyFailed": "Kopieren fehlgeschlagen. Bitte erneut versuchen.",
+  "settings.editionContact": "Angebot anfragen · {email}",
   "settings.editionCopyQuote": "Schätzung kopieren",
   "settings.editionCurrency": "Währung",
   "settings.editionCurrentPlan": "Aktuelle Edition",

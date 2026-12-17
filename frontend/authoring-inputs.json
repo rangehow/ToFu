@@ -15,6 +15,7 @@
     "scripts/gen_system_note_presentation.mjs",
     "scripts/check_note_presentation_parity.mjs",
     "contracts/context_registry_v1.json",
+    "contracts/commercial_offers_v1.json",
     "scripts/check_frontend_tdz.mjs",
     "scripts/frontend_bundle_canary.mjs",
     "scripts/compose_frontend_runtime.mjs",

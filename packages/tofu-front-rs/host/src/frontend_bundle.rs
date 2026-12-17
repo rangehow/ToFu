@@ -40,6 +40,7 @@
 //! named a bundle, `expectedSource` says `unrecorded` and the document reports
 //! the digest it did serve instead of inventing a comparison.
 
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::pages::{build_vite_asset_tags_from_manifest, resolve_vite_entry_key};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -108,15 +109,16 @@ pub fn expectation(project_root: &Path) -> Expectation {
 /// Read one receipt document. `label` is the path to quote in diagnostics, so a
 /// degraded answer names the file it looked for instead of a resolved absolute.
 pub fn expectation_from_receipt(receipt: &Path, label: &Path) -> Expectation {
-    let text = match std::fs::read_to_string(receipt) {
-        Ok(text) => text,
-        Err(error) => {
-            return Expectation::unrecorded(format!(
-                "{}: {error} (no deploy recorded the frontend bundle this release ships)",
-                label.display()
-            ))
-        }
-    };
+    let text =
+        match read_regular_nofollow_to_string_bounded(receipt, crate::MAX_NATIVE_JSON_BODY_BYTES) {
+            Ok(text) => text,
+            Err(error) => {
+                return Expectation::unrecorded(format!(
+                    "{}: {error} (no deploy recorded the frontend bundle this release ships)",
+                    label.display()
+                ))
+            }
+        };
     let doc: Value = match serde_json::from_str(&text) {
         Ok(doc) => doc,
         Err(error) => {
@@ -265,11 +267,13 @@ fn describe(
     manifest_path: &Path,
     entry_key: &str,
 ) -> (Option<String>, Option<String>) {
-    let Ok(bytes) = std::fs::read(manifest_path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(manifest_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return (None, None);
     };
-    let digest = sha256_hex(&bytes);
-    let entry_chunk = serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes)
+    let digest = sha256_hex(text.as_bytes());
+    let entry_chunk = serde_json::from_str::<serde_json::Map<String, Value>>(&text)
         .ok()
         .and_then(|manifest| {
             manifest
@@ -447,5 +451,112 @@ mod tests {
         assert_eq!(expectation.sha256, None);
         assert_eq!(expectation.source, EXPECTED_SOURCE_UNRECORDED);
         assert!(expectation.detail.contains("no frontend manifest digest"));
+    }
+
+    #[test]
+    fn receipt_and_manifest_reject_symlink_leaf_oversized_and_allow_dir_symlink_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let digest = "e".repeat(64);
+        let slot = root.join("data/releases/slot-1");
+        std::fs::create_dir_all(&slot).unwrap();
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        let slot_receipt = receipt(&slot, json!({ "frontend": { "manifestSha256": digest } }));
+
+        #[cfg(unix)]
+        {
+            let current = root.join("data/releases/current");
+            std::os::unix::fs::symlink(&slot, &current).unwrap();
+            let via_dir_symlink = expectation(root);
+            assert_eq!(via_dir_symlink.sha256.as_deref(), Some(digest.as_str()));
+            assert_eq!(via_dir_symlink.source, EXPECTED_SOURCE_RECEIPT);
+
+            let leaf_link = root.join("receipt-link.json");
+            std::os::unix::fs::symlink(&slot_receipt, &leaf_link).unwrap();
+            let rejected = expectation_from_receipt(&leaf_link, &label());
+            assert_eq!(rejected.sha256, None);
+            assert_eq!(rejected.source, EXPECTED_SOURCE_UNRECORDED);
+        }
+
+        let oversized_receipt = root.join("oversized-receipt.json");
+        let prefix = format!(r#"{{"frontend":{{"manifestSha256":"{digest}"}},"pad":""#);
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized_receipt, format!("{prefix}{pad}{suffix}")).unwrap();
+        let rejected = expectation_from_receipt(&oversized_receipt, &label());
+        assert_eq!(rejected.sha256, None);
+        assert_eq!(rejected.source, EXPECTED_SOURCE_UNRECORDED);
+
+        let vite_dir = root.join("static/vite");
+        std::fs::create_dir_all(vite_dir.join("assets")).unwrap();
+        std::fs::write(vite_dir.join("assets/main.js"), "console.log(1);").unwrap();
+        let manifest_body = r#"{"main":{"file":"assets/main.js"}}"#;
+        let manifest = vite_dir.join("manifest.json");
+        std::fs::write(&manifest, manifest_body).unwrap();
+        let (got_digest, got_chunk) = describe(&vite_dir, &manifest, "main");
+        assert_eq!(
+            got_digest.as_deref(),
+            Some(sha256_hex(manifest_body.as_bytes()).as_str())
+        );
+        assert_eq!(got_chunk.as_deref(), Some("assets/main.js"));
+
+        let oversized_manifest = vite_dir.join("oversized-manifest.json");
+        let m_prefix = r#"{"main":{"file":"assets/main.js"},"pad":""#;
+        let m_pad =
+            "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - m_prefix.len() - suffix.len());
+        std::fs::write(&oversized_manifest, format!("{m_prefix}{m_pad}{suffix}")).unwrap();
+        assert_eq!(
+            describe(&vite_dir, &oversized_manifest, "main"),
+            (None, None)
+        );
+
+        #[cfg(unix)]
+        {
+            let manifest_link = vite_dir.join("manifest-link.json");
+            std::os::unix::fs::symlink(&manifest, &manifest_link).unwrap();
+            assert_eq!(describe(&vite_dir, &manifest_link, "main"), (None, None));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_and_manifest_reject_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, check_receipt) in [("receipt.fifo", true), ("manifest.fifo", false)] {
+            let fifo = dir.path().join(name);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let fifo_bg = fifo.clone();
+            let root_bg = dir.path().to_path_buf();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rejected = if check_receipt {
+                    expectation_from_receipt(&fifo_bg, &label())
+                        .sha256
+                        .is_none()
+                } else {
+                    describe(&root_bg, &fifo_bg, "main") == (None, None)
+                };
+                let _ = tx.send(rejected);
+            });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(rejected) => assert!(rejected, "FIFO {name} must be rejected"),
+                Err(_) => {
+                    let _ = open(
+                        &fifo,
+                        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    let _ = rx.recv_timeout(Duration::from_secs(1));
+                    panic!("frontend_bundle blocked on FIFO {name}");
+                }
+            }
+        }
     }
 }

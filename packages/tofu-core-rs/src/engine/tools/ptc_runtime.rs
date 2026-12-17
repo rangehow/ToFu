@@ -43,6 +43,13 @@ pub struct PtcChildOutcome {
     pub read_only: bool,
 }
 
+/// Keep original tool bytes separate from guest-authored JSON. Only the
+/// former should pass through the exact tool decoder (including BigInt).
+pub enum PtcLocalResult {
+    Json(Value),
+    Original(String),
+}
+
 /// Host bridge injected by `ProductionToolPort` so every nested tool call
 /// passes through the exact same permission, disabled-tool, role, and approval
 /// boundaries as top-level calls.
@@ -50,6 +57,10 @@ pub trait PtcHostBridge: Sync {
     fn is_read_only(&self, tool_name: &str) -> bool;
     fn invoke_tool(&self, tool_name: &str, args: &Value, call_index: usize) -> PtcChildOutcome;
     fn search_catalog(&self, args: &Value) -> Value;
+
+    fn workflow(&self, _method: &str, _args: &[Value]) -> Result<PtcLocalResult, String> {
+        Err("retained_result_unavailable".into())
+    }
 
     /// Optional live lifecycle hook fired immediately before a child tool executes.
     fn on_child_start(&self, _tool_name: &str, _args: &Value, _call_index: usize) {}
@@ -153,7 +164,13 @@ impl PtcExecutionResult {
             model_payload.insert("data".into(), self.value.clone());
         } else if let Some(err) = &self.error {
             model_payload.insert("error".into(), Value::String(err.clone()));
-            if err.starts_with("Child tool '")
+            if err.starts_with("SecurityError:") || err.starts_with("SyntaxError:") {
+                model_payload.insert("hint".into(),json!("Sandboxed JS has no imports, processes, filesystem or network. Use tools.inputs() and tools.result({ref}) for past data, await catalog.search(query) and await tools.invoke(name,args) for authorized access."));
+            } else if err.starts_with("retained_result_unavailable")
+                || err.starts_with("program_value_unavailable")
+            {
+                model_payload.insert("hint".into(), json!("Inspect tools.inputs() for available snapshots. Missing data is unknown. A fresh authorized read may be needed. Verify prior effects before any write."));
+            } else if err.starts_with("Child tool '")
                 || err.contains("cannot call method 'catch'")
                 || err.starts_with("tools.value on failed receipt")
             {
@@ -291,7 +308,7 @@ enum JsValue {
     Array(Vec<JsValue>),
     Object(BTreeMap<String, JsValue>),
     Function(JsFunc),
-    Date(JsDate),
+    Date(std::rc::Rc<std::cell::Cell<JsDate>>),
     Set(JsSet),
     /// Host namespace object (`tools`, `catalog`, `Math`, `JSON`, `Object`, `Array`, `Promise`).
     HostObject(&'static str),
@@ -314,7 +331,7 @@ enum PendingMode {
 
 #[derive(Debug, Clone)]
 struct JsFunc {
-    params: Vec<Pattern>,
+    params: Vec<Parameter>,
     body: Vec<Stmt>,
     captured: HashMap<String, JsValue>,
 }
@@ -468,7 +485,7 @@ impl JsValue {
                 .map(Self::to_js_string)
                 .collect::<Vec<_>>()
                 .join(","),
-            Self::Date(date) => date.display(),
+            Self::Date(date) => date.get().display(),
             Self::Set(_) => "[object Set]".into(),
             Self::Object(_) => "[object Object]".into(),
             Self::Function(_) => "[Function]".into(),
@@ -490,7 +507,7 @@ impl JsValue {
             }
             Self::Number(n) => *n,
             Self::BigInt(b) => *b as f64,
-            Self::Date(date) => date.millis(),
+            Self::Date(date) => date.get().millis(),
             Self::String(s) => {
                 let t = s.trim();
                 if t.is_empty() {
@@ -1083,11 +1100,17 @@ enum Pattern {
 }
 
 #[derive(Debug, Clone)]
+struct Parameter {
+    pattern: Pattern,
+    default: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
 enum Stmt {
     VarDecl(Vec<(Pattern, Option<Expr>)>),
     FuncDecl {
         name: String,
-        params: Vec<Pattern>,
+        params: Vec<Parameter>,
         body: Vec<Stmt>,
     },
     Block(Vec<Stmt>),
@@ -1139,7 +1162,7 @@ enum Expr {
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectItem>),
     Arrow {
-        params: Vec<Pattern>,
+        params: Vec<Parameter>,
         body: Vec<Stmt>,
     },
     Unary {
@@ -1546,14 +1569,21 @@ impl Parser {
         Ok(Stmt::Expr(self.parse_expr()?))
     }
 
-    fn parse_param_list(&mut self) -> Result<Vec<Pattern>, String> {
+    fn parse_param_list(&mut self) -> Result<Vec<Parameter>, String> {
         self.expect(&Token::LParen)?;
         let mut params = Vec::new();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
             if matches!(self.peek(), Token::DotDotDot) {
                 self.pos += 1;
             }
-            params.push(self.parse_pattern()?);
+            let pattern = self.parse_pattern()?;
+            let default = if matches!(self.peek(), Token::Assign) {
+                self.pos += 1;
+                Some(self.parse_assign()?)
+            } else {
+                None
+            };
+            params.push(Parameter { pattern, default });
             if !matches!(self.peek(), Token::Comma) {
                 break;
             }
@@ -1580,13 +1610,16 @@ impl Parser {
                     vec![Stmt::Return(Some(self.parse_assign()?))]
                 };
                 return Ok(Some(Expr::Arrow {
-                    params: vec![Pattern::Ident(p)],
+                    params: vec![Parameter {
+                        pattern: Pattern::Ident(p),
+                        default: None,
+                    }],
                     body,
                 }));
             }
         }
         // Multi-param arrow: `(a, b) => ...`
-        if matches!(self.peek(), Token::LParen) {
+        if matches!(self.peek(), Token::LParen) && self.arrow_after_params() {
             if let Ok(params) = self.parse_param_list() {
                 if matches!(self.peek(), Token::Arrow) {
                     self.pos += 1;
@@ -1601,6 +1634,23 @@ impl Parser {
         }
         self.pos = save;
         Ok(None)
+    }
+
+    // Do not recursively parse default expressions while speculating about
+    // ordinary parenthesized assignments. They would be reparsed at every level.
+    fn arrow_after_params(&self) -> bool {
+        let mut depth = 0;
+        for (offset, token) in self.tokens[self.pos..].iter().enumerate() {
+            match token {
+                Token::LParen => depth += 1,
+                Token::RParen if depth == 1 => {
+                    return matches!(self.peek_at(offset + 1), Token::Arrow)
+                }
+                Token::RParen => depth -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
@@ -2017,6 +2067,9 @@ struct Vm<'a> {
     parallel_stages: usize,
     catalog_searches: usize,
     result_reads: usize,
+    retained_reads: usize,
+    retained_bytes: usize,
+    directory_queries: usize,
     output_bytes: usize,
     truncated_results: usize,
     child_receipts: Mutex<Vec<Value>>,
@@ -2036,6 +2089,9 @@ impl<'a> Vm<'a> {
             parallel_stages: 0,
             catalog_searches: 0,
             result_reads: 0,
+            retained_reads: 0,
+            retained_bytes: 0,
+            directory_queries: 0,
             output_bytes: 0,
             truncated_results: 0,
             child_receipts: Mutex::new(Vec::new()),
@@ -2366,23 +2422,7 @@ impl<'a> Vm<'a> {
                 Ok(JsValue::String(out))
             }
             Expr::Ident(name) => {
-                if matches!(
-                    name.as_str(),
-                    "require"
-                        | "process"
-                        | "Deno"
-                        | "Bun"
-                        | "globalThis"
-                        | "eval"
-                        | "Function"
-                        | "fetch"
-                        | "setTimeout"
-                        | "setInterval"
-                ) {
-                    return Err(EvalSignal::Fatal(format!(
-                        "SecurityError: '{name}' is unavailable inside PTC sandbox; use tools.* instead"
-                    )));
-                }
+                Self::check_global(name)?;
                 Ok(self.lookup(name))
             }
             Expr::Array(items) => {
@@ -2987,11 +3027,19 @@ impl<'a> Vm<'a> {
         self.depth += 1;
         let saved_scopes = std::mem::replace(&mut self.scopes, vec![func.captured.clone()]);
         self.scopes.push(HashMap::new());
-        let mut args = args.into_iter();
-        for pattern in &func.params {
-            self.bind_pattern(pattern, args.next().unwrap_or(JsValue::Undefined));
-        }
-        let res = self.exec_stmts(&func.body);
+        let res = (|| {
+            let mut args = args.into_iter();
+            for param in &func.params {
+                let mut value = args.next().unwrap_or(JsValue::Undefined);
+                if matches!(value, JsValue::Undefined) {
+                    if let Some(expr) = &param.default {
+                        value = self.eval_expr(expr)?;
+                    }
+                }
+                self.bind_pattern(&param.pattern, value);
+            }
+            self.exec_stmts(&func.body)
+        })();
         self.scopes = saved_scopes;
         self.depth -= 1;
         match res {
@@ -2999,6 +3047,28 @@ impl<'a> Vm<'a> {
             Err(EvalSignal::Return(v)) => Ok(v),
             Err(sig) => Err(sig),
         }
+    }
+
+    fn check_global(name: &str) -> EvalResult<()> {
+        if matches!(
+            name,
+            "require"
+                | "import"
+                | "process"
+                | "Deno"
+                | "Bun"
+                | "globalThis"
+                | "eval"
+                | "Function"
+                | "fetch"
+                | "setTimeout"
+                | "setInterval"
+        ) {
+            return Err(EvalSignal::Fatal(format!(
+                "SecurityError: '{name}' is unavailable inside PTC sandbox; use tools.* instead"
+            )));
+        }
+        Ok(())
     }
 
     fn eval_call(&mut self, callee: &Expr, arg_exprs: &[Expr]) -> EvalResult<JsValue> {
@@ -3028,6 +3098,8 @@ impl<'a> Vm<'a> {
 
         // Direct global / closure call
         if let Expr::Ident(name) = callee {
+            // Resolve the capability before evaluating effectful arguments.
+            Self::check_global(name)?;
             let mut args = Vec::with_capacity(arg_exprs.len());
             for a in arg_exprs {
                 args.push(self.eval_expr(a)?);
@@ -3173,7 +3245,15 @@ impl<'a> Vm<'a> {
                 JsDate::parse(&args.first().map(JsValue::to_js_string).unwrap_or_default())
                     .millis(),
             )),
-            JsValue::Date(date) => date.method(method),
+            JsValue::HostObject("Date") if method == "UTC" => {
+                Ok(JsValue::Number(JsDate::utc(&args).millis()))
+            }
+            JsValue::Date(date) => {
+                let mut value = date.get();
+                let out = value.method(method, &args)?;
+                date.set(value);
+                Ok(out)
+            }
             JsValue::Set(set) => set.method(method, args),
             JsValue::HostObject("Promise") => match method {
                 "all" => {
@@ -3319,33 +3399,39 @@ impl<'a> Vm<'a> {
             JsValue::Array(mut arr) => {
                 let mut mutated = false;
                 let result = match method {
-                    "map" => {
-                        let Some(JsValue::Function(f)) = args.first() else {
-                            return Err(EvalSignal::Fatal("Array.map requires a callback".into()));
+                    "map" | "filter" => {
+                        let Some(
+                            callback @ (JsValue::Function(_)
+                            | JsValue::HostObject("Number" | "String" | "Boolean")),
+                        ) = args.first()
+                        else {
+                            return Err(EvalSignal::Fatal(format!(
+                                "Array.{method} requires a callback"
+                            )));
                         };
                         let mut out = Vec::with_capacity(arr.len());
                         for (i, item) in arr.iter().enumerate() {
-                            out.push(
-                                self.call_user_fn(
+                            let value = match callback {
+                                JsValue::Function(f) => self.call_user_fn(
                                     f,
                                     vec![item.clone(), JsValue::Number(i as f64)],
                                 )?,
-                            );
-                        }
-                        JsValue::Array(out)
-                    }
-                    "filter" => {
-                        let Some(JsValue::Function(f)) = args.first() else {
-                            return Err(EvalSignal::Fatal(
-                                "Array.filter requires a callback".into(),
-                            ));
-                        };
-                        let mut out = Vec::new();
-                        for (i, item) in arr.iter().enumerate() {
-                            if self
-                                .call_user_fn(f, vec![item.clone(), JsValue::Number(i as f64)])?
-                                .is_truthy()
-                            {
+                                _ => {
+                                    self.tick()?;
+                                    match callback {
+                                        JsValue::HostObject("Number") => {
+                                            JsValue::Number(item.to_number())
+                                        }
+                                        JsValue::HostObject("String") => {
+                                            JsValue::String(item.to_js_string())
+                                        }
+                                        _ => JsValue::Bool(item.is_truthy()),
+                                    }
+                                }
+                            };
+                            if method == "map" {
+                                out.push(value);
+                            } else if value.is_truthy() {
                                 out.push(item.clone());
                             }
                         }
@@ -3862,18 +3948,53 @@ impl<'a> Vm<'a> {
                     .map_err(|e| EvalSignal::Throw(JsValue::String(format!("SyntaxError: {e}"))))?;
                 Ok(JsValue::from_exact_json_owned(parsed))
             }
-            "keep" => {
-                let val = args
-                    .first()
-                    .map(JsValue::to_serde)
-                    .transpose()
-                    .map_err(EvalSignal::Fatal)?
-                    .unwrap_or(Value::Null);
-                if self.kept.len() >= PTC_MAX_CHILD_CALLS {
+            "keep" | "inputs" | "result" | "plan" | "reconcile" | "status" => {
+                if method == "keep" && self.kept.len() >= PTC_MAX_CHILD_CALLS {
                     return Err(EvalSignal::Fatal("tools.keep limit exceeded".into()));
                 }
-                self.kept.push(val.clone());
-                Ok(JsValue::from_serde(&val))
+                if method == "result" {
+                    self.retained_reads += 1;
+                    if self.retained_reads > PTC_MAX_CHILD_CALLS {
+                        return Err(EvalSignal::Fatal(
+                            "retained_result_unavailable: read limit".into(),
+                        ));
+                    }
+                } else if method != "keep" {
+                    self.directory_queries += 1;
+                    if self.directory_queries > PTC_MAX_CATALOG_SEARCHES {
+                        return Err(EvalSignal::Fatal("workflow query limit exceeded".into()));
+                    }
+                }
+                let params = args
+                    .iter()
+                    .map(JsValue::to_serde)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(EvalSignal::Fatal)?;
+                let response = self
+                    .host
+                    .workflow(method, &params)
+                    .map_err(EvalSignal::Fatal)?;
+                if method == "result" {
+                    self.retained_bytes += match &response {
+                        PtcLocalResult::Original(s) => s.len(),
+                        PtcLocalResult::Json(v) => v.to_string().len(),
+                    };
+                    if self.retained_bytes > PTC_MAX_RESULT_BYTES {
+                        return Err(EvalSignal::Fatal(
+                            "retained_result_unavailable: byte limit".into(),
+                        ));
+                    }
+                    self.result_reads += 1;
+                }
+                match response {
+                    PtcLocalResult::Original(s) => Ok(decode_tool_output_to_js(&s)),
+                    PtcLocalResult::Json(v) => {
+                        if method == "keep" {
+                            self.kept.push(v.clone());
+                        }
+                        Ok(JsValue::from_serde(&v))
+                    }
+                }
             }
             "observe" => {
                 let reason = args
@@ -4266,6 +4387,57 @@ mod tests {
             &MockBridge,
         );
         assert_eq!(result.value, json!([11, -16, 22, true, true]));
+    }
+
+    #[test]
+    fn ptc_rotating_dates_carry_through_leap_months_and_preserve_aliases() {
+        let result = execute_ptc_program(
+            r#"
+            const d = new Date(2024, 1, 28, 23, 30);
+            const alias=d, copy=new Date(d);
+            const ret=alias.setUTCDate(alias.getUTCDate()+1);
+            const next=d.toISOString();
+            d.setUTCMonth(d.getUTCMonth()+1,0);
+            d.setUTCDate(0);
+            return [ret === Date.parse(next),next,d.toISOString(),copy.toISOString()];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!([
+                true,
+                "2024-02-29T23:30:00.000Z",
+                "2024-01-31T23:30:00.000Z",
+                "2024-02-28T23:30:00.000Z"
+            ]),
+            "{:?}",
+            result.error
+        );
+    }
+
+    #[test]
+    fn ptc_defaults_evaluate_left_to_right_on_undefined_only() {
+        let result = execute_ptc_program(
+            r#"
+            function pair(n=3,k=n+2) {return [n,k];}
+            const f=(x=false)=>x;
+            function guarded(x=process()) {return x;}
+            return [pair(),pair(1,0),pair(2,null),f(),f(true),guarded(4)];
+        "#,
+            &MockBridge,
+        );
+        assert_eq!(
+            result.value,
+            json!([[3, 5], [1, 0], [2, null], false, true, 4]),
+            "{:?}",
+            result.error
+        );
+        let fail = execute_ptc_program(
+            "function f(x=require('x')){} try{f();}catch(e){} return 1;",
+            &MockBridge,
+        );
+        assert!(fail.error.unwrap().contains("SecurityError"));
     }
 
     #[test]

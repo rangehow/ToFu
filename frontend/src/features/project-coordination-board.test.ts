@@ -2,6 +2,10 @@
 import { expect, it, vi } from 'vitest';
 vi.mock('../i18n', () => ({ t: (key: string, values?: Record<string, unknown>) => key + (values ? JSON.stringify(values) : '') }));
 import { coordinationTaskDigest, createCoordinationBoard as createBoard, projectCoordinationWorkGroups } from './project-coordination-board';
+import { coordinationText } from './project-coordination-text';
+import textSource from './project-coordination-text.ts?raw';
+import surfaceSource from './project-coordination-surface.ts?raw';
+import budgetSource from './coordinator-budget.ts?raw';
 // Graph specifications explicitly request topology; the default-list behavior is
 // asserted separately, including that no graph DOM exists before demand.
 const createCoordinationBoard: typeof createBoard = (...args) => {
@@ -123,4 +127,19 @@ it('keeps a selected worker visible as it finishes without opening all archived 
   expect(board.querySelector('[data-node-id="assignment:a"]')).not.toBeNull();
   expect(board.querySelector('[data-node-id="assignment:old"]')).toBeNull();
   expect(board.querySelector<HTMLElement>('.coordination-node-inspector')!.hidden).toBe(false);
+});
+
+it('exports coordinationText from a standalone leaf so lightweight surfaces do not pull the board or graph', () => {
+  const paragraph = coordinationText('Hello <world>');
+  expect(paragraph.tagName).toBe('P');
+  expect(paragraph.textContent).toBe('Hello <world>');
+  expect(paragraph.querySelector('*')).toBeNull();
+  const small = coordinationText('Note', 'small');
+  expect(small.tagName).toBe('SMALL');
+  expect(small.textContent).toBe('Note');
+  expect(textSource).not.toMatch(/^\s*(?:import|export\b[^;]*\bfrom)\b/m);
+  for (const source of [surfaceSource, budgetSource]) {
+    expect(source).toMatch(/from ['"]\.\/project-coordination-text['"]/);
+    expect(source).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+['"]\.\/project-coordination-(?:board|graph)['"]/m);
+  }
 });

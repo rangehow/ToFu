@@ -39,7 +39,7 @@ function pages(summary: Pick<LeadDeliverablePage, 'tasks' | 'otherCount'> = SUMM
 function setup(summary?: Pick<LeadDeliverablePage, 'tasks' | 'otherCount'>, read?: TaskDeliverablesPorts['read']) {
   const reads: string[] = [];
   const handlers: Array<(frame: { kind?: unknown; conversationId?: unknown }) => void> = [];
-  const opened: string[] = [];
+  const opened: LeadDeliverable[] = [];
   const boardChanges = new Set<() => void>();
   const store = pages(summary);
   const card = createCoordinatorProgress({ open: true, finishedOpen: false, toggle() {}, toggleFinished() {}, now: () => NOW });
@@ -53,7 +53,7 @@ function setup(summary?: Pick<LeadDeliverablePage, 'tasks' | 'otherCount'>, read
     },
     subscribe: handler => { handlers.push(handler); return () => {}; },
     subscribeBoard: changed => { boardChanges.add(changed); return () => { boardChanges.delete(changed); }; },
-    opener: async () => ({ open: entry => { opened.push(entry.id); return true; }, openSource: () => true }),
+    opener: async () => ({ open: entry => { opened.push(entry); return true; }, openSource: () => true }),
   }, () => card.repaint());
   const view: CoordinatorProgressView = { kind: 'board', taskKeys: [KEY_A, KEY_B], board: {
     revision: 3, updatedAt: NOW, summary: 'Two tasks', tasks: [
@@ -92,7 +92,7 @@ it("expanding a task lists its own reports, newest first, and loads older ones o
     .toEqual(['report:r2', 'report:r1']);
   region.querySelector<HTMLButtonElement>('.lead-deliverable__open')!.click();
   await flush();
-  expect(opened).toEqual(['report:r2']);
+  expect(opened.map(report => report.id)).toEqual(['report:r2']);
   expect(reads).toEqual([OTHER_TASKS, KEY_A, `${KEY_A}:c1`]);
   // Folding keeps the list; reopening shows it without another read.
   toggle(KEY_A)!.click();
@@ -143,6 +143,88 @@ it("a deliverable push for this lead re-reads the counts and every open task; ot
   handlers.forEach(handler => handler({}));
   await flush();
   expect(reads).toHaveLength(6);
+});
+
+it('removes a newly linked report when the complete Other group refreshes', async () => {
+  const { helper, store, boardChanges } = setup();
+  try {
+    await flush();
+    helper.toggle(OTHER_TASKS);
+    await flush();
+    const ids = () => [...helper.region(OTHER_TASKS).querySelectorAll<HTMLElement>('[data-deliverable-id]')]
+      .map(row => row.dataset.deliverableId);
+    expect(ids()).toEqual(['report:legacy']);
+    store[OTHER_TASKS].items = [item('unassigned')];
+    boardChanges.forEach(changed => changed());
+    await flush();
+    expect(ids()).toEqual(['report:unassigned']);
+  } finally { helper.destroy(); }
+});
+
+it('refreshes files, translation and actions on an existing report while keeping its sibling', async () => {
+  const { helper, store, handlers, opened } = setup();
+  try {
+    const page = store[KEY_A];
+    const sibling = store[`${KEY_A}:c1`].items[0];
+    store[KEY_A] = { ...page, items: [...page.items, sibling], nextCursor: null };
+    await flush();
+    toggle(KEY_A)!.click();
+    await flush();
+    const region = helper.region(KEY_A);
+    const unchanged = region.querySelector('[data-deliverable-id="report:r1"]');
+    region.querySelector<HTMLButtonElement>('[data-deliverable-id="report:r2"] .lead-deliverable__open')!.focus();
+    const updated: LeadDeliverable = {
+      ...page.items[0], translation: { title: '已交付', summary: '附件已就绪' },
+      files: [{ artifactId: 'pdf', kind: 'file', filename: 'resume.pdf' }],
+    };
+    store[KEY_A].items = [updated, { ...sibling }];
+    handlers.forEach(changed => changed({ kind: 'lead_deliverable', conversationId: 'lead' }));
+    await flush();
+
+    expect(region.querySelector('[data-deliverable-id="report:r1"]')).toBe(unchanged);
+    const report = region.querySelector('[data-deliverable-id="report:r2"]')!;
+    const button = report.querySelector<HTMLButtonElement>('.lead-deliverable__open')!;
+    expect(button.textContent).toContain('已交付');
+    expect(button.title).toContain('附件已就绪');
+    expect(document.activeElement).toBe(button);
+    button.click();
+    report.querySelector<HTMLButtonElement>('.lead-deliverable__file')!.click();
+    await flush();
+    expect(opened).toEqual([updated, expect.objectContaining({ artifactId: 'pdf' })]);
+  } finally { helper.destroy(); }
+});
+
+it('keeps focus on the same attachment in the same task when a shared report and counts change', async () => {
+  const a = { key: KEY_A, title: 'Resume' }, b = { key: KEY_B, title: 'Deck' };
+  const pdf = { artifactId: 'pdf', kind: 'file' as const, filename: 'resume.pdf' };
+  const report = item('shared', a, { tasks: [a, b], files: [pdf] });
+  const tasks = [a, b].map(task => ({ ...task, count: 1, latestAt: NOW }));
+  const { helper, store, boardChanges, opened } = setup({ tasks, otherCount: 0 });
+  try {
+    const page = { ...store[OTHER_TASKS], items: [report] };
+    store[KEY_A] = page;
+    store[KEY_B] = page;
+    await flush();
+    toggle(KEY_A)!.click();
+    toggle(KEY_B)!.click();
+    await flush();
+    const region = helper.region(KEY_B);
+    region.querySelector<HTMLButtonElement>('.lead-deliverable__file')!.focus();
+
+    const updated = { ...report, files: [{ ...pdf, artifactId: 'brief', filename: 'brief.pdf' }, pdf] };
+    const fresh = { ...page, tasks: [{ ...tasks[0], count: 2 }, tasks[1]] };
+    store[OTHER_TASKS] = { ...fresh, items: [] };
+    store[KEY_A] = { ...fresh, items: [item('new', a), updated] };
+    store[KEY_B] = { ...fresh, items: [updated] };
+    boardChanges.forEach(changed => changed());
+    await flush();
+    const files = region.querySelectorAll<HTMLButtonElement>('.lead-deliverable__file');
+    expect(files).toHaveLength(2);
+    expect(document.activeElement).toBe(files[1]);
+    files[1].click();
+    await flush();
+    expect(opened[0].artifactId).toBe('pdf');
+  } finally { helper.destroy(); }
 });
 
 it('keeps a newly reported task discoverable when an older open task read finishes late', async () => {

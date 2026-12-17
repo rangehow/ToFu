@@ -146,6 +146,13 @@ An expanded task keeps its reports visible when a deliverables read fails.
 Retry repeats that task's failed request. A refresh starts at the newest
 page and preserves older reports. Loading more resumes at the failed cursor.
 
+A report can gain files or a translation under the same ID. Each task
+rebuilds changed rows and their actions from the refreshed items. Keyboard
+focus follows the same report and attachment within that task, even when
+the report appears under multiple tasks. Refreshing Other removes newly
+linked reports from the refreshed interval. A partial page keeps older
+rows and ties at its oldest timestamp until their membership is known.
+
 When tasks share a title, board updates match unchanged rows to their existing
 keys first, then pair remaining rows in board order. This keeps a live task's
 key and Worker history intact when a failed assignment with the same task

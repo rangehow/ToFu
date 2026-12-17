@@ -132,6 +132,7 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
       chip.type = 'button';
       chip.className = 'lead-deliverable__file';
       chip.setAttribute('role', 'listitem');
+      chip.dataset.artifactId = file.artifactId;
       chip.dataset.fileKind = file.kind;
       chip.innerHTML = iconHtml(file.kind === 'deck' ? 'slides' : 'file');
       const name = document.createElement('span');

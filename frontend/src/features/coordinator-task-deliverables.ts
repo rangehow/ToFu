@@ -143,12 +143,20 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     entry.flight = controller;
     entry.state = 'loading';
     paint(key);
+    const changedItems = new Set<string>();
     try {
       const sequence = ++readSequence;
       const page = await ports.read({ task: key, ...(cursor === null ? {} : { cursor }) }, controller.signal);
       if (!alive || entry.flight !== controller) return;
+      // A report can gain a translation or files without changing its ID. Row actions
+      // capture the whole item, so compare overlapping items on every incoming page.
+      const incoming = new Map(page.items.map(item => [item.id, item]));
+      for (const item of entry.items) {
+        const next = incoming.get(item.id);
+        if (next && next !== item && JSON.stringify(item) !== JSON.stringify(next)) changedItems.add(item.id);
+      }
       if (cursor === null) {
-        // A re-read first page keeps the older pages already shown; item keys never move.
+        // A re-read first page keeps the older pages already shown.
         if (entry.firstCursor === undefined || entry.firstCursor !== page.nextCursor) {
           entry.cursor = page.nextCursor;
           entry.cursorEnd = page.items.at(-1)?.id ?? null;
@@ -158,8 +166,13 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
         const pageTail = page.nextCursor ? page.items.at(-1)?.createdAt : undefined;
         // A synthetic note can disappear on reopen or be replaced by a linked delivery.
         // Retain one outside the refreshed interval only if the summary doesn't supersede it.
-        const older = entry.items.filter(item => item.kind !== 'completion' || (summary && !summary.hasDeliveryReport
-          && pageTail !== undefined && item.createdAt <= pageTail));
+        const older = entry.items.filter(item => {
+          // A newly linked report leaves Other. Only retain rows beyond the
+          // refreshed interval, including ties at a partial page boundary.
+          if (key === OTHER_TASKS) return pageTail !== undefined && item.createdAt <= pageTail;
+          return item.kind !== 'completion' || (summary && !summary.hasDeliveryReport
+            && pageTail !== undefined && item.createdAt <= pageTail);
+        });
         const retainedIds = new Set([...page.items, ...older].map(item => item.id));
         if (entry.cursorEnd && !retainedIds.has(entry.cursorEnd)) {
           // Removing a completion anchor must not move its continuation beyond retained older rows.
@@ -183,25 +196,39 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     } finally {
       if (entry.flight === controller) {
         entry.flight = null;
-        paint(key);
+        paint(key, changedItems);
         if (entry.again) { entry.again = false; void load(key); }
       }
     }
   }
 
-  function paint(key: string) {
+  function paint(key: string, changedItems?: ReadonlySet<string>) {
     const entry = list(key);
     const other = key === OTHER_TASKS;
     const keep = new Map<string, HTMLLIElement>();
     const rows = entry.region.querySelector<HTMLOListElement>(':scope > .coordinator-task-deliverables__list')
       ?? Object.assign(document.createElement('ol'), { className: 'coordinator-task-deliverables__list' });
     for (const node of rows.querySelectorAll<HTMLLIElement>(':scope > .lead-deliverable')) {
-      if (!node.dataset.deliverableId?.startsWith('completion:')) keep.set(node.dataset.deliverableId || '', node);
+      keep.set(node.dataset.deliverableId || '', node);
     }
-    rows.replaceChildren(...entry.items.map(item => keep.get(item.id) || deliverableRow(item, {
-      opener: openerPort, now,
-      showProject: other && !!item.projectPath && item.projectPath !== ports.projectPath,
-    })));
+    const focused = document.activeElement instanceof HTMLButtonElement && rows.contains(document.activeElement)
+      ? document.activeElement : null;
+    let restoreFocus = focused;
+    rows.replaceChildren(...entry.items.map(item => {
+      const previous = keep.get(item.id);
+      if (previous && !changedItems?.has(item.id)) return previous;
+      const row = deliverableRow(item, {
+        opener: openerPort, now,
+        showProject: other && !!item.projectPath && item.projectPath !== ports.projectPath,
+      });
+      if (focused && previous?.contains(focused)) {
+        // Attachments may reorder or disappear. Never move focus to a different file.
+        restoreFocus = [...row.querySelectorAll('button')].find(button =>
+          button.className === focused.className && button.dataset.artifactId === focused.dataset.artifactId)
+          ?? row.querySelector<HTMLButtonElement>('.lead-deliverable__open');
+      }
+      return row;
+    }));
     const status = document.createElement('p');
     status.className = 'coordinator-task-deliverables__status';
     status.setAttribute('role', 'status');
@@ -224,6 +251,7 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
       }));
     } else delete entry.region.dataset.error;
     entry.region.replaceChildren(rows, ...(status.textContent ? [status] : []), ...controls);
+    restoreFocus?.focus({ preventScroll: true });
   }
 
   function refresh() {

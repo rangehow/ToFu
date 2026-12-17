@@ -192,10 +192,13 @@ fn evidence_text(text: &str) -> String {
         .collect()
 }
 
+const SHINGLE_WIDTH: usize = 5;
+type Shingle = [char; SHINGLE_WIDTH];
+
 struct Evidence {
     text: String,
     len: usize,
-    shingles: std::cell::OnceCell<HashSet<[char; 5]>>,
+    shingles: std::cell::OnceCell<HashSet<Shingle>>,
 }
 
 impl Evidence {
@@ -207,12 +210,12 @@ impl Evidence {
         }
     }
 
-    fn shingles(&self) -> &HashSet<[char; 5]> {
+    fn shingles(&self) -> &HashSet<Shingle> {
         self.shingles.get_or_init(|| {
             let chars: Vec<_> = self.text.chars().take(6000).collect();
             chars
-                .windows(5)
-                .map(|window| window.try_into().unwrap())
+                .windows(SHINGLE_WIDTH)
+                .map(|window| std::array::from_fn(|i| window[i]))
                 .collect()
         })
     }
@@ -226,8 +229,11 @@ impl Evidence {
         if short.len == 0 {
             return false;
         }
-        if short.len < 5 || short.text == long.text {
-            return short.text == long.text;
+        if short.text == long.text {
+            return true;
+        }
+        if short.len < SHINGLE_WIDTH {
+            return false;
         }
         if short.len >= 80 && long.text.contains(&short.text) {
             return true;

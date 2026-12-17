@@ -242,6 +242,8 @@ fn every_full_route_literal_is_published() {
     // nonexistent-path probes, and compatibility path aliases used by the
     // auth/liveness boundary.
     let non_routes = [
+        "/api/images/../secret.txt",
+        "/api/images/sub/gen_42.png",
         "/api/v4",
         "/api/v4/conversations//events",
         "/api/v4/conversations/a/b/events",

@@ -16,8 +16,14 @@ pub const GEMINI_WIRE_PROTOCOLS: &[&str] = &[
     "vertex_gemini",
 ];
 
+/// Canonical OpenAI-compatible wire protocols (Chat Completions, non-chat
+/// OpenAI-shaped operations, and local inference servers).
+pub const OPENAI_COMPAT_WIRE_PROTOCOLS: &[&str] =
+    &["openai", "openai_chat", "local", "local_serve"];
+
 /// Canonical native outbound wire protocols accepted for candidate compilation
-/// in `turn_submit` (kept in sync with `ProviderDialect::parse`).
+/// in `turn_submit`, `native_route`, `controls`, `ProviderDialect::parse`, and
+/// `tofu_core_rs::wire::Protocol::parse`.
 pub const SUPPORTED_NATIVE_WIRE_PROTOCOLS: &[&str] = &[
     "openai",
     "openai_chat",

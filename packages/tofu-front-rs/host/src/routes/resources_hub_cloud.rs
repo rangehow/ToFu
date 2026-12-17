@@ -33,6 +33,8 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_to_string_bounded;
 use tofu_knowledge_studio::knowledge::ingest::{py_splitext_ext, PLAIN_EXTENSIONS};
 use tofu_knowledge_studio::knowledge::store_domain::op_sanitize_display_name;
 use tofu_resource_fabric::cloud_drive::{
@@ -2505,59 +2507,61 @@ pub(super) async fn discover_local_candidates(
 
         // 4. Rclone remotes (reads ONLY [section] names and `type = ...`, NEVER reads tokens!)
         let rclone_cfg = home_path.join(".config/rclone/rclone.conf");
-        if let Ok(text) = tokio::fs::read_to_string(&rclone_cfg).await {
-            let mut cur_name: Option<String> = None;
-            let mut cur_type: Option<String> = None;
-            let flush = |name: Option<String>,
-                         rtype: Option<String>,
-                         out: &mut Vec<HubDiscoveryCandidate>,
-                         existing_eps: &BTreeSet<String>| {
-                let Some(remote) = name else { return };
-                if remote.is_empty() {
-                    return;
-                }
-                let ep = format!("rclone://{remote}");
-                let rtype_s = rtype.unwrap_or_else(|| "rclone".into());
-                out.push(HubDiscoveryCandidate {
-                    id: format!("discover-rclone-{}", remote.to_ascii_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")),
-                    category: HubCategory::Storage,
-                    subtype: "rclone".into(),
-                    name: format!("Rclone · {remote}"),
-                    provider: format!("Rclone ({rtype_s})"),
-                    detail: format!("Found rclone remote [{remote}] (type={rtype_s}) in ~/.config/rclone/rclone.conf"),
-                    endpoint: Some(ep.clone()),
-                    mount_path: None,
-                    access_mode: Some(HubAccessMode::ReadWrite),
-                    already_registered: existing_eps.contains(&ep.to_ascii_lowercase()),
-                    tags: vec!["discovered".into(), "rclone".into()],
-                });
-            };
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
-                    flush(
-                        cur_name.take(),
-                        cur_type.take(),
-                        &mut out,
-                        &existing_endpoints,
-                    );
-                    cur_name = Some(trimmed[1..trimmed.len() - 1].trim().to_owned());
-                } else if let Some((k, v)) = trimmed.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("type") {
-                        cur_type = Some(v.trim().to_owned());
-                    }
-                }
-            }
-            flush(
-                cur_name.take(),
-                cur_type.take(),
-                &mut out,
-                &existing_endpoints,
-            );
-        }
+        append_rclone_candidates(rclone_cfg, &existing_endpoints, &mut out).await;
     }
 
     out
+}
+
+async fn append_rclone_candidates(
+    rclone_cfg: PathBuf,
+    existing_endpoints: &BTreeSet<String>,
+    out: &mut Vec<HubDiscoveryCandidate>,
+) {
+    if let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&rclone_cfg, MAX_FRAME_BODY_BYTES)
+    })
+    .await
+    {
+        let mut cur_name: Option<String> = None;
+        let mut cur_type: Option<String> = None;
+        let flush = |name: Option<String>,
+                     rtype: Option<String>,
+                     out: &mut Vec<HubDiscoveryCandidate>,
+                     existing_eps: &BTreeSet<String>| {
+            let Some(remote) = name else { return };
+            if remote.is_empty() {
+                return;
+            }
+            let ep = format!("rclone://{remote}");
+            let rtype_s = rtype.unwrap_or_else(|| "rclone".into());
+            out.push(HubDiscoveryCandidate {
+                id: format!("discover-rclone-{}", remote.to_ascii_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")),
+                category: HubCategory::Storage,
+                subtype: "rclone".into(),
+                name: format!("Rclone · {remote}"),
+                provider: format!("Rclone ({rtype_s})"),
+                detail: format!("Found rclone remote [{remote}] (type={rtype_s}) in ~/.config/rclone/rclone.conf"),
+                endpoint: Some(ep.clone()),
+                mount_path: None,
+                access_mode: Some(HubAccessMode::ReadWrite),
+                already_registered: existing_eps.contains(&ep.to_ascii_lowercase()),
+                tags: vec!["discovered".into(), "rclone".into()],
+            });
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() > 2 {
+                flush(cur_name.take(), cur_type.take(), out, existing_endpoints);
+                cur_name = Some(trimmed[1..trimmed.len() - 1].trim().to_owned());
+            } else if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("type") {
+                    cur_type = Some(v.trim().to_owned());
+                }
+            }
+        }
+        flush(cur_name.take(), cur_type.take(), out, existing_endpoints);
+    }
 }
 
 /// Project owner's Knowledge Base into the Resource Hub `knowledge` pillar.
@@ -3000,5 +3004,63 @@ mod resources_hub_cloud_tests {
             ),
             Err(expected_single)
         );
+    }
+
+    #[tokio::test]
+    async fn resources_hub_cloud_rclone_conf_rejects_symlink_fifo_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = BTreeSet::new();
+
+        let regular = dir.path().join("rclone.conf");
+        std::fs::write(&regular, "[work]\ntype = s3\n").unwrap();
+        let mut out = Vec::new();
+        append_rclone_candidates(regular.clone(), &existing, &mut out).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "discover-rclone-work");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let link = dir.path().join("rclone-link.conf");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            let mut link_out = Vec::new();
+            append_rclone_candidates(link, &existing, &mut link_out).await;
+            assert!(link_out.is_empty(), "symlink rclone.conf must be ignored");
+
+            let fifo = dir.path().join("rclone-fifo.conf");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let mut fifo_out = Vec::new();
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                append_rclone_candidates(fifo.clone(), &existing, &mut fifo_out),
+            )
+            .await
+            {
+                Ok(()) => assert!(fifo_out.is_empty(), "FIFO rclone.conf must be ignored"),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("append_rclone_candidates blocked on FIFO");
+                }
+            }
+        }
+
+        let oversized = dir.path().join("rclone-big.conf");
+        let mut buf = b"[big]\ntype = s3\n".to_vec();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(&oversized, buf).unwrap();
+        let mut big_out = Vec::new();
+        append_rclone_candidates(oversized, &existing, &mut big_out).await;
+        assert!(big_out.is_empty(), "oversized rclone.conf must be ignored");
     }
 }

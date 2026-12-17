@@ -7,6 +7,8 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 use tofu_resource_fabric::supply::{
     ResourceCharter, ResourceStrategy, SupplyHealthLedger, WorkerResourceGrants, CHARTER_NAMESPACE,
     CHARTER_SCHEMA, SUPPLY_HEALTH_NAMESPACE,
@@ -114,9 +116,10 @@ pub(super) async fn read_opencode_free_catalog(
     let path = data_dir
         .join("runtime-catalog-cache")
         .join(format!("opencode_u{owner}.json"));
-    let stamp = tokio::fs::metadata(&path)
+    let stamp = tokio::fs::symlink_metadata(&path)
         .await
         .ok()
+        .filter(std::fs::Metadata::is_file)
         .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
     if let Ok(guard) = opencode_free_catalog_cache().lock() {
         if let Some((cached_stamp, cached)) = guard.get(&path) {
@@ -125,7 +128,15 @@ pub(super) async fn read_opencode_free_catalog(
             }
         }
     }
-    let Ok(bytes) = tokio::fs::read(&path).await else {
+    let path_for_read = path.clone();
+    let Ok(read_result) = crate::spawn_blocking(move || {
+        read_regular_nofollow_bounded(&path_for_read, MAX_FRAME_BODY_BYTES)
+    })
+    .await
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = read_result else {
         if let Ok(mut guard) = opencode_free_catalog_cache().lock() {
             guard.insert(path, (stamp, Vec::new()));
         }
@@ -357,4 +368,76 @@ pub(super) async fn handle_reset_supply_health(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn charter_supply_opencode_catalog_rejects_symlink_fifo_and_oversized() {
+        let valid_json = r#"{"models":[{"id":"free-a","free":true}]}"#;
+
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_cache = ok_dir.path().join("runtime-catalog-cache");
+        std::fs::create_dir_all(&ok_cache).unwrap();
+        let ok_file = ok_cache.join("opencode_u1.json");
+        std::fs::write(&ok_file, valid_json).unwrap();
+        assert_eq!(
+            read_opencode_free_catalog(ok_dir.path(), 1).await,
+            vec!["free-a".to_owned()]
+        );
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let sym_dir = tempfile::tempdir().unwrap();
+            let sym_cache = sym_dir.path().join("runtime-catalog-cache");
+            std::fs::create_dir_all(&sym_cache).unwrap();
+            std::os::unix::fs::symlink(&ok_file, sym_cache.join("opencode_u2.json")).unwrap();
+            assert!(read_opencode_free_catalog(sym_dir.path(), 2)
+                .await
+                .is_empty());
+
+            let fifo_dir = tempfile::tempdir().unwrap();
+            let fifo_cache = fifo_dir.path().join("runtime-catalog-cache");
+            std::fs::create_dir_all(&fifo_cache).unwrap();
+            let fifo = fifo_cache.join("opencode_u3.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                read_opencode_free_catalog(fifo_dir.path(), 3),
+            )
+            .await
+            {
+                Ok(models) => assert!(models.is_empty()),
+                Err(_) => {
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                        .open(&fifo);
+                    panic!("read_opencode_free_catalog blocked on FIFO");
+                }
+            }
+        }
+
+        let big_dir = tempfile::tempdir().unwrap();
+        let big_cache = big_dir.path().join("runtime-catalog-cache");
+        std::fs::create_dir_all(&big_cache).unwrap();
+        let mut buf = valid_json.as_bytes().to_vec();
+        buf.resize(
+            tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES + 1,
+            b' ',
+        );
+        std::fs::write(big_cache.join("opencode_u4.json"), buf).unwrap();
+        assert!(read_opencode_free_catalog(big_dir.path(), 4)
+            .await
+            .is_empty());
+    }
 }

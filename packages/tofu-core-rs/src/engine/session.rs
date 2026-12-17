@@ -1597,6 +1597,7 @@ impl Loop<'_> {
                 .request_messages
                 .clone()
                 .unwrap_or_else(|| self.history.clone());
+            self.ports.tools.project_tool_results(&mut request_msgs);
             if let Some(ephemeral) = &self.ephemeral_turn_context {
                 let already = request_msgs.iter().any(|m| is_ephemeral_turn_context(m));
                 if !already {
@@ -3936,6 +3937,9 @@ impl Loop<'_> {
                     push_hint(&mut meta_notes, format_command_timeout_recovery_suffix());
                 }
             } else if let Some(cycle) = detect_redundant_cycle(&self.tool_call_fingerprints) {
+                if cycle.period == 1 && compaction_meta.is_none() && status == "done" {
+                    self.note_exact_repeat(round, call, &result);
+                }
                 push_hint(
                     &mut meta_notes,
                     &format_redundant_cycle_recovery_suffix(&cycle),
@@ -3958,6 +3962,32 @@ impl Loop<'_> {
             result,
         });
         meta_notes
+    }
+
+    // The cycle detector canonicalizes arguments. A wire reference requires
+    // exact arguments and text across separate rounds.
+    fn note_exact_repeat(&self, round: u32, call: &ToolCall, result: &str) {
+        let Some(prior) = self.trace.tools.last() else {
+            return;
+        };
+        let Some(digest) = self
+            .tool_call_fingerprints
+            .last()
+            .and_then(|f| f.result_sha256)
+        else {
+            return;
+        };
+        if !prior.is_error
+            && prior.round != round
+            && prior.call.id != call.id
+            && prior.call.name == call.name
+            && prior.call.arguments == call.arguments
+            && prior.result == result
+        {
+            self.ports
+                .tools
+                .note_repeated_result(&prior.call.id, call, result, digest);
+        }
     }
 
     /// `_handler_error_result` + `tool_exception_result`: the executor's

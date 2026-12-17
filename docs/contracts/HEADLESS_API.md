@@ -1324,6 +1324,16 @@ server when `--server URL` is passed:
     a successful command on unchanged files. Inspect both results. Each tool
     keeps its own permissions, operation ID and result. A check that depends
     on the edit output needs a subsequent response.
+    Repeating a check can resend a large log on every subsequent request.
+    In native minimal sessions without MCP, consecutive single-call
+    `run_command` rounds with identical arguments still execute independently.
+    When both succeed with identical inline output, the provider can receive
+    a shorter reference for the repeat while the original is visible. This
+    requires a reduction in both bytes and estimated tokens. The request
+    builder rechecks the visible text and call identities after compaction.
+    Failures and changed results stay explicit. Skipping execution could
+    hide a state change, so the session, checkpoints and verification retain
+    both results.
     `coding` adds `glob` and `grep_search` (6 tools);
     `full` mounts the full workspace tool surface. On OpenAI Chat, OpenAI
     Responses, Gemini, and OpenCode Go routes, Anthropic sliding `cache_control`

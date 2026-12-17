@@ -969,6 +969,63 @@ fn openai_text_sse(text: &str) -> String {
 }
 
 #[test]
+fn repeated_checks_execute_twice_but_reuse_visible_output_only_on_the_wire() {
+    let ws = unique_temp_dir("repeated-check");
+    let log: String = (0..12)
+        .map(|i| format!("case {i} passed with the expected result\n"))
+        .collect();
+    std::fs::write(ws.join("log"), &log).unwrap();
+    let args = json!({"command":"echo ran >> runs && cat log"});
+    let (url, captured, server) = spawn_mock_openai_server(vec![
+        openai_tool_call_sse("first", "run_command", &args),
+        openai_tool_call_sse("second", "run_command", &args),
+        openai_tool_call_sse("proof", "run_command", &json!({"command":"cat runs"})),
+        openai_text_sse("Checked twice."),
+    ]);
+    let mut cfg = StandaloneRunConfig::new(ws.clone(), "mock-coder".into(), url, "sk-test".into());
+    cfg.auto_checkpoint = false;
+    let result = AgentRunner::new(cfg)
+        .run_turn(
+            &[Message::text(Role::User, "Run the same check twice.")],
+            None,
+            None,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    server.join().unwrap();
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let receipt = |id: &str| {
+        requests[3]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"] == id)
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    assert_eq!(receipt("proof"), "ran\nran\n");
+    assert_eq!(receipt("first"), log);
+    for id in ["first", "second"] {
+        let raw = result
+            .outcome
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .unwrap();
+        assert_eq!(raw.content, log);
+    }
+    for pair in requests.windows(2) {
+        let prefix = pair[0]["messages"].as_array().unwrap();
+        assert!(pair[1]["messages"].as_array().unwrap().starts_with(prefix));
+    }
+    assert!(receipt("second").len() < log.len());
+    assert!(receipt("second").contains("same output"));
+    std::fs::remove_dir_all(ws).unwrap();
+}
+
+#[test]
 fn lean_edit_and_check_share_a_reply_without_losing_either_receipt() {
     let ws = unique_temp_dir("ordered-batch");
     std::fs::write(ws.join("factor"), "old\n").unwrap();

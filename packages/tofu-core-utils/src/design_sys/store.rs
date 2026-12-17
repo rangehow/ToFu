@@ -3,7 +3,6 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
@@ -68,32 +67,7 @@ pub fn validate_ext(name: &str) -> CoreUtilsResult<String> {
 pub use tofu_bytes_util::sha256_hex;
 
 pub fn write_bytes_atomic(dest: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let tmp_name = format!(
-        ".tmp.{}.{}.part",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(data)?;
-        f.flush()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    crate::json_store::write_bytes_atomic_with_mode(dest, data, 0o644)
 }
 
 pub struct StoreBytesOutcome {
@@ -348,5 +322,56 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(mat2["tier"], "existing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_write_bytes_atomic_refuses_symlinks_and_sets_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        let link = dir.path().join("asset.txt");
+        symlink(&victim, &link).unwrap();
+
+        let err = write_bytes_atomic(&link, b"clobber").expect_err("symlink target must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+
+        let dangling = dir.path().join("dangling.txt");
+        let absent = dir.path().join("absent.txt");
+        symlink(&absent, &dangling).unwrap();
+        let err =
+            write_bytes_atomic(&dangling, b"clobber").expect_err("dangling symlink must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!absent.exists());
+        assert!(fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let regular = dir.path().join("nested").join("ok.txt");
+        write_bytes_atomic(&regular, b"v1").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"v1");
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        write_bytes_atomic(&regular, b"v2").unwrap();
+        assert_eq!(fs::read(&regular).unwrap(), b"v2");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.ends_with(".tmp") || n.ends_with(".part")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temps: {leftovers:?}");
     }
 }

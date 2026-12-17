@@ -24,6 +24,8 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+use tofu_core_utils::json_store::read_regular_nofollow_bounded;
 use tofu_resource_fabric::{
     cloud_drive::CloudDriveDriver,
     gdrive::{
@@ -164,8 +166,9 @@ fn active_gdrive_token(
     config_dir: &Path,
     cancel: &CancelToken,
 ) -> Result<(String, DriveAccessScope), &'static str> {
-    let config = std::fs::read(config_dir.join("gdrive-oauth.json"))
-        .map_err(|_| "Connect Google Drive in Resources first.")?;
+    let config =
+        read_regular_nofollow_bounded(&config_dir.join("gdrive-oauth.json"), MAX_FRAME_BODY_BYTES)
+            .map_err(|_| "Connect Google Drive in Resources first.")?;
     let client = GdriveOAuthClient::from_json(&config)?;
     let key = ctx.owner_user_id.to_string();
     let query =
@@ -1836,5 +1839,89 @@ pub(in crate::engine::tools) mod tests {
                 "list must skip FIFO: {list_out}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w32_active_gdrive_token_rejects_symlink_fifo_and_oversize() {
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
+
+        let db = TestDb::start("gdrive-w32", 7);
+        let client = db.client();
+        let config_dir = db.root.join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let target = db.root.join("target-oauth.json");
+        fs::write(&target, b"{}").unwrap();
+        let oauth_path = config_dir.join("gdrive-oauth.json");
+        symlink(&target, &oauth_path).unwrap();
+
+        let host = McpHostClient::new(db.root.join("unused-mcp-helper"));
+        let cancel = CancelToken::new();
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "c",
+            task_id: "t",
+            turn_id: "u",
+            call_id: "k",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        assert_eq!(
+            active_gdrive_token(&ctx, &host, &config_dir, &cancel),
+            Err("Connect Google Drive in Resources first."),
+            "symlink gdrive-oauth.json must not be read"
+        );
+
+        fs::remove_file(&oauth_path).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&oauth_path)
+            .status()
+            .unwrap()
+            .success());
+        let client_bg = Arc::clone(&client);
+        let cfg_bg = config_dir.clone();
+        let mcp_bg = db.root.join("unused-mcp-helper");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let host_bg = McpHostClient::new(mcp_bg);
+            let cancel_bg = CancelToken::new();
+            let ctx_bg = StorageToolContext {
+                client: &client_bg,
+                owner_user_id: 7,
+                conversation_id: "c",
+                task_id: "t",
+                turn_id: "u",
+                call_id: "k",
+                frame_id: 0,
+                pending_subframe_folds: None,
+            };
+            let _ = tx.send(active_gdrive_token(&ctx_bg, &host_bg, &cfg_bg, &cancel_bg));
+        });
+        let fifo_res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&oauth_path);
+                panic!("active_gdrive_token blocked on FIFO");
+            }
+        };
+        assert_eq!(fifo_res, Err("Connect Google Drive in Resources first."));
+
+        fs::remove_file(&oauth_path).unwrap();
+        fs::File::create(&oauth_path)
+            .unwrap()
+            .set_len((MAX_FRAME_BODY_BYTES + 1) as u64)
+            .unwrap();
+        assert_eq!(
+            active_gdrive_token(&ctx, &host, &config_dir, &cancel),
+            Err("Connect Google Drive in Resources first."),
+            "oversized gdrive-oauth.json must not be read"
+        );
     }
 }

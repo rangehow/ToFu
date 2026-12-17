@@ -565,12 +565,31 @@ export function formatShortSourceLoc(rawPath: string | null | undefined, line?: 
 
 const NOISY_LOG_BULLET_RE = /^\[(?:added|modified|deleted)\]\s+(?:results|logs|checkpoints|runs|outputs?)\/.*\.log\b/i;
 
+/** A rating is reviewer text. Only an explicit source-check verdict earns a pass. */
+export function paperCheckStatus(ms: PaperManuscriptOverview) {
+  const health = ms.check_health;
+  if (health.open_blocker_count > 0) {
+    return { tone: 'bad', label: t('paper.showcase.healthBlockers', { count: health.open_blocker_count }) };
+  }
+  if (ms.compile_status === 'error') return { tone: 'bad', label: t('paper.showcase.statusError') };
+  if (health.warning_count > 0) {
+    return { tone: 'warn', label: t('paper.showcase.healthWarnings', { count: health.warning_count }) };
+  }
+  if (health.passed_checks !== true) return { tone: 'warn', label: t('toolCard.check.unknown') };
+  return { tone: 'good', label: t('paper.showcase.healthPass') };
+}
+
+export function emptyChecksLabel(ms: PaperManuscriptOverview): string {
+  const status = paperCheckStatus(ms);
+  return status.tone === 'good' ? t('paper.fastRead.noIssues') : status.label;
+}
+
 /**
  * Clean and deduplicate a reading-guide step's summary and bullet list.
  * Drops bullets identical to the summary and separates noisy `.log` entries in
  * `recent_iteration` when there are more informative paper edits.
  */
-export function presentGuideStep(step: ReadingGuideStep): {
+export function presentGuideStep(step: ReadingGuideStep, ms?: PaperManuscriptOverview): {
   summary: string;
   bullets: string[];
   hiddenCount: number;
@@ -599,7 +618,7 @@ export function presentGuideStep(step: ReadingGuideStep): {
   // Only synthesize an "empty" summary when there are neither summary nor bullets.
   if (!summary && cleanedBullets.length === 0) {
     if (step.id === 'recent_iteration') summary = t('paper.fastRead.noRecentChanges');
-    else if (step.id === 'open_review_items') summary = t('paper.fastRead.noIssues');
+    else if (step.id === 'open_review_items') summary = ms ? emptyChecksLabel(ms) : t('toolCard.check.unknown');
   }
 
   const droppedLogs = rawBullets.length - sourceBullets.length;

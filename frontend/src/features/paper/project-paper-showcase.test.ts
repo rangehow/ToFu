@@ -12,6 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { featureRegistry } from '../../feature-registry';
+import { t } from '../../i18n';
 import {
   clearPaperProjectOverviewCaches,
   fetchPaperProjectsList,
@@ -371,6 +372,34 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(host.firstElementChild).toBe(existingBoard);
     expect(host.querySelector('[data-paper-showcase]')).toBeNull();
     showcase.destroy();
+  });
+
+  it('does not turn a PDF, a review rating or missing issue details into a passed check', async () => {
+    const ms = makeManuscript({ venue_hint: null, main_tex_path: null, source_files: [] });
+    ms.check_health = {
+      ...ms.check_health, review_score: 'Reject', review_summary: null,
+      open_blocker_count: 0, warning_count: 0, passed_checks: false, issues: [],
+    };
+    ms.reading_guide[4] = { ...ms.reading_guide[4]!, status: 'empty', summary: '', bullets: [] };
+    const overview = makePaperOverview([ms]);
+    mockFetchJson(() => ({ body: overview }));
+    const host = document.createElement('div');
+    document.body.append(host);
+    const showcase = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world', attachTo: host });
+    await flushMicrotasks();
+    const unknown = t('toolCard.check.unknown');
+    expect(showcase.el.querySelector('.pps-cover-sheet-badge')?.textContent).toBe('PDF');
+    expect(showcase.el.querySelector('[data-step-id="open_review_items"]')?.textContent).toContain(unknown);
+    expect(showcase.el.querySelector('.pps-metric-pill[data-tone="good"]')).toBeNull();
+    showcase.el.querySelector<HTMLButtonElement>('[data-showcase-tab="checks"]')!.click();
+    expect(showcase.el.querySelector('.pps-empty-inline')?.textContent).toBe(unknown);
+    showcase.destroy();
+
+    setActiveProjectPaper(overview, { manuscriptId: ms.id, guideView: 'checks' });
+    const fragment = document.createDocumentFragment();
+    renderProjectFastReadGuide(fragment, { onRerender() {}, onSwitchManuscript() {}, onRefreshed() {} });
+    expect(fragment.querySelector('.pfr-metric[data-tone="good"]')).toBeNull();
+    expect(fragment.querySelector('.pfr-empty')?.textContent).toBe(unknown);
   });
 
   it('renders compact coordinator strip by default, expands into tabbed showcase, switches manuscripts, and dispatches exact deep-link handoffs', async () => {

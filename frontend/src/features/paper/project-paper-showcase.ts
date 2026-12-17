@@ -52,6 +52,8 @@ import {
   localizedGuideStepTitle,
   mountVisualAssetPreview,
   normalizeCheckIssues,
+  emptyChecksLabel,
+  paperCheckStatus,
   presentGuideStep,
   type ClassifiedProjectManuscripts,
 } from './project-paper-presenter';
@@ -215,26 +217,12 @@ export function createProjectPaperShowcase(
   }
 
   function makeHealthPill(ms: PaperManuscriptOverview, showPass: boolean): HTMLElement | null {
+    const status = paperCheckStatus(ms);
+    if (!showPass && status.tone === 'good') return null;
     const pill = document.createElement('span');
     pill.className = 'pps-metric-pill';
-    if (ms.check_health.open_blocker_count > 0) {
-      pill.dataset.tone = 'bad';
-      pill.textContent = t('paper.showcase.healthBlockers', { count: ms.check_health.open_blocker_count });
-      return pill;
-    }
-    if (ms.check_health.warning_count > 0) {
-      pill.dataset.tone = 'warn';
-      pill.textContent = t('paper.showcase.healthWarnings', { count: ms.check_health.warning_count });
-      return pill;
-    }
-    if (ms.compile_status === 'error') {
-      pill.dataset.tone = 'bad';
-      pill.textContent = t('paper.showcase.statusError');
-      return pill;
-    }
-    if (!showPass) return null;
-    pill.dataset.tone = 'good';
-    pill.textContent = t('paper.showcase.healthPass');
+    pill.dataset.tone = status.tone;
+    pill.textContent = status.label;
     return pill;
   }
 
@@ -468,7 +456,7 @@ export function createProjectPaperShowcase(
       img.alt = t('paper.showcase.coverAlt');
     } else {
       const sheet = el('div', 'pps-cover-sheet', coverStage);
-      el('span', 'pps-cover-sheet-badge', sheet).textContent = ms.venue_hint || t('paper.showcase.sourcePreviewBadge');
+      el('span', 'pps-cover-sheet-badge', sheet).textContent = ms.venue_hint || (!ms.main_tex_path && ms.pdf_rel_path ? 'PDF' : t('paper.showcase.sourcePreviewBadge'));
       el('strong', 'pps-cover-sheet-title', sheet).textContent = display.title;
       if (ms.authors.length) {
         el('span', 'pps-cover-sheet-authors', sheet).textContent = ms.authors.slice(0, 3).join(', ');
@@ -534,7 +522,6 @@ export function createProjectPaperShowcase(
     }
     if (ms.check_health.review_score) {
       const scorePill = el('span', 'pps-metric-pill', statsLine);
-      scorePill.dataset.tone = 'good';
       scorePill.textContent = ms.check_health.review_venue
         ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`
         : ms.check_health.review_score;
@@ -636,7 +623,7 @@ export function createProjectPaperShowcase(
     const list = el('ol', 'pps-guide-list', panel);
     list.setAttribute('aria-label', t('paper.showcase.guideTitle'));
     for (const step of ms.reading_guide) {
-      const presented = presentGuideStep(step);
+      const presented = presentGuideStep(step, ms);
       const li = el('li', 'pps-guide-item', list);
       const btn = el('button', 'pps-guide-step', li);
       btn.type = 'button';
@@ -738,7 +725,7 @@ export function createProjectPaperShowcase(
       el('p', 'pps-review-summary', panel).textContent = formatPaperProse(ms.check_health.review_summary);
     }
     if (!issues.length) {
-      el('div', 'pps-empty-inline', panel).textContent = t('paper.fastRead.noIssues');
+      el('div', 'pps-empty-inline', panel).textContent = emptyChecksLabel(ms);
       return;
     }
     const list = el('ul', 'pps-issue-list', panel);

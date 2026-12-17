@@ -2239,10 +2239,15 @@ impl BlockStore {
     /// encoded length and the directory its rename named, which the caller
     /// barriers: the shard directory (the caller ensured it), or, once that
     /// refused a name, the shard's overflow leaf.
-    fn write_loose_placed(&self, id: BlockId, payload: &[u8]) -> io::Result<(u64, PathBuf)> {
+    fn write_loose_placed(
+        &self,
+        id: BlockId,
+        payload: &[u8],
+        root_published: Option<&Mutex<bool>>,
+    ) -> io::Result<(u64, PathBuf)> {
         if !self.shard_overflowed(id.0[0]) {
             let directory = self.shard_directory(id);
-            match self.write_loose_synced(id, payload, &directory, &self.path(id)) {
+            match self.write_loose_synced(id, payload, &directory, &self.path(id), root_published) {
                 Ok(encoded_len) => return Ok((encoded_len, directory)),
                 Err(LooseWriteFailure::Failed(error)) => return Err(error),
                 Err(LooseWriteFailure::NameRefused(error)) => {
@@ -2252,7 +2257,7 @@ impl BlockStore {
         }
         let leaf = self.ensure_overflow_leaf(id)?;
         let encoded_len = self
-            .write_loose_synced(id, payload, &leaf, &self.overflow_path(id))
+            .write_loose_synced(id, payload, &leaf, &self.overflow_path(id), root_published)
             .map_err(LooseWriteFailure::into_error)?;
         Ok((encoded_len, leaf))
     }
@@ -2361,39 +2366,52 @@ impl BlockStore {
 
     fn ensure_shard(&self, id: BlockId) -> io::Result<PathBuf> {
         let shard = self.shard_directory(id);
-        let mut needs_barrier = self.unpublished_shards[usize::from(id.0[0])]
+        let mut created = self.prepare_shard(id.0[0], &shard)?;
+        self.publish_shard_names(*created)?;
+        *created = false;
+        Ok(shard)
+    }
+
+    /// Return the creation mark under its lock. Keep it set on every error
+    /// until a root barrier has covered this name.
+    fn prepare_shard(&self, byte: u8, shard: &Path) -> io::Result<std::sync::MutexGuard<'_, bool>> {
+        let mut needs_barrier = self.unpublished_shards[usize::from(byte)]
             .lock()
             .map_err(|_| io::Error::other("block shard creation lock poisoned"))?;
-        match self.vfs.create_dir(&shard) {
+        match self.vfs.create_dir(shard) {
             Ok(()) => *needs_barrier = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if self.vfs.metadata(&shard)? != FileKind::Directory {
+                if self.vfs.metadata(shard)? != FileKind::Directory {
                     return Err(invalid_data("block shard is not a real directory"));
                 }
             }
             Err(error) => return Err(error),
         }
-        let inherited = || {
-            self.inherited_shards_published
-                .lock()
-                .map_err(|_| io::Error::other("block root publication lock poisoned"))
-        };
-        if *needs_barrier {
-            // New shards publish independently and their sync also covers
-            // all names inherited at open. A failure leaves the mark set.
+        Ok(needs_barrier)
+    }
+
+    fn inherited_shards(&self) -> io::Result<std::sync::MutexGuard<'_, bool>> {
+        self.inherited_shards_published
+            .lock()
+            .map_err(|_| io::Error::other("block root publication lock poisoned"))
+    }
+
+    fn publish_shard_names(&self, created: bool) -> io::Result<()> {
+        if created {
+            // One sync publishes every new shard in the batch as well as
+            // all names inherited at open.
             sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
-            *needs_barrier = false;
-            *inherited()? = true;
+            *self.inherited_shards()? = true;
         } else {
             // Only the first writer into a preexisting shard after reopen
             // may need this sync. Other writers share its successful result.
-            let mut published = inherited()?;
+            let mut published = self.inherited_shards()?;
             if !*published {
                 sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
                 *published = true;
             }
         }
-        Ok(shard)
+        Ok(())
     }
 
     pub(crate) fn note_relink(&self, id: BlockId) {
@@ -2681,7 +2699,7 @@ impl BlockStore {
         id: BlockId,
         payload: &[u8],
     ) -> io::Result<bool> {
-        let written = self.write_loose_placed(id, payload);
+        let written = self.write_loose_placed(id, payload, None);
         if self.shard_overflowed(id.0[0]) {
             // This rename, or the racing copy's that won it, waits for the
             // shard's next barrier, which must cover the overflow leaf.
@@ -2826,7 +2844,7 @@ impl BlockStore {
         if !self.shard_overflowed(id.0[0]) {
             self.ensure_shard(id)?;
         }
-        let (encoded_len, directory) = self.write_loose_placed(id, payload)?;
+        let (encoded_len, directory) = self.write_loose_placed(id, payload, None)?;
         sync_directory_barrier(self.vfs.as_ref(), &directory)?;
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
@@ -4455,19 +4473,97 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Hash shards are independent directories, so a VFS that admits
-    /// concurrent file publication runs every shard but the first on its own
-    /// scoped thread while the caller takes the first; a refused spawn runs
-    /// its shard on the caller instead. Every shard finishes before the first
-    /// error in shard order is returned, and a worker panic resumes here.
+    /// Create new primary directories in shard order, holding their creation
+    /// marks until one root barrier covers the set. Other batches take the
+    /// same lock order. Overflow placement has its own parent barriers.
     fn publish_loose_shards(
         &self,
         shards: &BTreeMap<PathBuf, LooseShardBatch>,
         stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
+        let mut created = Vec::new();
+        let mut primary = false;
+        for (directory, batch) in shards {
+            let Some((id, _)) = batch.payloads.first() else {
+                continue;
+            };
+            if self.shard_overflowed(id.0[0]) {
+                continue;
+            }
+            if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "loose batch stopped before shard creation",
+                ));
+            }
+            primary = true;
+            let mark = self.prepare_shard(id.0[0], directory)?;
+            if *mark {
+                created.push(mark);
+            }
+        }
+        if !primary || (created.is_empty() && *self.inherited_shards()?) {
+            return self.publish_loose_files(shards, stop, None);
+        }
+        let publish = move || -> io::Result<()> {
+            self.publish_shard_names(!created.is_empty())?;
+            for mut mark in created {
+                *mark = false;
+            }
+            Ok(())
+        };
+        if !self.vfs.supports_concurrent_file_publication() {
+            publish()?;
+            return self.publish_loose_files(shards, stop, None);
+        }
+
+        // Only a temporary file can precede its parent barrier. Hold this
+        // guard before starting the workers and release it before joining
+        // them, including on error, so none can expose a premature rename.
+        let published = Mutex::new(false);
+        let component = crate::fsync_stats::current_component();
+        std::thread::scope(|scope| {
+            let mut ready = published
+                .lock()
+                .map_err(|_| io::Error::other("loose root barrier lock poisoned"))?;
+            let worker = std::thread::Builder::new()
+                .name("tofu-db-loose".to_owned())
+                .spawn_scoped(scope, || {
+                    crate::fsync_stats::set_current_component(component);
+                    self.publish_loose_files(shards, stop, Some(&published))
+                });
+            let root = publish();
+            *ready = root.is_ok();
+            drop(ready);
+            match worker {
+                Ok(worker) => {
+                    let files = worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    root.and(files)
+                }
+                Err(_) => {
+                    root?;
+                    self.publish_loose_files(shards, stop, None)
+                }
+            }
+        })
+    }
+
+    /// Hash shards are independent directories, so a VFS that admits
+    /// concurrent file publication runs every shard but the first on its own
+    /// scoped thread while the caller takes the first; a refused spawn runs
+    /// its shard on the caller instead. Every shard finishes before the first
+    /// error in shard order is returned, and a worker panic resumes here.
+    fn publish_loose_files(
+        &self,
+        shards: &BTreeMap<PathBuf, LooseShardBatch>,
+        stop: Option<&AtomicBool>,
+        root_published: Option<&Mutex<bool>>,
+    ) -> io::Result<()> {
         if shards.len() < 2 || !self.vfs.supports_concurrent_file_publication() {
             return shards.iter().try_for_each(|(directory, batch)| {
-                self.publish_loose_shard(directory, batch, stop)
+                self.publish_loose_shard(directory, batch, stop, root_published)
             });
         }
         let component = crate::fsync_stats::current_component();
@@ -4480,12 +4576,13 @@ impl BlockStore {
                         .name("tofu-db-loose".to_owned())
                         .spawn_scoped(scope, move || {
                             crate::fsync_stats::set_current_component(component);
-                            self.publish_loose_shard(directory, batch, stop)
+                            self.publish_loose_shard(directory, batch, stop, root_published)
                         })
                         .map_err(|_| (directory, batch))
                 })
                 .collect::<Vec<_>>();
-            let mut outcome = self.publish_loose_shard(first_directory, first_batch, stop);
+            let mut outcome =
+                self.publish_loose_shard(first_directory, first_batch, stop, root_published);
             for worker in workers {
                 let result = match worker {
                     Ok(handle) => {
@@ -4496,7 +4593,9 @@ impl BlockStore {
                             .join()
                             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                     }
-                    Err((directory, batch)) => self.publish_loose_shard(directory, batch, stop),
+                    Err((directory, batch)) => {
+                        self.publish_loose_shard(directory, batch, stop, root_published)
+                    }
                 };
                 if outcome.is_ok() {
                     outcome = result;
@@ -4517,8 +4616,9 @@ impl BlockStore {
         directory: &Path,
         batch: &LooseShardBatch,
         stop: Option<&AtomicBool>,
+        mut root_published: Option<&Mutex<bool>>,
     ) -> io::Result<()> {
-        let mut shard_ready = false;
+        let mut synced = HashSet::new();
         let mut publish_directory = false;
         // Overflow leaves this batch renamed into or synced a file in.
         let mut publish_leaves = BTreeSet::new();
@@ -4569,13 +4669,12 @@ impl BlockStore {
                     published_in(path.parent().expect("a loose file has its directory"));
                 }
                 None => {
-                    if !shard_ready {
-                        if !self.shard_overflowed(id.0[0]) {
-                            self.ensure_shard(*id)?;
-                        }
-                        shard_ready = true;
+                    let (encoded_len, written) =
+                        self.write_loose_placed(*id, payload, root_published.take())?;
+                    // Both callers group their marks from ordered block IDs.
+                    if batch.sync_only.binary_search(id).is_ok() {
+                        synced.insert(*id);
                     }
-                    let (encoded_len, written) = self.write_loose_placed(*id, payload)?;
                     self.blocks_written.fetch_add(1, Ordering::Relaxed);
                     self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
                     if batch.notify_gc {
@@ -4586,6 +4685,11 @@ impl BlockStore {
             }
         }
         for id in &batch.sync_only {
+            // A fresh write synced its creating handle before rename. Marks
+            // on verified pre-existing files still require their own sync.
+            if synced.contains(id) {
+                continue;
+            }
             let path = match self.loose_metadata(*id)? {
                 Some((path, FileKind::File)) => path,
                 Some((_, FileKind::Directory)) => {
@@ -4598,10 +4702,24 @@ impl BlockStore {
             }
         }
         if publish_directory {
+            // A worker reusing only existing files never waited at a rename.
+            Self::wait_for_shard_root(root_published)?;
             sync_directory_barrier(self.vfs.as_ref(), directory)?;
         }
         for leaf in &publish_leaves {
             sync_directory_barrier(self.vfs.as_ref(), leaf)?;
+        }
+        Ok(())
+    }
+
+    fn wait_for_shard_root(root_published: Option<&Mutex<bool>>) -> io::Result<()> {
+        if let Some(published) = root_published {
+            let ready = published
+                .lock()
+                .map_err(|_| io::Error::other("loose root barrier lock poisoned"))?;
+            if !*ready {
+                return Err(io::Error::other("loose root publication failed"));
+            }
         }
         Ok(())
     }
@@ -4616,6 +4734,7 @@ impl BlockStore {
         payload: &[u8],
         directory: &Path,
         destination: &Path,
+        root_published: Option<&Mutex<bool>>,
     ) -> Result<u64, LooseWriteFailure> {
         let temporary = new_temporary_block_path(directory);
         let encoded = encoded_block(id, payload).map_err(LooseWriteFailure::Failed)?;
@@ -4641,6 +4760,7 @@ impl BlockStore {
             self.store_format
                 .record_loose_block_version(block_version, destination)
                 .map_err(LooseWriteFailure::Failed)?;
+            Self::wait_for_shard_root(root_published).map_err(LooseWriteFailure::Failed)?;
             self.vfs
                 .rename(&temporary, destination)
                 .map_err(LooseWriteFailure::naming)

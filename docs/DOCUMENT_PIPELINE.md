@@ -1,5 +1,37 @@
 # Document writing pipeline
 
+## Evidence and revision identity in the resident paper job
+
+A model could quote a number from a different experiment, invent a source or
+declare its own prose to be strong evidence. The native `research_document`
+job now uses the pure checks in `tofu-research::research::document`.
+A dossier fact has a unique ID and a contiguous quote from the named results
+or survey. Bibliographic metadata stays outside this index. The evidence
+call receives the idea and the accepted quotes. Strong and moderate findings
+reference result IDs, including for null findings and refutations. The engine
+reconstructs the supporting text and checks the claim's numeric tokens against
+those quotes. This checks provenance. Reviewers still judge causal interpretation,
+scope, whether a quotation is representative and whether evidence is sufficient.
+
+Weak and unsupported ideas require a comparison, a metric and an observation
+that would falsify the hypothesis. Only the limitations context receives these
+as open experiments. Call `research_document` with just the returned `task_id`
+to read the current stage, errors, evidence and `experiment_requests` from the
+owner's existing record, including when the evidence stage fails. This operation
+does not launch work. A proposed experiment requires a separate protocol decision.
+
+A review rollback used to replace only the section list, leaving the later PDF
+and reports in place. Each draft now renders under its section digest within
+the same task. The retained review snapshot groups the draft, render, blind
+result and PC decision. Delivery rechecks the source links, selected revision,
+TeX and PDF hashes and bibliography bytes before writing the selected edition
+and its manifest. A resumed run without matching evidence or build identity
+fails closed. An identical first draft records a skipped comparison with no
+invented wins. A blocking layout finding remaining after repair stops rendering.
+Qualitative comparison figures reflow into stacked responses in narrow columns
+using the actual TeX line width. Shrinking a full-width graphic also shrank
+the labels. The visual fixture compiles both arrangements.
+
 > **Status (2026-12-15): ACL main-conference publication-grade pure-Rust Paper Studio,
 > 12-archetype pure-vector visual engine, quantitative PDF/PNG visual self-audit, and
 > autonomous document pipeline; historical Python paths below remain retired.**

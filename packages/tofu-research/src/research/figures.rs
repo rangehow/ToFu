@@ -3624,9 +3624,8 @@ pub struct QualitativeCaseSpec {
     pub palette: Option<String>,
 }
 
-/// Render a publication-grade side-by-side qualitative case study / error analysis box
-/// with equalized left/right card heights, inset vertical accent stripes, crisp verdict
-/// dividers with `×`/`✓` icons, and pure-TikZ portability across every venue template.
+/// Stack the prompt and responses at column width. Full-width displays keep
+/// side-by-side responses. The column padding matches the TikZ node insets.
 pub fn render_qualitative_case_tex(spec: &QualitativeCaseSpec) -> String {
     let total_w = spec.width_cm.unwrap_or(14.8);
     let col_w = (total_w - 0.48) * 0.5;
@@ -3653,11 +3652,22 @@ pub fn render_qualitative_case_tex(spec: &QualitativeCaseSpec) -> String {
     let inner_card_h = (0.70 + (max_lines as f64) * 0.36).clamp(1.90, 4.80);
 
     format!(
-        "\\begin{{tikzpicture}}[font=\\sffamily\\footnotesize]\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintGray, draw=tofuBorder, line width=0.75pt, text width={inner_w:.2}cm, align=left, inner xsep=8pt, inner ysep=6.5pt] (qprompt) at (0, 0) {{\\textbf{{\\color{{tofuInk}}{}:}} {}}};\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintCoral!42, draw=tofuAccent!65, line width=0.8pt, text width={col_inner_w:.2}cm, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuAccent] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=north west] (qbase) at ([yshift=-0.30cm]qprompt.south west) {{\\parbox[t][{inner_card_h:.2}cm][s]{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuAccent}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuAccent!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuLoss}}$\\times$\\; {}}}}}}};\n\
-           \\node[rectangle, rounded corners=4pt, fill=tofuTintBlue!48, draw=tofuPrimary!75, line width=0.85pt, text width={col_inner_w:.2}cm, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuPrimary] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=north east] (qours) at ([yshift=-0.30cm]qprompt.south east) {{\\parbox[t][{inner_card_h:.2}cm][s]{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuPrimary}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuPrimary!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuGain}}$\\checkmark$\\; {}}}}}}};\n\
-         \\end{{tikzpicture}}",
+        "\\begingroup%\n\
+           \\ifdim\\linewidth<{total_w:.2}cm\\relax\n\
+             \\edef\\tofuPromptWidth{{\\the\\dimexpr\\linewidth-16pt\\relax}}%\n\
+             \\edef\\tofuCardWidth{{\\the\\dimexpr\\linewidth-18pt\\relax}}%\n\
+             \\def\\tofuAnswerAnchor{{north west}}\\def\\tofuAnswerTarget{{qbase.south west}}%\n\
+             \\def\\tofuCaseBox{{\\parbox[t]}}%\n\
+           \\else\n\
+             \\def\\tofuPromptWidth{{{inner_w:.2}cm}}\\def\\tofuCardWidth{{{col_inner_w:.2}cm}}%\n\
+             \\def\\tofuAnswerAnchor{{north east}}\\def\\tofuAnswerTarget{{qprompt.south east}}%\n\
+             \\def\\tofuCaseBox{{\\parbox[t][{inner_card_h:.2}cm][s]}}%\n\
+           \\fi%\n\
+           \\begin{{tikzpicture}}[font=\\sffamily\\footnotesize]\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintGray, draw=tofuBorder, line width=0.75pt, text width=\\tofuPromptWidth, align=left, inner xsep=8pt, inner ysep=6.5pt] (qprompt) at (0, 0) {{\\textbf{{\\color{{tofuInk}}{}:}} {}}};\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintCoral!42, draw=tofuAccent!65, line width=0.8pt, text width=\\tofuCardWidth, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuAccent] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=north west] (qbase) at ([yshift=-0.30cm]qprompt.south west) {{\\tofuCaseBox{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuAccent}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuAccent!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuLoss}}$\\times$\\; {}}}}}}};\n\
+           \\node[rectangle, rounded corners=4pt, fill=tofuTintBlue!48, draw=tofuPrimary!75, line width=0.85pt, text width=\\tofuCardWidth, align=left, inner xsep=9pt, inner ysep=7pt, path picture={{\\fill[tofuPrimary] (path picture bounding box.south west) rectangle ([xshift=3.0pt]path picture bounding box.north west);}}, anchor=\\tofuAnswerAnchor] (qours) at ([yshift=-0.30cm]\\tofuAnswerTarget) {{\\tofuCaseBox{{\\linewidth}}{{\\raggedright\\textbf{{\\color{{tofuPrimary}}{}}}\\\\[3.5pt]{}\\par\\vfill\\noindent{{\\color{{tofuPrimary!35}}\\rule{{\\linewidth}}{{0.4pt}}}}\\\\[3pt]{{\\scriptsize\\bfseries\\color{{tofuGain}}$\\checkmark$\\; {}}}}}}};\n\
+         \\end{{tikzpicture}}%\n\\endgroup",
         tex_escape_math_aware(&spec.prompt_header),
         tex_escape_math_aware(&spec.prompt_body),
         tex_escape_math_aware(&spec.baseline_title),

@@ -332,6 +332,58 @@ fn source_io_failure_repays_window_ownership_without_changing_prior_reads() {
 }
 
 #[test]
+fn cold_streamed_leaves_keep_order_across_windows_and_stop_on_visitor_error() {
+    use std::ops::ControlFlow;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cold");
+    let mut db = EntityDatabase::initialize(&path).unwrap();
+    let count = (2 * MAX_ENTITY_RANGE_ROWS + 1) as u16;
+    let mut tx = db.begin(7, 11).unwrap();
+    for i in 0..count {
+        db.put(&mut tx, key(i), i.to_be_bytes().repeat(128))
+            .unwrap();
+    }
+    db.commit(tx).unwrap();
+    db.checkpoint().unwrap();
+    drop(db);
+    for direction in [ScanDirection::Forward, ScanDirection::Reverse] {
+        let db = EntityDatabase::open(&path).unwrap();
+        let snapshot = db.begin_read(7, 11).unwrap();
+        let mut seen = 0;
+        snapshot
+            .scan_prefix(&db, "range-demand", b"", direction, |k, value| {
+                let i = if direction == ScanDirection::Forward {
+                    seen
+                } else {
+                    count - seen - 1
+                };
+                assert_eq!(k, i.to_be_bytes());
+                assert_eq!(value, i.to_be_bytes().repeat(128));
+                seen += 1;
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert_eq!(seen, count);
+        drop(snapshot);
+        drop(db);
+        let db = EntityDatabase::open(&path).unwrap();
+        let snapshot = db.begin_read(7, 11).unwrap();
+        let mut seen = 0;
+        let error = snapshot
+            .scan_prefix(&db, "range-demand", b"", direction, |_, _| {
+                seen += 1;
+                if seen == MAX_ENTITY_RANGE_ROWS + 1 {
+                    return Err(io::Error::other("stop after first window"));
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stop after first window");
+        assert_eq!(seen, MAX_ENTITY_RANGE_ROWS + 1);
+    }
+}
+
+#[test]
 fn streaming_prefix_preserves_binary_boundaries_order_and_early_exit() {
     use std::ops::ControlFlow;
     let mut db = database();

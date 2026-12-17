@@ -82,6 +82,26 @@ fn checkpoint_publishes_the_synced_tip_and_manifest_in_one_generation() {
 }
 
 #[test]
+fn fresh_checkpoint_indexes_the_logged_envelopes_without_redecoding_the_segment() {
+    let (vfs, mut db) = fixture();
+    db.merge_overlay_fully().unwrap();
+    let before = crate::history::decode_work();
+    db.checkpoint().unwrap();
+    assert_eq!(crate::history::decode_work().since(before).attempts, 0);
+    let manifest = db.writer_engine().unwrap().history_manifest().unwrap();
+    let blocks = db.writer_engine().unwrap().block_store_shared();
+    for reference in &manifest.segments {
+        let source = blocks.get(reference.block_id).unwrap();
+        let rebuilt = crate::history_payload::SegmentIndex::build(&source, reference).unwrap();
+        let stored = blocks
+            .get(reference.payload_index_block_id.unwrap())
+            .unwrap();
+        assert_eq!(stored, rebuilt.encode().unwrap());
+    }
+    check(&open_durable(&vfs), false);
+}
+
+#[test]
 fn checkpoint_indexes_the_only_page_copy_and_replays_only_the_suffix() {
     let (vfs, mut db) = fixture();
     let old = db.begin_read(4, 7).unwrap();

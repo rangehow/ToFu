@@ -1,10 +1,6 @@
-/** Google Colab graphical OAuth setup, 1-click GPU allocation & live runtime console.
- *
- * Zero CLI or manual server file editing: owners can upload/paste a Google Cloud
- * Console OAuth JSON (or enter Client ID + Secret directly) in the UI, save it
- * atomically via PUT /api/v4/resources/colab/config, sign in via PKCE OAuth,
- * and launch/reuse GPU runtimes in 1 click via POST /api/v4/resources/colab/allocate.
- */
+/** Google Colab connection, BYO setup and live runtime console. */
+import { byoForm, copyRow, issueFrom, newDraft, recovery, type ColabIssue } from './colab-setup';
+import { waitForColab, type ColabMode } from './colab-oauth';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
@@ -18,6 +14,14 @@ export interface ColabActiveAllocation {
 }
 
 export interface ColabInventory {
+  mode?: ColabMode;
+  builtin_available?: boolean;
+  byo_configured?: boolean;
+  byo_client_id_preview?: string;
+  project_id?: string;
+  flow_id?: string;
+  pending?: boolean;
+  oauth_error?: ColabIssue;
   configured: boolean;
   connected: boolean;
   reconnect?: boolean;
@@ -31,6 +35,7 @@ export interface ColabInventory {
 
 export interface ColabConfigPayload {
   google_json?: string;
+  project_id?: string;
   client_id?: string;
   client_secret?: string;
   redirect_uri?: string;
@@ -63,7 +68,7 @@ function defaultRedirectUri(): string {
   const origin = window.location.origin;
   const base = /^https?:\/\//.test(origin)
     ? origin + window.location.pathname.replace(/\/(?:index\.html)?$/, '')
-    : 'http://localhost:8000';
+    : 'http://localhost:15000';
   return `${base}/api/v4/resources/colab/oauth/callback`;
 }
 
@@ -87,216 +92,92 @@ export function openColab(
   let loading = false;
   let busy = false;
   let editingConfig = false;
-  let configMode: 'json' | 'manual' = 'json';
-  let jsonInput = '';
-  let clientIdInput = '';
-  let clientSecretInput = '';
-  let redirectUriInput = '';
+  let advanced = false;
+  let draft = newDraft();
+  let issue: ColabIssue | undefined;
+  let waiting: AbortController | undefined;
+  let expectedUri = '';
   let selectedSpec: ColabSpec | null = null;
   let latestAllocation: ColabAllocationResult | null = null;
-  let error = bounced ? t('devicesPage.colab.authorizationFailed') : '';
+  let error = '';
 
-  function resolvedRedirectUri(): string {
-    return redirectUriInput.trim()
-      || inventory?.redirect_uri
-      || inventory?.suggested_redirect_uri
-      || defaultRedirectUri();
+  function resetError() { error = ''; issue = undefined; }
+
+  function connectButton(mode: ColabMode) {
+    return createButton({
+      label: mode === 'builtin' ? t('devicesPage.colab.builtinConnect')
+        : t(inventory?.reconnect ? 'devicesPage.colab.reconnect' : 'devicesPage.colab.connect'),
+      variant: 'primary', disabled: busy || !client.authorizeColab,
+      onClick: () => void authorize(mode),
+    });
   }
 
-  function renderConfigForm(): HTMLElement {
-    const wrap = el('div', 'rh-colab__setup');
-    const intro = el('p', 'rh-colab__lead', t('devicesPage.colab.guiIntro'));
-    wrap.append(intro);
-
-    // Step 1: 1-click copyable Redirect URI + Google Cloud Console link
-    const step1 = el('div', 'rh-colab__step');
-    const step1Head = el('div', 'rh-colab__step-head');
-    step1Head.append(
-      el('span', 'rh-colab__step-num', '1'),
-      el('strong', '', t('devicesPage.colab.stepRedirect')),
-    );
-    const uri = resolvedRedirectUri();
-    const uriBox = el('div', 'rh-colab__copy-row');
-    const uriCode = el('code', 'rh-colab__uri', uri);
-    const copyBtn = createButton({
-      label: t('devicesPage.wizard.copy'),
-      variant: 'secondary',
-      size: 'sm',
-      onClick: async () => {
-        try {
-          await navigator.clipboard.writeText(uri);
-          copyBtn.textContent = t('devicesPage.wizard.copied');
-          toast(t('devicesPage.wizard.copied'), { variant: 'success' });
-        } catch {
-          toast(uri, { variant: 'info' });
-        }
-      },
-    });
-    uriBox.append(uriCode, copyBtn);
-
-    const consoleRow = el('div', 'rh-colab__hint-row');
-    consoleRow.append(el('span', 'devices-muted', t('devicesPage.colab.consoleHint')));
-    const consoleLink = document.createElement('a');
-    consoleLink.href = 'https://console.cloud.google.com/apis/credentials';
-    consoleLink.target = '_blank';
-    consoleLink.rel = 'noopener noreferrer';
-    consoleLink.className = 'rh-colab__ext-link';
-    consoleLink.textContent = t('devicesPage.colab.openConsole');
-    consoleRow.append(consoleLink);
-    step1.append(step1Head, uriBox, consoleRow);
-    wrap.append(step1);
-
-    // Step 2: Import Google Cloud JSON or enter Client ID + Secret
-    const step2 = el('div', 'rh-colab__step');
-    const step2Head = el('div', 'rh-colab__step-head');
-    step2Head.append(
-      el('span', 'rh-colab__step-num', '2'),
-      el('strong', '', t('devicesPage.colab.stepCredentials')),
-    );
-    const tabs = el('div', 'rh-colab__mode-tabs');
-    const jsonTab = createButton({
-      label: t('devicesPage.colab.modeJson'),
-      variant: configMode === 'json' ? 'primary' : 'ghost',
-      size: 'sm',
-      onClick: () => { configMode = 'json'; render(); },
-    });
-    const manualTab = createButton({
-      label: t('devicesPage.colab.modeManual'),
-      variant: configMode === 'manual' ? 'primary' : 'ghost',
-      size: 'sm',
-      onClick: () => { configMode = 'manual'; render(); },
-    });
-    tabs.append(jsonTab, manualTab);
-    step2.append(step2Head, tabs);
-
-    if (configMode === 'json') {
-      const uploadRow = el('div', 'rh-colab__upload-row');
-      const fileInput = document.createElement('input');
-      fileInput.type = 'file';
-      fileInput.accept = '.json,application/json';
-      fileInput.className = 'rh-colab__file-input';
-      fileInput.addEventListener('change', async () => {
-        const file = fileInput.files?.[0];
-        if (!file) return;
-        try {
-          jsonInput = await file.text();
-          error = '';
-          render();
-        } catch {
-          error = t('devicesPage.colab.invalidJson');
-          render();
-        }
+  function setup(current: ColabInventory) {
+    const builtin = current.builtin_available;
+    if (builtin) {
+      const card = el('div', 'rh-colab__connect-card');
+      card.append(el('p', 'rh-colab__lead', t('devicesPage.colab.guiIntro')), connectButton('builtin'));
+      const toggle = createButton({
+        label: t('devicesPage.colab.advanced'), variant: 'ghost', size: 'sm', disabled: busy,
+        onClick: () => { advanced = !advanced; editingConfig = false; resetError(); render(); },
       });
-      const pickBtn = createButton({
-        label: t('devicesPage.colab.uploadJson'),
-        variant: 'secondary',
-        size: 'sm',
-        onClick: () => fileInput.click(),
-      });
-      uploadRow.append(fileInput, pickBtn, el('span', 'devices-muted', t('devicesPage.colab.jsonFileHint')));
-
-      const textarea = document.createElement('textarea');
-      textarea.className = 'rh-colab__textarea';
-      textarea.rows = 5;
-      textarea.placeholder = '{"web":{"client_id":"...apps.googleusercontent.com","client_secret":"GOCSPX-..."}}';
-      textarea.value = jsonInput;
-      textarea.addEventListener('input', () => { jsonInput = textarea.value; });
-      step2.append(uploadRow, textarea);
-    } else {
-      const idLabel = el('label', 'rh-colab__field');
-      idLabel.append(el('span', 'rh-colab__field-label', 'Client ID'));
-      const idEl = document.createElement('input');
-      idEl.type = 'text';
-      idEl.className = 'rh-colab__input';
-      idEl.placeholder = '1234567890-xxxx.apps.googleusercontent.com';
-      idEl.value = clientIdInput;
-      idEl.addEventListener('input', () => { clientIdInput = idEl.value; });
-      idLabel.append(idEl);
-
-      const secretLabel = el('label', 'rh-colab__field');
-      secretLabel.append(el('span', 'rh-colab__field-label', 'Client Secret'));
-      const secretEl = document.createElement('input');
-      secretEl.type = 'password';
-      secretEl.className = 'rh-colab__input';
-      secretEl.placeholder = 'GOCSPX-...';
-      secretEl.value = clientSecretInput;
-      secretEl.addEventListener('input', () => { clientSecretInput = secretEl.value; });
-      secretLabel.append(secretEl);
-
-      const redirLabel = el('label', 'rh-colab__field');
-      redirLabel.append(el('span', 'rh-colab__field-label', 'Redirect URI'));
-      const redirEl = document.createElement('input');
-      redirEl.type = 'url';
-      redirEl.className = 'rh-colab__input';
-      redirEl.value = redirectUriInput || uri;
-      redirEl.addEventListener('input', () => { redirectUriInput = redirEl.value; });
-      redirLabel.append(redirEl);
-
-      step2.append(idLabel, secretLabel, redirLabel);
+      toggle.classList.add('rh-colab__advanced');
+      toggle.setAttribute('aria-expanded', String(advanced));
+      if (!advanced) body.append(card);
+      body.append(toggle);
+      if (!advanced) return;
     }
-
-    const actions = el('div', 'rh-colab__actions');
-    actions.append(createButton({
-      label: busy ? t('devicesPage.hub.probing') : t('devicesPage.colab.saveConfig'),
-      variant: 'primary',
-      disabled: busy || !client.configureColab,
-      onClick: () => void saveConfig(),
-    }));
-    if (inventory?.configured) {
-      actions.append(createButton({
-        label: t('devicesPage.cancel'),
-        variant: 'ghost',
-        disabled: busy,
-        onClick: () => { editingConfig = false; error = ''; render(); },
+    const configured = current.byo_configured ?? (!builtin && current.configured);
+    if (configured && !editingConfig) {
+      const card = el('div', 'rh-colab__connect-card');
+      const preview = current.byo_client_id_preview || current.client_id_preview;
+      card.append(el('p', 'rh-colab__lead', t('devicesPage.colab.readyToConnect')));
+      if (preview) card.append(el('code', 'devices-muted', [current.project_id, preview].filter(Boolean).join(' · ')));
+      if (current.project_id) card.append(el('span', 'devices-muted', t('devicesPage.colab.autoEnable')));
+      const actions = el('div', 'rh-colab__actions');
+      actions.append(connectButton('custom_byo'), createButton({
+        label: t('devicesPage.colab.editConfig'), variant: 'ghost', disabled: busy,
+        onClick: () => { editingConfig = true; resetError(); render(); },
       }));
+      card.append(actions);
+      body.append(card);
+    } else {
+      const uri = current.suggested_redirect_uri || defaultRedirectUri();
+      body.append(byoForm(draft, uri, busy || !client.configureColab, payload => void saveConfig(payload), render));
     }
-    wrap.append(step2, actions);
-    return wrap;
+    if (editingConfig && (configured || current.connected)) {
+      body.append(createButton({ label: t('devicesPage.cancel'), variant: 'ghost', disabled: busy,
+        onClick: () => { editingConfig = false; draft = newDraft(); resetError(); render(); } }));
+    }
   }
 
   function render(): void {
     if (controller.signal.aborted) return;
     body.replaceChildren();
+    if (issue) body.append(recovery(issue, () => void load()));
     if (error) body.append(createAlert({ variant: 'error', title: error }).el);
     if (loading) {
       body.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }));
       return;
     }
+    if (waiting) {
+      body.append(el('p', 'rh-colab__lead', t('devicesPage.colab.waiting')), copyRow(expectedUri),
+        createButton({ label: t('devicesPage.cancel'), variant: 'ghost', onClick: () => waiting?.abort() }));
+      return;
+    }
+    if (issue?.code === 'COLAB_API_DISABLED' && inventory) {
+      body.append(createButton({ label: t('devicesPage.colab.disconnect'), variant: 'ghost',
+        disabled: busy, onClick: () => void disconnect() }));
+      return;
+    }
     if (!inventory) {
-      body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
-      return;
-    }
-    if (!inventory.configured || editingConfig) {
-      body.append(renderConfigForm());
-      return;
-    }
-    if (!inventory.connected) {
-      const card = el('div', 'rh-colab__connect-card');
-      card.append(
-        el('p', 'rh-colab__lead', t('devicesPage.colab.readyToConnect')),
-      );
-      if (inventory.client_id_preview) {
-        const meta = el('div', 'rh-colab__meta-line');
-        meta.append(el('span', 'devices-muted', 'OAuth Client: '), el('code', '', inventory.client_id_preview));
-        card.append(meta);
+      if (issue?.code !== 'COLAB_API_DISABLED') {
+        body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
       }
-      const actions = el('div', 'rh-colab__actions');
-      actions.append(
-        createButton({
-          label: t(inventory.reconnect ? 'devicesPage.colab.reconnect' : 'devicesPage.colab.connect'),
-          variant: 'primary',
-          disabled: busy,
-          onClick: () => void authorize(),
-        }),
-        createButton({
-          label: t('devicesPage.colab.editConfig'),
-          variant: 'ghost',
-          disabled: busy,
-          onClick: () => { editingConfig = true; error = ''; render(); },
-        }),
-      );
-      card.append(actions);
-      body.append(card);
+      return;
+    }
+    if (!inventory.connected || editingConfig) {
+      setup(inventory);
       return;
     }
 
@@ -420,87 +301,105 @@ export function openColab(
         label: t('devicesPage.colab.editConfig'),
         variant: 'ghost',
         disabled: busy,
-        onClick: () => { editingConfig = true; error = ''; render(); },
+        onClick: () => { advanced = true; editingConfig = true; resetError(); render(); },
       }),
       createButton({ label: t('devicesPage.colab.disconnect'), variant: 'ghost', disabled: busy, onClick: () => void disconnect() }),
     );
     body.append(actions);
   }
 
-  function message(failure: unknown): string {
-    return failure instanceof Error ? failure.message : t('devicesPage.resources.unavailable');
-  }
-
   async function load(initial = false): Promise<void> {
-    if (!initial) error = '';
+    if (!initial) resetError();
     loading = true;
     render();
     try {
       if (!client.colabInventory) throw new Error(t('devicesPage.resources.unavailable'));
       inventory = await client.colabInventory(controller.signal);
+      if (initial && bounced) {
+        issue = inventory.oauth_error ?? { code: 'invalid_oauth_state' };
+        advanced = inventory.mode === 'custom_byo';
+      }
     } catch (failure) {
       inventory = undefined;
-      error = message(failure);
+      issue = issueFrom(failure);
+      if (client.colabStatus && !controller.signal.aborted) {
+        const local = await client.colabStatus(controller.signal).catch(() => undefined);
+        if (local) {
+          inventory = { ...local, connected: false };
+          if (issue.code === 'INVALID_CLIENT_CONFIG' && local.mode === 'custom_byo') {
+            advanced = true;
+            editingConfig = true;
+          }
+        }
+      }
     } finally {
       loading = false;
       render();
     }
   }
 
-  async function saveConfig(): Promise<void> {
+  async function saveConfig(payload: ColabConfigPayload): Promise<void> {
     if (busy || !client.configureColab) return;
-    error = '';
-    let payload: ColabConfigPayload;
-    if (configMode === 'json') {
-      const trimmed = jsonInput.trim();
-      if (!trimmed) {
-        error = t('devicesPage.colab.invalidJson');
-        render();
-        return;
-      }
-      payload = { google_json: trimmed, redirect_uri: resolvedRedirectUri() };
-    } else {
-      if (!clientIdInput.trim() || !clientSecretInput.trim()) {
-        error = t('devicesPage.colab.missingFields');
-        render();
-        return;
-      }
-      payload = {
-        client_id: clientIdInput.trim(),
-        client_secret: clientSecretInput.trim(),
-        redirect_uri: resolvedRedirectUri(),
-      };
-    }
+    resetError();
     busy = true;
     render();
     try {
       await client.configureColab(payload);
       editingConfig = false;
-      clientSecretInput = '';
-      jsonInput = '';
+      draft = newDraft();
       toast(t('devicesPage.colab.configSaved'), { variant: 'success' });
-      await load();
+      if (client.colabStatus) {
+        inventory = { ...await client.colabStatus(controller.signal), connected: false };
+      } else { await load(); }
     } catch (failure) {
-      error = message(failure);
+      issue = issueFrom(failure);
     } finally {
       busy = false;
       render();
     }
   }
 
-  async function authorize(): Promise<void> {
+  async function authorize(mode: ColabMode): Promise<void> {
     if (busy || !client.authorizeColab) return;
     busy = true;
-    error = '';
+    resetError();
+    // Reserve the tab during the trusted click, before awaiting network I/O.
+    let popup: Window | null = null;
+    try {
+      if (client.colabStatus) popup = window.open('about:blank', '_blank');
+      if (popup) popup.opener = null;
+    } catch { popup?.close(); popup = null; }
     render();
     try {
-      const url = new URL((await client.authorizeColab()).authorization_url);
+      const start = await client.authorizeColab(mode, !!popup);
+      const url = new URL(start.authorization_url);
       if (url.origin !== 'https://accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth') {
-        throw new Error(t('devicesPage.colab.authorizationFailed'));
+        throw { code: 'invalid_authorization_code' };
       }
-      if (!controller.signal.aborted) window.location.assign(url.href);
+      if (controller.signal.aborted) { popup?.close(); return; }
+      if (!popup) { window.location.assign(url.href); return; }
+      waiting = new AbortController();
+      expectedUri = url.searchParams.get('redirect_uri') || inventory?.suggested_redirect_uri || defaultRedirectUri();
+      popup.location.replace(url.href);
+      render();
+      const status = await waitForColab(client, start.flow_id, waiting.signal);
+      waiting = undefined;
+      if (controller.signal.aborted) return;
+      if (status.oauth_error || !status.connected) {
+        issue = status.oauth_error || { code: 'invalid_oauth_state' };
+        inventory = { ...status, connected: false };
+      } else {
+        latestAllocation = null;
+        selectedSpec = null;
+        editingConfig = false;
+        draft = newDraft();
+        await load();
+      }
     } catch (failure) {
-      error = message(failure);
+      if (!waiting?.signal.aborted) issue = issueFrom(failure);
+    } finally {
+      popup?.close();
+      waiting = undefined;
       busy = false;
       render();
     }
@@ -509,7 +408,7 @@ export function openColab(
   async function allocateDirect(): Promise<void> {
     if (busy || !client.allocateColab) return;
     busy = true;
-    error = '';
+    resetError();
     render();
     try {
       const res = await client.allocateColab(selectedSpec ?? undefined);
@@ -523,7 +422,7 @@ export function openColab(
       }
       await load();
     } catch (failure) {
-      error = message(failure);
+      issue = issueFrom(failure);
     } finally {
       busy = false;
       render();
@@ -533,13 +432,13 @@ export function openColab(
   async function requestComputeFallback(): Promise<void> {
     if (busy || !client.createResourceChange || !review) return;
     busy = true;
-    error = '';
+    resetError();
     render();
     try {
       const change = await client.createResourceChange({ operation: 'prepare_colab' });
       if (!controller.signal.aborted) review(change.id);
     } catch (failure) {
-      error = message(failure);
+      issue = issueFrom(failure);
     } finally {
       busy = false;
       render();
@@ -549,27 +448,27 @@ export function openColab(
   async function disconnect(): Promise<void> {
     if (busy || !client.disconnectColab) return;
     busy = true;
-    error = '';
+    resetError();
     render();
     try {
       await client.disconnectColab();
       latestAllocation = null;
-      inventory = {
-        configured: true,
-        connected: false,
-        client_id_preview: inventory?.client_id_preview,
-        redirect_uri: inventory?.redirect_uri,
-        suggested_redirect_uri: inventory?.suggested_redirect_uri,
-      };
+      inventory = { ...inventory, connected: false, configured: inventory?.configured ?? true };
+      advanced = false;
     } catch (failure) {
-      error = message(failure);
+      issue = issueFrom(failure);
     } finally {
       busy = false;
       render();
     }
   }
 
-  void dialog.open().then(() => { if (!controller.signal.aborted) closed(); });
+  controller.signal.addEventListener('abort', () => waiting?.abort(), { once: true });
+  void dialog.open().then(() => {
+    if (controller.signal.aborted) return;
+    controller.abort();
+    closed();
+  });
   void load(true);
   return () => {
     controller.abort();

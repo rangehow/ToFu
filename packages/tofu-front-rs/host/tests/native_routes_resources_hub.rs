@@ -2867,3 +2867,118 @@ async fn local_mount_import_knowledge_checks_format_symlinks_and_upload_ceiling(
     );
     assert_eq!(store.knowledge_docs.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn colab_config_and_callback_errors_are_owner_bound_and_actionable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let routes = NativeRoutes::with_store(Arc::new(HubMockStore::default()))
+        .with_data_dir(tmp.path().to_owned())
+        .with_colab_transport(Arc::new(FakeColabTransport));
+    let admin = principal(1, &["admin"]);
+    let config = "/api/v4/resources/colab/config";
+    let callback = "/api/v4/resources/colab/oauth/callback";
+    let authorize = "/api/v4/resources/colab/oauth/authorize";
+    let (_, status) = send(&routes, Method::GET, config, None, &admin, None).await;
+    assert_eq!(status["data"]["builtin_available"], false);
+    assert_eq!(status["data"]["mode"], "custom_byo");
+    let expected = status["data"]["suggested_redirect_uri"].clone();
+    for (input, reason) in [
+        (json!({"google_json":"{bad"}), "INVALID_JSON"),
+        (
+            json!({"web":{"client_secret":"secret"}}),
+            "MISSING_CLIENT_ID",
+        ),
+        (
+            json!({"installed":{"client_id":"cid"}}),
+            "MISSING_CLIENT_SECRET",
+        ),
+        (
+            json!({"client_id":"id","client_secret":"secret","project_id":"../bad"}),
+            "INVALID_PROJECT_ID",
+        ),
+    ] {
+        let (code, body) = send(&routes, Method::PUT, config, None, &admin, Some(input)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "INVALID_CLIENT_CONFIG");
+        assert_eq!(body["reason"], reason);
+    }
+    let (code,body)=send(&routes,Method::PUT,config,None,&admin,Some(json!({
+        "installed":{"client_id":"cid","client_secret":"c-secret","project_id":"user-project","redirect_uris":["http://localhost"]}
+    }))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["project_id"], "user-project");
+    assert_eq!(body["data"]["client_type"], "installed");
+    for (provider, expected_code) in [
+        ("access_denied", "ACCESS_DENIED_TEST_USER"),
+        ("redirect_uri_mismatch", "REDIRECT_URI_MISMATCH"),
+        ("deleted_client", "INVALID_CLIENT_CONFIG"),
+    ] {
+        let (_, start) = send(
+            &routes,
+            Method::POST,
+            authorize,
+            None,
+            &admin,
+            Some(json!({"mode":"custom_byo","popup":true})),
+        )
+        .await;
+        let url = url::Url::parse(start["data"]["authorization_url"].as_str().unwrap()).unwrap();
+        let args: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        assert!(args["scope"].contains("service.management"));
+        let state = &args["state"];
+        let _ = send_full(
+            &routes,
+            Method::GET,
+            callback,
+            Some("state=bogus&error=access_denied"),
+            &admin,
+            None,
+        )
+        .await;
+        let (_, pending) = send(&routes, Method::GET, config, None, &admin, None).await;
+        assert_eq!(pending["data"]["pending"], true);
+        let (code, headers, _) = send_full(
+            &routes,
+            Method::GET,
+            callback,
+            Some(&format!(
+                "state={state}&error={provider}&error_description=private-detail"
+            )),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::SEE_OTHER);
+        assert_eq!(
+            headers[http::header::LOCATION],
+            format!(
+                "/#/devices/colab/complete/{}",
+                start["data"]["flow_id"].as_str().unwrap()
+            )
+        );
+        let (_, status) = send(&routes, Method::GET, config, None, &admin, None).await;
+        let flow = &status["data"];
+        assert_eq!(flow["pending"], false);
+        assert_eq!(flow["flow_id"], start["data"]["flow_id"]);
+        assert_eq!(flow["oauth_error"]["code"], expected_code);
+        if provider == "redirect_uri_mismatch" {
+            assert_eq!(flow["oauth_error"]["expected_redirect_uri"], expected);
+        }
+        if provider == "deleted_client" {
+            assert_eq!(flow["oauth_error"]["reason"], "CLIENT_REVOKED");
+        }
+        for sensitive in ["private-detail", "c-secret", state.as_ref()] {
+            assert!(!flow.to_string().contains(sensitive));
+        }
+        let (_, other) = send(
+            &routes,
+            Method::GET,
+            config,
+            None,
+            &principal(2, &["admin"]),
+            None,
+        )
+        .await;
+        assert!(other["data"]["flow_id"].is_null());
+    }
+}

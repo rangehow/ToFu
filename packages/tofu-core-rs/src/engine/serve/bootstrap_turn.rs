@@ -1273,8 +1273,12 @@ pub(super) fn build_provider_with_routing_store(
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
                     if until_ms > now_ms && supply_id.starts_with("cred:") {
                         let detail = rec.detail.as_deref().unwrap_or("");
-                        ctx.circuit_breaker
-                            .hydrate_quota_exhausted(supply_id, until_ms, detail);
+                        ctx.circuit_breaker.hydrate_quota_exhausted_for_owner(
+                            ctx.owner_user_id,
+                            supply_id,
+                            until_ms,
+                            detail,
+                        );
                         record_credential_supply_unavailable(
                             &mut routing_health,
                             supply_id,
@@ -1286,8 +1290,9 @@ pub(super) fn build_provider_with_routing_store(
                 }
             }
         }
-        for (supply_id, until_ms, _is_quota, detail) in
-            ctx.circuit_breaker.active_credential_cooldowns()
+        for (supply_id, until_ms, _is_quota, detail) in ctx
+            .circuit_breaker
+            .active_credential_cooldowns_for_owner(ctx.owner_user_id)
         {
             record_credential_supply_unavailable(
                 &mut routing_health,
@@ -1300,8 +1305,9 @@ pub(super) fn build_provider_with_routing_store(
         // Also reflect any in-memory exhausted targets for `model` into `routing_health`.
         if let Some(primary_list) = routes.get(model) {
             for target in primary_list {
-                if let Some((reset_ms, detail)) =
-                    ctx.circuit_breaker.target_quota_exhausted_until(target)
+                if let Some((reset_ms, detail)) = ctx
+                    .circuit_breaker
+                    .target_quota_exhausted_until_for_owner(ctx.owner_user_id, target)
                 {
                     let supply_id = target.credential_scope_key();
                     if !supply_id.is_empty() {
@@ -1329,7 +1335,8 @@ pub(super) fn build_provider_with_routing_store(
                             let window = fb_resolved.context_window.filter(|w| *w > 0);
                             let target =
                                 WireEndpointTarget::from_resolved(fb_resolved, default_max_tokens);
-                            (ctx.circuit_breaker.state_for_target(&target)
+                            (ctx.circuit_breaker
+                                .state_for_target_for_owner(ctx.owner_user_id, &target)
                                 != super::super::provider_wire::CircuitState::Open)
                                 .then_some((target, window))
                         })
@@ -1520,7 +1527,8 @@ pub(super) fn build_provider_with_routing_store(
                                         target
                                     })
                                     .filter(|t| {
-                                        ctx.circuit_breaker.state_for_target(t)
+                                        ctx.circuit_breaker
+                                            .state_for_target_for_owner(ctx.owner_user_id, t)
                                             != super::super::provider_wire::CircuitState::Open
                                     })
                                     .collect();
@@ -2627,6 +2635,257 @@ mod attended_usage_tests {
 
         drop(ctx_dead);
         drop(ctx_split);
+        drop(client);
+        drop(lease);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_provider_scopes_circuit_breaker_state_per_owner() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let owner_a = 11u64;
+        let owner_b = 22u64;
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-bootstrap-owner-cb-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(root_path.join("config")).unwrap();
+        let db_dir = root_path.join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner_a, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                SECRET,
+                owner_a,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
+        let doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "creators": [{"creator_id": "local", "name": "Local"}],
+            "models": [
+                {"creator_id": "local", "model_id": "model-primary", "display_name": "Primary", "capabilities": ["text"], "context_window": 128000, "quality_rank": 1.0, "registration_state": "ready"},
+                {"creator_id": "local", "model_id": "model-fb-other", "display_name": "FB Other", "capabilities": ["text"], "context_window": 64000, "quality_rank": 2.0, "registration_state": "ready"},
+                {"creator_id": "local", "model_id": "model-fb-self", "display_name": "FB Self", "capabilities": ["text"], "context_window": 32000, "quality_rank": 3.0, "registration_state": "ready"}
+            ],
+            "providers": [
+                {"provider_id": "prov-primary", "name": "Primary", "scope": "local"},
+                {"provider_id": "prov-other", "name": "Other", "scope": "local"},
+                {"provider_id": "prov-self", "name": "Self", "scope": "local"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa-p", "provider_id": "prov-primary", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-o", "provider_id": "prov-other", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa-s", "provider_id": "prov-self", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {"connection_id": "c-p", "provider_access_id": "pa-p", "base_url": "http://127.0.0.1:18101/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}},
+                {"connection_id": "c-o", "provider_access_id": "pa-o", "base_url": "http://127.0.0.1:18102/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}},
+                {"connection_id": "c-s", "provider_access_id": "pa-s", "base_url": "http://127.0.0.1:18103/v1", "protocol": "local_serve", "enabled": true, "priority": 1, "extra_headers": {}}
+            ],
+            "credentials": [
+                {"credential_id": "cred-p", "provider_access_id": "pa-p", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-p"], "models": [{"creator_id": "local", "model_id": "model-primary"}]}, "quota_policy": {}},
+                {"credential_id": "cred-other", "provider_access_id": "pa-o", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-o"], "models": [{"creator_id": "local", "model_id": "model-fb-other"}]}, "quota_policy": {}},
+                {"credential_id": "cred-self", "provider_access_id": "pa-s", "kind": "local_identity", "secret_reference": "", "enabled": true, "authorization": {"connection_ids": ["c-s"], "models": [{"creator_id": "local", "model_id": "model-fb-self"}]}, "quota_policy": {}}
+            ],
+            "offerings": [
+                {"offering_id": "o-p", "provider_access_id": "pa-p", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-primary"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 128000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "o-o", "provider_access_id": "pa-o", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-fb-other"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 64000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+                {"offering_id": "o-s", "provider_access_id": "pa-s", "identity_state": "confirmed", "model": {"creator_id": "local", "model_id": "model-fb-self"}, "enabled": true, "stale": false, "capabilities": ["text"], "context_window": 32000, "priority": 1, "actual_pricing": {"currency": "USD", "unit": "per_million_tokens", "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}
+            ],
+            "deployments": [
+                {"deployment_id": "d-p", "offering_id": "o-p", "connection_id": "c-p", "wire_model_id": "model-primary", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-o", "offering_id": "o-o", "connection_id": "c-o", "wire_model_id": "model-fb-other", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"},
+                {"deployment_id": "d-s", "offering_id": "o-s", "connection_id": "c-s", "wire_model_id": "model-fb-self", "priority": 1, "max_output_tokens": 1024, "identity_confidence": "high", "probe_status": "passed"}
+            ],
+            "revocation_history": []
+        });
+        client
+            .command(
+                "model_routing.commit",
+                json!({
+                    "owner_user_id": owner_a,
+                    "tenant_id": "",
+                    "expected_revision": 0,
+                    "document": doc,
+                    "updated_at": 10.0,
+                })
+                .as_object(),
+                Some("commit-bootstrap-owner-cb-test"),
+                None,
+            )
+            .unwrap();
+
+        let now_ms = now_unix_ms() as i64;
+        let ledger_key = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+            "prov-ledger",
+            "cred-ledger",
+            "",
+        );
+        crate::engine::tools::resource_brief::record_supply_quota_exhausted(
+            &client,
+            owner_a,
+            &ledger_key,
+            "durable_exhaustion",
+            Some(now_ms + 3_600_000),
+            now_ms,
+        );
+
+        let shared_cb = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
+        let reset_ms = (now_ms as u64) + 3_600_000;
+        let other_target = WireEndpointTarget {
+            provider_id: "prov-other".into(),
+            credential_id: "cred-other".into(),
+            ..WireEndpointTarget::default()
+        };
+        let self_target = WireEndpointTarget {
+            provider_id: "prov-self".into(),
+            credential_id: "cred-self".into(),
+            ..WireEndpointTarget::default()
+        };
+        // Trip `cred-other` for owner_b (and legacy owner 0); must NOT trip owner_a.
+        shared_cb.record_quota_exhausted(owner_b, &other_target, Some(reset_ms), "other", None);
+        shared_cb.record_quota_exhausted(0, &other_target, Some(reset_ms), "legacy", None);
+        // Trip `cred-self` for owner_a in memory only; MUST filter out for owner_a.
+        shared_cb.record_quota_exhausted(owner_a, &self_target, Some(reset_ms), "self", None);
+
+        let web_config = WebToolConfig::default();
+        let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
+            web_config: web_config.clone(),
+        });
+        let oauth_manager = OAuthTokenManager::new(
+            Arc::new(Arc::clone(&client)),
+            oauth_transport,
+            SecretKeySource::ConfigDir(root_path.join("config")),
+        );
+        let ctx_a = ServeContext {
+            client: Arc::clone(&client),
+            owner_user_id: owner_a,
+            data_root: root_path.clone(),
+            provider_base_url: None,
+            research_harvest_available: false,
+            native_swarm: false,
+            automation_execution: false,
+            coordinator_report_available: false,
+            trading_replay: None,
+            coordinator_board_available: false,
+            coordinator_deadline_available: false,
+            coordinator_report_files_available: false,
+            device_wait_available: false,
+            device_wait_selector_available: false,
+            worker_id: "bootstrap-owner-cb-worker".into(),
+            registry: ActiveTurnRegistry::new(),
+            swarms: super::super::super::resident::SwarmSessionRegistry::new(),
+            human_gates: PendingHumanGateRegistry::new(),
+            transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+            circuit_breaker: Arc::clone(&shared_cb),
+            oauth_manager,
+            redactor: Arc::new(crate::engine::redaction::ExactValueRedactor::new(
+                std::iter::empty::<(&str, &str)>(),
+            )),
+            mcp_client: None,
+            web_config,
+            domain_cli: DomainCliPool::new(),
+            browser: tofu_browser::bridge::BrowserBridge::new(root_path.join("config")),
+            scratch: None,
+            #[cfg(target_os = "linux")]
+            skill_transfer_scratch: std::sync::OnceLock::new(),
+            compaction_pool: std::sync::OnceLock::new(),
+            auto_resume_pause_guard: None,
+            wake_hook: None,
+            channel_outbox_wake: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_cancel: CancelToken::new(),
+        };
+
+        let attempt_cfg = Map::new();
+        let (provider_other, route_ctx_other) = build_provider_with_routing_store(
+            &ctx_a,
+            &attempt_cfg,
+            "model-primary",
+            Some("model-fb-other"),
+            "conv-owner-a-1",
+            "att-owner-a-1",
+            None,
+        )
+        .expect("build provider for owner_a with owner_b-tripped fallback");
+        assert!(
+            route_ctx_other
+                .fallback_models
+                .contains(&"model-fb-other".to_owned()),
+            "owner_b/owner_0 trip leaked into owner_a fallback_models: {:?}",
+            route_ctx_other.fallback_models
+        );
+        assert!(provider_other.routes.contains_key("model-fb-other"));
+        assert!(
+            !route_ctx_other
+                .fallback_models
+                .contains(&"model-fb-self".to_owned()),
+            "owner_a-tripped automatic fallback leaked into fallback_models: {:?}",
+            route_ctx_other.fallback_models
+        );
+
+        let (provider_self, route_ctx_self) = build_provider_with_routing_store(
+            &ctx_a,
+            &attempt_cfg,
+            "model-primary",
+            Some("model-fb-self"),
+            "conv-owner-a-2",
+            "att-owner-a-2",
+            None,
+        )
+        .expect("build provider for owner_a with owner_a-tripped explicit fallback");
+        assert!(
+            !route_ctx_self
+                .fallback_models
+                .contains(&"model-fb-self".to_owned()),
+            "owner_a-tripped explicit fallback leaked: {:?}",
+            route_ctx_self.fallback_models
+        );
+        assert!(!provider_self.routes.contains_key("model-fb-self"));
+
+        // Durable ledger hydration must populate owner_a only (not owner_b or owner 0).
+        let cooldowns_a = shared_cb.active_credential_cooldowns_for_owner(owner_a);
+        let cooldowns_b = shared_cb.active_credential_cooldowns_for_owner(owner_b);
+        let cooldowns_0 = shared_cb.active_credential_cooldowns_for_owner(0);
+        assert!(
+            cooldowns_a.iter().any(|(k, ..)| k == &ledger_key),
+            "expected {ledger_key} hydrated under owner_a, got {cooldowns_a:?}"
+        );
+        assert!(
+            !cooldowns_b.iter().any(|(k, ..)| k == &ledger_key),
+            "{ledger_key} leaked into owner_b: {cooldowns_b:?}"
+        );
+        assert!(
+            !cooldowns_0.iter().any(|(k, ..)| k == &ledger_key),
+            "{ledger_key} leaked into legacy owner 0: {cooldowns_0:?}"
+        );
+
+        drop(ctx_a);
         drop(client);
         drop(lease);
         let _ = worker.join();

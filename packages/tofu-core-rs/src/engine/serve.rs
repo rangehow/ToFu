@@ -878,19 +878,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             &authority.client,
             authority.owner_user_id,
         );
-        for (supply_id, rec) in &boot_ledger.entries {
-            if supply_id.starts_with("cred:")
-                && rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted
-            {
-                if let Some(until) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
-                    circuit_breaker.hydrate_quota_exhausted(
-                        supply_id,
-                        until,
-                        rec.detail.as_deref().unwrap_or(""),
-                    );
-                }
-            }
-        }
+        hydrate_boot_supply_health(&circuit_breaker, authority.owner_user_id, &boot_ledger);
     }
     // Persist every future quota exhaustion to the attributed owner's durable SupplyHealthLedger.
     let obs_client = Arc::clone(&authority.client);
@@ -2464,6 +2452,27 @@ where
     })
 }
 
+fn hydrate_boot_supply_health(
+    circuit_breaker: &ProviderCircuitBreaker,
+    owner_user_id: u64,
+    ledger: &tofu_resource_fabric::supply::SupplyHealthLedger,
+) {
+    for (supply_id, rec) in &ledger.entries {
+        if supply_id.starts_with("cred:")
+            && rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted
+        {
+            if let Some(until) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
+                circuit_breaker.hydrate_quota_exhausted_for_owner(
+                    owner_user_id,
+                    supply_id,
+                    until,
+                    rec.detail.as_deref().unwrap_or(""),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod restart_guard_tests {
     use super::*;
@@ -3703,6 +3712,58 @@ mod restart_guard_tests {
         assert_eq!(
             subsystem_teardown_grace(&base_report(1, 0, 0)),
             Duration::from_millis(HEARTBEAT_INTERVAL_MS)
+        );
+    }
+
+    #[test]
+    fn hydrate_boot_supply_health_scopes_exhaustion_to_owner() {
+        use super::super::provider_wire::CircuitState;
+        use tofu_resource_fabric::supply::{
+            SupplyHealthLedger, SupplyHealthRecord, SupplyHealthStatus,
+        };
+
+        let now_ms = 1_800_000_000_000u64;
+        let until_ms = now_ms + 3_600_000;
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let supply_id = "cred:openai:cred-1:acct-1".to_owned();
+        let mut ledger = SupplyHealthLedger::default();
+        ledger.entries.insert(
+            supply_id.clone(),
+            SupplyHealthRecord {
+                supply_id,
+                status: SupplyHealthStatus::Exhausted,
+                failure_class: None,
+                detail: Some("quota exhausted".into()),
+                consecutive_failures: 1,
+                cooled_until_ms: Some(until_ms as i64),
+                last_failure_at_ms: Some(now_ms as i64),
+                last_success_at_ms: None,
+                updated_at_ms: now_ms as i64,
+            },
+        );
+        hydrate_boot_supply_health(&cb, 42, &ledger);
+
+        let target = WireEndpointTarget {
+            provider_id: "openai".into(),
+            credential_id: "cred-1".into(),
+            account_id: "acct-1".into(),
+            ..WireEndpointTarget::default()
+        };
+        assert_eq!(
+            cb.state_for_target_for_owner(42, &target),
+            CircuitState::Open
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(99, &target),
+            CircuitState::Closed
+        );
+        assert_eq!(
+            cb.state_for_target_for_owner(0, &target),
+            CircuitState::Closed
         );
     }
 }

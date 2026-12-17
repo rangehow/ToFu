@@ -418,6 +418,55 @@ pub(crate) enum JsonFileError<E> {
     Mutator(E),
 }
 
+fn read_json_file_bounded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let max_bytes = crate::MAX_NATIVE_JSON_BODY_BYTES;
+    let limit_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        std::fs::File::from(open(path, flags, Mode::empty()).map_err(std::io::Error::from)?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "JSON store path must not be a symlink",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "JSON store path is not a regular file",
+        ));
+    }
+    if meta.len() > limit_u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON store exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON store exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 /// Atomically read-modify-write a JSON file serialized per canonical path,
 /// writing via a unique sibling temp file (`0o600` on Unix) + `sync_all` +
 /// atomic `rename`. Mirrors `packages/tofu-core-utils/src/json_store.rs`.
@@ -460,21 +509,34 @@ where
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }
+            let lock_path = path.with_extension("json.lock");
+            #[cfg(not(unix))]
+            if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "shared JSON store lock must not be a symlink",
+                    ));
+                }
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
             #[cfg(unix)]
-            if mcp_settings {
+            {
                 use rustix::fs::OFlags;
                 use std::os::unix::fs::OpenOptionsExt;
-                options
-                    .mode(0o600)
-                    .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+                options.mode(0o600).custom_flags(
+                    (OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC).bits() as i32,
+                );
             }
-            let file = options.open(path.with_extension("json.lock"))?;
-            if mcp_settings && !file.metadata()?.is_file() {
-                return Err(std::io::Error::other(
-                    "MCP settings lock is not a regular file",
-                ));
+            let file = options.open(&lock_path)?;
+            if !file.metadata()?.is_file() {
+                let message = if mcp_settings {
+                    "MCP settings lock is not a regular file"
+                } else {
+                    "shared JSON store lock is not a regular file"
+                };
+                return Err(std::io::Error::other(message));
             }
             fs2::FileExt::lock_exclusive(&file)?;
             Ok(file)
@@ -484,7 +546,7 @@ where
         None
     };
 
-    let current = match std::fs::read_to_string(path) {
+    let current = match read_json_file_bounded(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(val) => val,
             Err(err) if strict => {
@@ -677,5 +739,99 @@ mod tests {
             !file_mutex_table().lock().unwrap().contains_key(&canonical),
             "file mutex entry must be pruned once all leases drop"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_json_file_atomic_lifecycle_approvals_rejects_symlinks_and_oversized_sparse_file() {
+        use serde_json::json;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let approvals = data.join("lifecycle_approvals.json");
+        let lock_path = approvals.with_extension("json.lock");
+
+        // 1. Symlink lock file is rejected without invoking mutator.
+        let victim_lock = tmp.path().join("victim.lock");
+        std::fs::write(&victim_lock, "").unwrap();
+        symlink(&victim_lock, &lock_path).unwrap();
+        let mut called = false;
+        let err = update_json_file_atomic::<_, (), ()>(&approvals, json!({}), true, |_| {
+            called = true;
+            Ok((None, ()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, JsonFileError::Io(_)), "{err:?}");
+        assert!(!called);
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // 2. Non-regular lock file (directory) is rejected.
+        std::fs::create_dir(&lock_path).unwrap();
+        let err = update_json_file_atomic::<_, (), ()>(&approvals, json!({}), true, |_| {
+            called = true;
+            Ok((None, ()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, JsonFileError::Io(_)), "{err:?}");
+        assert!(!called);
+        std::fs::remove_dir(&lock_path).unwrap();
+
+        // 3. Symlink target is rejected even for a read-only mutator (returns None).
+        let victim_json = tmp.path().join("victim.json");
+        std::fs::write(&victim_json, r#"{"secret":true}"#).unwrap();
+        symlink(&victim_json, &approvals).unwrap();
+        let err = update_json_file_atomic::<_, (), ()>(&approvals, json!({}), false, |_| {
+            called = true;
+            Ok((None, ()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, JsonFileError::Io(_)), "{err:?}");
+        assert!(!called);
+        std::fs::remove_file(&approvals).unwrap();
+
+        // 4. Dangling symlink target is rejected (not treated as NotFound).
+        symlink(tmp.path().join("missing.json"), &approvals).unwrap();
+        let err = update_json_file_atomic::<_, (), ()>(&approvals, json!({}), false, |_| {
+            called = true;
+            Ok((None, ()))
+        })
+        .unwrap_err();
+        assert!(matches!(err, JsonFileError::Io(_)), "{err:?}");
+        assert!(!called);
+        std::fs::remove_file(&approvals).unwrap();
+
+        // 5. Lock file created on regular update uses 0o600 permissions.
+        std::fs::remove_file(&lock_path).unwrap();
+        let out = update_json_file_atomic::<_, i64, ()>(&approvals, json!({"n": 1}), true, |v| {
+            Ok((Some(json!({"n": v["n"].as_i64().unwrap() + 1})), 2))
+        })
+        .unwrap();
+        assert_eq!(out, 2);
+        let lock_mode = std::fs::symlink_metadata(&lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600, "lock mode was {lock_mode:o}");
+
+        // 6. Oversized sparse file (> MAX_NATIVE_JSON_BODY_BYTES) is rejected for both strict modes.
+        let file = std::fs::File::create(&approvals).unwrap();
+        file.set_len(crate::MAX_NATIVE_JSON_BODY_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        for strict in [true, false] {
+            let err = update_json_file_atomic::<_, (), ()>(&approvals, json!({}), strict, |_| {
+                called = true;
+                Ok((None, ()))
+            })
+            .unwrap_err();
+            assert!(
+                matches!(err, JsonFileError::Io(_)),
+                "strict={strict}: {err:?}"
+            );
+            assert!(!called);
+        }
     }
 }

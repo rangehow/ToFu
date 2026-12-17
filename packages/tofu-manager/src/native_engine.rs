@@ -1420,11 +1420,48 @@ pub(crate) fn verify_engine_pin(
     Ok(())
 }
 
+#[cfg(unix)]
+fn open_engine_snapshot(binary: &Path) -> Result<(File, (u64, u64), String), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let file = File::open(binary).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    let digest = certification::sha256_descriptor(&file).map_err(|error| error.to_string())?;
+    Ok((file, (meta.dev(), meta.ino()), digest))
+}
+
 fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String, String), String> {
-    // Bind the bytes before executing --build-info. A replacement during
-    // that call must not inherit the source identity of the old process.
+    // Bind the bytes before executing --build-info and re-verify afterward.
+    // Keeping the pre-probe descriptor open on Unix prevents inode reuse, so a
+    // replacement (including an A -> B -> A swap) cannot pair another image's
+    // source identity with the original digest.
+    #[cfg(unix)]
+    let (_before_file, before_id, digest) = {
+        let snapshot = open_engine_snapshot(binary)?;
+        verify_engine_pin(binary, environment, &snapshot.2)?;
+        snapshot
+    };
+    #[cfg(not(unix))]
     let digest = pinned_engine_digest(binary, environment)?;
+
     let source = certification::build_source_identity(binary)?;
+
+    #[cfg(unix)]
+    let (_after_file, after_id, after_digest) = open_engine_snapshot(binary)?;
+    #[cfg(not(unix))]
+    let after_digest = sha256_file(binary).map_err(|error| error.to_string())?;
+
+    #[cfg(unix)]
+    let changed = after_digest != digest || after_id != before_id;
+    #[cfg(not(unix))]
+    let changed = after_digest != digest;
+    if changed {
+        return Err(format!(
+            "Storage engine {} changed while probing its source identity.",
+            binary.display()
+        ));
+    }
+    verify_engine_pin(binary, environment, &after_digest)?;
     Ok((source, digest))
 }
 
@@ -1889,6 +1926,66 @@ esac
         )
         .unwrap();
         assert!(store_features_require_readable(&root, &engine, "engine publication").is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_engine_identity_rejects_binary_replaced_during_build_info() {
+        let root = temp("identity-swap");
+        let source = "b".repeat(64);
+        let env = Env::new();
+
+        // 1. Unchanged binary succeeds and returns (source, digest).
+        let stable = root.join("stable-tofu-db");
+        crate::write_executable(
+            &stable,
+            &format!(
+                "#!/bin/sh\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n"
+            ),
+        );
+        let expected_digest = sha256_file(&stable).unwrap();
+        assert_eq!(
+            installed_engine_identity(&stable, &env).unwrap(),
+            (source.clone(), expected_digest)
+        );
+
+        // 2. Digest changes during --build-info (A -> B).
+        let swapped = root.join("swapped-tofu-db");
+        let replacement = root.join("replacement-tofu-db");
+        crate::write_executable(&replacement, "#!/bin/sh\necho different\n");
+        crate::write_executable(
+            &swapped,
+            &format!(
+                "#!/bin/sh\nmv '{}' '{}'\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n",
+                replacement.display(),
+                swapped.display()
+            ),
+        );
+        let err = installed_engine_identity(&swapped, &env).unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("changed"),
+            "expected replacement error, got: {err}"
+        );
+
+        // 3. Same bytes renamed to a fresh inode during --build-info (A -> B -> A).
+        let replaced_same = root.join("same-bytes-tofu-db");
+        let copy_tmp = root.join("same-bytes-tofu-db.tmp");
+        crate::write_executable(
+            &replaced_same,
+            &format!(
+                "#!/bin/sh\ncp '{}' '{}' && mv '{}' '{}'\necho '{{\"format\":\"tofu-db-build.v1\",\"source_sha256\":\"{source}\"}}'\n",
+                replaced_same.display(),
+                copy_tmp.display(),
+                copy_tmp.display(),
+                replaced_same.display()
+            ),
+        );
+        let inode_err = installed_engine_identity(&replaced_same, &env).unwrap_err();
+        assert!(
+            inode_err.to_ascii_lowercase().contains("changed"),
+            "expected inode-replacement error, got: {inode_err}"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 

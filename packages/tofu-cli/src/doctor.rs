@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
@@ -1147,12 +1147,34 @@ pub(crate) fn supervisor_project_status(
     probe: bool,
     timeout: f64,
 ) -> Result<http_client::HttpResponse, http_client::HttpError> {
-    let query = format!(
+    http_client::get_json(
+        host,
+        port,
+        &supervisor_status_query(project, probe),
+        timeout,
+    )
+}
+
+pub(crate) fn supervisor_project_status_before(
+    project: &Path,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<http_client::HttpResponse, http_client::HttpError> {
+    http_client::get_json_before(
+        host,
+        port,
+        &supervisor_status_query(project, false),
+        deadline,
+    )
+}
+
+fn supervisor_status_query(project: &Path, probe: bool) -> String {
+    format!(
         "/status?projectPath={}&probe={}",
         percent_encode(&project.to_string_lossy()),
         u8::from(probe),
-    );
-    http_client::get_json(host, port, &query, timeout)
+    )
 }
 
 /// Only a successful status for this checkout from a loopback peer may

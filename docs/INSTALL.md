@@ -184,6 +184,9 @@ Runtime healthcheck also uses the reported server port by default. An explicit
 `--port` selects the endpoint, and a different port uses the local project
 configuration for filesystem diagnostics. With the supervisor offline, the
 commands resolve paths from the local project and environment.
+On a managed port where the supervisor publishes worker state, runtime
+healthcheck requires the health response PID to match the reported running
+worker. A wait can recheck the supervisor when the worker changes.
 With `--wait`, the runtime check polls until the storage authority reports
 ready or the startup wait expires. A reachable server with unavailable storage
 returns a failing check and reports its last storage state when the wait

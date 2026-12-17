@@ -494,6 +494,21 @@ fn ready_runtime_storage(health: &Object) -> Option<&Object> {
         .filter(|storage| storage.get("ready") == Some(&Value::Bool(true)))
 }
 
+fn supervised_runtime_pid(status: &Value) -> Option<u64> {
+    if status.get("running").and_then(Value::as_bool) != Some(true)
+        || matches!(
+            status.get("observed").and_then(Value::as_str),
+            Some("conflict" | "stopping")
+        )
+    {
+        return None;
+    }
+    status
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0)
+}
+
 fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     let project = fs::canonicalize(&args.project).unwrap_or_else(|_| args.project.clone());
     let ambient = envpolicy::process_environment();
@@ -538,7 +553,12 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         }
     };
     let selected_status = local_status.filter(|_| managed_port == Some(port));
-    let worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
+    // Older supervisors that only report a port can still supply diagnostics
+    // paths. Apply identity checks when the selected status describes a worker.
+    let check_worker_identity = selected_status
+        .is_some_and(|status| status.get("running").is_some() || status.get("pid").is_some());
+    let mut expected_pid = selected_status.and_then(supervised_runtime_pid);
+    let mut worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
     let wait_secs = args.wait_secs.unwrap_or(0.0);
 
     let prefer_tls = ambient
@@ -555,6 +575,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     let deadline = (wait_secs > 0.0).then(|| Instant::now() + Duration::from_secs_f64(wait_secs));
     let mut last_health = None;
     let mut last_error = String::new();
+    let mut identity_error = None;
 
     'startup: loop {
         for &scheme in &schemes {
@@ -570,6 +591,54 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             }
             match probe::get_json_over(port, "/api/health", timeout, scheme) {
                 Ok((200, health)) => {
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    let health_pid = health
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .filter(|pid| *pid > 0);
+                    if check_worker_identity
+                        && (expected_pid.is_none() || expected_pid != health_pid)
+                    {
+                        if let Some(deadline) = deadline {
+                            let refresh_deadline = deadline
+                                .min(Instant::now() + Duration::from_secs_f64(probe_timeout));
+                            if let Ok(response) = doctor::supervisor_project_status_before(
+                                &project,
+                                &args.supervisor_host,
+                                args.supervisor_port,
+                                refresh_deadline,
+                            ) {
+                                if let Some(status) =
+                                    doctor::local_project_status(&project, &response)
+                                {
+                                    let selected = (doctor::reported_worker_port(status)
+                                        == Some(port))
+                                    .then_some(status);
+                                    expected_pid = selected.and_then(supervised_runtime_pid);
+                                    worker_data_dir =
+                                        doctor::diagnostic_data_dir(&project, &dotenv, selected);
+                                }
+                            }
+                        }
+                        if expected_pid.is_none() || expected_pid != health_pid {
+                            let detail = match expected_pid {
+                                Some(expected) => format!(
+                                    "health response PID does not match the supervisor's worker (expected {expected}, got {})",
+                                    health_pid.map_or_else(|| "no PID".to_owned(), |pid| pid.to_string())
+                                ),
+                                None => format!("the supervisor has no verified running worker on port {port}"),
+                            };
+                            last_health = None;
+                            identity_error = Some(detail);
+                            break;
+                        }
+                    }
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        break 'startup;
+                    }
+                    identity_error = None;
                     let ready = ready_runtime_storage(&health).is_some();
                     last_health = Some((scheme, health));
                     if ready {
@@ -606,7 +675,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             String::new()
         };
-        let msg = format!("server not answering {targets}{wait_suffix}");
+        let msg = identity_error
+            .clone()
+            .unwrap_or_else(|| format!("server not answering {targets}{wait_suffix}"));
         errors.push(msg.clone());
         if args.json {
             println!(
@@ -616,7 +687,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
                     "port": port,
                     "reachable": false,
                     "healthy": false,
-                    "error": last_error,
+                    "error": identity_error.unwrap_or(last_error),
                     "errors": errors,
                     "warnings": warnings,
                 }))
@@ -624,7 +695,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         } else {
             println!("Runtime Probe — server on port {port}");
             println!("  [FAIL] {msg}");
-            println!("  RESULT: server unreachable");
+            println!("  RESULT: runtime probe failed");
         }
         return 1;
     };

@@ -2685,12 +2685,17 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let (_other_socket, other_port) = offline_port();
     let supervisor_matches = Arc::new(AtomicBool::new(true));
     let supervisor_matches_bg = Arc::clone(&supervisor_matches);
+    let serving_pid = 8080;
+    let supervisor_pid = Arc::new(AtomicU64::new(serving_pid));
+    let supervisor_pid_bg = Arc::clone(&supervisor_pid);
     let supervisor = MockHttpServer::start(move |req| match req.path.as_str() {
         "/status" => (
             200,
             json!({
                 "ok": true,
                 "projectPath": managed_project,
+                "running": supervisor_pid_bg.load(Ordering::SeqCst) > 0,
+                "pid": supervisor_pid_bg.load(Ordering::SeqCst),
                 "serverEnv": {"TOFU_DATA_DIR": "managed/data"},
                 "port": if supervisor_matches_bg.load(Ordering::SeqCst) { port } else { other_port },
             }),
@@ -2706,6 +2711,9 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let recover_after_health_bg = Arc::clone(&recover_after_health);
     let private = Arc::new(AtomicBool::new(false));
     let private_bg = Arc::clone(&private);
+    let publish_new_worker = Arc::new(AtomicBool::new(false));
+    let publish_new_worker_bg = Arc::clone(&publish_new_worker);
+    let supervisor_pid_for_health = Arc::clone(&supervisor_pid);
     let handle = std::thread::spawn(move || {
         while !stop_bg.load(Ordering::SeqCst) {
             match listener.accept() {
@@ -2719,8 +2727,12 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
                                 if recover_after_health_bg.swap(false, Ordering::SeqCst) {
                                     storage_ok_bg.store(true, Ordering::SeqCst);
                                 }
+                                if publish_new_worker_bg.swap(false, Ordering::SeqCst) {
+                                    supervisor_pid_for_health.store(serving_pid, Ordering::SeqCst);
+                                }
                                 let payload = json!({
                                     "ok": true,
+                                    "pid": serving_pid,
                                     "version": "0.19.4",
                                     "bootId": "abc123def456",
                                     "storage": {
@@ -2790,6 +2802,38 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     assert_eq!(payload["storageReady"], json!(true));
     assert_eq!(payload["indexHtmlOk"], json!(true));
 
+    let check_managed = |wait: &[&str]| {
+        Command::new(tofu_bin())
+            .args(["healthcheck", "--runtime", "--json", "--project"])
+            .arg(&project_str)
+            .args(["--supervisor-host", "127.0.0.1", "--supervisor-port"])
+            .arg(supervisor.port.to_string())
+            .args(wait)
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .output()
+            .unwrap()
+    };
+    supervisor_pid.store(7070, Ordering::SeqCst);
+    let wrong_worker = check_managed(&[]);
+    let payload: Value = serde_json::from_slice(&wrong_worker.stdout).unwrap();
+    assert_eq!(wrong_worker.status.code(), Some(1), "{payload}");
+    assert_eq!(payload["healthy"], false);
+    assert!(payload["storageReady"].is_null());
+    assert!(payload["error"].as_str().unwrap().contains("expected 7070"));
+
+    supervisor_pid.store(0, Ordering::SeqCst);
+    let no_worker = check_managed(&[]);
+    let payload: Value = serde_json::from_slice(&no_worker.stdout).unwrap();
+    assert_eq!(no_worker.status.code(), Some(1), "{payload}");
+    assert!(payload["storageReady"].is_null());
+
+    publish_new_worker.store(true, Ordering::SeqCst);
+    let confirmed = check_managed(&["--wait", "3"]);
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let payload: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(payload["storageReady"], true);
+
+    supervisor_pid.store(7070, Ordering::SeqCst);
     supervisor_matches.store(false, Ordering::SeqCst);
     private.store(true, Ordering::SeqCst);
     let locked = Command::new(tofu_bin())

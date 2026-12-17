@@ -435,6 +435,25 @@ pub fn atomic_write_file_with_mode(
     data: &[u8],
     explicit_mode: Option<u32>,
 ) -> io::Result<()> {
+    atomic_write_inner(target, data, explicit_mode, || Ok(()))
+}
+
+/// Join independent prerequisites after the data is synced, but before the
+/// new file becomes visible. A failed prerequisite discards the staged file.
+pub(super) fn atomic_write_file_before_publish(
+    target: &Path,
+    data: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    atomic_write_inner(target, data, None, before_publish)
+}
+
+fn atomic_write_inner(
+    target: &Path,
+    data: &[u8],
+    explicit_mode: Option<u32>,
+    before_publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     #[cfg(not(unix))]
     let _ = explicit_mode;
     let parent = target
@@ -495,7 +514,7 @@ pub fn atomic_write_file_with_mode(
     // Sole descriptor closes unconditionally here, before rename or cleanup.
     drop(file);
 
-    if let Err(err) = write_outcome {
+    if let Err(err) = write_outcome.and_then(|()| before_publish()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -2327,10 +2346,10 @@ pub(super) struct AppliedEdit {
 /// scope, or fail-closed AST `symbol` target) to an in-memory file buffer.
 /// Shared by `fs_ops::edit_local_files` and `managed_file_write::Binding::run`.
 pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<AppliedEdit, String> {
-    let total_lines = tofu_project::edit_text::split_logical_lines(source).len();
     let explicit_scope = match (edit.start_line, edit.end_line) {
         (None, None) => None,
         (s, e) => {
+            let total_lines = source.lines().count();
             let lo = s.unwrap_or(1);
             if total_lines == 0 || lo > total_lines {
                 return Err(format!(
@@ -2362,7 +2381,7 @@ pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<Appli
             });
         }
         // Both `symbol` AND `target` supplied: scope `target` diff strictly to the symbol's lines.
-        let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+        let outcome = tofu_project::edit_text::edit_buffer_in_line_range(
             source,
             &edit.rel_path,
             &edit.edit.target,
@@ -2374,7 +2393,7 @@ pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<Appli
         return finalize_diff_outcome(source, edit, outcome, Some((sym.start_line, sym.end_line)));
     }
 
-    let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+    let outcome = tofu_project::edit_text::edit_buffer_in_line_range(
         source,
         &edit.rel_path,
         &edit.edit.target,
@@ -2389,7 +2408,7 @@ pub(super) fn apply_parsed_edit(source: &str, edit: &ParsedEdit) -> Result<Appli
 fn finalize_diff_outcome(
     source: &str,
     edit: &ParsedEdit,
-    outcome: Value,
+    mut outcome: Value,
     scope: Option<(usize, usize)>,
 ) -> Result<AppliedEdit, String> {
     if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -2416,11 +2435,15 @@ fn finalize_diff_outcome(
         };
         return Err(detail);
     }
-    let next = outcome
-        .get("new_content")
-        .and_then(Value::as_str)
-        .unwrap_or(source)
-        .to_owned();
+    let next = match outcome["new_content"].take() {
+        Value::String(text) => text,
+        _ => {
+            return Err(format!(
+                "Error editing {}: missing edited buffer",
+                edit.rel_path
+            ))
+        }
+    };
     let count = outcome.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
     Ok(AppliedEdit {
         new_content: next,
@@ -3359,7 +3382,7 @@ pub(super) fn tool_apply_patch_with_paths(
                         } else {
                             (Some(lo + 1), Some(hi.max(lo + 1)))
                         };
-                        let outcome = tofu_project::edit_text::compute_diff_in_line_range(
+                        let outcome = tofu_project::edit_text::edit_buffer_in_line_range(
                             &joined,
                             &fp.rel_path,
                             &old_block,

@@ -661,6 +661,18 @@ pub fn compute_diff(
     replace: &str,
     replace_all: bool,
 ) -> Value {
+    compute_diff_inner::<true>(content_in, rel_path, search_in, replace, replace_all)
+}
+
+// The journal and in-memory editor share every matching and error path.
+// Only the journal needs the original text, reverse patch and line totals.
+fn compute_diff_inner<const JOURNAL: bool>(
+    content_in: &str,
+    rel_path: &str,
+    search_in: &str,
+    replace: &str,
+    replace_all: bool,
+) -> Value {
     let pre_edit_text = content_in;
     // Output buffers are filled only on the path that needs them; the
     // normalization rungs below borrow the inputs directly instead of
@@ -670,6 +682,7 @@ pub fn compute_diff(
     let mut tw_replaced = false;
     let mut norm_content_opt: Option<String> = None;
     let mut count = count_non_overlapping(content_in, search_in);
+    let exact = count != 0;
 
     if count == 0 {
         let norm_content = normalize_crlf(content_in);
@@ -865,18 +878,22 @@ pub fn compute_diff(
                     "errorKind": EK_MATCH_NOT_FOUND,
                 });
             }
-            norm_content_opt = Some(norm_content.into_owned());
+            if JOURNAL {
+                norm_content_opt = Some(norm_content.into_owned());
+            }
         } else {
             content = norm_content.into_owned();
             search = norm_search.into_owned();
         }
-    } else {
-        content = content_in.to_owned();
-        search = search_in.to_owned();
     }
+    let (text, search) = if exact {
+        (content_in, search_in)
+    } else {
+        (content.as_str(), search.as_str())
+    };
 
     if count > 1 && !replace_all {
-        let locs = describe_duplicate_matches(&content, &search, 2, 5);
+        let locs = describe_duplicate_matches(text, search, 2, 5);
         let mut error_msg = format!(
             "Search text matches {count} locations. Make it more specific (add surrounding lines so it matches exactly once), or set replace_all=true to replace all occurrences."
         );
@@ -893,25 +910,29 @@ pub fn compute_diff(
         });
     }
 
-    let (new_content, orig_line_count) = if tw_replaced {
-        let orig = norm_content_opt
+    let orig_line_count = JOURNAL.then(|| {
+        norm_content_opt
             .as_deref()
-            .unwrap_or(&content)
+            .unwrap_or(text)
             .matches('\n')
             .count()
-            + 1;
-        (std::mem::take(&mut content), orig)
+            + 1
+    });
+    let new_content = if tw_replaced {
+        content
+    } else if replace_all {
+        text.replace(search, replace)
     } else {
-        let nc = if replace_all {
-            content.replace(&search, replace)
-        } else {
-            content.replacen(&search, replace, 1)
-        };
-        (nc, content.matches('\n').count() + 1)
+        text.replacen(search, replace, 1)
     };
+    if !JOURNAL {
+        let mut result = json!({"ok": true, "count": count});
+        result["new_content"] = Value::String(new_content);
+        return result;
+    }
 
     let mut reverse_patch = json!({"search": replace, "replace": search});
-    if !reverse_roundtrip_matches(&new_content, replace, &search, pre_edit_text) {
+    if !reverse_roundtrip_matches(&new_content, replace, search, pre_edit_text) {
         reverse_patch = json!({"search": new_content, "replace": pre_edit_text});
     }
     if replace_all && count > 1 {
@@ -1526,8 +1547,56 @@ pub fn compute_diff_in_line_range(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> Value {
+    diff_in_line_range::<true>(
+        content_in,
+        rel_path,
+        search_in,
+        replace,
+        replace_all,
+        start_line,
+        end_line,
+    )
+}
+
+/// Compute the edited buffer and count for callers that own rollback.
+/// Errors are identical to `compute_diff_in_line_range`.
+pub fn edit_buffer_in_line_range(
+    content_in: &str,
+    rel_path: &str,
+    search_in: &str,
+    replace: &str,
+    replace_all: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Value {
+    diff_in_line_range::<false>(
+        content_in,
+        rel_path,
+        search_in,
+        replace,
+        replace_all,
+        start_line,
+        end_line,
+    )
+}
+
+fn diff_in_line_range<const JOURNAL: bool>(
+    content_in: &str,
+    rel_path: &str,
+    search_in: &str,
+    replace: &str,
+    replace_all: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Value {
     if start_line.is_none() && end_line.is_none() {
-        return compute_diff(content_in, rel_path, search_in, replace, replace_all);
+        return compute_diff_inner::<JOURNAL>(
+            content_in,
+            rel_path,
+            search_in,
+            replace,
+            replace_all,
+        );
     }
     if start_line == Some(0) || end_line == Some(0) {
         return json!({
@@ -1568,7 +1637,8 @@ pub fn compute_diff_in_line_range(
     let slice = &content_in[byte_lo..byte_hi];
     let slice_uses_crlf = slice.contains("\r\n");
 
-    let mut outcome = compute_diff(slice, rel_path, search_in, replace, replace_all);
+    let mut outcome =
+        compute_diff_inner::<JOURNAL>(slice, rel_path, search_in, replace, replace_all);
     if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
         let new_slice = outcome
             .get("new_content")
@@ -1588,6 +1658,9 @@ pub fn compute_diff_in_line_range(
 
         if let Some(obj) = outcome.as_object_mut() {
             obj.insert("new_content".into(), Value::String(full_new));
+            if !JOURNAL {
+                return outcome;
+            }
             obj.insert(
                 "original_content".into(),
                 Value::String(content_in.to_owned()),
@@ -2068,6 +2141,76 @@ pub fn parse_unified_diff(lines: &[&str]) -> Result<ParsedPatch, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_edits_preserve_text_counts_and_every_failure_without_journal_copies() {
+        for (source, target, replacement, all, lo, hi) in [
+            ("éé\n尾", "é", "尾", true, None, None),
+            ("a\r\nb\r\nc\r\n", "b", "x\ny", false, Some(2), Some(2)),
+            ("a\r\nb\r\n", "a\nb", "x", false, None, None),
+            ("    old  \n", "old", "new", false, None, None),
+            ("x\nx\nx", "x", "", false, Some(2), None),
+            ("x\nx\nx", "x", "", false, None, None),
+            ("x\nx\nx", "x", "", false, Some(2), Some(2)),
+            ("foo", "foo", "", false, None, None),
+            ("abc", "absent", "def", false, None, None),
+            ("abc", "abc", "def", false, None, Some(0)),
+            ("abc", "abc", "def", false, Some(2), None),
+        ] {
+            let journal =
+                compute_diff_in_line_range(source, "file", target, replacement, all, lo, hi);
+            let buffer =
+                edit_buffer_in_line_range(source, "file", target, replacement, all, lo, hi);
+            if journal["ok"] == true {
+                assert_eq!(journal["pre_edit_text"], source);
+                assert_eq!(journal["original_content"], source);
+                assert!(journal["reverse_patch"].is_object());
+                assert_eq!(
+                    buffer,
+                    json!({"ok": true, "count": journal["count"], "new_content": journal["new_content"]})
+                );
+            } else {
+                assert_eq!(buffer, journal);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release measurement of buffer editing, no timing assertion"]
+    fn bench_buffer_edit_and_journal() {
+        let before = format!(
+            "{}target\n{}",
+            "unchanged\n".repeat(50_000),
+            "unchanged\n".repeat(50_000)
+        );
+        for i in 0..12 {
+            for j in 0..2 {
+                let journal = (i + j) % 2 == 0;
+                let edit = if journal {
+                    compute_diff_in_line_range
+                } else {
+                    edit_buffer_in_line_range
+                };
+                let start = std::time::Instant::now();
+                let outcome = edit(
+                    std::hint::black_box(&before),
+                    "f",
+                    "target",
+                    "after",
+                    false,
+                    None,
+                    None,
+                );
+                let elapsed = start.elapsed();
+                assert_eq!(outcome["count"], 1);
+                assert!(outcome["new_content"].as_str().unwrap().contains("after\n"));
+                eprintln!(
+                    "edit sample={i} journal={journal} ns={}",
+                    elapsed.as_nanos()
+                );
+            }
+        }
+    }
 
     #[test]
     fn reverse_roundtrip_matches_replacen() {

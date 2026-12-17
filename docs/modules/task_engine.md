@@ -66,6 +66,16 @@ that preserves the original index timestamp. Every capture still runs
 repositories, unavailable links and damaged caches use fresh staging.
 Published refs and the atomic manifest remain authoritative.
 
+On a cold capture, serial file and directory syncs delayed the first tool.
+Git needs the derived exclusion rules before staging. Each capture checks
+their content and installs changes via atomic rename. It retains the exact
+file handle through sync. The workspace metadata write, exclusion sync and
+private manifest write can then proceed independently. Both setup results
+must succeed before the manifest rename, including a synchronous fallback
+if a thread cannot start. A deduplicated capture still completes pending
+setup. A malformed history fails before staging. Treating it as a new store
+could replace a user's checkpoint history.
+
 The store mutex covers live staging, publication and rewind. Entries retire
 when the last holder or waiter exits. History reads use the atomic manifest
 and immutable trees. Rewind verifies a single binary-safe blob batch before
@@ -78,6 +88,26 @@ newly ignored files. Using only HEAD would miss untracked edits and plain
 directories. Removing sync barriers would weaken crash safety. Run
 `cargo test --locked --offline -p tofu-core-rs --lib bench_shadow_capture_and_rewind -- --ignored --nocapture`
 to measure unchanged captures, one-file edits and a 100-file rewind separately.
+
+## Editing file buffers
+
+**Problem.** Each replacement computed a journal receipt containing two copies
+of the original file and a reverse patch. The engine already holds the
+original for rollback, and consumes only the edited buffer and match count.
+
+**Decision.** File edits, managed workspace edits and patch fallback use
+`tofu_project::edit_text::edit_buffer_in_line_range`. It shares the exact
+and drift-tolerant matcher, error construction and scoped newline handling
+with the journal API. Direct matches borrow both inputs. Only an explicit
+line scope needs a line count. The engine moves the completed string into
+the buffer. Atomic writes, post-edit diagnostics, hunk receipts and rollback
+are unchanged.
+
+**Alternatives considered.** A new exact-match shortcut would duplicate
+ambiguity and replacement rules. Removing reverse patches from the journal
+would break undo. The buffer path instead leaves those callers on the full
+receipt. Run `cargo test --locked --offline --release -p tofu-project --lib
+bench_buffer_edit_and_journal -- --ignored --nocapture` to isolate edit time.
 
 ## Source navigation
 

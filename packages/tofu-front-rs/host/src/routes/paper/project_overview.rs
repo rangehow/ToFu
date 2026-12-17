@@ -200,6 +200,7 @@ struct PaperProjectFingerprint {
     sorted_matched_files_stat_digest: [u8; 32],
     watched_dirs_stat_digest: [u8; 32],
     nested_git_markers_digest: [u8; 32],
+    skipped_dir_markers_digest: [u8; 32],
     untracked_files_digest: Option<[u8; 32]>,
     git_status_digest: Option<[u8; 32]>,
     retained_builds_digest: [u8; 32],
@@ -294,6 +295,7 @@ fn snapshot_is_valid<T>(
     if !watched_stamps_unchanged(&snapshot.manifest.watched_files)
         || !watched_stamps_unchanged(&snapshot.manifest.watched_dirs)
         || !watched_stamps_unchanged(&snapshot.manifest.nested_git_markers)
+        || !watched_stamps_unchanged(&snapshot.manifest.skipped_dir_markers)
     {
         return false;
     }
@@ -366,6 +368,7 @@ fn build_paper_fingerprint(
         sorted_matched_files_stat_digest: digest_watched_stamps(&manifest.watched_files),
         watched_dirs_stat_digest: digest_watched_stamps(&manifest.watched_dirs),
         nested_git_markers_digest: digest_watched_stamps(&manifest.nested_git_markers),
+        skipped_dir_markers_digest: digest_watched_stamps(&manifest.skipped_dir_markers),
         untracked_files_digest: manifest
             .used_git
             .then_some(untracked_files_digest)
@@ -1768,6 +1771,89 @@ mod tests {
         let o6 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
         assert_eq!(o6.manuscripts.len(), 3);
         assert_eq!(overview_runs(owner, "t1", &canon), 5);
+    }
+
+    #[test]
+    fn paper_overview_cache_invalidates_on_build_cache_marker_removal_and_edit() {
+        const VALID_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by test.\n";
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let git_ok = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.email", "t@example.com"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["config", "user.name", "T"])
+            .status();
+        let tex = |title: &str| {
+            format!(
+                "\\documentclass{{article}}\n\\title{{{title}}}\n\\begin{{document}}Hi\\end{{document}}\n"
+            )
+        };
+        std::fs::write(canon.join("main.tex"), tex("Main Paper")).unwrap();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "main.tex"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["commit", "-qm", "init"])
+            .status();
+
+        std::fs::create_dir_all(canon.join("cargo_cache/sub")).unwrap();
+        std::fs::write(canon.join("cargo_cache/.rustc_info.json"), "{}").unwrap();
+        std::fs::write(canon.join("cargo_cache/sub/hidden.tex"), tex("Hidden 1")).unwrap();
+        std::fs::create_dir_all(canon.join("tag_cache/sub")).unwrap();
+        std::fs::write(canon.join("tag_cache/CACHEDIR.TAG"), VALID_TAG).unwrap();
+        std::fs::write(canon.join("tag_cache/sub/hidden2.tex"), tex("Hidden 2")).unwrap();
+
+        let make_input = || PaperOverviewInput {
+            project_id: "cache-marker".to_owned(),
+            project_path: canon.clone(),
+            project_name: "cache-marker".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let owner = 8_200_007;
+
+        let o1 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o1.manuscripts.len(), 1);
+        assert_eq!(overview_runs(owner, "t1", &canon), 1);
+        let o2 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&o1, &o2), "expected warm cache hit");
+
+        // Removing `.rustc_info.json` inside a still-non-empty top-level untracked dir
+        // keeps `untracked_files_digest` unchanged, so invalidation relies on `skipped_dir_markers`.
+        std::fs::remove_file(canon.join("cargo_cache/.rustc_info.json")).unwrap();
+        let o3 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o3.manuscripts.len(), 2);
+        assert_eq!(overview_runs(owner, "t1", &canon), 2);
+
+        // Altering `CACHEDIR.TAG` to an invalid header also invalidates via `skipped_dir_markers`.
+        std::fs::write(
+            canon.join("tag_cache/CACHEDIR.TAG"),
+            "Signature: 00000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let o4 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o4.manuscripts.len(), 3);
+        assert_eq!(overview_runs(owner, "t1", &canon), 3);
     }
 
     #[tokio::test]

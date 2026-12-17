@@ -3,7 +3,7 @@
 //! Reads OOXML packages directly via `super::ooxml` (bounded ZIP + strict XML,
 //! zero `python-pptx` / `lxml`), extracts theme palette/fonts, text boxes with
 //! HTML-escaped runs and safe http(s)/mailto links, pictures (written to
-//! `out_dir/media/`), native tables, autoshapes, and category charts.
+//! `out_dir/media/`), native tables, autoshapes, straight connectors, and category charts.
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -266,9 +266,13 @@ fn slide_background_color(slide: &XmlNode) -> Option<String> {
         &clark(NS_P, "bg"),
         &clark(NS_P, "bgPr"),
     ])?;
+    explicit_srgb_color(properties)
+}
+
+fn explicit_srgb_color(properties: &XmlNode) -> Option<String> {
     let color = solid_srgb(properties)?;
     let rgb = color.get_attr("val")?;
-    // The page background goes directly into preview CSS.
+    // These colors go directly into preview CSS or SVG attributes.
     if rgb.len() != 6 || !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -585,6 +589,75 @@ fn shape_element_from_sp(sp: &XmlNode, name: &str, bounds: [f64; 4]) -> Value {
     Value::Object(el)
 }
 
+fn straight_connector(connector: &XmlNode, name: &str) -> Option<Value> {
+    let props = connector.find_direct(&clark(NS_P, "spPr"))?;
+    let geom = props.find_direct(&clark(NS_A, "prstGeom"))?;
+    if !matches!(geom.get_attr("prst"), Some("line" | "straightConnector1")) {
+        return None;
+    }
+    let line = props.find_direct(&clark(NS_A, "ln"))?;
+    if line.find_direct(&clark(NS_A, "custDash")).is_some() {
+        return None;
+    }
+    let color = explicit_srgb_color(line)?;
+    let width = match line.get_attr("w") {
+        Some(w) => f64::from(w.parse::<u32>().ok()?) / EMU_PER_PT,
+        None => 1.0,
+    };
+    let line_attr = |tag, attr| {
+        line.find_direct(&clark(NS_A, tag))
+            .and_then(|n| n.get_attr(attr))
+    };
+    let style = match line_attr("prstDash", "val") {
+        None | Some("solid") => "solid",
+        Some("dash" | "sysDash") => "dash",
+        Some("dot" | "sysDot") => "dot",
+        _ => return None,
+    };
+    let arrow = |end| match line_attr(end, "type") {
+        None | Some("none") => Some(false),
+        Some("triangle") => Some(true),
+        _ => None,
+    };
+    let xfrm = props.find_direct(&clark(NS_A, "xfrm"))?;
+    if width == 0.0 || !matches!(xfrm.get_attr("rot"), None | Some("0")) {
+        return None;
+    }
+    let off = xfrm.find_direct(&clark(NS_A, "off"))?;
+    let ext = xfrm.find_direct(&clark(NS_A, "ext"))?;
+    // A horizontal or vertical connector has one zero extent. Give that axis
+    // a stroke-wide viewport centered on the line so SVG and PPTD keep both endpoints.
+    let axis = |pos, size, flip| {
+        let origin = off.get_attr(pos)?.parse::<i64>().ok()? as f64 / EMU_PER_PT;
+        let span = ext.get_attr(size)?.parse::<u64>().ok()? as f64 / EMU_PER_PT;
+        let flipped = match xfrm.get_attr(flip) {
+            None | Some("0" | "false") => false,
+            Some("1" | "true") => true,
+            _ => return None,
+        };
+        Some(if span == 0.0 {
+            let half = width / 2.0;
+            (origin - half, width, half, half)
+        } else if flipped {
+            (origin, span, span, 0.0)
+        } else {
+            (origin, span, 0.0, span)
+        })
+    };
+    let (x, w, x1, x2) = axis("x", "cx", "flipH")?;
+    let (y, h, y1, y2) = axis("y", "cy", "flipV")?;
+    if x1 == x2 && y1 == y2 {
+        return None;
+    }
+    Some(json!({
+        "elementId": name, "elementType": "line",
+        "bounds": [x, y, w, h], "viewBox": [w, h],
+        "points": format!("{x1},{y1} {x2},{y2}"),
+        "border": {"width": width, "style": style, "color": color},
+        "arrow": [arrow("headEnd")?, arrow("tailEnd")?],
+    }))
+}
+
 fn table_element_from_tbl(
     tbl: &XmlNode,
     name: &str,
@@ -886,6 +959,8 @@ fn import_pptx_into(
     let pic_tag = clark(NS_P, "pic");
     let gf_tag = clark(NS_P, "graphicFrame");
     let grp_tag = clark(NS_P, "grpSp");
+    let connector_tag = clark(NS_P, "cxnSp");
+    let nv_connector_pr = clark(NS_P, "nvCxnSpPr");
     let sp_tag = clark(NS_P, "sp");
     let nv_pic_pr = clark(NS_P, "nvPicPr");
     let nv_gf_pr = clark(NS_P, "nvGraphicFramePr");
@@ -1018,6 +1093,20 @@ fn import_pptx_into(
                             dropped.push(format!("{name}(unsupported chart)"));
                         }
                     }
+                } else if child.tag == connector_tag {
+                    let nv = child.find_path(&[&nv_connector_pr, &c_nv_pr]);
+                    if matches!(nv.and_then(|n| n.get_attr("hidden")), Some("1" | "true")) {
+                        continue;
+                    }
+                    let name = nv
+                        .and_then(|n| n.get_attr("name"))
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("line");
+                    if let Some(el) = straight_connector(child, name) {
+                        elements.push(el);
+                    } else {
+                        dropped.push(format!("{name}(unsupported connector)"));
+                    }
                 } else if child.tag == grp_tag {
                     let name = child
                         .find_direct(&nv_grp_pr)
@@ -1081,6 +1170,8 @@ fn import_pptx_into(
             "background".to_string(),
             json!({"type": "solid", "color": background}),
         );
+        // OOXML shape names are display labels and need not be unique.
+        super::deck_composer::ensure_unique_element_ids(&mut elements, si);
         page.insert("elements".to_string(), Value::Array(elements));
         if !dropped.is_empty() {
             page.insert(
@@ -1188,6 +1279,31 @@ fn pptd_theme(theme: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn straight_connector_rejects_unsupported_geometry_or_strokes() {
+        let xml = format!(
+            r#"<p:cxnSp xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:spPr>
+            <a:xfrm flipV="true"><a:off x="-12700" y="0"/><a:ext cx="25400" cy="12700"/></a:xfrm>
+            <a:prstGeom prst="straightConnector1"/>
+            <a:ln><a:solidFill><a:srgbClr val="112233"><a:alpha val="50000"/></a:srgbClr></a:solidFill></a:ln>
+            </p:spPr></p:cxnSp>"#
+        );
+        let parse =
+            |raw: &str| straight_connector(&parse_xml_strict(raw.as_bytes()).unwrap(), "link");
+        let line = parse(&xml).unwrap();
+        assert_eq!(line["points"], "0,1 2,0");
+        assert_eq!(line["border"]["color"], "#11223380");
+        for invalid in [
+            xml.replace("straightConnector1", "bentConnector3"),
+            xml.replace("112233", "112233;display:none"),
+            xml.replace("25400", "-25400"),
+            xml.replace("flipV=\"true\"", "rot=\"5400000\""),
+            xml.replace("</a:ln>", "<a:custDash/></a:ln>"),
+        ] {
+            assert!(parse(&invalid).is_none(), "{invalid}");
+        }
+    }
 
     #[test]
     fn background_ignores_shape_fills_and_invalid_or_unsupported_colors() {

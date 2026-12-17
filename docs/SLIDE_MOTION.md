@@ -116,6 +116,15 @@ sRGB background (`p:cSld/p:bg/p:bgPr/a:solidFill/a:srgbClr`), including
 an optional `a:alpha`. This keeps light text readable on dark slides.
 Missing, invalid or unsupported background fills still default to white.
 
+PPTX import and previews keep unrotated straight connectors (`p:cxnSp` with
+`line` or `straightConnector1`) as editable lines with explicit sRGB strokes,
+solid, dashed or dotted styles and triangular arrowheads. Flips preserve
+endpoint order. Horizontal and vertical lines use the stroke width for the
+zero dimension in PPTD so re-export keeps the original centerline.
+Import disambiguates repeated shape names on each page so edits target a
+single element. Unsupported connectors, including bent or curved paths,
+appear in `skipped`.
+
 ## Evidence
 
 designs/slide-motion/ (retired to git history) holds the LibreOffice-rendered pages of the

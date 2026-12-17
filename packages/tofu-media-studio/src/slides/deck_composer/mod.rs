@@ -22,7 +22,8 @@ use serde_json::{json, Map, Value};
 
 use self::io_and_edit::seed_initial_history_if_missing;
 use self::layouts::compile_semantic_page;
-use self::primitives::{ensure_unique_element_ids, extract_page_title};
+pub(super) use self::primitives::ensure_unique_element_ids;
+use self::primitives::extract_page_title;
 use super::author::{raise_to_legibility_floor_data, validate_page_data};
 use super::components::expand_page_components;
 use super::contracts::{

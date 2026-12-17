@@ -262,6 +262,8 @@ pub fn build_streaming(
 pub struct ExplicitBuildResult {
     pub receipt: Value,
     pub artifacts: Vec<(String, Vec<u8>)>,
+    /// In-process pagination diagnostics, never a transferable build artifact.
+    pub aux_labels: String,
 }
 
 pub fn build_project_explicit(
@@ -308,8 +310,30 @@ pub fn build_project_explicit(
         let bytes = std::fs::read(&path)?;
         artifacts.push((name.to_owned(), bytes));
     }
+    let mut aux_labels = String::new();
+    if build.receipt["status"] == "success" {
+        let name = Path::new(&snapshot.main_file)
+            .file_name()
+            .ok_or_else(|| Fault::build("main_file", "Missing main file"))?;
+        let aux = build
+            .directory
+            .join("output")
+            .join(name)
+            .with_extension("aux");
+        if aux.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            let bytes = std::fs::read(aux)?;
+            for line in String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| line.starts_with(r"\newlabel{"))
+            {
+                aux_labels.push_str(line);
+                aux_labels.push('\n');
+            }
+        }
+    }
     Ok(ExplicitBuildResult {
         receipt: Value::Object(build.receipt),
         artifacts,
+        aux_labels,
     })
 }

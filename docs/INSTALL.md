@@ -108,8 +108,12 @@ without a compiler, Node or npm. Source install and desktop first run use
 the selected TofuDB executable to initialize a fresh authority. They verify
 any configured or installed SHA-256 pin before launching `init`. Source install
 also verifies the executable against the digest approved by preparation and
-adopts an updated project pin after deployment. A relative `TOFUDB_BIN` path
-is resolved from the selected project directory. On Linux, the manager
+adopts an updated project pin after deployment. Source install uses the same
+storage settings as `tofu ctl start`. Project `.env` settings for the backend
+and engine take precedence over shell values. Forwarded launch overrides
+such as `TOFU_DATA_DIR` apply to both initialization and startup. Relative
+`TOFUDB_BIN` and `TOFU_DATA_DIR` paths resolve from the selected project
+directory. On Linux, the manager
 starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Setting
 `TOFU_STORAGE_CONNECTION_FILE` selects an existing authority. The installer

@@ -327,6 +327,76 @@ fn source_install_auto_layout_uses_per_user_data_when_checkout_has_only_control_
 }
 
 #[test]
+fn source_install_keeps_the_project_storage_backend_when_the_shell_disagrees() {
+    let fixture = TempDir::new("source-install-backend-precedence");
+    let project = fixture.path();
+    write_source_install_checkout(project);
+    fs::write(
+        project.join(".env"),
+        "TOFU_PERSONAL_STORAGE_BACKEND=sqlite\nTOFU_DATA_LAYOUT=intree\n",
+    )
+    .unwrap();
+    write_executable_fixture(
+        &project.join("tofu-db"),
+        "#!/bin/sh\nset -eu\nmkdir -p \"$3\"\nprintf 'wrong backend' > \"$3/CONTROL\"\n",
+        0o700,
+    );
+    let output = Command::new(tofu_bin())
+        .args(["install", "source", "--no-launch", "--project"])
+        .arg(project)
+        .env_clear()
+        .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
+        .env("TOFUDB_BIN", "tofu-db")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!project.join("data/tofudb-authority").exists());
+}
+
+#[test]
+fn source_install_uses_project_engine_settings_and_forwarded_data_directory() {
+    let fixture = TempDir::new("source-install-engine-precedence");
+    let project = fixture.path();
+    write_source_install_checkout(project);
+    let caller = project.join("caller");
+    fs::create_dir(&caller).unwrap();
+    let engine = project.join("tofu-db");
+    write_executable_fixture(
+        &engine,
+        "#!/bin/sh\nset -eu\nmkdir -p \"$3\"\nprintf 'selected engine' > \"$3/CONTROL\"\n",
+        0o700,
+    );
+    let digest = tofu_manager::certification::sha256_file(&engine).unwrap();
+    fs::write(
+        project.join(".env"),
+        format!(
+            "TOFU_PERSONAL_STORAGE_BACKEND=tofudb\nTOFUDB_BIN=tofu-db\n\
+             TOFUDB_EXPECTED_SHA256={digest}\nTOFU_DATA_DIR=project-default/data\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new(tofu_bin())
+        .args(["install", "source", "--no-launch", "--project"])
+        .arg(project)
+        .current_dir(&caller)
+        .env_clear()
+        .env("TOFUDB_BIN", "missing/tofu-db")
+        .env("TOFUDB_EXPECTED_SHA256", "0".repeat(64))
+        .env("TOFU_DATA_DIR", "forwarded/data")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(project.join("forwarded/data/tofudb-authority/CONTROL")).unwrap(),
+        b"selected engine"
+    );
+    assert!(!project
+        .join("project-default/data/tofudb-authority")
+        .exists());
+    assert!(!caller.join("forwarded/data/tofudb-authority").exists());
+}
+
+#[test]
 fn source_install_preserves_an_initialized_empty_native_authority() {
     let temp = TempDir::new("source-install");
     let project = temp.path();

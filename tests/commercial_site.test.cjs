@@ -85,3 +85,23 @@ test('store configuration with embedded credentials or insecure transport stays 
     assert.equal(doc.querySelector('#pay').hasAttribute('href'), false);
   }
 });
+
+test('calculation demo flags unsupported numbers and updates on edits and language changes', t => {
+  const doc = page(t, 'index.html', '?lang=zh');
+  const result = doc.querySelector('#result');
+  const evidence = doc.querySelector('#evidence');
+  const edit = value => {
+    result.value = value;
+    result.dispatchEvent(new doc.defaultView.Event('input', { bubbles: true }));
+  };
+  assert.match(evidence.textContent, /请修正草稿.*3\.5/);
+  edit('88.0');
+  assert.match(evidence.textContent, /与草稿一致/);
+  doc.querySelector('#langEn').click();
+  assert.match(evidence.textContent, /Matches the draft/);
+  edit('101');
+  assert.equal(doc.querySelector('#calculation').textContent, '');
+  assert.match(evidence.textContent, /Enter 0 to 100/);
+  const link = doc.querySelector('footer [data-brief-link]');
+  assert.equal(new URL(link.href).searchParams.get('lang'), 'en');
+});

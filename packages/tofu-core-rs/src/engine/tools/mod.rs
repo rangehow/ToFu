@@ -4666,7 +4666,7 @@ impl ProductionToolPort {
                     model_payload.insert(
                         "hint".into(),
                         Value::String(
-                            "Call tools via await tools.invoke(name, args) (not tools[name](args)); batch parallel calls with await Promise.all([tools.invoke(n1, a1), ...]) or await tools.parallel([{name, arguments}])."
+                            "Use await tools.invoke(name, args) for a tool call. Batch independent reads with await Promise.all([tools.invoke(n1, a1), ...]) or await tools.parallel([{name, arguments}])."
                                 .into(),
                         ),
                     );

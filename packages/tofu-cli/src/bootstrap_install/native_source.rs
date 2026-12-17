@@ -315,21 +315,8 @@ fn install(options: Options) -> Result<(), String> {
         return Ok(());
     };
 
-    if ctl::start_source_installation(&project, options.port, &binding) != 0 {
-        return Err("The native manager did not report a ready application".into());
-    }
-    let project = project.to_str().ok_or("Project directory must be UTF-8")?;
-    let port = envpolicy::server_port(&[], &launch_environment);
-    let check = [
-        "--runtime",
-        "--project",
-        project,
-        "--port",
-        &port.to_string(),
-        "--wait",
-        "15",
-    ];
-    if healthcheck::run(&check.map(str::to_owned)) != 0 {
+    let worker = ctl::start_source_installation(&project, options.port, &binding)?;
+    if healthcheck::check_installed_worker(&project, worker) != 0 {
         return Err("The native application failed its runtime health check".into());
     }
     Ok(())

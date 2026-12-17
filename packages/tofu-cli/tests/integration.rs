@@ -302,6 +302,127 @@ fn external_storage_install_and_preflight_require_no_local_engine() {
 }
 
 #[test]
+fn source_install_checks_the_worker_and_port_confirmed_by_start() {
+    let fixture = TempDir::new("source-install-ready-worker");
+    let project = fs::canonicalize(fixture.path()).unwrap();
+    write_source_install_checkout(&project);
+    fs::write(
+        project.join("external.json"),
+        json!({"port": 1, "ownerId": 1, "token": "a".repeat(32)}).to_string(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let serving_pid = 22222;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let Some(req) = read_http_request(&stream) else {
+                            continue;
+                        };
+                        let (content_type, body) = if req.path == "/api/health" {
+                            (
+                                "application/json",
+                                json!({
+                                    "ok": true, "pid": serving_pid,
+                                    "storage": {"ready": true, "backend": "tofudb"},
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            ("text/html", "<html>Tofu</html>".to_owned())
+                        };
+                        let reply = format!(
+                            "HTTP/1.0 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("worker listener: {err}"),
+                }
+            }
+        }
+    });
+    let ready_pid = Arc::new(AtomicU64::new(11111));
+    let ready_start_time = Arc::new(AtomicU64::new(0));
+    let supervisor = MockHttpServer::start({
+        let project = project.clone();
+        let ready_pid = Arc::clone(&ready_pid);
+        let ready_start_time = Arc::clone(&ready_start_time);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => (200, json!({"ok": true, "projects": [project]})),
+            ("POST", "/start-prepared") => (
+                200,
+                json!({
+                    "ok": true, "alreadyRunning": false, "observed": "running", "running": true,
+                    "ready": true, "liveness": true, "storageReady": true,
+                    "pid": ready_pid.load(Ordering::SeqCst), "port": port,
+                    "processStartTime": ready_start_time.load(Ordering::SeqCst),
+                }),
+            ),
+            ("GET", "/status") => (
+                200,
+                json!({
+                    "ok": true, "projectPath": project, "running": true, "observed": "running",
+                    "pid": serving_pid, "port": port,
+                }),
+            ),
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let install = |configured_port| {
+        fs::write(
+            project.join(".env"),
+            format!("PORT={configured_port}\nTOFU_STORAGE_CONNECTION_FILE=external.json\n"),
+        )
+        .unwrap();
+        Command::new(tofu_bin())
+            .args(["install", "source", "--project"])
+            .arg(&project)
+            .current_dir(&project)
+            .env_remove("PORT")
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .env("HOME", project.join("install-home"))
+            .env("TOFU_SUPERVISOR_HOST", "127.0.0.1")
+            .env("TOFU_SUPERVISOR_PORT", supervisor.port.to_string())
+            .output()
+            .unwrap()
+    };
+
+    let mismatched = install(port);
+    assert_eq!(mismatched.status.code(), Some(1), "{mismatched:?}");
+    let text = String::from_utf8_lossy(&mismatched.stdout);
+    assert!(text.contains("expected 11111"), "{text}");
+
+    let (_socket, configured_port) = offline_port();
+    ready_pid.store(serving_pid, Ordering::SeqCst);
+    let on_reported_port = install(configured_port);
+    ready_start_time.store(1, Ordering::SeqCst);
+    let changed_worker = install(configured_port);
+    ready_pid.store(0, Ordering::SeqCst);
+    let missing_worker = install(configured_port);
+    stop.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    assert!(on_reported_port.status.success(), "{on_reported_port:?}");
+    assert_eq!(changed_worker.status.code(), Some(1), "{changed_worker:?}");
+    assert!(String::from_utf8_lossy(&changed_worker.stdout)
+        .contains("changed during runtime verification"));
+    assert_eq!(missing_worker.status.code(), Some(1), "{missing_worker:?}");
+    assert!(String::from_utf8_lossy(&missing_worker.stderr).contains("ready worker's PID and port"));
+}
+
+#[test]
 fn source_install_auto_layout_uses_per_user_data_when_checkout_has_only_control_files() {
     let fixture = TempDir::new("source-install-auto-layout");
     let project = fixture.path();

@@ -14,6 +14,33 @@ use super::config::*;
 use super::ensure::*;
 use super::status::*;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadyWorker {
+    pub(crate) pid: u32,
+    pub(crate) port: u16,
+    pub(crate) process_start_time: Option<i64>,
+}
+
+impl ReadyWorker {
+    fn from_status(status: &Value) -> Option<Self> {
+        let pid = status
+            .get("pid")?
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())?;
+        if pid == 0 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            port: doctor::reported_worker_port(status)?,
+            process_start_time: status
+                .get("processStartTime")
+                .and_then(Value::as_i64)
+                .filter(|time| *time > 0),
+        })
+    }
+}
+
 fn start_is_ready(status: &Value) -> bool {
     status_is_ready(status) && status.get("storageReady").and_then(Value::as_bool) == Some(true)
 }
@@ -42,7 +69,7 @@ pub(super) fn cmd_start(
     args: &[String],
     passthrough: &[String],
     storage_binding: Option<&str>,
-) -> i32 {
+) -> Result<Option<ReadyWorker>, i32> {
     let mut wait_secs: f64 = 0.0;
     let mut wait_explicit = false;
     let mut ensure_mgr = false;
@@ -52,7 +79,7 @@ pub(super) fn cmd_start(
             "--wait" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("error: --wait requires a number of seconds");
-                    return 2;
+                    return Err(2);
                 };
                 match parse_seconds(val, "--wait") {
                     Ok(secs) => {
@@ -61,7 +88,7 @@ pub(super) fn cmd_start(
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
-                        return 2;
+                        return Err(2);
                     }
                 }
                 i += 2;
@@ -74,7 +101,7 @@ pub(super) fn cmd_start(
                     }
                     Err(err) => {
                         eprintln!("error: {err}");
-                        return 2;
+                        return Err(2);
                     }
                 }
                 i += 1;
@@ -91,11 +118,11 @@ pub(super) fn cmd_start(
             "-h" | "--help" => {
                 println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
                 println!("--wait waits for both application and storage readiness.");
-                return 0;
+                return Ok(None);
             }
             other => {
                 eprintln!("error: unknown option `{other}` for `tofu ctl start`");
-                return 2;
+                return Err(2);
             }
         }
     }
@@ -114,12 +141,12 @@ pub(super) fn cmd_start(
         } else {
             eprintln!("Cannot start Tofu: {option_err}");
         }
-        return 2;
+        return Err(2);
     }
 
     if ensure_mgr {
         if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
-            return emit_ensure_error(config, err);
+            return Err(emit_ensure_error(config, err));
         }
     }
 
@@ -147,11 +174,11 @@ pub(super) fn cmd_start(
         timeout,
     ) {
         Ok(resp) => resp,
-        Err(err) => return emit_manager_unavailable(config, "start", &err),
+        Err(err) => return Err(emit_manager_unavailable(config, "start", &err)),
     };
     if storage_binding.is_some() && resp.status == 404 && resp.json["error"] == "not found" {
         eprintln!("Source installation requires a native manager with prepared storage admission.");
-        return 1;
+        return Err(1);
     }
 
     let ok = resp.json.get("ok") == Some(&Value::Bool(true));
@@ -167,7 +194,7 @@ pub(super) fn cmd_start(
                 .unwrap_or("start failed");
             eprintln!("Tofu failed to start: {msg}");
         }
-        return 1;
+        return Err(1);
     }
 
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
@@ -209,7 +236,7 @@ pub(super) fn cmd_start(
                     );
                     eprintln!("Apply the configuration with a human-approved restart: tofu ctl restart -- --port {req_port}");
                 }
-                return 1;
+                return Err(1);
             }
         }
     }
@@ -289,11 +316,12 @@ pub(super) fn cmd_start(
         }
         print_status_human(&final_status, true);
     }
-    if success {
-        0
-    } else {
-        1
+    if !success {
+        return Err(1);
     }
+    Ok(ready
+        .then(|| ReadyWorker::from_status(&final_status))
+        .flatten())
 }
 
 pub(super) fn check_live_and_approve(

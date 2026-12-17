@@ -1,6 +1,7 @@
 //! Exact working-fact evidence through the public conversation and native resident.
 
 use super::*;
+use tofu_core_rs::engine::context::DEFAULT_MAX_INLINE_TOOL_CHARS;
 
 const QUOTE: &str = "Owned project source retains this exact line.";
 const REQUIREMENT: &str = "Retain exact source evidence.";
@@ -146,7 +147,10 @@ fn round_trip(sqlite: bool) {
             ),
             1 => {
                 let result = tool_result();
-                assert!(result["content"].as_str().unwrap().contains(QUOTE));
+                assert_eq!(
+                    result["content"],
+                    format!("   1\t{QUOTE}\n[Showing lines 1-1 of 1]")
+                );
                 assert_eq!(result["sources"][0]["kind"], "file");
                 *source.lock().unwrap() = result["sources"][0].clone();
                 let mut fake = result["sources"][0].clone();
@@ -236,7 +240,7 @@ fn round_trip(sqlite: bool) {
                     sse_tool_call(
                         "archived-read",
                         "read_files",
-                        r#"{"path":"archive.txt","bind_sources":true}"#,
+                        r#"{"reads":[{"path":"archive.txt"},{"path":"continuation.txt"}],"bind_sources":true}"#,
                     ),
                     "tool_calls",
                 )
@@ -249,7 +253,10 @@ fn round_trip(sqlite: bool) {
                     .and_then(|message| message["content"].as_str())
                     .expect("large result preview");
                 assert!(!output.contains(ARCHIVED_QUOTE));
-                assert!(output.contains("offloaded to durable artifact"));
+                assert!(output.len() < DEFAULT_MAX_INLINE_TOOL_CHARS);
+                assert!(
+                    output.contains("Full output saved to ") && output.contains("Call `read_file`")
+                );
                 (
                     sse_tool_call(
                         "discover-archived",
@@ -333,12 +340,15 @@ fn round_trip(sqlite: bool) {
     let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
     let source_file = workspace.join("result.txt");
     fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
-    let padding = "Recorded file text remains readable in the complete archive.\n".repeat(240);
+    // Each file fits a single read. Their combined tool result exceeds the
+    // inline budget and places the exact quote outside both preview edges.
+    let padding = "x".repeat(DEFAULT_MAX_INLINE_TOOL_CHARS / 2);
     fs::write(
         workspace.join("archive.txt"),
-        format!("{padding}{ARCHIVED_QUOTE}\n{padding}"),
+        format!("{padding}\n{ARCHIVED_QUOTE}\n"),
     )
     .unwrap();
+    fs::write(workspace.join("continuation.txt"), padding).unwrap();
     let review_path = format!("/api/v4/conversations/{conversation}/turns/{turn}/review");
     let review =
         |revision: i64, text: &str| {

@@ -347,7 +347,21 @@ const GPU_QUERY: &[&str] = &[
 ];
 
 fn probe_gpus() -> Vec<GpuInfo> {
-    let Ok(output) = Command::new("nvidia-smi").args(GPU_QUERY).output() else {
+    probe_gpus_with(
+        "nvidia-smi",
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+    )
+}
+
+fn probe_gpus_with(program: &str, timeout: std::time::Duration) -> Vec<GpuInfo> {
+    let mut cmd = Command::new(program);
+    cmd.args(GPU_QUERY);
+    let Some(output) = crate::routes::update::run_command_bounded_with_cap(
+        &mut cmd,
+        timeout,
+        LOCAL_MODELS_MAX_BYTES,
+        "routes::local_serve::nvidia_smi",
+    ) else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -396,17 +410,7 @@ pub(super) async fn observe_home_resources(
     };
 
     let (compute, memory_source) = if selection.wants(Dimension::Compute) {
-        let gpus = tokio::process::Command::new("nvidia-smi")
-            .args(GPU_QUERY)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| parse_gpu_report(&output.stdout))
-            .unwrap_or_default();
+        let gpus = crate::spawn_blocking(probe_gpus).await.unwrap_or_default();
         let mut groups = BTreeMap::new();
         for gpu in gpus {
             *groups
@@ -470,8 +474,27 @@ pub(super) async fn observe_home_resources(
 }
 
 fn probe_disk_usage(target: &Path) -> (Option<u64>, Option<u64>, Option<String>) {
+    probe_disk_usage_with(
+        "df",
+        target,
+        std::time::Duration::from_secs(LOCAL_MODELS_TIMEOUT_SECS),
+    )
+}
+
+fn probe_disk_usage_with(
+    program: &str,
+    target: &Path,
+    timeout: std::time::Duration,
+) -> (Option<u64>, Option<u64>, Option<String>) {
     let target_str = target.to_string_lossy().into_owned();
-    let Ok(output) = Command::new("df").args(["-B1", "-P", &target_str]).output() else {
+    let mut cmd = Command::new(program);
+    cmd.args(["-B1", "-P", "--"]).arg(target);
+    let Some(output) = crate::routes::update::run_command_bounded_with_cap(
+        &mut cmd,
+        timeout,
+        LOCAL_MODELS_MAX_BYTES,
+        "routes::local_serve::df",
+    ) else {
         return (None, None, None);
     };
     if !output.status.success() {
@@ -1003,5 +1026,123 @@ pub(crate) async fn handle(
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    #[cfg(unix)]
+    fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        let content = format!("#!/bin/sh\n{body}\n");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                script.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(content.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_disk_usage_passes_double_dash_and_times_out_hanging_stub() {
+        let temp = tempfile::tempdir().unwrap();
+        let args_file = temp.path().join("args.txt");
+        let df_stub = write_stub(
+            temp.path(),
+            "fake-df.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n/dev/sda1 4096 1024 3072 25%% /\\n'",
+                args_file.display()
+            ),
+        );
+        let (avail, total, path) = probe_disk_usage_with(
+            df_stub.to_str().unwrap(),
+            Path::new("-leading-dash"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            (avail, total, path.as_deref()),
+            (Some(3072), Some(4096), Some("-leading-dash"))
+        );
+        let recorded: Vec<String> = std::fs::read_to_string(&args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(recorded, vec!["-B1", "-P", "--", "-leading-dash"]);
+
+        let pid_file = temp.path().join("df-hang.pid");
+        let hang_stub = write_stub(
+            temp.path(),
+            "hang-df.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let stub_str = hang_stub.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(probe_disk_usage_with(
+                &stub_str,
+                Path::new("/"),
+                Duration::from_millis(150),
+            ));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("probe_disk_usage_with did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert_eq!(outcome.unwrap(), (None, None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_gpus_times_out_hanging_stub() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("gpu-hang.pid");
+        let hang_stub = write_stub(
+            temp.path(),
+            "hang-smi.sh",
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let stub_str = hang_stub.to_str().unwrap().to_owned();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(probe_gpus_with(&stub_str, Duration::from_millis(150)).len());
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("probe_gpus_with did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert_eq!(outcome.unwrap(), 0);
     }
 }

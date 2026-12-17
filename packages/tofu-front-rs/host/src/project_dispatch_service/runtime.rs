@@ -606,14 +606,26 @@ pub(crate) async fn verify_dag_node(
                 let checkpoint = checkpoint.clone();
                 let landed = landed.clone();
                 let reachable = crate::spawn_blocking(move || {
+                    let timeout = std::time::Duration::from_secs(
+                        crate::routes::update::VERSION_READ_TIMEOUT_SECS,
+                    );
                     [(&checkpoint, landed.as_str()), (&landed, "HEAD")]
                         .iter()
                         .all(|(sha, tip)| {
-                            std::process::Command::new("git")
-                                .current_dir(&project)
-                                .args(["merge-base", "--is-ancestor", sha.as_str(), tip])
-                                .output()
-                                .is_ok_and(|output| output.status.success())
+                            let mut cmd = std::process::Command::new("git");
+                            cmd.current_dir(&project).args([
+                                "merge-base",
+                                "--is-ancestor",
+                                "--",
+                                sha.as_str(),
+                                tip,
+                            ]);
+                            crate::routes::update::run_command_bounded(
+                                &mut cmd,
+                                timeout,
+                                "project_dispatch_service::git_merge_base",
+                            )
+                            .is_some_and(|output| output.status.success())
                         })
                 })
                 .await

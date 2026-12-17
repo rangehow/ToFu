@@ -439,7 +439,15 @@ fn probe_motion_env(data_dir: &Path, project_root: &Path) -> Value {
     let node_path = find_on_path("node");
     let mut node_major: u32 = 0;
     if let Some(ref np) = node_path {
-        if let Ok(out) = std::process::Command::new(np).arg("--version").output() {
+        let mut cmd = std::process::Command::new(np);
+        cmd.arg("--version");
+        if let Some(out) = crate::routes::update::run_command_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(crate::routes::update::VERSION_READ_TIMEOUT_SECS),
+            "routes::motion::node_version",
+        )
+        .filter(|out| out.status.success())
+        {
             if let Ok(s) = std::str::from_utf8(&out.stdout) {
                 let ver = s.trim().trim_start_matches('v');
                 if let Some(first) = ver.split('.').next() {

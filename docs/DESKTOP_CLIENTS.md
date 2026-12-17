@@ -62,6 +62,15 @@ the manager environment to the worker, and hands the same value to the local
 node; only the desktop poll boundary accepts it. Quitting the tray stops the
 worker and the manager.
 
+An incomplete bundle can pass `tofu version --json` with exit code zero.
+Both desktop bundles and updater archives require the standalone
+`tofu-fabric` executable alongside `tofu-node`. The slot and platform
+metadata share one binary digest list. On a matching host, the desktop
+workflow checks the inventory for missing executables or paths outside the
+bundle and runs `bin/tofu fabric self-check` with closed stdin. The command
+must report `resource-center`. A browser shortcut or connection QR opens an
+existing server and cannot supply this native runtime.
+
 On Windows, the launcher and lifecycle manager use native Win32 primitives:
 - Background processes spawn with `CREATE_NO_WINDOW` and attach to Win32 Job
   Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) to prevent orphan process trees.
@@ -78,7 +87,7 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   `HKCU\...\Run` autostart).
 - **Single-copy deduplicated Windows ZIP**: ZIP archives cannot store hardlinks
   (and would otherwise inflate every multicall and `target/release/` alias into
-  a full duplicate `.exe`, ~5.4× larger). `scripts/stage_native_bundle.sh`
+  a full duplicate `.exe`). `scripts/stage_native_bundle.sh`
   (automatically for `.exe`, or via `--no-hardlink-dups`) and
   `scripts/build_desktop_bundle.sh` omit `target/release/`, move `bin/tofu.exe`
   to `Tofu.exe`, store each unique `.exe` once, and write `bin/hardlinks.tsv`
@@ -109,7 +118,23 @@ Linux and macOS artifacts plus the unsigned Windows portable ZIP are built by
 digests) and verified by `.github/workflows/desktop.yml`
 (which builds `tofu-manager` alongside the multicall binaries and runs a
 post-archive binary + frontend digest smoke check). Windows has no NSIS
-installer or Authenticode code-signing step.
+installer or Authenticode code-signing step. Before creating the ZIP, the
+builder checks every executable's PE signature, 64-bit optional header,
+executable flags and machine type. Native execution on Windows remains a
+separate check.
+
+The macOS builder reads the architecture from the staged launcher with
+`lipo`. It calls `scripts/verify_macos_dmg.sh` on the final DMG before
+writing the checksum and attestation. The read-only mount must contain the
+expected app identity, version, frontend and runtime binaries of the same
+architecture. The verifier checks signature integrity for ad-hoc builds and
+requires the configured team, stapled ticket and Gatekeeper checks for
+Developer ID builds. Renaming a host-labelled image after packaging could
+leave an incorrect label on a mixed-architecture build.
+
+Run `node --test tests/windows_desktop_packaging.test.cjs` for the isolated
+ZIP, updater, Linux archive and macOS verification fixtures. The fixtures
+simulate PowerShell and Apple tools. Only native jobs exercise the OS tools.
 
 ## Linux bundle integration and login startup
 

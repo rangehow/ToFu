@@ -97,7 +97,8 @@ jobs:
             -p tofu-sql-authority --bin tofu-sql-authority \
             -p tofu-server --bin tofu-server \
             -p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
-            -p tofu-node --bin tofu-node
+            -p tofu-node --bin tofu-node \
+            -p tofu-resource-fabric --bin tofu-fabric
 
       - uses: actions/setup-node@v4
         with:

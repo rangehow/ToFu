@@ -22,9 +22,8 @@ use crate::routes::providers_ext::{
 };
 use crate::routes::{
     is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, random_hex,
-    require_owner_id, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes,
+    require_owner_id, tenant_id_str, v4_bad_request, v4_conflict, v4_forbidden, v4_json_response,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -682,19 +681,7 @@ pub(crate) async fn handle(
                     }
                 }
             }
-            if force_refresh || data["device"].is_object() || data["codex"]["device"].is_object() {
-                return Some(super::v4_json_response_with_headers(
-                    method,
-                    StatusCode::OK,
-                    &data,
-                    request_id,
-                    Some("no-store"),
-                    &[],
-                ));
-            }
-            Some(v4_conditional_read_response(
-                method, headers, &data, request_id,
-            ))
+            Some(v4_json_response(method, StatusCode::OK, &data, request_id))
         }
         OAuthExtRoute::DeviceLoginGet => {
             let mut provider_vals = Vec::new();
@@ -744,9 +731,9 @@ pub(crate) async fn handle(
                     &[],
                 ));
             }
-            Some(v4_conditional_read_response(
+            Some(v4_json_response(
                 method,
-                headers,
+                StatusCode::OK,
                 &json!({
                     "provider": provider,
                     "status": "idle",
@@ -2075,5 +2062,76 @@ mod tests {
         assert_eq!(data["catalog_source"], "remote_cache");
         assert_eq!(data["catalog_updated_at"], "2026-12-17T02:00:00Z");
         assert_eq!(data["catalog_etag"], "\"etag-codex-1\"");
+    }
+
+    #[tokio::test]
+    async fn oauth_status_and_device_login_get_set_no_store_and_omit_etag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(StubStore {
+            secrets: vec![json!({
+                "secret_reference": "oauth_token:codex",
+                "email": "stored@example.invalid",
+            })],
+        });
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(tmp.path())
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::Private,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+        let admin = AuthContext {
+            key_id: "k".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let cases = [
+            ("/api/v4/oauth/status", None, "GET /api/v4/oauth/status"),
+            (
+                "/api/v4/oauth/status",
+                Some("provider=codex"),
+                "GET /api/v4/oauth/status?provider=codex",
+            ),
+            (
+                "/api/v4/oauth/device-login",
+                Some("provider=codex"),
+                "GET /api/v4/oauth/device-login?provider=codex (idle)",
+            ),
+        ];
+        for (path, query, label) in cases {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                path,
+                query,
+                &HeaderMap::new(),
+                b"",
+                Some(&admin),
+                "req-oauth-cache",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{label}");
+            let cc = resp
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok());
+            assert!(
+                cc.is_some_and(|v| v.contains("no-store")),
+                "{label}: expected Cache-Control containing no-store, got {cc:?}"
+            );
+            assert!(
+                resp.headers().get(http::header::ETAG).is_none(),
+                "{label}: expected no ETag header, got {:?}",
+                resp.headers().get(http::header::ETAG)
+            );
+        }
     }
 }

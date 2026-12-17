@@ -304,15 +304,11 @@ async fn mint_apk_download_token(
     let now_sec = now_seconds();
     let expires_at = now_sec + APK_DOWNLOAD_TOKEN_TTL_SECS;
     let tenant_id = tenant_id_str(principal);
-    let account_user_id = if ctx.account_user_id.trim().is_empty() {
-        owner_id.to_string()
-    } else {
-        ctx.account_user_id.clone()
-    };
+    let account_user_id = ctx.account_user_id.trim().to_owned();
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
-    payload.insert("credential_id".to_owned(), Value::String(key_id));
+    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
     payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
     payload.insert("prefix".to_owned(), Value::String(prefix));
     payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
@@ -336,11 +332,23 @@ async fn mint_apk_download_token(
         "metadata".to_owned(),
         json!({ "kind": "mobile_apk_download" }),
     );
-    routes
-        .command("credential.create", payload, None)
+    match routes
+        .command(
+            "credential.create",
+            payload,
+            Some(format!("credential.create:{key_id}")),
+        )
         .await
-        .ok()
-        .map(|_| plaintext)
+    {
+        Ok(_) => Some(plaintext),
+        Err(err) => {
+            eprintln!(
+                "[mobile] mint_apk_download_token credential.create failed owner_id={owner_id} key_id={key_id} code={} message={}",
+                err.code, err.message
+            );
+            None
+        }
+    }
 }
 
 pub(crate) fn report_store_dir(routes: &NativeRoutes) -> PathBuf {
@@ -579,23 +587,14 @@ pub(crate) async fn handle(
                     .unwrap_or(0);
                 payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
             }
-            if token_embedded {
-                Some(v4_json_response_with_headers(
-                    method,
-                    StatusCode::OK,
-                    &Value::Object(payload),
-                    request_id,
-                    Some("private, no-store"),
-                    &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
-                ))
-            } else {
-                Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &Value::Object(payload),
-                    request_id,
-                ))
-            }
+            Some(v4_json_response_with_headers(
+                method,
+                StatusCode::OK,
+                &Value::Object(payload),
+                request_id,
+                Some("private, no-store"),
+                &[(REFERRER_POLICY, HeaderValue::from_static("no-referrer"))],
+            ))
         }
         MobileRoute::ConnectLink => {
             let mut url = query_param(query, "url")
@@ -1913,5 +1912,180 @@ mod qr_tests {
         .unwrap();
         // No APK file on disk -> 404 (not 401/403).
         assert_eq!(apk_allowed.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn android_link_sets_private_no_store_and_no_referrer_without_embedded_token() {
+        use http_body_util::BodyExt;
+
+        struct FailingCreateStore;
+        impl crate::routes::ApiStoragePort for FailingCreateStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Err(crate::routes::RouteStorageError::new(
+                    "database_conflict",
+                    "simulated create failure",
+                    false,
+                    None,
+                    None,
+                ))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(FailingCreateStore))
+            .with_project_root(tmp.path().to_path_buf());
+        let admin = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_static("127.0.0.1:15000"),
+        );
+
+        let get_resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/mobile/android/link",
+            None,
+            &headers,
+            b"",
+            None,
+            Some(&admin),
+            "req-link-get",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(get_resp.headers().get(http::header::ETAG).is_none());
+        let body_bytes = get_resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["data"]["tokenEmbedded"], Value::Bool(false));
+
+        let head_resp = handle(
+            &routes,
+            &Method::HEAD,
+            "/api/v4/mobile/android/link",
+            None,
+            &headers,
+            b"",
+            None,
+            Some(&admin),
+            "req-link-head",
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        assert!(head_resp.headers().get(http::header::ETAG).is_none());
+    }
+
+    #[tokio::test]
+    async fn mint_apk_download_token_preserves_empty_account_user_id_and_command_id() {
+        type RecordedCommand = (String, Map<String, Value>, Option<String>);
+        struct RecordingStore {
+            commands: std::sync::Arc<Mutex<Vec<RecordedCommand>>>,
+        }
+        impl crate::routes::ApiStoragePort for RecordingStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+                cid: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                self.commands.lock().unwrap().push((
+                    op.to_owned(),
+                    payload.clone(),
+                    cid.map(str::to_owned),
+                ));
+                Ok(json!({ "id": payload.get("credential_id").cloned().unwrap_or(Value::Null) }))
+            }
+        }
+
+        let commands = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let routes = NativeRoutes::with_store(std::sync::Arc::new(RecordingStore {
+            commands: std::sync::Arc::clone(&commands),
+        }));
+        let open_admin = crate::auth::open_mode_admin_context(1, None).unwrap();
+        let token = mint_apk_download_token(&routes, 1, Some(&open_admin)).await;
+        assert!(token
+            .as_deref()
+            .is_some_and(|t| t.starts_with("tofu_live_")));
+
+        let recorded = commands.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let (op, payload, cid) = &recorded[0];
+        assert_eq!(op, "credential.create");
+        assert_eq!(payload.get("account_user_id"), Some(&json!("")));
+        assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
+        assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+        let key_id = payload
+            .get("credential_id")
+            .and_then(Value::as_str)
+            .expect("credential_id");
+        assert!(key_id.starts_with("k_"));
+        assert_eq!(
+            cid.as_deref(),
+            Some(format!("credential.create:{key_id}").as_str())
+        );
+        drop(recorded);
+
+        let named_admin = AuthContext {
+            account_user_id: "  acct_42  ".to_owned(),
+            ..open_admin
+        };
+        assert!(mint_apk_download_token(&routes, 1, Some(&named_admin))
+            .await
+            .is_some());
+        let recorded = commands.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[1].1.get("account_user_id"),
+            Some(&json!("acct_42"))
+        );
     }
 }

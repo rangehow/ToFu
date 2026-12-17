@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{ClientConfig, StorageBackend};
 
@@ -48,6 +48,32 @@ fn decode_hex_token(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn parse_scope_id(
+    document: &Map<String, Value>,
+    aliases: [&str; 2],
+    allow_null: bool,
+    invalid: &str,
+    conflict: &str,
+) -> Result<Option<u64>, String> {
+    let mut declared = None;
+    for raw in aliases.into_iter().filter_map(|key| document.get(key)) {
+        let id = if allow_null && raw.is_null() {
+            None
+        } else {
+            Some(
+                raw.as_u64()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| invalid.to_owned())?,
+            )
+        };
+        if declared.is_some_and(|previous| previous != id) {
+            return Err(conflict.into());
+        }
+        declared = Some(id);
+    }
+    Ok(declared.flatten())
+}
+
 /// Read the authenticated owner and loopback connection parameters published by the manager.
 pub fn read_connection_file(path: &Path) -> Result<ClientConfig, String> {
     read_connection_file_for_owner(path, None)
@@ -62,9 +88,13 @@ pub fn read_connection_file_for_owner(
         .map_err(|err| format!("failed reading storage config {}: {err}", path.display()))?;
     let cfg: Value =
         serde_json::from_str(&raw).map_err(|err| format!("invalid storage config JSON: {err}"))?;
+    let cfg = cfg
+        .as_object()
+        .ok_or("storage config must be a JSON object")?;
     let host = cfg
         .get("host")
-        .and_then(Value::as_str)
+        .map(|value| value.as_str().ok_or("storage config host must be a string"))
+        .transpose()?
         .unwrap_or("127.0.0.1");
     if host != "127.0.0.1" && host != "::1" && host != "localhost" {
         return Err(format!(
@@ -77,21 +107,28 @@ pub fn read_connection_file_for_owner(
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p > 0)
         .ok_or_else(|| "storage config requires positive port".to_owned())?;
-    let declared_owner = cfg
-        .get("owner_user_id")
-        .or_else(|| cfg.get("ownerId"))
-        .and_then(Value::as_u64)
-        .filter(|&id| id > 0);
+    let declared_owner = parse_scope_id(
+        cfg,
+        ["owner_user_id", "ownerId"],
+        false,
+        "storage config requires positive owner_user_id/ownerId",
+        "storage config owner fields disagree",
+    )?;
     if expected_owner
         .zip(declared_owner)
         .is_some_and(|(expected, declared)| expected != declared)
     {
         return Err("storage config owner does not match the configured owner".into());
     }
-    let backend = match (
-        cfg.get("backend").and_then(Value::as_str),
-        cfg.get("protocol"),
-    ) {
+    let backend_name = cfg
+        .get("backend")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or("storage config backend must be a string")
+        })
+        .transpose()?;
+    let backend = match (backend_name, cfg.get("protocol")) {
         (None | Some("tofudb"), None) => StorageBackend::TofuDb,
         (None | Some("tofudb"), Some(protocol)) if protocol == 2 || protocol == "storage.v2" => {
             StorageBackend::TofuDb
@@ -108,14 +145,13 @@ pub fn read_connection_file_for_owner(
         .or(expected_owner.filter(|_| backend.capabilities().allows_legacy_owner_fallback))
         .filter(|&id| id > 0)
         .ok_or_else(|| "storage config requires positive owner_user_id/ownerId".to_owned())?;
-    let tenant_id = match cfg.get("tenant_id").or_else(|| cfg.get("tenantId")) {
-        None | Some(Value::Null) => None,
-        Some(raw) => Some(
-            raw.as_u64()
-                .filter(|id| *id > 0)
-                .ok_or_else(|| "storage config requires a positive tenant ID".to_owned())?,
-        ),
-    };
+    let tenant_id = parse_scope_id(
+        cfg,
+        ["tenant_id", "tenantId"],
+        true,
+        "storage config requires a positive tenant ID",
+        "storage config tenant fields disagree",
+    )?;
     let token = if let Some(hex) = cfg.get("token_hex").and_then(Value::as_str) {
         decode_hex_token(hex)?
     } else if let Some(raw_token) = cfg
@@ -332,6 +368,59 @@ mod tests {
             let err = read_connection_file_for_owner(&path, expected_owner).unwrap_err();
             assert_eq!(err, expected_err, "case {name}");
         }
+    }
+
+    #[test]
+    fn validates_explicit_connection_identity_fields_before_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = json!({"port": 18765, "token": "a".repeat(32)});
+        for (fields, expected) in [
+            (
+                json!({"ownerId": "7"}),
+                "requires positive owner_user_id/ownerId",
+            ),
+            (
+                json!({"owner_user_id": null}),
+                "requires positive owner_user_id/ownerId",
+            ),
+            (
+                json!({"ownerId": 0}),
+                "requires positive owner_user_id/ownerId",
+            ),
+            (
+                json!({"owner_user_id": 7, "ownerId": 8}),
+                "owner fields disagree",
+            ),
+            (
+                json!({"tenant_id": 9, "tenantId": 10}),
+                "tenant fields disagree",
+            ),
+            (
+                json!({"tenant_id": null, "tenantId": 10}),
+                "tenant fields disagree",
+            ),
+            (json!({"host": false}), "host must be a string"),
+            (json!({"backend": null}), "backend must be a string"),
+        ] {
+            let mut config = document.clone();
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let path = write_json(dir.path(), "configured.json", &config);
+            let error = validate_connection_file_for_owner(&path, 7).unwrap_err();
+            assert!(error.contains(expected), "{fields}: {error}");
+        }
+
+        let mut config = document;
+        config["owner_user_id"] = json!(7);
+        config["ownerId"] = json!(7);
+        config["tenant_id"] = json!(9);
+        config["tenantId"] = json!(9);
+        let path = write_json(dir.path(), "matching.json", &config);
+        let selected = read_connection_file_for_owner(&path, Some(7)).unwrap();
+        assert_eq!(selected.owner_id, 7);
+        assert_eq!(selected.tenant_id, Some(9));
     }
 
     #[test]

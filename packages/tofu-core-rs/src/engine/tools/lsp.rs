@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -44,6 +44,9 @@ use super::fs_ops::{
 };
 use super::repo_map::{index_workspace_ast, IndexedSourceFile};
 use crate::engine::cancel::CancelToken;
+use tofu_core_utils::network_auth::sync_http::{
+    merge_content_length_header, read_http_line_bounded, MAX_HEADER_BYTES,
+};
 
 /// Protocol liveness deadline for JSON-RPC requests and push-only diagnostic updates.
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -950,48 +953,66 @@ impl Drop for LspSession {
     }
 }
 
+/// Maximum LSP JSON-RPC frame body size (64 MiB), matching the existing reader ceiling.
+const MAX_LSP_FRAME_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let mut remaining = MAX_HEADER_BYTES;
+    let raw_len = loop {
+        let mut content_length: Option<u64> = None;
+        loop {
+            let mut line = String::new();
+            let n = read_http_line_bounded(reader, &mut line, remaining)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            remaining = remaining.checked_sub(n).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP headers exceeded maximum length",
+                )
+            })?;
+            let header = line.trim_end_matches(['\r', '\n']);
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("Content-Length") {
+                    merge_content_length_header(&mut content_length, value.trim())?;
+                }
+            }
+        }
+        if let Some(len) = content_length {
+            break len;
+        }
+    };
+    let len = usize::try_from(raw_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LSP Content-Length exceeds platform address space",
+        )
+    })?;
+    if len > MAX_LSP_FRAME_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LSP Content-Length {len} exceeds maximum {MAX_LSP_FRAME_BODY_BYTES}"),
+        ));
+    }
+    let mut buf = Vec::new();
+    reader.by_ref().take(raw_len).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 fn read_lsp_loop(
     stdout: std::process::ChildStdout,
     stdin: Arc<Mutex<ChildStdin>>,
     state: Arc<(Mutex<LspSharedState>, Condvar)>,
 ) {
     let mut reader = BufReader::new(stdout);
-    loop {
-        let mut content_length: Option<usize> = None;
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    let (lock, cv) = &*state;
-                    if let Ok(mut g) = lock.lock() {
-                        g.closed = true;
-                        cv.notify_all();
-                    }
-                    return;
-                }
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        if k.eq_ignore_ascii_case("Content-Length") {
-                            content_length = v.trim().parse::<usize>().ok();
-                        }
-                    }
-                }
-            }
-        }
-        let Some(len) = content_length else {
-            continue;
-        };
-        if len > 64 * 1024 * 1024 {
-            break;
-        }
-        let mut buf = vec![0u8; len];
-        if reader.read_exact(&mut buf).is_err() {
-            break;
-        }
+    while let Ok(Some(buf)) = read_lsp_frame(&mut reader) {
         let Ok(msg) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
@@ -4709,5 +4730,226 @@ done
         drop(dir_b);
         assert!(!path_a.exists());
         assert!(!path_b.exists());
+    }
+
+    struct BoundedRepeatReader {
+        pattern: Vec<u8>,
+        pos: usize,
+        limit: usize,
+        chunk: usize,
+        buf: Vec<u8>,
+        consumed: usize,
+    }
+
+    impl BoundedRepeatReader {
+        fn new(pattern: &[u8], limit: usize, chunk: usize) -> Self {
+            Self {
+                pattern: pattern.to_vec(),
+                pos: 0,
+                limit,
+                chunk,
+                buf: Vec::new(),
+                consumed: 0,
+            }
+        }
+    }
+
+    impl Read for BoundedRepeatReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(out.len());
+            out[..n].copy_from_slice(&avail[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for BoundedRepeatReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+                let remaining = self.limit.saturating_sub(self.consumed);
+                if remaining > 0 {
+                    let produce = remaining.min(self.chunk);
+                    self.buf.reserve(produce);
+                    for i in 0..produce {
+                        let idx = (self.consumed + i) % self.pattern.len();
+                        self.buf.push(self.pattern[idx]);
+                    }
+                }
+            }
+            Ok(&self.buf[self.pos..])
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.pos += amt;
+            self.consumed += amt;
+        }
+    }
+
+    struct InterruptOnceReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupted_header: bool,
+        interrupted_body: bool,
+        body_start: usize,
+    }
+
+    impl Read for InterruptOnceReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted_header && self.pos > 0 && self.pos < self.body_start {
+                self.interrupted_header = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry header"));
+            }
+            if !self.interrupted_body && self.pos > self.body_start {
+                self.interrupted_body = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry body"));
+            }
+            let remaining = self.data.len().saturating_sub(self.pos);
+            let n = remaining.min(out.len()).min(3);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_lsp_frame_parses_valid_and_identical_duplicate_headers_and_retries_eintr() {
+        let mut cursor = io::Cursor::new(
+            b"Content-Length: 11\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{\"ok\":true}Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        );
+        assert_eq!(
+            read_lsp_frame(&mut cursor).expect("first frame"),
+            Some(br#"{"ok":true}"#.to_vec())
+        );
+        assert_eq!(
+            read_lsp_frame(&mut cursor).expect("second frame with identical duplicate CL"),
+            Some(b"{}".to_vec())
+        );
+        assert_eq!(read_lsp_frame(&mut cursor).expect("clean eof"), None);
+
+        // Exact MAX_HEADER_BYTES header block succeeds.
+        let max_hdr = tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
+        let prefix = b"Content-Length: 2\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let pad_len = max_hdr - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(max_hdr + 2);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + pad_len, b'a');
+        exact.extend_from_slice(suffix);
+        exact.extend_from_slice(b"{}");
+        let mut exact_cursor = io::Cursor::new(exact);
+        assert_eq!(
+            read_lsp_frame(&mut exact_cursor).expect("exact header limit"),
+            Some(b"{}".to_vec())
+        );
+
+        // One byte over MAX_HEADER_BYTES fails with InvalidData.
+        let mut over = Vec::with_capacity(max_hdr + 3);
+        over.extend_from_slice(prefix);
+        over.resize(prefix.len() + pad_len + 1, b'a');
+        over.extend_from_slice(suffix);
+        over.extend_from_slice(b"{}");
+        let mut over_cursor = io::Cursor::new(over);
+        let err = read_lsp_frame(&mut over_cursor).expect_err("header 1 byte over limit");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Zero-length body and mid-header EOF.
+        let mut empty_body = io::Cursor::new(b"Content-Length: 0\r\n\r\n".as_slice());
+        assert_eq!(
+            read_lsp_frame(&mut empty_body).expect("zero-length body"),
+            Some(Vec::new())
+        );
+        let mut mid_header_eof = io::Cursor::new(b"Content-Length: 5\r\n".as_slice());
+        assert_eq!(
+            read_lsp_frame(&mut mid_header_eof).expect("mid-header eof"),
+            None
+        );
+
+        // Interrupted reads mid-header and mid-body are retried.
+        let wire = b"Content-Length: 10\r\n\r\n{\"id\":123}".to_vec();
+        let mut eintr = BufReader::with_capacity(
+            4,
+            InterruptOnceReader {
+                data: wire,
+                pos: 0,
+                interrupted_header: false,
+                interrupted_body: false,
+                body_start: 22,
+            },
+        );
+        assert_eq!(
+            read_lsp_frame(&mut eintr).expect("retries interrupted"),
+            Some(br#"{"id":123}"#.to_vec())
+        );
+    }
+
+    #[test]
+    fn read_lsp_frame_rejects_oversized_single_line_and_header_flood() {
+        let max_hdr = tofu_core_utils::network_auth::sync_http::MAX_HEADER_BYTES;
+
+        let mut single_line = BoundedRepeatReader::new(b"a", max_hdr + 4096, 1024);
+        let err = read_lsp_frame(&mut single_line).expect_err("oversized single header line");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            single_line.consumed <= max_hdr,
+            "consumed {} > {max_hdr}",
+            single_line.consumed
+        );
+
+        let mut flood = BoundedRepeatReader::new(b"X-H: v\r\n", max_hdr + 4096, 1024);
+        let err = read_lsp_frame(&mut flood).expect_err("header count/block flood");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            flood.consumed <= max_hdr,
+            "consumed {} > {max_hdr}",
+            flood.consumed
+        );
+
+        let mut blank_flood = BoundedRepeatReader::new(b"\r\n", max_hdr + 4096, 1024);
+        let err = read_lsp_frame(&mut blank_flood).expect_err("blank line flood");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(blank_flood.consumed <= max_hdr);
+    }
+
+    #[test]
+    fn read_lsp_frame_rejects_conflicting_malformed_and_oversized_content_length() {
+        for bad in [
+            b"Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello".as_slice(),
+            b"Content-Length: 5, 6\r\n\r\nhello".as_slice(),
+            b"Content-Length: \r\n\r\n".as_slice(),
+            b"Content-Length: abc\r\n\r\n".as_slice(),
+            b"Content-Length: +5\r\n\r\nhello".as_slice(),
+            b"Content-Length: 99999999999999999999999999\r\n\r\n".as_slice(),
+            b"Content-Length: 18446744073709551615\r\n\r\n".as_slice(),
+            b"Content-Length: 67108865\r\n\r\n".as_slice(),
+            b"X-Bad: \xff\xfe\r\n\r\n".as_slice(),
+        ] {
+            let mut cursor = io::Cursor::new(bad);
+            let err = read_lsp_frame(&mut cursor).expect_err("must reject invalid Content-Length");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn read_lsp_frame_returns_none_on_eof_or_truncated_64mib_body() {
+        let mut eof_64m = io::Cursor::new(b"Content-Length: 67108864\r\n\r\n".as_slice());
+        assert_eq!(
+            read_lsp_frame(&mut eof_64m).expect("eof returns None"),
+            None
+        );
+
+        let mut trunc_64m =
+            io::Cursor::new(b"Content-Length: 67108864\r\n\r\n{\"a\":1}".as_slice());
+        assert_eq!(
+            read_lsp_frame(&mut trunc_64m).expect("truncated returns None"),
+            None
+        );
     }
 }

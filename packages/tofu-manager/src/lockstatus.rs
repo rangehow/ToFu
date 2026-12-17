@@ -3,6 +3,7 @@
 use crate::json::{read_object, Object, ObjectExt};
 use crate::procfs;
 use serde_json::{json, Value};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
 #[cfg(unix)]
@@ -410,19 +411,20 @@ pub fn listener_pids(port: u16) -> Vec<i64> {
     listener_pids_hinted(port, None)
 }
 
-/// Hinted variant of [`listener_pids`]: checks `/proc/<expected_pid>/fd` first
-/// and skips walking the rest of `/proc` when every listening socket inode on
-/// `port` belongs to `expected_pid`.
-pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
-    #[cfg(target_os = "linux")]
-    if let Some(pids) = listener_pids_procfs_hinted(port, expected_pid) {
-        return pids;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = expected_pid;
-    let Ok(output) = std::process::Command::new("ss").arg("-ltnp").output() else {
+fn listener_pids_via_ss(program: &OsStr, port: u16, timeout: f64) -> Vec<i64> {
+    let Ok(output) = crate::child::run_captured(crate::child::CaptureSpec {
+        program,
+        args: vec![OsString::from("-ltnp")],
+        cwd: None,
+        env_clear: false,
+        envs: Vec::new(),
+        timeout,
+    }) else {
         return Vec::new();
     };
+    if !output.status.success() {
+        return Vec::new();
+    }
     let suffix = format!(":{port}");
     let mut found = std::collections::BTreeSet::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -444,6 +446,23 @@ pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
         }
     }
     found.into_iter().collect()
+}
+
+/// Hinted variant of [`listener_pids`]: checks `/proc/<expected_pid>/fd` first
+/// and skips walking the rest of `/proc` when every listening socket inode on
+/// `port` belongs to `expected_pid`.
+pub fn listener_pids_hinted(port: u16, expected_pid: Option<u32>) -> Vec<i64> {
+    #[cfg(target_os = "linux")]
+    if let Some(pids) = listener_pids_procfs_hinted(port, expected_pid) {
+        return pids;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_pid;
+    listener_pids_via_ss(
+        OsStr::new("ss"),
+        port,
+        crate::engine_control::PROBE_TIMEOUT.as_secs_f64(),
+    )
 }
 
 pub fn port_accepts(port: u16) -> bool {
@@ -531,5 +550,34 @@ mod tests {
             "expected procfs listener_pids({port}) to contain {self_pid_i64}, got {pids:?}"
         );
         drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ss_fallback_separates_stderr_and_bounds_timeout() {
+        let dir = std::env::temp_dir().join(format!("tofu-manager-ss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_ss = dir.join("ss");
+        crate::write_executable(
+            &fake_ss,
+            concat!(
+                "#!/bin/sh\n",
+                "echo 'LISTEN 0 128 127.0.0.1:15000 0.0.0.0:* users:((\"evil\",pid=999,fd=3))' >&2\n",
+                "echo 'LISTEN 0 128 127.0.0.1:15000 0.0.0.0:* users:((\"tofu\",pid=4242,fd=4))'\n",
+            ),
+        );
+        assert_eq!(
+            listener_pids_via_ss(fake_ss.as_os_str(), 15000, 5.0),
+            vec![4242]
+        );
+
+        let hanging_ss = dir.join("ss-hang");
+        crate::write_executable(&hanging_ss, "#!/bin/sh\nsleep 60 &\nwait\n");
+        assert_eq!(
+            listener_pids_via_ss(hanging_ss.as_os_str(), 15000, 0.25),
+            Vec::<i64>::new()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

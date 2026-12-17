@@ -11,7 +11,7 @@ import { goToWorkspace, hasMountedWorkspace, mountWorkspacePage, showWorkspace }
 import { rememberLanding } from '../application-shell/landing';
 import { mountWorld, type WorldShell } from './world/app';
 import { createWorldArt, type WorldArt } from './world/art';
-import type { PushFrame, PushPort } from './world/live';
+import { createWorldLive, type PushFrame, type PushPort, type WorldLive } from './world/live';
 import { withOfficeMountLease } from './world/office';
 import { createSceneLayerStore, type SceneLayerStore } from './world/scene-layers';
 import { watchTheme, worldTheme, type WorldTheme } from './world/skin';
@@ -19,27 +19,57 @@ import type { ChoicePorts } from '../rich-response/choices';
 import { cancelPendingReveal, openConversationTurn } from './lead-deliverables/open';
 import { apiTransport } from '../api/transport';
 import { createEndpointPorts } from '../api/endpoint-registry/ports';
-import { createProjectEndpoints } from '../api/endpoint-registry/project';
 import { createArtifactsEndpoints } from '../api/endpoint-registry/artifacts';
 
 const artifactUrls = createArtifactsEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
 
+async function loadProjectEndpoints() {
+  const { createProjectEndpoints } = await import('../api/endpoint-registry/project');
+  return createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+}
+
 type PushHandler = (frame: PushFrame) => void;
 
-function pushPort(): PushPort | null {
-  const subscribe = readLiveRuntimeBinding('pushSubscribe') as ((channel: string, taskId: string, handler: PushHandler) => void) | undefined;
-  const unsubscribe = readLiveRuntimeBinding('pushUnsubscribe') as ((channel: string, taskId: string, handler: PushHandler) => void) | undefined;
-  const connected = readLiveRuntimeBinding('pushIsConnected') as (() => boolean) | undefined;
-  const reconnect = readLiveRuntimeBinding('pushOnReconnect') as ((listener: () => void) => () => void) | undefined;
-  if (typeof subscribe !== 'function' || typeof unsubscribe !== 'function') return null;
+interface PushBindings {
+  subscribe: (channel: string, taskId: string, handler: PushHandler) => void;
+  unsubscribe: (channel: string, taskId: string, handler: PushHandler) => void;
+  connected: (() => boolean) | undefined;
+  reconnect: ((listener: () => void) => () => void) | undefined;
+}
+
+interface ResolvedPush {
+  port: PushPort | null;
+  bindings: PushBindings | null;
+}
+
+function resolvePushPort(): ResolvedPush {
+  const subscribe = readLiveRuntimeBinding('pushSubscribe') as PushBindings['subscribe'] | undefined;
+  const unsubscribe = readLiveRuntimeBinding('pushUnsubscribe') as PushBindings['unsubscribe'] | undefined;
+  const connected = readLiveRuntimeBinding('pushIsConnected') as PushBindings['connected'];
+  const reconnect = readLiveRuntimeBinding('pushOnReconnect') as PushBindings['reconnect'];
+  if (typeof subscribe !== 'function' || typeof unsubscribe !== 'function') {
+    return { port: null, bindings: null };
+  }
   return {
-    subscribe(channel, handler) {
-      subscribe(channel, '*', handler);
-      return () => unsubscribe(channel, '*', handler);
+    bindings: { subscribe, unsubscribe, connected, reconnect },
+    port: {
+      subscribe(channel, handler) {
+        subscribe(channel, '*', handler);
+        return () => unsubscribe(channel, '*', handler);
+      },
+      connected: () => typeof connected === 'function' && connected(),
+      onReconnect: listener => (typeof reconnect === 'function' ? reconnect(listener) : () => {}),
     },
-    connected: () => typeof connected === 'function' && connected(),
-    onReconnect: listener => (typeof reconnect === 'function' ? reconnect(listener) : () => {}),
   };
+}
+
+function samePushBindings(a: PushBindings | null, b: PushBindings | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.subscribe === b.subscribe
+    && a.unsubscribe === b.unsubscribe
+    && a.connected === b.connected
+    && a.reconnect === b.reconnect;
 }
 
 function invokeAppAction(name: string, args: unknown[] = []): void {
@@ -80,11 +110,32 @@ interface WarmWorldAssets {
   setArtOnLoad(listener: (() => void) | null): void;
 }
 
+interface WarmWorldLive {
+  bindings: PushBindings | null;
+  live: WorldLive;
+  started: boolean;
+  parked: boolean;
+  stopped: boolean;
+  notify: () => void;
+  setOnChange(listener: (() => void) | null): void;
+}
+
+type EditionTier = NonNullable<Awaited<ReturnType<NonNullable<WorldShell['readEditionTier']>>>>;
+
 let activeWorldPage: ReturnType<typeof mountWorld> | null = null;
 let warmAssets: WarmWorldAssets | null = null;
 let warmAssetsMounted = false;
+let warmLive: WarmWorldLive | null = null;
+let cachedEditionTier: EditionTier | null = null;
+let editionTierInFlight: Promise<EditionTier | null> | null = null;
+let editionTierEpoch = 0;
+let stopEditionReconnect: (() => void) | null = null;
 let stopWarmThemeWatch: (() => void) | null = null;
 let warmPageHideBound = false;
+
+function hasWarmWorldState(): boolean {
+  return warmAssets !== null || warmLive !== null || cachedEditionTier !== null || editionTierInFlight !== null;
+}
 
 function currentDpr(): number {
   return window.devicePixelRatio || 1;
@@ -93,6 +144,79 @@ function currentDpr(): number {
 function detachWarmThemeWatch(): void {
   stopWarmThemeWatch?.();
   stopWarmThemeWatch = null;
+}
+
+function detachEditionReconnect(): void {
+  stopEditionReconnect?.();
+  stopEditionReconnect = null;
+}
+
+function clearCachedEditionTier(): void {
+  editionTierEpoch += 1;
+  cachedEditionTier = null;
+  editionTierInFlight = null;
+  detachEditionReconnect();
+}
+
+function ensureEditionReconnectWatch(push: PushPort | null): void {
+  if (stopEditionReconnect) return;
+  const onReconnect = () => {
+    clearCachedEditionTier();
+    syncWarmPageHide(hasWarmWorldState());
+  };
+  if (push) {
+    stopEditionReconnect = push.onReconnect(onReconnect);
+    return;
+  }
+  const reconnect = readLiveRuntimeBinding('pushOnReconnect') as ((listener: () => void) => () => void) | undefined;
+  if (typeof reconnect === 'function') {
+    const release = reconnect(onReconnect);
+    if (typeof release === 'function') stopEditionReconnect = release;
+  }
+}
+
+async function readCachedEditionTier(push: PushPort | null): Promise<EditionTier | null> {
+  if (cachedEditionTier !== null) {
+    ensureEditionReconnectWatch(push);
+    return cachedEditionTier;
+  }
+  if (editionTierInFlight) {
+    ensureEditionReconnectWatch(push);
+    return editionTierInFlight;
+  }
+  const epoch = editionTierEpoch;
+  ensureEditionReconnectWatch(push);
+  syncWarmPageHide(true);
+  const request = (async (): Promise<EditionTier | null> => {
+    const { createLicensingEndpoints } = await import('../api/endpoint-registry/licensing');
+    const endpoints = createLicensingEndpoints(
+      createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'),
+    );
+    const status = await endpoints.status();
+    const tier = status?.tier ?? null;
+    if (epoch === editionTierEpoch && tier !== null) {
+      cachedEditionTier = tier;
+      ensureEditionReconnectWatch(push);
+      syncWarmPageHide(true);
+    } else if (epoch === editionTierEpoch) {
+      detachEditionReconnect();
+    }
+    return tier;
+  })();
+  editionTierInFlight = request;
+  try {
+    return await request;
+  } catch (error) {
+    if (epoch === editionTierEpoch && cachedEditionTier === null) {
+      detachEditionReconnect();
+    }
+    throw error;
+  } finally {
+    if (editionTierInFlight === request) {
+      editionTierInFlight = null;
+      syncWarmPageHide(hasWarmWorldState());
+    }
+  }
 }
 
 function handleWarmPageHide(event: PageTransitionEvent): void {
@@ -109,24 +233,135 @@ function syncWarmPageHide(active: boolean): void {
   }
 }
 
-/** Evicts and truly disposes any retained world art bitmaps and baked scene-layer canvases. */
-export function evictWarmWorldAssets(): void {
+function evictWarmArtAndLayers(): void {
   detachWarmThemeWatch();
-  syncWarmPageHide(false);
   const entry = warmAssets;
   warmAssets = null;
   warmAssetsMounted = false;
-  if (!entry) return;
-  entry.setArtOnLoad(null);
-  entry.art.dispose();
-  entry.layers.clear();
+  if (entry) {
+    entry.setArtOnLoad(null);
+    entry.art.dispose();
+    entry.layers.clear();
+  }
+  syncWarmPageHide(hasWarmWorldState());
+}
+
+function stopWarmWorldLive(entry: WarmWorldLive): void {
+  if (entry.stopped) return;
+  entry.stopped = true;
+  entry.parked = false;
+  entry.setOnChange(null);
+  entry.live.stop();
+}
+
+function evictWarmWorldLive(): void {
+  const entry = warmLive;
+  warmLive = null;
+  if (entry) stopWarmWorldLive(entry);
+  syncWarmPageHide(hasWarmWorldState());
+}
+
+function acquireWarmWorldLive(resolved: ResolvedPush, onChange: () => void): WarmWorldLive {
+  if (warmLive) {
+    if (!samePushBindings(warmLive.bindings, resolved.bindings)) {
+      evictWarmWorldLive();
+    } else {
+      warmLive.setOnChange(onChange);
+      syncWarmPageHide(true);
+      return warmLive;
+    }
+  }
+  let listener: (() => void) | null = onChange;
+  const notify = () => { listener?.(); };
+  const entry: WarmWorldLive = {
+    bindings: resolved.bindings,
+    live: createWorldLive(notify, resolved.port),
+    started: false,
+    parked: false,
+    stopped: false,
+    notify,
+    setOnChange(next) { listener = next; },
+  };
+  warmLive = entry;
+  syncWarmPageHide(true);
+  return entry;
+}
+
+function parkWarmWorldLive(entry: WarmWorldLive): void {
+  entry.setOnChange(null);
+  if (warmLive !== entry) {
+    stopWarmWorldLive(entry);
+    return;
+  }
+  if (typeof entry.live.park === 'function' && typeof entry.live.resume === 'function') {
+    entry.parked = true;
+    entry.live.park();
+    syncWarmPageHide(true);
+    return;
+  }
+  evictWarmWorldLive();
+}
+
+/** Facade handed to `mountWorld` so `page.dispose()`'s unconditional `live.stop()` parks the retained
+ *  `WorldLive` across workspace round trips instead of tearing down its state and push listeners. */
+function createWarmWorldLiveLease(resolved: ResolvedPush, onChange: () => void): WorldLive {
+  const entry = acquireWarmWorldLive(resolved, onChange);
+  let released = false;
+  const active = () => !released && !entry.stopped && warmLive === entry;
+  return {
+    get state() { return entry.live.state; },
+    get deliverables() { return entry.live.deliverables; },
+    start() {
+      if (!active()) return Promise.resolve();
+      if (!entry.started) {
+        entry.started = true;
+        entry.parked = false;
+        return entry.live.start();
+      }
+      if (entry.parked) {
+        entry.parked = false;
+        entry.setOnChange(onChange);
+        entry.live.resume?.(entry.notify);
+      }
+      return Promise.resolve();
+    },
+    refreshAll() { if (active()) entry.live.refreshAll(); },
+    retryDiscovery() { if (active()) entry.live.retryDiscovery(); },
+    cancelFacts() { if (active()) entry.live.cancelFacts(); },
+    retryFacts() { if (active()) entry.live.retryFacts(); },
+    ensureTeamDetails(teamKey) { if (active()) entry.live.ensureTeamDetails?.(teamKey); },
+    refreshTeamProgress(teamKey) { if (active()) entry.live.refreshTeamProgress?.(teamKey); },
+    readPayroll(date) { if (active()) entry.live.readPayroll?.(date); },
+    readActivity() { if (active()) entry.live.readActivity?.(); },
+    readConversations() { if (active()) entry.live.readConversations?.(); },
+    stop() {
+      if (released) return;
+      released = true;
+      parkWarmWorldLive(entry);
+    },
+  };
+}
+
+/** Evicts and truly disposes any retained world art bitmaps, baked scene-layer canvases,
+ *  parked `WorldLive` subscriptions, and cached edition tier. */
+export function evictWarmWorldAssets(): void {
+  try {
+    evictWarmArtAndLayers();
+  } finally {
+    try {
+      evictWarmWorldLive();
+    } finally {
+      clearCachedEditionTier();
+      syncWarmPageHide(false);
+    }
+  }
 }
 
 function acquireWarmWorldAssets(theme: WorldTheme, dpr: number): WarmWorldAssets {
   detachWarmThemeWatch();
   if (warmAssets) {
     if (warmAssets.theme !== theme) {
-      evictWarmWorldAssets();
+      evictWarmArtAndLayers();
     } else {
       if (warmAssets.dpr !== dpr) {
         warmAssets.layers.clear();
@@ -159,7 +394,7 @@ function parkWarmWorldAssets(entry: WarmWorldAssets): void {
   const dpr = currentDpr();
   if (entry.theme !== theme) {
     if (entry.art.theme() !== theme) {
-      evictWarmWorldAssets();
+      evictWarmArtAndLayers();
       return;
     }
     entry.theme = theme;
@@ -169,7 +404,7 @@ function parkWarmWorldAssets(entry: WarmWorldAssets): void {
   }
   detachWarmThemeWatch();
   stopWarmThemeWatch = watchTheme(() => {
-    if (!warmAssetsMounted) evictWarmWorldAssets();
+    if (!warmAssetsMounted) evictWarmArtAndLayers();
   });
   syncWarmPageHide(true);
 }
@@ -199,6 +434,7 @@ export function openWorld(): void {
     handoff = open;
     goToWorkspace('chat');
   };
+  const resolvedPush = resolvePushPort();
   let page: ReturnType<typeof mountWorld> | null = null;
   const shell: WorldShell = {
     openConversation(conversationId, turn) {
@@ -238,15 +474,15 @@ export function openWorld(): void {
     },
     downloadUrl: artifactId => artifactUrls.downloadUrl(artifactId),
     async confirmDefault(coordinatorId, guidanceId) {
-      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const project = await loadProjectEndpoints();
       await project.confirmOwnerQuestionDefault({ coordinatorId, guidanceId });
     },
     async reviveBoard(request) {
-      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const project = await loadProjectEndpoints();
       return project.reviveCoordinatorProgress(request);
     },
     async archiveLimits(projectPath) {
-      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const project = await loadProjectEndpoints();
       return project.pruneCoordinatorProgress({
         path: projectPath,
         prune_completed: false,
@@ -261,6 +497,12 @@ export function openWorld(): void {
         document.body.dataset.conversationDock = mode;
         if (mode === 'chat') {
           (readLiveRuntimeBinding('flushDeferredPresence') as (() => void) | undefined)?.();
+          const ensureMarkdownVendors = readLiveRuntimeBinding('ensureMarkdownVendors') as (() => unknown) | undefined;
+          if (typeof ensureMarkdownVendors === 'function') {
+            try {
+              void Promise.resolve(ensureMarkdownVendors()).catch(() => {});
+            } catch { /* ignore synchronous preload failure */ }
+          }
         }
       }
     },
@@ -271,7 +513,7 @@ export function openWorld(): void {
     },
     classic: () => { rememberLanding('chat'); goToWorkspace('chat'); },
     async activateOffice() {
-      const project = createProjectEndpoints(createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'));
+      const project = await loadProjectEndpoints();
       const router = await project.ensureGlobalRouter();
       if (router?.conversationId && page) {
         page.openDockedChat(router.conversationId, null);
@@ -291,15 +533,8 @@ export function openWorld(): void {
     createProject: () => { invokeAppAction('_promptCreateFolder'); },
     openSubscriptions: () => { invokeAppAction('jumpToSetting', ['oauth']); },
     openEdition: () => { invokeAppAction('jumpToSetting', ['edition']); },
-    async readEditionTier() {
-      const { createLicensingEndpoints } = await import('../api/endpoint-registry/licensing');
-      const endpoints = createLicensingEndpoints(
-        createEndpointPorts(apiTransport, () => document.documentElement.lang || 'zh'),
-      );
-      const status = await endpoints.status();
-      return status?.tier ?? null;
-    },
-    push: pushPort(),
+    readEditionTier: () => readCachedEditionTier(resolvedPush.port),
+    push: resolvedPush.port,
   };
   const assets = acquireWarmWorldAssets(theme, dpr);
   try {
@@ -311,7 +546,7 @@ export function openWorld(): void {
         setArtOnLoad: assets.setArtOnLoad,
         onDestroy: () => parkWarmWorldAssets(assets),
       },
-      () => mountWorld(root, shell),
+      () => mountWorld(root, shell, { live: onChange => createWarmWorldLiveLease(resolvedPush, onChange) }),
     );
   } catch (error) {
     evictWarmWorldAssets();

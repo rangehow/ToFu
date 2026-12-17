@@ -1,8 +1,8 @@
 //! Shared pure-Rust helpers for `packages/tofu-manager/src/` operations.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{OpsError, OpsResult};
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 
 pub fn str_field<'a>(payload: &'a Value, key: &str) -> OpsResult<&'a str> {
     payload
@@ -287,54 +287,6 @@ pub fn to_sorted_json_string(v: &Value, pretty_indent: Option<usize>) -> OpsResu
     }
 }
 
-pub fn atomic_write_bytes(
-    path: &Path,
-    bytes: &[u8],
-    _mode: Option<u32>,
-    do_fsync: bool,
-) -> OpsResult<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| OpsError::os_error(format!("no parent directory for {}", path.display())))?;
-    fs::create_dir_all(parent).map_err(|e| map_io_err(&e))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "tmp".to_owned());
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        unix_now_ns()
-    ));
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            if let Some(m) = _mode {
-                opts.mode(m);
-            }
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        if do_fsync {
-            file.sync_all()?;
-        }
-        #[cfg(unix)]
-        if let Some(m) = _mode {
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(m))?;
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(map_io_err(&err));
-    }
-    Ok(())
-}
-
 pub fn map_io_err(err: &io::Error) -> OpsError {
     match err.kind() {
         io::ErrorKind::NotFound => OpsError::file_not_found(err.to_string()),
@@ -371,66 +323,6 @@ pub fn is_executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 pub fn is_executable_file(path: &Path) -> bool {
     path.is_file()
-}
-
-#[cfg(unix)]
-pub fn ensure_private_dir_strict(path: &Path, expected_uid: u32) -> OpsResult<()> {
-    if !path.exists() && fs::symlink_metadata(path).is_err() {
-        fs::create_dir_all(path).map_err(|e| map_io_err(&e))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| map_io_err(&e))?;
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| map_io_err(&e))?;
-    if !meta.file_type().is_dir()
-        || meta.file_type().is_symlink()
-        || meta.uid() != expected_uid
-        || (meta.mode() & 0o077) != 0
-    {
-        return Err(OpsError::permission_error(format!(
-            "placement root is not a private directory: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn ensure_private_dir_strict(path: &Path, _expected_uid: u32) -> OpsResult<()> {
-    fs::create_dir_all(path).map_err(|e| map_io_err(&e))
-}
-
-#[cfg(unix)]
-pub fn ensure_private_dir_chmod(
-    path: &Path,
-    expected_uid: u32,
-    err_type: &'static str,
-    msg: &str,
-) -> OpsResult<()> {
-    let existed = fs::symlink_metadata(path).is_ok();
-    if !existed {
-        fs::create_dir_all(path).map_err(|e| map_io_err(&e))?;
-    }
-    let meta = fs::symlink_metadata(path).map_err(|e| map_io_err(&e))?;
-    if !meta.file_type().is_dir()
-        || meta.file_type().is_symlink()
-        || meta.uid() != expected_uid
-        || (existed && (meta.mode() & 0o077) != 0)
-    {
-        return Err(OpsError::new(err_type, msg));
-    }
-    if !existed {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| map_io_err(&e))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn ensure_private_dir_chmod(
-    path: &Path,
-    _expected_uid: u32,
-    _err_type: &'static str,
-    _msg: &str,
-) -> OpsResult<()> {
-    fs::create_dir_all(path).map_err(|e| map_io_err(&e))
 }
 
 pub fn local_datetime_from_ts(ts: f64) -> DateTime<Local> {
@@ -562,6 +454,8 @@ fn match_bracket(ch: char, rest: &[char]) -> Option<(bool, usize)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -686,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn hashing_sorted_json_atomic_writes_io_errors_and_private_dir_checks() {
+    fn hashing_sorted_json_io_errors_and_private_dir_checks() {
         assert_eq!(
             sha256_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -714,8 +608,10 @@ mod tests {
         assert_eq!(map_io_err(&io::Error::other("x")).error_type, "OSError");
 
         let dir = ScopedDir::new("fs");
-        let target = dir.0.join("sub").join("data.bin");
-        atomic_write_bytes(&target, b"abc", Some(0o600), false).expect("atomic write");
+        let sub = dir.0.join("sub");
+        fs::create_dir_all(&sub).expect("create sub dir");
+        let target = sub.join("data.bin");
+        fs::write(&target, b"abc").expect("write sample file");
         assert_eq!(
             sha256_file(&target).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -729,26 +625,15 @@ mod tests {
 
             let uid = current_uid();
             let priv_dir = dir.0.join("priv");
-            ensure_private_dir_strict(&priv_dir, uid).expect("create strict private dir");
+            fs::create_dir(&priv_dir).unwrap();
+            fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(is_private_dir(&priv_dir, uid));
             assert!(!is_private_dir(&priv_dir, uid.wrapping_add(1)));
 
-            // Group-readable dir fails strict & chmod checks.
             let loose_dir = dir.0.join("loose");
             fs::create_dir(&loose_dir).unwrap();
             fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o750)).unwrap();
-            let strict_err =
-                ensure_private_dir_strict(&loose_dir, uid).expect_err("loose dir refused");
-            assert_eq!(strict_err.error_type, "PermissionError");
-            let chmod_err = ensure_private_dir_chmod(&loose_dir, uid, "CustomErr", "bad mode")
-                .expect_err("loose dir refused by chmod check");
-            assert_eq!(chmod_err.error_type, "CustomErr");
-            assert_eq!(chmod_err.message, "bad mode");
-
-            let fresh_chmod = dir.0.join("fresh-chmod");
-            ensure_private_dir_chmod(&fresh_chmod, uid, "CustomErr", "bad")
-                .expect("fresh dir created 0700");
-            assert!(is_private_dir(&fresh_chmod, uid));
+            assert!(!is_private_dir(&loose_dir, uid));
         }
     }
 

@@ -111,6 +111,10 @@ export interface DeliverablesSource {
 }
 export interface WorldLive {
   state: LiveState; start(): Promise<void>; refreshAll(): void; retryDiscovery(): void; stop(): void;
+  /** Detach callbacks and pending hint timers while keeping push listeners in pure dirty-flag mode. */
+  park?(): void;
+  /** Re-attach the change callback, emit retained state, and fetch only dirtied slices (or full reset after reconnect/disconnect). */
+  resume?(onChange?: () => void): void;
   cancelFacts(): void; retryFacts(): void;
   /** Hydrate any deferred per-team sources on demand (e.g. when opening a person's brief). */
   ensureTeamDetails?(teamKey: string): void;
@@ -344,7 +348,7 @@ async function runWithConcurrency<T>(
   }));
 }
 
-export function createWorldLive(onChange: () => void, push: PushPort | null): WorldLive {
+export function createWorldLive(initialOnChange: () => void, push: PushPort | null): WorldLive {
   const transport = readOnlyTransport(apiTransport);
   const ports = createEndpointPorts(transport, () => document.documentElement.lang || 'zh');
   const project = createProjectEndpoints(ports);
@@ -353,6 +357,47 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   const activityApi = hasPorts ? createActivityEndpoints(ports) : null;
   const conversationsApi = hasPorts ? createConversationsEndpoints(ports) : null;
   const lifetime = new AbortController();
+  let activeOnChange: (() => void) | null = initialOnChange;
+  let lastOnChange: (() => void) | null = initialOnChange;
+  let hasStarted = false;
+  let parked = false;
+  let fullReset = false;
+  let factsDirty = false;
+  let activityDirty = false;
+  let payrollDirty = false;
+  let summaryDirty = false;
+  let conversationsDirty = false;
+  const dirtySources = new Map<LiveTeam, Set<SourceName>>();
+  const dirtyRows = new Map<LiveTeam, Set<string>>();
+  const dirtyDeliverables = new Set<string>();
+  const onChange = () => {
+    if (!parked && !lifetime.signal.aborted) activeOnChange?.();
+  };
+  const isRetryableError = (error: { status?: number } | null | undefined) =>
+    error?.status !== 401 && error?.status !== 403 && error?.status !== 404;
+  function markSourceDirty(team: LiveTeam, name: SourceName) {
+    if (!SOURCES[team.kind].includes(name)) return;
+    let set = dirtySources.get(team);
+    if (!set) { set = new Set(); dirtySources.set(team, set); }
+    set.add(name);
+  }
+  function clearSourceDirty(team: LiveTeam, name: SourceName) {
+    const set = dirtySources.get(team);
+    if (!set) return;
+    set.delete(name);
+    if (set.size === 0) dirtySources.delete(team);
+  }
+  function markRowDirty(team: LiveTeam, assignmentId: string) {
+    let set = dirtyRows.get(team);
+    if (!set) { set = new Set(); dirtyRows.set(team, set); }
+    set.add(assignmentId);
+  }
+  function clearRowDirty(team: LiveTeam, assignmentId: string) {
+    const set = dirtyRows.get(team);
+    if (!set) return;
+    set.delete(assignmentId);
+    if (set.size === 0) dirtyRows.delete(team);
+  }
   const state: LiveState = {
     teams: [], started: false, error: '', facts: null, loading: true,
     factsStatus: 'loading', factsError: '',
@@ -379,11 +424,16 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let conversationsAgain = false;
   let conversationsHintQueued = false;
   function scheduleConversationsHint() {
-    if (conversationsHintQueued || lifetime.signal.aborted) return;
+    if (lifetime.signal.aborted) return;
+    if (parked) {
+      if (conversationsLoaded) conversationsDirty = true;
+      return;
+    }
+    if (conversationsHintQueued) return;
     conversationsHintQueued = true;
     queueMicrotask(() => {
       conversationsHintQueued = false;
-      if (!lifetime.signal.aborted && conversationsLoaded && !document.hidden) readConversations();
+      if (!lifetime.signal.aborted && !parked && conversationsLoaded && !document.hidden) readConversations();
     });
   }
   // Owner questions come from the office facts' complete decision index, so the first screen does not read
@@ -420,7 +470,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let activeRefreshSlots = 0;
 
   function pumpRefreshQueue(): void {
-    while (activeRefreshSlots < WORLD_READ_CONCURRENCY && queuedRefreshes.length > 0 && !lifetime.signal.aborted) {
+    while (activeRefreshSlots < WORLD_READ_CONCURRENCY && queuedRefreshes.length > 0 && !lifetime.signal.aborted && !parked) {
       const next = queuedRefreshes.shift()!;
       startRefresh(next.team, next.name);
     }
@@ -442,6 +492,8 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         slot.status = 'error';
         if (error?.status === 401 || error?.status === 403) {
           slot.denied = true; slot.value = null;
+        } else if (isRetryableError(error)) {
+          markSourceDirty(team, name);
         }
       }
     }).finally(() => {
@@ -449,8 +501,12 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       slot.inFlight = false;
       if (lifetime.signal.aborted) return;
       onChange();
-      if (slot.again) { slot.again = false; refresh(team, name); }
-      pumpRefreshQueue();
+      if (slot.again) {
+        slot.again = false;
+        if (parked) markSourceDirty(team, name);
+        else refresh(team, name);
+      }
+      if (!parked) pumpRefreshQueue();
     });
   }
 
@@ -464,6 +520,8 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       // Wait for the facts answer: starting per-lead snapshots now would defeat the one indexed read.
       if (factsUnanswered) { questionsWaiting.add(team); return; }
     }
+    if (parked) { markSourceDirty(team, name); return; }
+    clearSourceDirty(team, name);
     const slot = team[name] as SourceState<unknown>;
     if (slot.inFlight) { slot.again = true; return; }
     slot.inFlight = true;
@@ -537,6 +595,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   }
 
   function hint(team: LiveTeam, lead: boolean) {
+    if (parked) {
+      markSourceDirty(team, 'team');
+      if (lead) {
+        markSourceDirty(team, 'progress');
+        markSourceDirty(team, 'reports');
+        markSourceDirty(team, 'questions');
+      }
+      return;
+    }
     const pending = hinted.get(team);
     if (pending) { pending.lead ||= lead; return; }
     const entry = { lead, timer: window.setTimeout(() => {
@@ -550,14 +617,21 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   function route(conversationId: string) {
     if (factsReplaceHints(store.view())) return;
-    if (document.hidden) { missed = true; return; }
+    if (!parked && document.hidden) { missed = true; return; }
     const lead = state.teams.find(team => team.leadId === conversationId);
     if (lead) { hint(lead, true); return; }
     const home = state.teams.find(team => team.team.value?.conversations.some(member => member.conversationId === conversationId));
     if (home) hint(home, false);
   }
 
-  function readPayroll(date?: string) {
+  function markPayrollDirty() {
+    if (!payrollSupported || lifetime.signal.aborted) return;
+    const viewing = state.payrollDate || '';
+    if (viewing && viewing !== localIsoDate(Date.now())) return;
+    payrollDirty = true;
+  }
+
+  function readPayroll(date?: string, replace = false) {
     const requested = date !== undefined ? date.trim() : (state.payrollDate || '');
     const dateChanged = requested !== (state.payrollDate || '');
     if (dateChanged) {
@@ -569,7 +643,19 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       payrollAgain = false;
     }
     if (!payrollSupported || lifetime.signal.aborted || typeof project.routerOfficePayroll !== 'function') return;
-    if (payrollInFlight) { payrollAgain = true; return; }
+    if (parked) {
+      if (dateChanged) payrollDirty = true;
+      else markPayrollDirty();
+      return;
+    }
+    if (payrollInFlight) {
+      if (!replace) { payrollAgain = true; return; }
+      payrollFlight?.abort();
+      payrollFlight = null;
+      payrollInFlight = false;
+      payrollAgain = false;
+    }
+    payrollDirty = false;
     const controller = new AbortController();
     payrollFlight = controller;
     payrollInFlight = true;
@@ -589,18 +675,25 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         state.payrollStatus = 'unsupported';
       } else {
         state.payrollStatus = 'error';
+        if (isRetryableError(error)) payrollDirty = true;
       }
     }).finally(() => {
       if (!valid()) return;
       payrollFlight = null;
       payrollInFlight = false;
       onChange();
-      if (payrollAgain) { payrollAgain = false; readPayroll(); }
+      if (payrollAgain) {
+        payrollAgain = false;
+        if (parked) payrollDirty = true;
+        else readPayroll();
+      }
     });
   }
 
   function schedulePayrollHint() {
-    if (!payrollSupported || document.hidden || lifetime.signal.aborted) return;
+    if (!payrollSupported || lifetime.signal.aborted) return;
+    if (parked) { markPayrollDirty(); return; }
+    if (document.hidden) return;
     const viewing = state.payrollDate || '';
     if (viewing && viewing !== localIsoDate(Date.now())) return;
     if (payrollHintTimer) return;
@@ -612,7 +705,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   function readActivity() {
     if (lifetime.signal.aborted || typeof activityApi?.background !== 'function') return;
+    if (parked) { activityDirty = true; return; }
     if (activityInFlight) { activityAgain = true; return; }
+    activityDirty = false;
     activityInFlight = true;
     const bus = sharedBgActivityBus();
     let flight = bus.inFlight;
@@ -634,16 +729,24 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
         state.activity = raw as BackgroundActivitySnapshot;
       }
-    }, () => {}).finally(() => {
+    }, (error: { status?: number }) => {
+      if (!lifetime.signal.aborted && isRetryableError(error)) activityDirty = true;
+    }).finally(() => {
       activityInFlight = false;
       if (lifetime.signal.aborted) return;
       onChange();
-      if (activityAgain) { activityAgain = false; readActivity(); }
+      if (activityAgain) {
+        activityAgain = false;
+        if (parked) activityDirty = true;
+        else readActivity();
+      }
     });
   }
 
   function scheduleActivityHint() {
-    if (document.hidden || lifetime.signal.aborted || activityHintTimer) return;
+    if (lifetime.signal.aborted) return;
+    if (parked) { activityDirty = true; return; }
+    if (document.hidden || activityHintTimer) return;
     activityHintTimer = window.setTimeout(() => {
       activityHintTimer = 0;
       readActivity();
@@ -677,7 +780,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   function readConversations() {
     if (lifetime.signal.aborted || typeof conversationsApi?.listPage !== 'function') return;
     conversationsLoaded = true;
+    if (parked) { conversationsDirty = true; return; }
     if (conversationsInFlight) { conversationsAgain = true; return; }
+    conversationsDirty = false;
     conversationsInFlight = true;
     if (state.conversationsStatus === 'idle' || state.conversationsStatus === 'error') {
       state.conversationsStatus = 'loading';
@@ -690,6 +795,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         : Array.isArray(raw) ? raw : null;
       if (!items) {
         state.conversationsStatus = 'error';
+        conversationsDirty = true;
         return;
       }
       const parsed: CatalogConversation[] = [];
@@ -699,18 +805,25 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       }
       state.conversations = parsed;
       state.conversationsStatus = 'ready';
-    }, () => {
-      if (!lifetime.signal.aborted) state.conversationsStatus = 'error';
+    }, (error: { status?: number }) => {
+      if (!lifetime.signal.aborted) {
+        state.conversationsStatus = 'error';
+        if (isRetryableError(error)) conversationsDirty = true;
+      }
     }).finally(() => {
       conversationsInFlight = false;
       if (lifetime.signal.aborted) return;
       onChange();
-      if (conversationsAgain) { conversationsAgain = false; readConversations(); }
+      if (conversationsAgain) {
+        conversationsAgain = false;
+        if (parked) conversationsDirty = true;
+        else readConversations();
+      }
     });
   }
 
   function onVisibility() {
-    if (document.hidden) return;
+    if (document.hidden || parked) return;
     if (factsStale && !factsPaused) { factsStale = false; readFacts(); }
     if (!missed) return;
     missed = false;
@@ -721,10 +834,17 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   }
 
   function readFacts(replace = false) {
+    if (lifetime.signal.aborted) return;
+    if (parked) {
+      if (factsSupported) factsDirty = true;
+      return;
+    }
     if (factsInFlight) {
       if (!replace || factsRecovering) { factsAgain = true; return; }
       factsFlight?.abort(); factsFlight = null; factsInFlight = false; factsAgain = false;
     }
+    factsDirty = false;
+    factsStale = false;
     const controller = new AbortController();
     factsFlight = controller; factsInFlight = true; factsRecovering = replace;
     factsUnanswered = !store.view();
@@ -741,7 +861,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       state.factsStatus = 'ready';
       if (before) {
         const changes = changedFacts(before, store.view()!.facts);
-        if (document.hidden) missed ||= changes.length > 0;
+        if (!parked && document.hidden) missed ||= changes.length > 0;
         else for (const change of changes) factEffect(change.fact, change.state);
       } else {
         // Hydrate any deferred team sources that have live facts not yet covered
@@ -794,6 +914,8 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         if (factsFailureStatus === 401 || factsFailureStatus === 403) {
           store.clear();
           heldFrames.length = 0;
+        } else {
+          factsDirty = true;
         }
       }
     }).finally(() => {
@@ -812,7 +934,11 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       } else {
         questionsWaiting.clear();
       }
-      if (factsAgain) { factsAgain = false; readFacts(); }
+      if (factsAgain) {
+        factsAgain = false;
+        if (parked) factsDirty = true;
+        else readFacts();
+      }
     });
   }
 
@@ -822,11 +948,17 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     const outcome = store.apply(frame);
     if (outcome.kind === 'resnapshot') {
       if (!factsSupported) return;
-      if (document.hidden) factsStale = true; else readFacts();
+      if (parked) factsDirty = true;
+      else if (document.hidden) factsStale = true;
+      else readFacts();
       return;
     }
     if (outcome.kind !== 'applied') return;
     state.facts = store.view();
+    if (parked) {
+      factEffect(outcome.fact, outcome.state);
+      return;
+    }
     if (document.hidden) missed = true; else factEffect(outcome.fact, outcome.state);
     onChange();
   }
@@ -892,6 +1024,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   /** One assignment row (cheap), merged into the team's rows; the walk-in follows from the merged diff. */
   function readRow(team: LiveTeam, assignmentId: string) {
+    if (lifetime.signal.aborted) return;
+    if (parked) { markRowDirty(team, assignmentId); return; }
+    clearRowDirty(team, assignmentId);
     const id = `${team.key}\u0000${assignmentId}`;
     const pending = rowReads.get(id);
     if (pending) { pending.again = true; return; }
@@ -905,11 +1040,16 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       }
       team.assignments.value = rows;
       team.assignments.at = Date.now();
-    }, () => {}).finally(() => {
+    }, (error: { status?: number }) => {
+      if (!lifetime.signal.aborted && isRetryableError(error)) markRowDirty(team, assignmentId);
+    }).finally(() => {
       rowReads.delete(id);
       if (lifetime.signal.aborted) return;
       onChange();
-      if (entry.again) readRow(team, assignmentId);
+      if (entry.again) {
+        if (parked) markRowDirty(team, assignmentId);
+        else readRow(team, assignmentId);
+      }
     });
   }
 
@@ -947,7 +1087,142 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     refreshTeamInitial(team);
   }
 
+  function drainPendingHintsToDirty(): void {
+    for (const [team, entry] of hinted.entries()) {
+      window.clearTimeout(entry.timer);
+      markSourceDirty(team, 'team');
+      if (entry.lead) {
+        markSourceDirty(team, 'progress');
+        markSourceDirty(team, 'reports');
+        markSourceDirty(team, 'questions');
+      }
+    }
+    hinted.clear();
+    if (payrollHintTimer) {
+      window.clearTimeout(payrollHintTimer);
+      payrollHintTimer = 0;
+      markPayrollDirty();
+    }
+    if (activityHintTimer) {
+      window.clearTimeout(activityHintTimer);
+      activityHintTimer = 0;
+      activityDirty = true;
+    }
+    if (conversationsHintQueued && conversationsLoaded) {
+      conversationsDirty = true;
+    }
+  }
+
+  function drainQueuedRefreshesToDirty(): void {
+    for (const { team, name } of queuedRefreshes.splice(0)) {
+      const slot = team[name] as SourceState<unknown>;
+      slot.inFlight = false;
+      slot.again = false;
+      if (slot.status === 'loading') slot.status = 'idle';
+      markSourceDirty(team, name);
+    }
+  }
+
+  function park(): void {
+    if (lifetime.signal.aborted) return;
+    activeOnChange = null;
+    if (parked) return;
+    parked = true;
+    if (bgOwnerRegistered) {
+      bgOwnerRegistered = false;
+      const bus = sharedBgActivityBus();
+      bus.liveOwners = Math.max(0, bus.liveOwners - 1);
+    }
+    if (!hasStarted || !push?.connected()) fullReset = true;
+    drainPendingHintsToDirty();
+    drainQueuedRefreshesToDirty();
+  }
+
+  function resume(nextOnChange?: () => void): void {
+    if (lifetime.signal.aborted) return;
+    if (nextOnChange) lastOnChange = nextOnChange;
+    activeOnChange = lastOnChange;
+    if (!parked) return;
+    parked = false;
+    if (!hasStarted) {
+      void start();
+      return;
+    }
+    if (!bgOwnerRegistered) {
+      bgOwnerRegistered = true;
+      sharedBgActivityBus().liveOwners += 1;
+    }
+    onChange();
+    if (parked || lifetime.signal.aborted) return;
+    const needsFullReset = fullReset || !push?.connected();
+    const needsDiscovery = summaryDirty || (!state.started && !discoveryRunning);
+    const hadMissed = missed;
+    const needsFacts = (factsDirty || factsStale) && !factsPaused && factsSupported;
+    const needsActivity = activityDirty;
+    const needsPayroll = payrollDirty;
+    const needsConversations = conversationsDirty && conversationsLoaded;
+    const pendingSources = [...dirtySources.entries()].map(([team, names]) => [team, [...names]] as const);
+    const pendingRows = [...dirtyRows.entries()].map(([team, ids]) => [team, [...ids]] as const);
+    const pendingDeliverables = [...dirtyDeliverables];
+    fullReset = false;
+    missed = false;
+    if (needsFullReset || needsFacts) {
+      factsDirty = false;
+      factsStale = false;
+    }
+    summaryDirty = false;
+    activityDirty = false;
+    payrollDirty = false;
+    conversationsDirty = false;
+    dirtySources.clear();
+    dirtyRows.clear();
+    dirtyDeliverables.clear();
+    if (needsFullReset) {
+      factsSupported = true;
+      factsPaused = false;
+      payrollSupported = true;
+      readFacts(true);
+      readPayroll(undefined, true);
+      readActivity();
+      if (conversationsLoaded) readConversations();
+      if (needsDiscovery && !discoveryRunning) void discover();
+      for (const team of state.teams) refreshTeam(team);
+      for (const listener of [...deliverableListeners]) listener('', 'reconnect');
+      return;
+    }
+    if (needsDiscovery && !discoveryRunning) void discover();
+    if (needsFacts) readFacts();
+    if (hadMissed) {
+      for (const team of state.teams) refreshTeam(team);
+      readActivity();
+      if (!state.payrollDate || state.payrollDate === localIsoDate(Date.now())) readPayroll();
+      if (conversationsLoaded) readConversations();
+    } else {
+      if (needsActivity) readActivity();
+      if (needsPayroll) readPayroll();
+      if (needsConversations) readConversations();
+      for (const [team, names] of pendingSources) {
+        for (const name of names) refresh(team, name);
+      }
+      for (const [team, ids] of pendingRows) {
+        for (const id of ids) readRow(team, id);
+      }
+    }
+    for (const id of pendingDeliverables) {
+      for (const listener of [...deliverableListeners]) listener(id);
+    }
+  }
+
   async function start() {
+    if (lifetime.signal.aborted) return;
+    if (hasStarted) {
+      if (parked) resume();
+      return;
+    }
+    hasStarted = true;
+    parked = false;
+    fullReset = false;
+    activeOnChange = lastOnChange;
     releases.push(getSharedPageWakeCoordinator().onWake(() => onVisibility()));
     if (push) {
       releases.push(push.subscribe('notify', frame => {
@@ -955,13 +1230,14 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
           route(frame.convId);
           schedulePayrollHint();
           scheduleActivityHint();
-          if (conversationsLoaded && !document.hidden) scheduleConversationsHint();
+          if (conversationsLoaded && (parked || !document.hidden)) scheduleConversationsHint();
         }
       }));
       releases.push(push.subscribe('project', frame => {
         if ((frame?.kind === 'lead_deliverable' || frame?.kind === 'coordinator_report')
             && typeof frame.conversationId === 'string') {
-          for (const listener of [...deliverableListeners]) listener(frame.conversationId);
+          if (parked) dirtyDeliverables.add(frame.conversationId);
+          else for (const listener of [...deliverableListeners]) listener(frame.conversationId);
           schedulePayrollHint();
           if (frame.kind === 'lead_deliverable') return;
         }
@@ -970,6 +1246,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         const team = source && typeof frame.projectKey === 'string'
           ? state.teams.find(each => trimPath(each.key) === trimPath(frame.projectKey as string)) : null;
         if (!team || !source) return;
+        if (parked) { markSourceDirty(team, source); return; }
         if (document.hidden) { missed = true; return; }
         refresh(team, source);
       }));
@@ -982,6 +1259,16 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         hinted.clear();
         if (payrollHintTimer) { window.clearTimeout(payrollHintTimer); payrollHintTimer = 0; }
         if (activityHintTimer) { window.clearTimeout(activityHintTimer); activityHintTimer = 0; }
+        if (parked) {
+          fullReset = true;
+          factsPaused = false;
+          factsStale = false;
+          // Drop stranded pre-reconnect flights so resume starts clean recovery reads.
+          factsFlight?.abort(); factsFlight = null; factsInFlight = false; factsRecovering = false; factsAgain = false;
+          heldFrames.length = 0;
+          payrollFlight?.abort(); payrollFlight = null; payrollInFlight = false; payrollAgain = false;
+          return;
+        }
         // Frames may have been lost, and a restarted server may now have office facts.
         factsSupported = true;
         factsPaused = false; factsStale = false;
@@ -1004,14 +1291,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       await discover();
     } finally {
       if (!lifetime.signal.aborted && !payrollInFlight && state.payrollStatus === 'idle') {
-        readPayroll();
+        if (parked) markPayrollDirty();
+        else readPayroll();
       }
     }
   }
 
   async function discover(isRetry = false) {
     if (discoveryRunning) return;
-    discoveryRunning = true; discovering = true; state.error = ''; state.loading = true; onChange();
+    discoveryRunning = true; discovering = true; summaryDirty = false; state.error = ''; state.loading = true; onChange();
     let failed = false;
     try {
       const seen = new Set<string>();
@@ -1099,6 +1387,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         return;
       }
 
+      if (parked) { summaryDirty = true; return; }
       // Older server without GET /api/v4/project/coordination/summary: fall back to
       // routerProjects + globalRouter + routerWatchdog without waiting on folders.
       let routerProjectMap: Map<string, RouterProjectSummary> | null = null;
@@ -1109,6 +1398,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
           let cursor: string | undefined;
           const seenCursors = new Set<string>();
           do {
+            if (parked) { summaryDirty = true; return null; }
             const page = await project.routerProjects(cursor, lifetime.signal);
             if (lifetime.signal.aborted) return null;
             for (const item of page?.projects || []) {
@@ -1163,6 +1453,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         });
       } else {
         await runWithConcurrency(candidates, WORLD_READ_CONCURRENCY, lifetime.signal, async ({ path, folder }, index) => {
+          if (parked) { summaryDirty = true; return; }
           const binding = await project.coordination(path, lifetime.signal).catch((error: { status?: number }) => {
             if (error?.status !== 404) failed = true; return null;
           });
@@ -1174,6 +1465,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     } finally {
       discoveryRunning = false;
       if (!lifetime.signal.aborted) {
+        if (failed) summaryDirty = true;
         discovering = false;
         state.loading = factsUnanswered;
         onChange();
@@ -1182,25 +1474,25 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   }
 
   return {
-    state, start,
+    state, start, park, resume,
     refreshAll: () => { for (const team of state.teams) refreshTeam(team); readPayroll(); readActivity(); if (conversationsLoaded) readConversations(); },
-    retryDiscovery: () => { if (!discoveryRunning) void discover(true); },
+    retryDiscovery: () => { if (!discoveryRunning) { if (parked) summaryDirty = true; else void discover(true); } },
     ensureTeamDetails,
     refreshTeamProgress,
-    readPayroll,
+    readPayroll: (date?: string) => readPayroll(date),
     readActivity,
     readConversations,
     cancelFacts: () => {
       if (!factsFlight) return;
       factsFlight.abort(); factsFlight = null; factsInFlight = false; factsRecovering = false;
-      factsAgain = false; factsPaused = true; heldFrames.length = 0;
+      factsAgain = false; factsDirty = false; factsPaused = true; heldFrames.length = 0;
       factsUnanswered = false; state.loading = discovering;
       state.facts = store.view(); state.factsStatus = 'cancelled'; state.factsError = '';
       onChange();
     },
     retryFacts: () => {
       if (factsFlight) return;
-      factsPaused = false; factsStale = false; factsSupported = true;
+      factsPaused = false; factsStale = false; factsDirty = false; factsSupported = true;
       readFacts(true);
     },
     deliverables: {
@@ -1212,6 +1504,20 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       },
     },
     stop: () => {
+      activeOnChange = null;
+      lastOnChange = null;
+      parked = false;
+      fullReset = false;
+      factsDirty = false;
+      activityDirty = false;
+      payrollDirty = false;
+      summaryDirty = false;
+      conversationsDirty = false;
+      dirtySources.clear();
+      dirtyRows.clear();
+      dirtyDeliverables.clear();
+      heldFrames.length = 0;
+      questionsWaiting.clear();
       if (bgOwnerRegistered) {
         bgOwnerRegistered = false;
         const bus = sharedBgActivityBus();

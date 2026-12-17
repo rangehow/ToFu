@@ -160,6 +160,15 @@ async fn load_stored_response(
     Ok(Some(val))
 }
 
+fn compat_response_command_id(kind: &str, owner_id: i64, response_id: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        kind,
+        owner_id,
+        format!("{kind}:{owner_id}:{response_id}"),
+        &[response_id],
+    )
+}
+
 fn build_stored_response_payload(
     owner_id: i64,
     response_id: &str,
@@ -186,7 +195,7 @@ fn build_stored_response_payload(
     );
     payload.insert("user_id".into(), Value::from(owner_id));
     payload.insert("value".into(), record);
-    let cmd_id = format!("compat.response.put:{owner_id}:{response_id}");
+    let cmd_id = compat_response_command_id("compat.response.put", owner_id, response_id);
     (payload, cmd_id)
 }
 
@@ -1839,7 +1848,11 @@ pub(crate) async fn handle(
                         .command(
                             "record.delete",
                             payload,
-                            Some(format!("compat.response.delete:{owner_id}:{response_id}")),
+                            Some(compat_response_command_id(
+                                "compat.response.delete",
+                                owner_id,
+                                &response_id,
+                            )),
                         )
                         .await
                     {
@@ -3127,6 +3140,45 @@ mod tests {
             assert_eq!(entry.status, SupplyHealthStatus::Exhausted, "{label}");
             assert_eq!(entry.cooled_until_ms, Some(expected_ms), "{label}");
             assert_eq!(entry.detail.as_deref(), Some(expected_detail), "{label}");
+        }
+    }
+
+    #[test]
+    fn compat_response_command_ids_preserve_short_and_bound_overflow_or_control() {
+        let max_len = crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let (_, put_short) = build_stored_response_payload(7, "resp-1", &json!({}), &[]);
+        assert_eq!(put_short, "compat.response.put:7:resp-1");
+        assert_eq!(
+            compat_response_command_id("compat.response.delete", 7, "resp-1"),
+            "compat.response.delete:7:resp-1"
+        );
+
+        let long_ascii = "r".repeat(220);
+        let long_utf8 = "响".repeat(80);
+        for val in [long_ascii.as_str(), long_utf8.as_str()] {
+            let (_, p7) = build_stored_response_payload(7, val, &json!({}), &[]);
+            let (_, p7_again) = build_stored_response_payload(7, val, &json!({}), &[]);
+            let (_, p8) = build_stored_response_payload(8, val, &json!({}), &[]);
+            let d7 = compat_response_command_id("compat.response.delete", 7, val);
+            let d8 = compat_response_command_id("compat.response.delete", 8, val);
+            assert_eq!(p7, p7_again);
+            assert_ne!(p7, p8);
+            assert_ne!(d7, d8);
+            assert_ne!(p7, d7);
+            for id in [&p7, &p8, &d7, &d8] {
+                assert!(id.len() <= max_len, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+        }
+
+        for bad in ["r\r1", "r\n1", "r\x001"] {
+            let (_, p) = build_stored_response_payload(7, bad, &json!({}), &[]);
+            let d = compat_response_command_id("compat.response.delete", 7, bad);
+            for id in [&p, &d] {
+                assert!(id.len() <= max_len, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+            assert_ne!(p, d);
         }
     }
 }

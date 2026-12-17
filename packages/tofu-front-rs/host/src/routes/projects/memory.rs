@@ -19,6 +19,24 @@ use tofu_memory::project_memory::{
     ReviewState, TrustClass, UpdateMemoryRequest, UpdateStateRequest, Visibility,
 };
 
+fn pm_ui_rule_command_id(owner: i64, conv_id: &str, nonce: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "pm-ui-rule",
+        owner,
+        format!("pm-ui-rule:{owner}:{conv_id}:{nonce}"),
+        &[conv_id, nonce],
+    )
+}
+
+fn pm_seed_rule_command_id(owner: i64, conv_id: &str, rule_key: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "pm-seed-rule",
+        owner,
+        format!("pm-seed-rule:{owner}:{conv_id}:0:{rule_key}"),
+        &[conv_id, "0", rule_key],
+    )
+}
+
 fn map_memory_error(
     method: &Method,
     path: &str,
@@ -539,7 +557,7 @@ pub(super) async fn handle_project_memory_mutate(
                 }
                 payload.insert("updated_by_seq".to_owned(), json!(0));
                 let nonce = random_hex(6).unwrap_or_else(|_| now_millis().to_string());
-                let cmd_id = format!("pm-ui-rule:{owner}:{conv_id}:{nonce}");
+                let cmd_id = pm_ui_rule_command_id(owner, conv_id, &nonce);
                 match routes
                     .command("turn.rule_board.mutate", payload, Some(cmd_id))
                     .await
@@ -868,7 +886,7 @@ pub(super) async fn handle_project_memory_sync(
                         payload.insert("key".to_owned(), json!(rule.key));
                         payload.insert("value".to_owned(), json!(rule.value));
                         payload.insert("updated_by_seq".to_owned(), json!(0));
-                        let cmd_id = format!("pm-seed-rule:{owner}:{cid}:0:{}", rule.key);
+                        let cmd_id = pm_seed_rule_command_id(owner, cid, &rule.key);
                         match routes
                             .command("turn.rule_board.mutate", payload, Some(cmd_id))
                             .await
@@ -1015,5 +1033,55 @@ pub(super) async fn handle_project_memory_import(
         }
         Ok(Err(err)) => map_memory_error(method, path, request_id, err),
         Err(join_err) => v4_internal_error(method, &join_err.to_string(), path, request_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+
+    #[test]
+    fn project_memory_rule_command_ids_preserve_short_and_bound_overflow_or_control() {
+        assert_eq!(
+            pm_ui_rule_command_id(7, "conv-1", "abc123"),
+            "pm-ui-rule:7:conv-1:abc123"
+        );
+        assert_eq!(
+            pm_seed_rule_command_id(7, "conv-1", "style.fmt"),
+            "pm-seed-rule:7:conv-1:0:style.fmt"
+        );
+
+        let long_ascii = "r".repeat(220);
+        let long_utf8 = "规".repeat(80);
+        for val in [long_ascii.as_str(), long_utf8.as_str()] {
+            let ui7 = pm_ui_rule_command_id(7, val, "abc123");
+            let ui8 = pm_ui_rule_command_id(8, val, "abc123");
+            let ui_nonce = pm_ui_rule_command_id(7, val, "def456");
+            let seed7 = pm_seed_rule_command_id(7, val, "abc123");
+            let seed8 = pm_seed_rule_command_id(8, val, "abc123");
+            let seed_key = pm_seed_rule_command_id(7, "conv-1", val);
+            assert_eq!(ui7, pm_ui_rule_command_id(7, val, "abc123"));
+            assert_eq!(seed7, pm_seed_rule_command_id(7, val, "abc123"));
+            assert_ne!(ui7, ui8);
+            assert_ne!(ui7, ui_nonce);
+            assert_ne!(seed7, seed8);
+            assert_ne!(ui7, seed7);
+            assert_ne!(seed7, seed_key);
+            for id in [&ui7, &ui8, &seed7, &seed8, &seed_key] {
+                assert!(id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+        }
+
+        for bad in ["k\r1", "k\n1", "k\x001"] {
+            let ui = pm_ui_rule_command_id(7, bad, "abc");
+            let seed = pm_seed_rule_command_id(7, "conv-1", bad);
+            for id in [&ui, &seed] {
+                assert!(id.len() <= MAX_RECEIPT_COMMAND_ID_BYTES, "{id:?}");
+                assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+            }
+            assert_ne!(ui, seed);
+        }
     }
 }

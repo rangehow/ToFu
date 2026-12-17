@@ -196,6 +196,16 @@ fn vlm_task_put_command_id(
     (payload_out, cmd_id)
 }
 
+fn vlm_task_delete_command_id(owner_id: i64, task_id: &str, now_ms: i64) -> String {
+    let now_ms_str = now_ms.to_string();
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "vlm-task-del",
+        owner_id,
+        format!("vlm-task-del:{owner_id}:{task_id}:{now_ms}"),
+        &[task_id, now_ms_str.as_str()],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_and_register_vlm_task(
     routes: &NativeRoutes,
@@ -438,7 +448,7 @@ pub(crate) async fn handle(
                         Value::String(vlm_task_key(owner_id, &task_id)),
                     );
                     del.insert("user_id".to_owned(), Value::from(owner_id));
-                    let cmd_id = format!("vlm-task-del:{owner_id}:{task_id}:{}", now_millis());
+                    let cmd_id = vlm_task_delete_command_id(owner_id, &task_id, now_millis());
                     let _ = routes.command("record.delete", del, Some(cmd_id)).await;
                     let _ = tokio::fs::remove_file(&task.text_path).await;
                     Some(v4_json_response(
@@ -861,5 +871,32 @@ mod tests {
         let (_, nul_id) = vlm_task_put_command_id(7, "task\0bad", ts, p1);
         assert!(nul_id.len() <= 200);
         assert!(!nul_id.as_bytes().contains(&0));
+    }
+
+    #[test]
+    fn vlm_task_delete_command_id_preserves_short_and_bounds_overflow_or_control() {
+        let max_len = crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let ts = 1_765_967_755_118i64;
+        assert_eq!(
+            vlm_task_delete_command_id(7, "task-1", ts),
+            "vlm-task-del:7:task-1:1765967755118"
+        );
+
+        let long_ascii = "t".repeat(220);
+        let long_utf8 = "图".repeat(80);
+        for val in [long_ascii.as_str(), long_utf8.as_str()] {
+            let id7 = vlm_task_delete_command_id(7, val, ts);
+            assert_eq!(id7, vlm_task_delete_command_id(7, val, ts));
+            assert_ne!(id7, vlm_task_delete_command_id(8, val, ts));
+            assert_ne!(id7, vlm_task_delete_command_id(7, val, ts + 1));
+            assert!(id7.len() <= max_len, "{id7:?}");
+            assert!(!id7.bytes().any(|b| b.is_ascii_control()), "{id7:?}");
+        }
+
+        for bad in ["task\r1", "task\n1", "task\x001"] {
+            let id = vlm_task_delete_command_id(7, bad, ts);
+            assert!(id.len() <= max_len, "{id:?}");
+            assert!(!id.bytes().any(|b| b.is_ascii_control()), "{id:?}");
+        }
     }
 }

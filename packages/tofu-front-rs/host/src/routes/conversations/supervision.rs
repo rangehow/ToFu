@@ -120,6 +120,65 @@ pub(crate) fn wake_all_watch_streams() {
     }
 }
 
+fn sup_edge_command_id(owner_id: i64, provenance: &str, sup: &str, tgt: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "sup-edge",
+        owner_id,
+        format!("sup-edge:{provenance}:{sup}:{tgt}"),
+        &[provenance, sup, tgt],
+    )
+}
+
+fn sup_idem_command_id(owner_id: i64, scope: &str, idem: &str, key: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "sup-idem",
+        owner_id,
+        format!("sup-idem:{key}"),
+        &[scope, idem],
+    )
+}
+
+fn sup_create_command_id(owner_id: i64, idempotency_key: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "sup-create",
+        owner_id,
+        format!("sup-create:{owner_id}:{idempotency_key}"),
+        &[idempotency_key],
+    )
+}
+
+fn sup_intervene_command_id(
+    owner_id: i64,
+    conv_id: &str,
+    action: &str,
+    idempotency_key: &str,
+) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "sup-int",
+        owner_id,
+        format!("sup-int:{conv_id}:{action}:{idempotency_key}"),
+        &[conv_id, action, idempotency_key],
+    )
+}
+
+fn sup_derived_command_id(kind: &str, owner_id: i64, base_cmd_id: &str, suffix: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        kind,
+        owner_id,
+        format!("{base_cmd_id}:{suffix}"),
+        &[base_cmd_id, suffix],
+    )
+}
+
+fn sup_watch_delete_command_id(owner_id: i64, watch_id: &str) -> String {
+    crate::routes::wire_helpers::bounded_receipt_command_id(
+        "cw-del",
+        owner_id,
+        format!("cw-del:{watch_id}"),
+        &[watch_id],
+    )
+}
+
 fn short_id(prefix: &str, seed: &str) -> String {
     let hex = hex_prefix_16(seed);
     format!("{prefix}-{}", &hex[..12])
@@ -742,7 +801,7 @@ async fn write_edge(
             "updatedAtMs": now_u64(),
         }),
         None,
-        format!("sup-edge:{provenance}:{sup}:{tgt}"),
+        sup_edge_command_id(owner_id, provenance, sup, tgt),
     )
     .await;
 }
@@ -826,7 +885,7 @@ async fn write_idem_receipt(
         &key,
         receipt,
         None,
-        format!("sup-idem:{key}"),
+        sup_idem_command_id(owner_id, scope, idem, &key),
     )
     .await;
 }
@@ -1812,7 +1871,7 @@ pub(super) async fn handle_create_conversation(
 
     let cmd_id = idempotency_key
         .as_deref()
-        .map(|k| format!("sup-create:{owner_id}:{k}"))
+        .map(|k| sup_create_command_id(owner_id, k))
         .unwrap_or_else(|| {
             http_idempotency_command_id(
                 "conversation.create",
@@ -1993,7 +2052,7 @@ async fn enqueue_or_steer_http(
             if prefer_steer {
                 let jobs = list_active_jobs(store, owner_id, Some(conv_id)).await;
                 if let Some(attempt_id) = jobs.iter().find_map(job_attempt_id) {
-                    let steer_cmd = format!("{cmd_id}:steer");
+                    let steer_cmd = sup_derived_command_id("sup-steer", owner_id, cmd_id, "steer");
                     let mut steer_p = Map::new();
                     steer_p.insert("conversation_id".into(), json!(conv_id));
                     steer_p.insert("user_id".into(), json!(owner_id));
@@ -2039,7 +2098,12 @@ async fn enqueue_or_steer_http(
                 store,
                 "queue.enqueue",
                 q_payload,
-                Some(format!("{cmd_id}:queue")),
+                Some(sup_derived_command_id(
+                    "sup-queue",
+                    owner_id,
+                    cmd_id,
+                    "queue",
+                )),
             )
             .await?;
             Ok(json!({
@@ -2209,7 +2273,7 @@ pub(super) async fn handle_intervene_conversation(
     let explicit_model = parsed.get("model").and_then(Value::as_str);
     let cmd_id = idempotency_key
         .as_deref()
-        .map(|k| format!("sup-int:{conv_id}:{}:{k}", action.as_str()))
+        .map(|k| sup_intervene_command_id(owner_id, conv_id, action.as_str(), k))
         .unwrap_or_else(|| {
             http_idempotency_command_id(
                 &format!("conversation.intervene.{}", action.as_str()),
@@ -2241,7 +2305,9 @@ pub(super) async fn handle_intervene_conversation(
                         &store,
                         "worker_job.request_cancel",
                         cancel_p,
-                        Some(format!("{cmd_id}:{task_id}")),
+                        Some(sup_derived_command_id(
+                            "sup-task", owner_id, &cmd_id, task_id,
+                        )),
                     )
                     .await
                     .is_ok()
@@ -2328,7 +2394,12 @@ pub(super) async fn handle_intervene_conversation(
                     &store,
                     "turn.recover",
                     rec_p,
-                    Some(format!("{cmd_id}:recover")),
+                    Some(sup_derived_command_id(
+                        "sup-recover",
+                        owner_id,
+                        &cmd_id,
+                        "recover",
+                    )),
                 )
                 .await;
                 let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
@@ -2465,7 +2536,7 @@ pub(super) async fn handle_intervene_conversation(
                             &key,
                             rec,
                             version,
-                            format!("{cmd_id}:decision"),
+                            sup_derived_command_id("sup-decision", owner_id, &cmd_id, "decision"),
                         )
                         .await
                         {
@@ -2477,14 +2548,9 @@ pub(super) async fn handle_intervene_conversation(
                         "[Decision Answer for {}]\nQuestion: {}\nAnswer: {answer_text}\nReason: {reason}",
                         q.guidance_id, q.question
                     );
+                    let wake_cmd = sup_derived_command_id("sup-wake", owner_id, &cmd_id, "wake");
                     let delivery = match enqueue_or_steer_http(
-                        &store,
-                        owner_id,
-                        conv_id,
-                        &wake_text,
-                        cfg,
-                        true,
-                        &format!("{cmd_id}:wake"),
+                        &store, owner_id, conv_id, &wake_text, cfg, true, &wake_cmd,
                     )
                     .await
                     {
@@ -2543,19 +2609,21 @@ pub(super) async fn handle_intervene_conversation(
                             proj_p.insert("conversation_id".into(), json!(conv_id));
                             proj_p.insert("turn_id".into(), json!(turn_id));
                             proj_p.insert("expected_projection_revision".into(), json!(0));
+                            let proj_cmd =
+                                sup_derived_command_id("sup-proj", owner_id, &cmd_id, "proj");
                             proj_p.insert(
                                 "human_guidance_answer".into(),
                                 json!({
                                     "guidanceId": q.guidance_id,
                                     "response": answer_text,
-                                    "commandId": format!("{cmd_id}:proj"),
+                                    "commandId": proj_cmd,
                                 }),
                             );
                             let _ = port_command_async(
                                 &store,
                                 "turn.projection.update",
                                 proj_p,
-                                Some(format!("{cmd_id}:proj")),
+                                Some(proj_cmd),
                             )
                             .await;
                         }
@@ -2565,14 +2633,10 @@ pub(super) async fn handle_intervene_conversation(
                             "[Answer to pending question {}]\n{answer_text}",
                             q.guidance_id
                         );
+                        let wake_cmd =
+                            sup_derived_command_id("sup-wake", owner_id, &cmd_id, "wake");
                         let delivery = match enqueue_or_steer_http(
-                            &store,
-                            owner_id,
-                            conv_id,
-                            &wake_text,
-                            cfg,
-                            true,
-                            &format!("{cmd_id}:wake"),
+                            &store, owner_id, conv_id, &wake_text, cfg, true, &wake_cmd,
                         )
                         .await
                         {
@@ -2597,6 +2661,7 @@ pub(super) async fn handle_intervene_conversation(
                 }
             } else {
                 let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
+                let reply_cmd = sup_derived_command_id("sup-reply", owner_id, &cmd_id, "reply");
                 let delivery = match enqueue_or_steer_http(
                     &store,
                     owner_id,
@@ -2604,7 +2669,7 @@ pub(super) async fn handle_intervene_conversation(
                     &answer_text,
                     cfg,
                     false,
-                    &format!("{cmd_id}:reply"),
+                    &reply_cmd,
                 )
                 .await
                 {
@@ -2938,7 +3003,7 @@ pub(super) async fn handle_delete_watch(
         owner_id,
         WATCH_NAMESPACE,
         &key,
-        format!("cw-del:{watch_id}"),
+        sup_watch_delete_command_id(owner_id, watch_id),
     )
     .await
     {
@@ -3373,5 +3438,371 @@ mod tests {
         assert_eq!(persisted.get("toolProfile"), Some(&json!("minimal")));
         assert_eq!(persisted.get("maxTokens"), Some(&json!(16384)));
         assert_eq!(persisted.get("reasoningEffort"), Some(&json!("low")));
+    }
+
+    fn assert_bounded_clean_cmd_id(id: &str, label: &str) {
+        assert!(
+            id.len() <= crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES,
+            "{label}: len {} exceeds 200 ({id:?})",
+            id.len()
+        );
+        assert!(
+            !id.bytes().any(|b| b.is_ascii_control()),
+            "{label}: contains ASCII control byte ({id:?})"
+        );
+    }
+
+    #[test]
+    fn supervision_command_ids_preserve_short_and_bound_overflow_or_control() {
+        // Short ASCII candidates preserved verbatim.
+        assert_eq!(
+            sup_edge_command_id(7, "create", "s1", "t1"),
+            "sup-edge:create:s1:t1"
+        );
+        assert_eq!(
+            sup_idem_command_id(7, "create", "k1", "7:idem:create:k1"),
+            "sup-idem:7:idem:create:k1"
+        );
+        assert_eq!(sup_create_command_id(7, "k1"), "sup-create:7:k1");
+        assert_eq!(
+            sup_intervene_command_id(7, "c1", "steer", "k1"),
+            "sup-int:c1:steer:k1"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-steer", 7, "base-1", "steer"),
+            "base-1:steer"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-queue", 7, "base-1", "queue"),
+            "base-1:queue"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-task", 7, "base-1", "task-1"),
+            "base-1:task-1"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-recover", 7, "base-1", "recover"),
+            "base-1:recover"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-decision", 7, "base-1", "decision"),
+            "base-1:decision"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-proj", 7, "base-1", "proj"),
+            "base-1:proj"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-wake", 7, "base-1", "wake"),
+            "base-1:wake"
+        );
+        assert_eq!(
+            sup_derived_command_id("sup-reply", 7, "base-1", "reply"),
+            "base-1:reply"
+        );
+        assert_eq!(sup_watch_delete_command_id(7, "cw-abc"), "cw-del:cw-abc");
+
+        // Oversized ASCII and multi-byte UTF-8 inputs are deterministically bounded and owner-scoped.
+        let long_ascii = "a".repeat(220);
+        let long_utf8 = "监".repeat(80);
+        for (tag, val) in [("ascii", long_ascii.as_str()), ("utf8", long_utf8.as_str())] {
+            let e7 = sup_edge_command_id(7, "create", val, "t1");
+            assert_eq!(e7, sup_edge_command_id(7, "create", val, "t1"));
+            assert_ne!(e7, sup_edge_command_id(8, "create", val, "t1"));
+            assert_bounded_clean_cmd_id(&e7, tag);
+
+            let key7 = format!("7:idem:create:{val}");
+            let key8 = format!("8:idem:create:{val}");
+            let i7 = sup_idem_command_id(7, "create", val, &key7);
+            assert_eq!(i7, sup_idem_command_id(7, "create", val, &key7));
+            assert_ne!(i7, sup_idem_command_id(8, "create", val, &key8));
+            assert_bounded_clean_cmd_id(&i7, tag);
+
+            let c7 = sup_create_command_id(7, val);
+            assert_eq!(c7, sup_create_command_id(7, val));
+            assert_ne!(c7, sup_create_command_id(8, val));
+            assert_bounded_clean_cmd_id(&c7, tag);
+
+            let int7 = sup_intervene_command_id(7, val, "steer", "k1");
+            assert_eq!(int7, sup_intervene_command_id(7, val, "steer", "k1"));
+            assert_ne!(int7, sup_intervene_command_id(8, val, "steer", "k1"));
+            assert_bounded_clean_cmd_id(&int7, tag);
+
+            let w7 = sup_watch_delete_command_id(7, val);
+            assert_eq!(w7, sup_watch_delete_command_id(7, val));
+            assert_ne!(w7, sup_watch_delete_command_id(8, val));
+            assert_bounded_clean_cmd_id(&w7, tag);
+        }
+
+        // Control bytes trigger hashed fallback even when short.
+        for bad in ["bad\r1", "bad\n1", "bad\x001"] {
+            assert_bounded_clean_cmd_id(&sup_edge_command_id(7, "create", bad, "t1"), "edge-ctrl");
+            let key = format!("7:idem:create:{bad}");
+            assert_bounded_clean_cmd_id(&sup_idem_command_id(7, "create", bad, &key), "idem-ctrl");
+            assert_bounded_clean_cmd_id(&sup_create_command_id(7, bad), "create-ctrl");
+            assert_bounded_clean_cmd_id(
+                &sup_intervene_command_id(7, "c1", "steer", bad),
+                "int-ctrl",
+            );
+            assert_bounded_clean_cmd_id(
+                &sup_derived_command_id("sup-steer", 7, bad, "steer"),
+                "derived-ctrl",
+            );
+            assert_bounded_clean_cmd_id(
+                &sup_derived_command_id("sup-task", 7, "base", bad),
+                "task-ctrl",
+            );
+            assert_bounded_clean_cmd_id(&sup_watch_delete_command_id(7, bad), "watch-ctrl");
+        }
+
+        // Near-200-byte base cmd_id: all derived suffixes stay bounded and pairwise distinct.
+        let near_limit = "x".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - 1);
+        let derived = [
+            sup_derived_command_id("sup-steer", 7, &near_limit, "steer"),
+            sup_derived_command_id("sup-queue", 7, &near_limit, "queue"),
+            sup_derived_command_id("sup-task", 7, &near_limit, "task-1"),
+            sup_derived_command_id("sup-task", 7, &near_limit, "steer"),
+            sup_derived_command_id("sup-recover", 7, &near_limit, "recover"),
+            sup_derived_command_id("sup-decision", 7, &near_limit, "decision"),
+            sup_derived_command_id("sup-proj", 7, &near_limit, "proj"),
+            sup_derived_command_id("sup-wake", 7, &near_limit, "wake"),
+            sup_derived_command_id("sup-reply", 7, &near_limit, "reply"),
+        ];
+        let unique: HashSet<&str> = derived.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), derived.len(), "derived IDs must not collide");
+        for id in &derived {
+            assert_bounded_clean_cmd_id(id, "derived-near-limit");
+        }
+        assert_ne!(
+            sup_derived_command_id("sup-steer", 7, &near_limit, "steer"),
+            sup_derived_command_id("sup-steer", 8, &near_limit, "steer")
+        );
+    }
+
+    #[tokio::test]
+    async fn supervision_handlers_align_and_bound_reused_command_ids() {
+        struct CmdRecordStore {
+            busy_turn_create: bool,
+            commands: Mutex<Vec<(String, Map<String, Value>, Option<String>)>>,
+        }
+        impl ApiStoragePort for CmdRecordStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "worker_job.active.list" => Ok(json!([{
+                        "conversationId": "conv-1",
+                        "taskId": "task-1",
+                        "attemptId": "att-1",
+                        "status": "running",
+                    }])),
+                    "conversation.get" => Ok(json!({"conv_id": "conv-1", "settings": {}})),
+                    "turn.sync.snapshot" => {
+                        Ok(json!({"turns": [{"turnId": "turn-1", "status": "completed"}]}))
+                    }
+                    "turn.list" => Ok(json!([{"turnId": "turn-1", "status": "completed"}])),
+                    "record.get" => Ok(Value::Null),
+                    _ => Ok(Value::Null),
+                }
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                idempotency_key: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.commands.lock().unwrap().push((
+                    operation.to_owned(),
+                    payload.clone(),
+                    idempotency_key.map(str::to_owned),
+                ));
+                if operation == "turn.create_pair" && self.busy_turn_create {
+                    return Err(RouteStorageError::new(
+                        "turn_in_progress",
+                        "lane is busy",
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                Ok(json!({
+                    "turn": { "turnId": "turn-1" },
+                    "attempt": { "attemptId": "att-1" }
+                }))
+            }
+        }
+
+        let principal = AuthContext {
+            key_id: "k-sup".into(),
+            name: "sup-test".into(),
+            scopes: ["conversations".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        // 1. handle_create_conversation reuses bounded cmd_id across payload, _msgId, and RPC arg.
+        let long_idem = "k".repeat(220);
+        let expected_create = sup_create_command_id(7, &long_idem);
+        let create_store = Arc::new(CmdRecordStore {
+            busy_turn_create: false,
+            commands: Mutex::new(Vec::new()),
+        });
+        let create_routes = NativeRoutes::with_store(create_store.clone());
+        let body_with_msg = serde_json::to_vec(&json!({
+            "idempotency_key": long_idem,
+            "initial_message": "hello",
+            "caller_conv_id": "s".repeat(220),
+        }))
+        .unwrap();
+        let resp = handle_create_conversation(
+            &create_routes,
+            &Method::POST,
+            "/api/v4/conversations",
+            &headers,
+            &body_with_msg,
+            Some(&principal),
+            "req-1",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        {
+            let cmds = create_store.commands.lock().unwrap();
+            let (_, payload, cmd_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "turn.create_pair")
+                .expect("turn.create_pair recorded");
+            assert_eq!(cmd_arg.as_deref(), Some(expected_create.as_str()));
+            assert_eq!(
+                payload["command_id"].as_str(),
+                Some(expected_create.as_str())
+            );
+            assert_eq!(
+                payload["input_projection"]["_msgId"].as_str(),
+                Some(expected_create.as_str())
+            );
+            for (op, _, arg) in cmds.iter() {
+                if let Some(id) = arg.as_deref() {
+                    assert_bounded_clean_cmd_id(id, op);
+                }
+            }
+        }
+
+        // Without initial_message, conversation.create reuses the same bounded cmd_id.
+        let create_bare_store = Arc::new(CmdRecordStore {
+            busy_turn_create: false,
+            commands: Mutex::new(Vec::new()),
+        });
+        let create_bare_routes = NativeRoutes::with_store(create_bare_store.clone());
+        let body_bare = serde_json::to_vec(&json!({"idempotency_key": long_idem})).unwrap();
+        let resp = handle_create_conversation(
+            &create_bare_routes,
+            &Method::POST,
+            "/api/v4/conversations",
+            &headers,
+            &body_bare,
+            Some(&principal),
+            "req-2",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        {
+            let cmds = create_bare_store.commands.lock().unwrap();
+            let (_, _, cmd_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "conversation.create")
+                .expect("conversation.create recorded");
+            assert_eq!(cmd_arg.as_deref(), Some(expected_create.as_str()));
+            assert_bounded_clean_cmd_id(&expected_create, "conversation.create");
+        }
+
+        // 2. enqueue_or_steer_http aligns steer_p["command_id"] and RPC arg, and bounds queue.
+        let near_base = "b".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - 2);
+        let busy_store = Arc::new(CmdRecordStore {
+            busy_turn_create: true,
+            commands: Mutex::new(Vec::new()),
+        });
+        let busy_port: Arc<dyn ApiStoragePort> = busy_store.clone();
+        let _ = enqueue_or_steer_http(&busy_port, 7, "conv-1", "hi", Map::new(), true, &near_base)
+            .await
+            .unwrap();
+        let _ = enqueue_or_steer_http(&busy_port, 7, "conv-1", "hi", Map::new(), false, &near_base)
+            .await
+            .unwrap();
+        {
+            let cmds = busy_store.commands.lock().unwrap();
+            let (_, steer_payload, steer_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "turn.steer.commit")
+                .expect("turn.steer.commit recorded");
+            let steer_id = steer_arg.as_deref().expect("steer command_id");
+            assert_bounded_clean_cmd_id(steer_id, "turn.steer.commit");
+            assert_eq!(steer_payload["command_id"].as_str(), Some(steer_id));
+
+            let (_, _, queue_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "queue.enqueue")
+                .expect("queue.enqueue recorded");
+            let queue_id = queue_arg.as_deref().expect("queue command_id");
+            assert_bounded_clean_cmd_id(queue_id, "queue.enqueue");
+            assert_ne!(steer_id, queue_id);
+        }
+
+        // 3. handle_intervene_conversation answer (detached turn_gate) keeps :proj JSON/RPC equal
+        //    and bounds :wake when sup-int cmd_id is near 200 bytes.
+        let int_store = Arc::new(CmdRecordStore {
+            busy_turn_create: false,
+            commands: Mutex::new(Vec::new()),
+        });
+        let int_routes = NativeRoutes::with_store(int_store.clone());
+        let prefix_len = "sup-int:conv-1:answer:".len();
+        let near_idem =
+            "z".repeat(crate::routes::wire_helpers::MAX_RECEIPT_COMMAND_ID_BYTES - prefix_len - 1);
+        let answer_body = serde_json::to_vec(&json!({
+            "action": "answer",
+            "message": "approved",
+            "guidance_id": "g-1",
+            "idempotency_key": near_idem,
+        }))
+        .unwrap();
+        let resp = handle_intervene_conversation(
+            &int_routes,
+            "conv-1",
+            &Method::POST,
+            "/api/v4/conversations/conv-1/intervene",
+            &headers,
+            &answer_body,
+            Some(&principal),
+            "req-3",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        {
+            let cmds = int_store.commands.lock().unwrap();
+            let (_, proj_payload, proj_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "turn.projection.update")
+                .expect("turn.projection.update recorded");
+            let proj_id = proj_arg.as_deref().expect("proj command_id");
+            assert_bounded_clean_cmd_id(proj_id, "turn.projection.update");
+            assert_eq!(
+                proj_payload["human_guidance_answer"]["commandId"].as_str(),
+                Some(proj_id)
+            );
+            let (_, _, wake_arg) = cmds
+                .iter()
+                .find(|(op, _, _)| op == "turn.create_pair")
+                .expect("wake turn.create_pair recorded");
+            let wake_id = wake_arg.as_deref().expect("wake command_id");
+            assert_bounded_clean_cmd_id(wake_id, "wake turn.create_pair");
+            assert_ne!(proj_id, wake_id);
+        }
     }
 }

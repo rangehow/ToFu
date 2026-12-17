@@ -79,6 +79,26 @@ directories. Removing sync barriers would weaken crash safety. Run
 `cargo test --locked --offline -p tofu-core-rs --lib bench_shadow_capture_and_rewind -- --ignored --nocapture`
 to measure unchanged captures, one-file edits and a 100-file rewind separately.
 
+## Editing file buffers
+
+**Problem.** Each replacement computed a journal receipt containing two copies
+of the original file and a reverse patch. The engine already holds the
+original for rollback, and consumes only the edited buffer and match count.
+
+**Decision.** File edits, managed workspace edits and patch fallback use
+`tofu_project::edit_text::edit_buffer_in_line_range`. It shares the exact
+and drift-tolerant matcher, error construction and scoped newline handling
+with the journal API. Direct matches borrow both inputs. Only an explicit
+line scope needs a line count. The engine moves the completed string into
+the buffer. Atomic writes, post-edit diagnostics, hunk receipts and rollback
+are unchanged.
+
+**Alternatives considered.** A new exact-match shortcut would duplicate
+ambiguity and replacement rules. Removing reverse patches from the journal
+would break undo. The buffer path instead leaves those callers on the full
+receipt. Run `cargo test --locked --offline --release -p tofu-project --lib
+bench_buffer_edit_and_journal -- --ignored --nocapture` to isolate edit time.
+
 ## Source navigation
 
 The engine's `tools/repo_map.rs` indexes documentation for every symbol in a

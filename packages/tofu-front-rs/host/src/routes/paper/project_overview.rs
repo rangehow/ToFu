@@ -576,7 +576,12 @@ fn cached_pdf_paper_text_hash_sync(
             .unwrap_or_else(|e| e.into_inner());
         *guard.entry(slot_key.clone()).or_insert(0) += 1;
     }
-    let bytes = read_paper_source_bytes(canon_root, pdf_path, None).ok()?;
+    let bytes = read_paper_source_bytes(
+        canon_root,
+        pdf_path,
+        Some(crate::routes::paper_pipeline::MAX_PDF_DOWNLOAD_BYTES),
+    )
+    .ok()?;
     let computed =
         tofu_paper::pdf_text::extract_manuscript_text(&bytes).map(|text| paper_text_hash(&text));
     if let Some(current_stamp) = stamp {
@@ -1038,6 +1043,21 @@ async fn collect_retained_build_hints(
     }]
 }
 
+/// Mirror `frontend/src/features/paper/library.ts` (`bindProjectManuscript`):
+/// known `REVIEW_VENUES` match case-insensitively, any other non-empty venue
+/// label maps to `"generic"`, and unset/blank hints stay `None` (query all).
+fn normalize_review_venue(target: Option<&str>) -> Option<&'static str> {
+    let raw = target?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    REVIEW_VENUES
+        .iter()
+        .copied()
+        .find(|venue| venue.eq_ignore_ascii_case(raw))
+        .or(Some("generic"))
+}
+
 async fn lookup_cached_reviews(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1046,11 +1066,9 @@ async fn lookup_cached_reviews(
     let mut keys = Vec::new();
     let mut payloads = Vec::new();
     for (index, hash, target) in papers {
+        let normalized = normalize_review_venue(target.as_deref());
         for venue in REVIEW_VENUES {
-            if target
-                .as_deref()
-                .is_some_and(|v| !venue.eq_ignore_ascii_case(v))
-            {
+            if normalized.is_some_and(|v| v != venue) {
                 continue;
             }
             for language in ["en", "zh"] {
@@ -1148,7 +1166,12 @@ pub(in crate::routes) async fn project_review_source(
             .iter()
             .find(|ms| ms.id == manuscript && !ms.pdf_is_stale)?;
         let pdf = project.canon_path.join(ms.pdf_rel_path.as_deref()?);
-        let bytes = read_paper_source_bytes(&project.canon_path, &pdf, None).ok()?;
+        let bytes = read_paper_source_bytes(
+            &project.canon_path,
+            &pdf,
+            Some(crate::routes::paper_pipeline::MAX_PDF_DOWNLOAD_BYTES),
+        )
+        .ok()?;
         let text = tofu_paper::pdf_text::extract_manuscript_text(&bytes)?;
         (!text.trim().is_empty() && paper_text_hash(&text) == expected).then_some(text)
     })
@@ -2071,5 +2094,89 @@ mod tests {
         lookup_cached_reviews(&routes, 8_200_006, &[(0, hash, None)]).await;
         assert_eq!(store.query_many_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.single_report_queries.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn lookup_cached_reviews_normalizes_unknown_venues_to_generic() {
+        struct VenueStore {
+            queried: Mutex<Vec<String>>,
+        }
+
+        impl crate::routes::ApiStoragePort for VenueStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "paper.report.get" {
+                    let lang = payload
+                        .get("lang")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    self.queried.lock().unwrap().push(lang.clone());
+                    return match lang.as_str() {
+                        "review:generic:en" => Ok(json!({ "content": "Generic cached review" })),
+                        "review:acl:zh" => Ok(json!({ "content": "ACL cached review" })),
+                        _ => Ok(Value::Null),
+                    };
+                }
+                Ok(Value::Null)
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(VenueStore {
+            queried: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path().join("data"));
+
+        for target in ["NAACL", "arXiv"] {
+            store.queried.lock().unwrap().clear();
+            let reviews =
+                lookup_cached_reviews(&routes, 42, &[(0, "h1".into(), Some(target.into()))]).await;
+            let hint = reviews
+                .get(&0)
+                .unwrap_or_else(|| panic!("expected cached generic review for {target}"));
+            assert_eq!(hint.venue.as_deref(), Some("GENERIC"));
+            assert_eq!(hint.review_body, "Generic cached review");
+            assert_eq!(
+                *store.queried.lock().unwrap(),
+                vec!["review:generic:en", "review:generic:zh"]
+            );
+        }
+
+        store.queried.lock().unwrap().clear();
+        let acl = lookup_cached_reviews(&routes, 42, &[(0, "h1".into(), Some("ACL".into()))]).await;
+        let acl_hint = acl.get(&0).expect("expected cached ACL review");
+        assert_eq!(acl_hint.venue.as_deref(), Some("ACL"));
+        assert_eq!(acl_hint.review_body, "ACL cached review");
+        assert_eq!(
+            *store.queried.lock().unwrap(),
+            vec!["review:acl:en", "review:acl:zh"]
+        );
+    }
+
+    #[test]
+    fn cached_pdf_paper_text_hash_skips_oversized_sparse_pdf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let pdf = canon.join("oversized.pdf");
+        let file = std::fs::File::create(&pdf).unwrap();
+        file.set_len(crate::routes::paper_pipeline::MAX_PDF_DOWNLOAD_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            cached_pdf_paper_text_hash_sync(8_200_007, "".into(), &canon, &pdf),
+            None
+        );
     }
 }

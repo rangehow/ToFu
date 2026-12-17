@@ -820,6 +820,7 @@ fn run_wal_barrier_with_sync_hook(
 ) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_WAL_BARRIER);
     let mut handle: Option<(PathBuf, Box<dyn VfsFile>, u64)> = None;
+    let mut ran_work = false;
     loop {
         let (path, requested_len, synced_len, stop, failed, frames) = match barrier.state.lock() {
             Ok(mut state) => {
@@ -896,30 +897,49 @@ fn run_wal_barrier_with_sync_hook(
                 Ok(()) => barrier.note_synced(&path, requested_len),
                 Err(error) => barrier.note_flush_error(&path, error),
             }
+            ran_work = true;
+        } else {
+            drop(frames);
         }
         after_sync();
-        let guard = match barrier.state.lock() {
+        let mut guard = match barrier.state.lock() {
             Ok(state) => state,
             Err(_) => return,
         };
-        if guard.stop {
-            return;
-        }
-        // Notifications arriving during fsync are not remembered by Condvar.
-        // Check its predicate under the same mutex used by note_appended before
-        // atomically releasing it to sleep. A latched I/O failure must not spin.
-        if guard.error.is_none() && guard.requested_len > guard.synced_len {
-            let _reschedule = crate::fsync_stats::StageTimer::new(
-                crate::fsync_stats::STAGE_WAL_BARRIER_RESCHEDULE,
-            );
-            continue;
-        }
-        let (guard, _) = barrier
-            .wake
-            .wait_timeout(guard, interval)
-            .unwrap_or_else(|error| error.into_inner());
-        if guard.stop {
-            return;
+        loop {
+            if guard.stop {
+                return;
+            }
+            // Notifications arriving during fsync are not remembered by Condvar.
+            // Check its predicate under the same mutex used by note_appended before
+            // atomically releasing it to sleep. A latched I/O failure must not spin.
+            if guard.error.is_none() && guard.requested_len > guard.synced_len {
+                let _reschedule = crate::fsync_stats::StageTimer::new(
+                    crate::fsync_stats::STAGE_WAL_BARRIER_RESCHEDULE,
+                );
+                break;
+            }
+            if ran_work || crate::has_pending_allocator_reclaim() {
+                // Release the barrier lock before running thread-local
+                // `mi_collect`, then re-check stop and pending sync length so
+                // no concurrent wakeup is ever missed.
+                drop(guard);
+                ran_work = false;
+                crate::reclaim_thread_allocator_on_park();
+                guard = match barrier.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return,
+                };
+                continue;
+            }
+            let (next_guard, _) = barrier
+                .wake
+                .wait_timeout(guard, interval)
+                .unwrap_or_else(|error| error.into_inner());
+            if next_guard.stop {
+                return;
+            }
+            break;
         }
     }
 }
@@ -942,6 +962,7 @@ fn write_frames_and_track(
 fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_WAL_BARRIER);
     let mut handle: Option<(PathBuf, Box<dyn VfsFile>, u64)> = None;
+    let mut ran_work = false;
     loop {
         let (path, requested_len, frames) = {
             let Ok(mut state) = barrier.state.lock() else {
@@ -963,6 +984,19 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
                         barrier.wake.notify_all();
                         continue;
                     }
+                }
+                if ran_work || crate::has_pending_allocator_reclaim() {
+                    // Release the barrier lock before running thread-local
+                    // `mi_collect`, then re-check stop and queued writes so no
+                    // concurrent wakeup is ever missed.
+                    drop(state);
+                    ran_work = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    let Ok(next_state) = barrier.state.lock() else {
+                        return;
+                    };
+                    state = next_state;
+                    continue;
                 }
                 // Every enqueue, inline append, rotation and stop notifies
                 // `wake` after changing this predicate under the same mutex.
@@ -1009,6 +1043,7 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
             Ok(_) => barrier.note_written(&path, requested_len),
             Err(error) => barrier.note_flush_error(&path, error),
         }
+        ran_work = true;
         barrier.wake.notify_all();
     }
 }
@@ -1019,6 +1054,7 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
 fn run_wal_syncer(vfs: Arc<dyn Vfs>, barrier: WalBarrier, interval: Duration) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_WAL_BARRIER);
     let mut handle: Option<(PathBuf, Box<dyn VfsFile>)> = None;
+    let mut ran_work = false;
     loop {
         let (path, written_len) = {
             let Ok(mut state) = barrier.state.lock() else {
@@ -1030,6 +1066,19 @@ fn run_wal_syncer(vfs: Arc<dyn Vfs>, barrier: WalBarrier, interval: Duration) {
                 }
                 if state.error.is_none() && state.written_len > state.synced_len {
                     break (state.path.clone(), state.written_len);
+                }
+                if ran_work || crate::has_pending_allocator_reclaim() {
+                    // Release the barrier lock before running thread-local
+                    // `mi_collect`, then re-check stop and written length so
+                    // no concurrent wakeup is ever missed.
+                    drop(state);
+                    ran_work = false;
+                    crate::reclaim_thread_allocator_on_park();
+                    let Ok(next_state) = barrier.state.lock() else {
+                        return;
+                    };
+                    state = next_state;
+                    continue;
                 }
                 state = match barrier.wake.wait_timeout(state, interval) {
                     Ok((state, _)) => state,
@@ -1062,6 +1111,7 @@ fn run_wal_syncer(vfs: Arc<dyn Vfs>, barrier: WalBarrier, interval: Duration) {
             Ok(()) => barrier.note_synced(&path, written_len),
             Err(error) => barrier.note_flush_error(&path, error),
         }
+        ran_work = true;
     }
 }
 
@@ -2375,6 +2425,91 @@ mod tests {
         assert_eq!(scanned.truncated_bytes, 0);
         assert_eq!(scanned.records.len(), 3);
         assert_eq!(scanned.records[2].record_hash, h3);
+    }
+
+    #[test]
+    fn reclaim_thread_wal_barrier_and_writer_advance_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let strict_dir = tempfile::tempdir().unwrap();
+        let mut strict_log = ActiveLog::initialize(strict_dir.path()).unwrap();
+        let (strict_barrier, strict_driver) = WalBarrierDriver::start_buffered(
+            Arc::new(RealVfs),
+            strict_log.path().to_path_buf(),
+            WalDurability::Strict,
+            Duration::from_millis(10),
+            64 * 1024,
+        )
+        .unwrap();
+        strict_log.attach_barrier(&strict_barrier);
+        let before_strict = reclaim::stats("tofu-db-wal-barrier");
+        let target_strict = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        strict_log.append(1, [0; 32], b"strict reclaim").unwrap();
+        strict_barrier
+            .wait_synced(
+                strict_log.len(),
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        let after_strict = reclaim::wait_for_forced_reclaim(
+            "tofu-db-wal-barrier",
+            before_strict,
+            target_strict,
+            Duration::from_secs(3),
+        );
+        strict_driver.stop_and_join().unwrap();
+        assert!(
+            after_strict.forced > before_strict.forced
+                && after_strict.last_generation >= target_strict,
+            "expected strict tofu-db-wal-barrier to reclaim on park (before={before_strict:?}, after={after_strict:?}, target={target_strict})"
+        );
+
+        let normal_dir = tempfile::tempdir().unwrap();
+        let mut normal_log = ActiveLog::initialize(normal_dir.path()).unwrap();
+        let (normal_barrier, normal_driver) = WalBarrierDriver::start_buffered(
+            Arc::new(RealVfs),
+            normal_log.path().to_path_buf(),
+            WalDurability::Normal,
+            Duration::from_millis(10),
+            64 * 1024,
+        )
+        .unwrap();
+        normal_log.attach_barrier(&normal_barrier);
+        let before_writer = reclaim::stats("tofu-db-wal-writer");
+        let before_syncer = reclaim::stats("tofu-db-wal-barrier");
+        let target_normal = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        normal_log.append(1, [0; 32], b"normal reclaim").unwrap();
+        normal_barrier
+            .wait_synced(
+                normal_log.len(),
+                std::time::Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+        let after_writer = reclaim::wait_for_forced_reclaim(
+            "tofu-db-wal-writer",
+            before_writer,
+            target_normal,
+            Duration::from_secs(3),
+        );
+        let after_syncer = reclaim::wait_for_forced_reclaim(
+            "tofu-db-wal-barrier",
+            before_syncer,
+            target_normal,
+            Duration::from_secs(3),
+        );
+        normal_driver.stop_and_join().unwrap();
+        assert!(
+            after_writer.forced > before_writer.forced
+                && after_writer.last_generation >= target_normal,
+            "expected tofu-db-wal-writer to reclaim on park (before={before_writer:?}, after={after_writer:?}, target={target_normal})"
+        );
+        assert!(
+            after_syncer.forced > before_syncer.forced
+                && after_syncer.last_generation >= target_normal,
+            "expected normal tofu-db-wal-barrier syncer to reclaim on park (before={before_syncer:?}, after={after_syncer:?}, target={target_normal})"
+        );
     }
 }
 

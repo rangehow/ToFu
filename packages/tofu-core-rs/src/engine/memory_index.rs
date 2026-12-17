@@ -741,7 +741,8 @@ pub fn load_and_sync_owner_memories(
                     "value": rec,
                     "expected_version": 0,
                 });
-                let cmd_id = format!("mem-import-flat:{owner_user_id}:{id}");
+                let (put_payload, cmd_id) =
+                    flat_memory_import_command_id(owner_user_id, &id, put_payload);
                 let ver = client
                     .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
                     .ok()
@@ -753,6 +754,39 @@ pub fn load_and_sync_owner_memories(
     }
 
     Ok(out)
+}
+
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn flat_memory_import_command_id(
+    owner_user_id: u64,
+    id: &str,
+    put_payload: Value,
+) -> (Value, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), put_payload);
+    let mut envelope = Value::Object(envelope);
+    envelope.sort_all_objects();
+    let digest = sha256_hex(&serde_json::to_vec(&envelope).unwrap_or_default());
+    let put_payload = match envelope {
+        Value::Object(mut map) => map.remove("payload").unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let candidate = format!("mem-import-flat:{owner_user_id}:{id}:{}", &digest[..16]);
+    let cmd_id =
+        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
+            candidate
+        } else {
+            format!("mem-import-flat:{owner_user_id}:{digest}")
+        };
+    (put_payload, cmd_id)
 }
 
 /// Imports any legacy flat `<data_root>/memories/global/*.md` files into
@@ -791,7 +825,7 @@ pub fn ensure_legacy_memories_imported(
             "value": rec,
             "expected_version": 0,
         });
-        let cmd_id = format!("mem-import-flat:{owner_user_id}:{id}");
+        let (put_payload, cmd_id) = flat_memory_import_command_id(owner_user_id, &id, put_payload);
         let _ = client.command("record.put", put_payload.as_object(), Some(&cmd_id), None);
     }
 }
@@ -4607,5 +4641,78 @@ mod tests {
         let sent_query = payload["query"].as_str().unwrap();
         assert_eq!(sent_query.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS);
         assert_eq!(sent_query, "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+    }
+
+    #[test]
+    fn flat_memory_import_command_id_is_content_addressed_and_bounded() {
+        assert_eq!(
+            MAX_RECEIPT_COMMAND_ID_BYTES,
+            tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES
+        );
+        let p1 = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "key": "mem-1",
+            "value": {"id": "mem-1", "body": "v1", "nested": {"b": 2, "a": [{"d": 4, "c": 3}]}},
+            "expected_version": 0,
+        });
+        let p2 = json!({
+            "expected_version": 0,
+            "value": {"nested": {"a": [{"c": 3, "d": 4}], "b": 2}, "body": "v1", "id": "mem-1"},
+            "key": "mem-1",
+            "namespace": MEMORY_NAMESPACE,
+        });
+
+        let (ret1, id1) = flat_memory_import_command_id(7, "mem-1", p1.clone());
+        let (_, id2) = flat_memory_import_command_id(7, "mem-1", p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("mem-import-flat:7:mem-1:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        let mut p_changed = p1.clone();
+        p_changed["value"]["body"] = json!("v2-edited-on-disk");
+        let (_, id_changed) = flat_memory_import_command_id(7, "mem-1", p_changed);
+        assert_ne!(id1, id_changed, "changed flat .md content must differ");
+
+        let mut p_ver = p1.clone();
+        p_ver["expected_version"] = json!(1);
+        let (_, id_ver) = flat_memory_import_command_id(7, "mem-1", p_ver);
+        assert_ne!(id1, id_ver, "expected_version must affect cmd_id");
+
+        let mut p_ns = p1.clone();
+        p_ns["namespace"] = json!("other_ns");
+        let (_, id_ns) = flat_memory_import_command_id(7, "mem-1", p_ns);
+        assert_ne!(id1, id_ns, "namespace must affect cmd_id");
+
+        let mut p_tenant = p1.clone();
+        p_tenant["tenant_id"] = json!(5);
+        let (_, id_tenant) = flat_memory_import_command_id(7, "mem-1", p_tenant);
+        assert_ne!(id1, id_tenant, "tenant_id must affect cmd_id");
+
+        let (_, id_owner) = flat_memory_import_command_id(8, "mem-1", p1.clone());
+        assert_ne!(id1, id_owner, "owner_user_id must affect cmd_id");
+
+        let long_id = "记".repeat(100);
+        let (_, long_cmd1) = flat_memory_import_command_id(7, &long_id, p1.clone());
+        let (_, long_cmd2) = flat_memory_import_command_id(7, &long_id, p1.clone());
+        let mut p_long_diff = p1.clone();
+        p_long_diff["value"]["body"] = json!("v2");
+        let (_, long_cmd_diff) = flat_memory_import_command_id(7, &long_id, p_long_diff);
+        assert_eq!(long_cmd1, long_cmd2);
+        assert_ne!(long_cmd1, long_cmd_diff);
+        assert!(long_cmd1.len() <= 200);
+        assert!(long_cmd1.chars().count() <= 200);
+        assert!(!long_cmd1.as_bytes().contains(&0));
+
+        let (_, nul_cmd) = flat_memory_import_command_id(7, "mem\0bad", p1);
+        assert!(nul_cmd.len() <= 200);
+        assert!(!nul_cmd.as_bytes().contains(&0));
     }
 }

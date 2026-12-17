@@ -1997,14 +1997,6 @@ pub async fn admit_channel_turn(
             ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.to_owned(),
             json!(now_ms),
         );
-        cfg.insert(
-            tofu_contracts::working_facts_records::ATTEMPT_SCOPE.to_owned(),
-            tofu_contracts::working_facts_records::capture_attempt_scope(
-                owner as u64,
-                tenant_id.as_deref(),
-                &conv_id_owned,
-            ),
-        );
         if is_human {
             cfg.insert(
                 "_loadOwnedConversationReferences".to_owned(),
@@ -2029,6 +2021,15 @@ pub async fn admit_channel_turn(
                 cfg = captured;
             }
         }
+        // Stamp after `capture_execution_identity`, which strips `reservedConfigFields`.
+        cfg.insert(
+            tofu_contracts::working_facts_records::ATTEMPT_SCOPE.to_owned(),
+            tofu_contracts::working_facts_records::capture_attempt_scope(
+                owner as u64,
+                tenant_id.as_deref(),
+                &conv_id_owned,
+            ),
+        );
         cfg
     })
     .await
@@ -2640,5 +2641,118 @@ pub(in crate::routes) async fn remove_outbox_active_index(
         Ok(_) => Ok(()),
         Err(err) if err.code == "database_conflict" || err.code == "database_not_found" => Ok(()),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tofu_contracts::working_facts_records::{capture_attempt_scope, ATTEMPT_SCOPE};
+
+    struct ChannelTurnStore {
+        bound_tenant: Option<u64>,
+        settings: Value,
+        commands: Mutex<Vec<(String, Map<String, Value>)>>,
+    }
+
+    impl ApiStoragePort for ChannelTurnStore {
+        fn bound_tenant_id(&self) -> Option<u64> {
+            self.bound_tenant
+        }
+
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.get" => Ok(json!({
+                    "metadata": { "rev": 3, "settings": self.settings }
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.commands
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), payload.clone()));
+            Ok(json!({
+                "turn": { "turnId": "t-1" },
+                "attempt": { "attemptId": "a-1" }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn admit_channel_turn_strips_forged_working_facts_scope_and_stamps_after_capture() {
+        let forged = capture_attempt_scope(999, Some("spoofed"), "other-conv");
+        let mut raw = Map::new();
+        raw.insert("model".into(), json!("mock-model"));
+        raw.insert(ATTEMPT_SCOPE.into(), forged.clone());
+        let captured = capture_execution_identity(
+            identity_contract(),
+            &raw,
+            7,
+            "user",
+            "channel.owner.7",
+            Some("1"),
+            &["chat".to_owned()],
+            CapabilityIssuance::None,
+        )
+        .expect("capture_execution_identity");
+        assert!(
+            !captured.contains_key(ATTEMPT_SCOPE),
+            "capture_execution_identity must strip client-supplied {ATTEMPT_SCOPE}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        for (bound_tenant, expected_tenant, is_human) in [
+            (Some(1_u64), Some("1"), true),
+            (None, None, true),
+            (Some(1_u64), Some("1"), false),
+        ] {
+            let store = Arc::new(ChannelTurnStore {
+                bound_tenant,
+                settings: json!({
+                    "model": "mock-model",
+                    ATTEMPT_SCOPE: forged,
+                }),
+                commands: Mutex::default(),
+            });
+            let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path());
+            let outcome = admit_channel_turn(
+                &routes,
+                7,
+                "conv-chan-1",
+                AdmitTurnRequest {
+                    command_id: format!("cmd-{is_human}"),
+                    text: "hello".into(),
+                    reply_quotes: Vec::new(),
+                    origin: json!({ "channel": "telegram" }),
+                    is_human,
+                },
+            )
+            .await
+            .expect("admit_channel_turn");
+            assert!(matches!(outcome, AdmitOutcome::Started { .. }));
+
+            let commands = store.commands.lock().unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].0, "turn.create_pair");
+            let config = commands[0].1["config"].as_object().expect("config object");
+            assert_eq!(
+                config.get(ATTEMPT_SCOPE),
+                Some(&capture_attempt_scope(7, expected_tenant, "conv-chan-1")),
+                "bound_tenant={bound_tenant:?} is_human={is_human}"
+            );
+        }
     }
 }

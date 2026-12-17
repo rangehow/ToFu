@@ -316,14 +316,18 @@ pub(super) fn running_storage_sha(status: &Value, pid: u32, server_sha: &str) ->
 
 pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) -> LiveSnapshot {
     let mut snap = LiveSnapshot::default();
-    let mut server_pid = None;
 
     if let Ok((200, health)) = http_get_json(server_url, "/api/health") {
         snap.server_up = health.get("ok").and_then(Value::as_bool) == Some(true);
-        server_pid = health
+        snap.server_pid = health
             .get("pid")
             .and_then(Value::as_u64)
             .and_then(|pid| u32::try_from(pid).ok());
+        snap.live_boot_id = health
+            .get("bootId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         snap.running_binary_sha = health
             .pointer("/codeFingerprint/digest")
             .and_then(Value::as_str)
@@ -360,7 +364,7 @@ pub(super) fn inspect_live(root: &Path, server_url: &str, supervisor_url: &str) 
     if let Some(sup_status) = project_status(root, supervisor_url) {
         if let (true, Some(pid), Some(sha)) = (
             snap.server_up,
-            server_pid,
+            snap.server_pid,
             snap.running_binary_sha.as_deref(),
         ) {
             snap.running_tofu_db_sha = running_storage_sha(&sup_status, pid, sha);

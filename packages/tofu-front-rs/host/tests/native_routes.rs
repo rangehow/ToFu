@@ -2463,8 +2463,14 @@ async fn memory_reads_and_working_facts_enforce_parity_and_isolation() {
     );
 
     let mut tokens = HashMap::new();
-    tokens.insert("tofu_live_owner1".to_owned(), auth_ctx(1, &["chat"]));
-    tokens.insert("tofu_live_owner2".to_owned(), auth_ctx(2, &["chat"]));
+    tokens.insert(
+        "tofu_live_owner1".to_owned(),
+        auth_ctx(1, &["chat", "agents:memory"]),
+    );
+    tokens.insert(
+        "tofu_live_owner2".to_owned(),
+        auth_ctx(2, &["chat", "agents:memory"]),
+    );
     let server = spawn_host_with_dirs(
         Arc::clone(&store),
         AuthMode::Private,
@@ -2743,7 +2749,7 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     tokens.insert("tofu_admin_owner1".to_owned(), auth_ctx(1, &["admin"]));
     tokens.insert(
         "tofu_live_owner2".to_owned(),
-        auth_ctx(2, &["conversations"]),
+        auth_ctx(2, &["conversations", "tasks"]),
     );
     let data_dir = unique_scratch_dir("timer-default");
     std::fs::create_dir(data_dir.join("config")).unwrap();

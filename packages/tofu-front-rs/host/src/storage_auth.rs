@@ -8,7 +8,7 @@
 
 use crate::auth::{
     local_admin_context, normalise_scopes, process_agent_context, AuthContext, ADMIN_SCOPE,
-    PERSONAL_USER_ID,
+    MOBILE_APK_SCOPE, PERSONAL_USER_ID,
 };
 use crate::auth_mode::{
     address_is_loopback, browser_request_is_cross_site, is_safe_method, open_mode_allows_remote,
@@ -1109,7 +1109,7 @@ impl AuthGate {
         let candidate = select_credential(headers, None);
         if !candidate.token.is_empty() {
             match self.validate_credential(candidate.token).await {
-                Ok(Some(context)) => return GateDecision::Allow(Some(context)),
+                Ok(Some(context)) => return decide_push_scopes(&context),
                 Ok(None) => {}
                 Err(refusal) => return refusal,
             }
@@ -1162,7 +1162,17 @@ impl AuthGate {
             let has_token = candidate.source != Source::None && !candidate.token.is_empty();
             if has_token {
                 return match self.validate_credential(candidate.token).await {
-                    Ok(Some(context)) => GateDecision::Allow(Some(context)),
+                    Ok(Some(context)) => {
+                        if context.via_open_mode
+                            || context.scopes.iter().any(|scope| scope != MOBILE_APK_SCOPE)
+                        {
+                            GateDecision::Allow(Some(context))
+                        } else {
+                            GateDecision::Forbidden {
+                                missing_scope: "conversations".to_string(),
+                            }
+                        }
+                    }
                     Ok(None) => GateDecision::Unauthorized,
                     Err(refusal) => refusal,
                 };
@@ -1225,6 +1235,15 @@ impl AuthGate {
         };
         decide_scopes(operation, &context)
     }
+}
+
+fn decide_push_scopes(context: &AuthContext) -> GateDecision {
+    let Some(operation) = authz::websocket_operation_for("/api/push") else {
+        return GateDecision::Forbidden {
+            missing_scope: ADMIN_SCOPE.to_string(),
+        };
+    };
+    decide_scopes(operation, context)
 }
 
 fn decide_scopes(operation: &Operation, context: &AuthContext) -> GateDecision {
@@ -1984,7 +2003,7 @@ mod credential_store_tests {
             json!({
                 "id": "api-key-1",
                 "name": "API Key",
-                "scopes": ["usage"],
+                "scopes": ["usage", "conversations"],
                 "owner_user_id": 7,
                 "account_user_id": "acct-1",
                 "tenant_id": null,
@@ -2155,8 +2174,10 @@ mod credential_store_tests {
 
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut push_row = row();
+        push_row["scopes"] = json!(["usage", "conversations"]);
         let store = Arc::new(BlockingTouchStore {
-            row: row(),
+            row: push_row,
             started: Mutex::new(Some(started_tx)),
             release: Mutex::new(Some(release_rx)),
         });
@@ -2388,6 +2409,72 @@ mod credential_store_tests {
                 .await,
             GateDecision::ForbiddenCrossSite
         );
+    }
+
+    #[tokio::test]
+    async fn authorize_push_and_shell_enforce_scope_boundary() {
+        struct FixedContextValidator(AuthContext);
+        impl CredentialValidator for FixedContextValidator {
+            fn validate(&self, _token: &str) -> Result<Option<AuthContext>, AuthError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let make_gate = |scopes: &[&str]| {
+            let ctx = AuthContext {
+                key_id: "k-push".to_string(),
+                name: "push".to_string(),
+                scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(7),
+                account_user_id: "acct-7".to_string(),
+                tenant_id: None,
+            };
+            AuthGate::with_policy(
+                Arc::new(FixedContextValidator(ctx)),
+                AuthMode::Private,
+                false,
+            )
+        };
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 51236));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_static("Bearer tofu_live_push_scope_test"),
+        );
+
+        for denied in [&[][..], &["mobile:apk"][..], &["usage"][..]] {
+            let decision = make_gate(denied)
+                .authorize_push(&headers, loopback, "127.0.0.1:15000")
+                .await;
+            assert!(
+                matches!(decision, GateDecision::Forbidden { .. }),
+                "authorize_push must reject {denied:?} with Forbidden, got {decision:?}"
+            );
+        }
+        for allowed in [&["conversations"][..], &["admin"][..]] {
+            let decision = make_gate(allowed)
+                .authorize_push(&headers, loopback, "127.0.0.1:15000")
+                .await;
+            assert!(
+                matches!(decision, GateDecision::Allow(Some(_))),
+                "authorize_push must allow {allowed:?}, got {decision:?}"
+            );
+        }
+        for shell_denied in [&[][..], &["mobile:apk"][..]] {
+            let decision = make_gate(shell_denied)
+                .authorize(&headers, "GET", "/", None, loopback, "127.0.0.1:15000")
+                .await;
+            assert!(
+                matches!(decision, GateDecision::Forbidden { .. }),
+                "GET / must reject {shell_denied:?} with Forbidden, got {decision:?}"
+            );
+        }
+        let usage_shell = make_gate(&["usage"])
+            .authorize(&headers, "GET", "/", None, loopback, "127.0.0.1:15000")
+            .await;
+        assert!(matches!(usage_shell, GateDecision::Allow(Some(_))));
     }
 }
 

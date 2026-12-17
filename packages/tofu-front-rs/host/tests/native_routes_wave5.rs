@@ -1482,6 +1482,7 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+const ADMIN2: (&str, &str) = ("Authorization", "Bearer tofu_admin_other");
 const NOSCOPE: (&str, &str) = ("Authorization", "Bearer tofu_live_noscope");
 
 fn assert_rfc7807_problem(resp: &RawResponse, expected_status: u16, expected_code: &str) -> Value {
@@ -1644,7 +1645,9 @@ async fn codex_device_login_publishes_only_the_owned_private_credential() {
     assert_eq!(started.json()["data"]["user_code"], "device-code");
     assert_eq!(started.headers["cache-control"], "no-store");
     assert!(!started.text().contains("private-device-id"));
-    let foreign = send_body(server.addr, "GET", read_path, &[browser[0], AUTH2], &[]).await;
+    let foreign_denied = send_body(server.addr, "GET", read_path, &[browser[0], AUTH2], &[]).await;
+    assert_eq!(foreign_denied.status, 403);
+    let foreign = send_body(server.addr, "GET", read_path, &[browser[0], ADMIN2], &[]).await;
     assert_eq!(foreign.json()["data"]["status"], "idle");
     let waiting = send_body(server.addr, "GET", read_path, &browser, &[]).await;
     assert_eq!(waiting.json()["data"]["status"], "waiting_callback");
@@ -2301,7 +2304,9 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
-    let initial = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    let denied = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    assert_eq!(denied.status, 403);
+    let initial = send(server.addr, "GET", "/api/v4/auth-sources", &[ADMIN]).await;
     assert_eq!(initial.status, 200);
     assert!(initial.json()["data"]["sources"].is_array());
 
@@ -2310,7 +2315,7 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "POST",
         "/api/v4/auth-sources",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"label":"Missing Domain"}"#,
     )
     .await;
@@ -2321,7 +2326,7 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "POST",
         "/api/v4/auth-sources",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"domain":"example.org","label":"Example","access_strategy":"browser_first","enabled":true}"#,
     )
     .await;
@@ -2335,7 +2340,7 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
     assert_eq!(created.json()["data"]["source"]["enabled"], true);
 
     // Read-back confirms persistence
-    let listed = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    let listed = send(server.addr, "GET", "/api/v4/auth-sources", &[ADMIN]).await;
     assert_eq!(listed.status, 200);
     let persisted = listed.json()["data"]["sources"]
         .as_array()
@@ -2352,13 +2357,13 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "POST",
         "/api/v4/auth-sources/example.org/toggle",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"enabled":false}"#,
     )
     .await;
     assert_eq!(toggled.status, 200, "toggle: {}", toggled.text());
 
-    let after_toggle = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    let after_toggle = send(server.addr, "GET", "/api/v4/auth-sources", &[ADMIN]).await;
     assert_eq!(after_toggle.status, 200);
     let toggled_row = after_toggle.json()["data"]["sources"]
         .as_array()
@@ -2374,7 +2379,7 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "GET",
         "/api/v4/auth-sources/example.org/live-session",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_eq!(live.status, 200);
@@ -2387,12 +2392,12 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "DELETE",
         "/api/v4/auth-sources/example.org",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_eq!(deleted.status, 200, "delete: {}", deleted.text());
 
-    let after_del = send(server.addr, "GET", "/api/v4/auth-sources", &[AUTH1]).await;
+    let after_del = send(server.addr, "GET", "/api/v4/auth-sources", &[ADMIN]).await;
     assert_eq!(after_del.status, 200);
     assert!(
         !after_del.json()["data"]["sources"]
@@ -2407,7 +2412,7 @@ async fn wave5_auth_sources_crud_toggle_readback_and_rfc7807() {
         server.addr,
         "DELETE",
         "/api/v4/auth-sources/example.org",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_rfc7807_problem(&del_again, 404, "not_found");
@@ -2418,13 +2423,19 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;
 
-    let r = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    assert_eq!(
+        send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1])
+            .await
+            .status,
+        403
+    );
+    let r = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN]).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["servers"], json!([]));
-    let r = send(server.addr, "GET", "/api/v4/mcp/tools", &[AUTH1]).await;
+    let r = send(server.addr, "GET", "/api/v4/mcp/tools", &[ADMIN]).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["data"]["tools"], json!([]));
-    let r = send(server.addr, "GET", "/api/v4/mcp/catalog", &[AUTH1]).await;
+    let r = send(server.addr, "GET", "/api/v4/mcp/catalog", &[ADMIN]).await;
     assert_eq!(r.status, 200);
     assert!(r.json()["data"]["catalog"].is_array());
 
@@ -2433,7 +2444,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "POST",
         "/api/v4/mcp/servers",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"name":"bad_sse","transport":"sse","enabled":false}"#,
     )
     .await;
@@ -2444,7 +2455,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "POST",
         "/api/v4/mcp/servers",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"name":"demo_srv","transport":"stdio","command":"echo","args":["hi"],"enabled":false}"#,
     )
     .await;
@@ -2454,7 +2465,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         "Server \"demo_srv\" configured"
     );
 
-    let list1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    let list1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN]).await;
     assert_eq!(list1.status, 200);
     let srv_row = list1.json()["data"]["servers"]
         .as_array()
@@ -2467,7 +2478,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
     assert_eq!(srv_row["enabled"], false);
 
     // Owner 2 isolation: cannot see, update, or delete Owner 1's MCP server
-    let list2 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH2]).await;
+    let list2 = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN2]).await;
     assert_eq!(list2.status, 200);
     assert_eq!(list2.json()["data"]["servers"], json!([]));
 
@@ -2475,7 +2486,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "PUT",
         "/api/v4/mcp/servers/demo_srv/tools",
-        &[AUTH2, JSON_CT],
+        &[ADMIN2, JSON_CT],
         br#"{"disabled_tools":["hijack"]}"#,
     )
     .await;
@@ -2485,7 +2496,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "DELETE",
         "/api/v4/mcp/servers/demo_srv",
-        &[AUTH2],
+        &[ADMIN2],
     )
     .await;
     assert_eq!(
@@ -2494,7 +2505,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         "owner2 delete is isolated: {}",
         foreign_del.text()
     );
-    let still_owned_by_1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    let still_owned_by_1 = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN]).await;
     assert_eq!(still_owned_by_1.status, 200);
     assert!(
         still_owned_by_1.json()["data"]["servers"]
@@ -2510,13 +2521,13 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "PUT",
         "/api/v4/mcp/servers/demo_srv/tools",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"disabled_tools":["foo"]}"#,
     )
     .await;
     assert_eq!(upd.status, 200, "mcp tools put: {}", upd.text());
 
-    let after_upd = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    let after_upd = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN]).await;
     assert_eq!(after_upd.status, 200);
     let updated_row = after_upd.json()["data"]["servers"]
         .as_array()
@@ -2532,12 +2543,12 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "DELETE",
         "/api/v4/mcp/servers/demo_srv",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_eq!(del.status, 200, "mcp delete: {}", del.text());
 
-    let after_del = send(server.addr, "GET", "/api/v4/mcp/servers", &[AUTH1]).await;
+    let after_del = send(server.addr, "GET", "/api/v4/mcp/servers", &[ADMIN]).await;
     assert_eq!(after_del.status, 200);
     assert_eq!(after_del.json()["data"]["servers"], json!([]));
 
@@ -2546,7 +2557,7 @@ async fn wave5_mcp_servers_crud_readback_rfc7807_and_owner_isolation() {
         server.addr,
         "POST",
         "/api/v4/mcp/servers",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"name":"overleaf","transport":"stdio","command":"npx","args":[],"enabled":false}"#,
     )
     .await;
@@ -3592,22 +3603,45 @@ async fn wave5_orchestrations_layout_devices_pair_code_and_automations_rfc7807()
     assert_eq!(r.status, 200, "orch layout: {}", r.text());
     assert!(r.json()["data"]["definition"]["nodes"].is_array());
 
-    // 2. devices: POST /api/v4/desktop/pair-code & DELETE /api/v4/desktop/token/{key_id}
+    // 2. devices: POST /api/v4/desktop/pair-code & DELETE /api/v4/desktop/token/{key_id} (admin-only)
+    assert_eq!(
+        send_body(
+            server.addr,
+            "POST",
+            "/api/v4/desktop/pair-code",
+            &[AUTH1, JSON_CT],
+            b"{}",
+        )
+        .await
+        .status,
+        403
+    );
     let r = send_body(
         server.addr,
         "POST",
         "/api/v4/desktop/pair-code",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         b"{}",
     )
     .await;
     assert_eq!(r.status, 201, "pair-code: {}", r.text());
     assert_eq!(r.json()["data"]["code"].as_str().unwrap().len(), 6);
+    assert_eq!(
+        send(
+            server.addr,
+            "DELETE",
+            "/api/v4/desktop/token/key_desk_1",
+            &[AUTH1],
+        )
+        .await
+        .status,
+        403
+    );
     let r = send(
         server.addr,
         "DELETE",
         "/api/v4/desktop/token/key_desk_1",
-        &[AUTH1],
+        &[ADMIN],
     )
     .await;
     assert_eq!(r.status, 200);
@@ -3806,9 +3840,10 @@ async fn wave5_tasks_conv_wire_mobile_qr_and_logs_clean_diagnostics() {
     .await;
     assert_rfc7807_problem(&r_foreign, 404, "not_found");
 
-    // mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR)
+    // mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR, admin-only)
     for ep in ["/api/v4/mobile/android/link", "/api/v4/mobile/connect/link"] {
-        let r = send(server.addr, "GET", ep, &[AUTH1]).await;
+        assert_eq!(send(server.addr, "GET", ep, &[AUTH1]).await.status, 403);
+        let r = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(r.status, 200, "{ep}: {}", r.text());
         let qr = r.json()["data"]["qr"].as_str().unwrap_or("").to_owned();
         assert!(
@@ -4044,11 +4079,23 @@ async fn memory_toggle_persists_only_the_enabled_field_of_visible_skill_packages
         enabled_bytes.as_bytes()
     );
     assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+    assert_eq!(
+        send_body(
+            server.addr,
+            "POST",
+            "/api/v4/skills/installed-demo/toggle",
+            &[AUTH1, JSON_CT],
+            br#"{"enabled":false}"#,
+        )
+        .await
+        .status,
+        403
+    );
     let settings_toggle = send_body(
         server.addr,
         "POST",
         "/api/v4/skills/installed-demo/toggle",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"enabled":false}"#,
     )
     .await;
@@ -6039,12 +6086,24 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
     assert_eq!(after_logout.status, 200, "{}", after_logout.text());
     assert_eq!(after_logout.json()["data"]["authenticated"], false);
 
-    // 4. POST /api/v4/oauth/egress-agent validates against registered online egress nodes.
+    // 4. POST /api/v4/oauth/egress-agent validates against registered online egress nodes (admin-only).
+    assert_eq!(
+        send_body(
+            server.addr,
+            "POST",
+            "/api/v4/oauth/egress-agent",
+            &[AUTH1, JSON_CT],
+            br#"{"agent_id":"node-missing"}"#,
+        )
+        .await
+        .status,
+        403
+    );
     let bad_egress = send_body(
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"agent_id":"node-missing"}"#,
     )
     .await;
@@ -6066,7 +6125,7 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"agent_id":"node-egress"}"#,
     )
     .await;
@@ -6077,7 +6136,7 @@ async fn wave5_stability_storage_ops_quiescence_egress_reset_offer_and_stale_rou
         server.addr,
         "POST",
         "/api/v4/oauth/egress-agent",
-        &[AUTH1, JSON_CT],
+        &[ADMIN, JSON_CT],
         br#"{"agent_id":""}"#,
     )
     .await;

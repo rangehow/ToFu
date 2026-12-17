@@ -9,11 +9,13 @@
 
 ## 0. API v4 release boundary
 
-The licensing status, device, export ledger and certificate operations under
-`/api/v4/licensing` require an authenticated owner. The issuer operations
-under `/api/v4/licensing/admin` require the `admin` scope before entering
-the Rust licensing handlers. The OpenAPI operation records in
-`contracts/api_v1.yaml` supply this policy to the front host.
+The read-only licensing status, check, device list, export ledger, certificate,
+and export-gate operations under `/api/v4/licensing` require the `capabilities`
+scope; activation and device mutations (`POST`/`DELETE` on `activate` and
+`devices`) and the issuer operations under `/api/v4/licensing/admin` require
+the `admin` scope before entering the Rust licensing handlers. The OpenAPI
+operation records in `contracts/api_v1.yaml` supply this policy to the front
+host.
 
 The native historical trading replay reads are
 `GET /api/v4/trading/replays/{run_id}` and
@@ -233,8 +235,8 @@ native registration against the index.
 
 The domain tables in `packages/tofu-api-contracts/src/route_registry/` use
 constant constructors to keep repeated metadata consistent. Every entry
-chooses public access, authentication, or required scopes. The displayed
-scope may differ from the enforced list. Unpublished paths and undocumented
+chooses `Public` access or explicit non-empty `Require(&[...])` scopes. The
+displayed scope may differ from the enforced list. Unpublished paths and undocumented
 operations remain independent. The native rule is also the default OpenAPI
 path for published operations. Capture paths are explicit because parameter
 names can differ between the handler and its clients. Compilation produces

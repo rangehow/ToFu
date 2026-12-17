@@ -1,8 +1,6 @@
 //! Pages, authentication, user accounts, server configuration, and metadata routes.
 
-use super::{
-    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
-};
+use super::{route, v4, Access::Public, Access::Require, Owner, RouteRegistration};
 
 const PAGES: Owner = owner!("routes/pages", "routes/non_v4", "routes/meta");
 const AUTH_MODE: Owner = owner!("auth_mode");
@@ -18,7 +16,7 @@ const COMPAT_LLM_WITH_SSE: Owner = owner!("routes/compat_llm", "routes/compat_ll
 const COMPAT_LLM: Owner = owner!("routes/compat_llm");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    route("GET", "/", Authenticated)
+    route("GET", "/", Require(&["conversations"]))
         .undocumented()
         .handler(PAGES, "index_page"),
     route("GET", "/admin", Public)
@@ -55,28 +53,32 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         "Set or reset the personal owner login email and password",
     )
     .handler(META_WITH_OWNER_AUTH, "post_owner_credentials"),
-    v4("GET", "/api/v4/credentials", Authenticated)
+    v4("GET", "/api/v4/credentials", Require(&["admin"]))
         .operation("api_v1_credentials_v4_list_credentials_0_get")
         .describe(&["capabilities"], "List vault entries (redacted)")
         .handler(CREDENTIALS, "list_credentials"),
-    v4("POST", "/api/v4/credentials", Authenticated)
+    v4("POST", "/api/v4/credentials", Require(&["admin"]))
         .operation("api_v1_credentials_v4_upsert_credential_1_post")
         .describe(&["capabilities"], "Create or update a vault entry")
         .handler(CREDENTIALS, "upsert_credential"),
-    v4("DELETE", "/api/v4/credentials/<name>", Authenticated)
+    v4("DELETE", "/api/v4/credentials/<name>", Require(&["admin"]))
         .operation("api_v1_credentials_v4_delete_credential_3_delete")
         .openapi_path("/api/v4/credentials/{name}")
         .describe(&["capabilities"], "Remove a vault entry")
         .handler(CREDENTIALS, "delete_credential"),
-    v4("POST", "/api/v4/credentials/<name>/reveal", Authenticated)
-        .operation("api_v1_credentials_v4_reveal_credential_2_post")
-        .openapi_path("/api/v4/credentials/{name}/reveal")
-        .describe(
-            &["capabilities"],
-            "Reveal a vault entry (plaintext, audited)",
-        )
-        .handler(CREDENTIALS, "reveal_credential"),
-    v4("GET", "/api/v4/bootstrap", Authenticated)
+    v4(
+        "POST",
+        "/api/v4/credentials/<name>/reveal",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_credentials_v4_reveal_credential_2_post")
+    .openapi_path("/api/v4/credentials/{name}/reveal")
+    .describe(
+        &["capabilities"],
+        "Reveal a vault entry (plaintext, audited)",
+    )
+    .handler(CREDENTIALS, "reveal_credential"),
+    v4("GET", "/api/v4/bootstrap", Require(&["conversations"]))
         .operation("api_v4_bootstrap_get")
         .describe(
             &["v4"],
@@ -92,7 +94,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         )
         .undocumented()
         .handler(META, "api_meta"),
-    v4("GET", "/api/v4/server-config", Authenticated)
+    v4("GET", "/api/v4/server-config", Require(&["chat"]))
         .operation("api_v1_config_v4_get_server_config_0_get")
         .describe(&["v4"], "api_v1_config_v4.get_server_config_0")
         .undocumented()
@@ -107,7 +109,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .describe(&["system"], "Apply the available update")
         .scope(Some(""))
         .handler(UPDATE, "update_apply"),
-    v4("GET", "/api/v4/update/check", Authenticated)
+    v4("GET", "/api/v4/update/check", Require(&["admin"]))
         .operation("api_v1_update_v4_update_check_0_get")
         .describe(&["system"], "Check for an available update")
         .handler(UPDATE, "update_check"),

@@ -1930,6 +1930,168 @@ async fn standalone_push_authenticates_subscribes_and_delivers_native_events() {
 }
 
 #[tokio::test]
+async fn push_websocket_enforces_scope_and_gates_abort_task() {
+    #[derive(Default)]
+    struct AbortRecorder(Mutex<Vec<(i64, String)>>);
+
+    impl tofu_front_host::routes::execution::TaskExecutionPort for AbortRecorder {
+        fn start_task(
+            &self,
+            _owner: i64,
+            _payload: &Value,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            Ok(json!({}))
+        }
+
+        fn abort_task(
+            &self,
+            owner: i64,
+            task_id: &str,
+        ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            self.0.lock().unwrap().push((owner, task_id.to_owned()));
+            Ok(json!({"accepted": true}))
+        }
+    }
+
+    async fn handshake(addr: SocketAddr, token: &str) -> (TcpStream, String) {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /api/push HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+             Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: tofu.push.v1\r\n\
+             Authorization: Bearer {token}\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(socket.read_u8().await.unwrap());
+        }
+        (
+            socket,
+            String::from_utf8(response).unwrap().to_ascii_lowercase(),
+        )
+    }
+
+    async fn send_frame(socket: &mut TcpStream, text: &str) {
+        let length = u8::try_from(text.len()).unwrap();
+        assert!(length < 126);
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = vec![0x81, 0x80 | length];
+        frame.extend(mask);
+        frame.extend(text.bytes().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+        socket.write_all(&frame).await.unwrap();
+    }
+
+    async fn read_frame(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+        let kind = socket.read_u8().await.unwrap();
+        let length = match socket.read_u8().await.unwrap() {
+            126 => usize::from(socket.read_u16().await.unwrap()),
+            length if length < 126 => usize::from(length),
+            length => panic!("unexpected frame length {length}"),
+        };
+        let mut data = vec![0; length];
+        socket.read_exact(&mut data).await.unwrap();
+        (kind, data)
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut tokens = HashMap::new();
+        tokens.insert("tok_empty".to_owned(), auth_ctx(1, &[]));
+        tokens.insert("tok_apk".to_owned(), auth_ctx(1, &["mobile:apk"]));
+        tokens.insert("tok_usage".to_owned(), auth_ctx(1, &["usage"]));
+        tokens.insert("tok_conv".to_owned(), auth_ctx(1, &["conversations"]));
+        tokens.insert(
+            "tok_conv_chat".to_owned(),
+            auth_ctx(1, &["conversations", "chat"]),
+        );
+        tokens.insert(
+            "tok_conv_tasks".to_owned(),
+            auth_ctx(1, &["conversations", "tasks"]),
+        );
+        tokens.insert("tok_admin".to_owned(), auth_ctx(1, &["admin"]));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = Arc::new(tofu_front_host::push::hub::PushHub::new());
+        let aborts = Arc::new(AbortRecorder::default());
+        let host = FrontHost::new(Config {
+            listen: addr,
+            static_root: PathBuf::new(),
+            index_file: PathBuf::new(),
+        })
+        .unwrap()
+        .with_auth(Arc::new(AuthGate::with_policy(
+            Arc::new(MockValidator { tokens }),
+            AuthMode::Private,
+            false,
+        )))
+        .with_native_routes(
+            NativeRoutes::with_store(Wave6MockStore::new()).with_task_execution(aborts.clone()),
+        )
+        .with_native_push(hub);
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve(listener, host, stopped));
+
+        for denied in ["tok_empty", "tok_apk", "tok_usage"] {
+            let (_, resp) = handshake(addr, denied).await;
+            assert!(
+                resp.starts_with("http/1.1 403"),
+                "{denied} expected 403, got: {resp}"
+            );
+        }
+
+        // `conversations`-only connects, but `abort_task` is NOT attached.
+        let (mut conv_sock, resp) = handshake(addr, "tok_conv").await;
+        assert!(resp.starts_with("http/1.1 101"), "{resp}");
+        send_frame(
+            &mut conv_sock,
+            r#"{"action":"abort","channel":"chat","taskId":"blocked-task"}"#,
+        )
+        .await;
+        send_frame(&mut conv_sock, r#"{"action":"ping","t":1}"#).await;
+        let _ = read_frame(&mut conv_sock).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            aborts.0.lock().unwrap().is_empty(),
+            "conversations-only socket must not invoke abort_task"
+        );
+        drop(conv_sock);
+
+        // `chat`, `tasks`, and `admin` sockets attach `abort_task`.
+        for (tok, task_id) in [
+            ("tok_conv_chat", "chat-task"),
+            ("tok_conv_tasks", "tasks-task"),
+            ("tok_admin", "admin-task"),
+        ] {
+            let (mut sock, resp) = handshake(addr, tok).await;
+            assert!(resp.starts_with("http/1.1 101"), "{tok}: {resp}");
+            let msg = format!(r#"{{"action":"abort","channel":"chat","taskId":"{task_id}"}}"#);
+            send_frame(&mut sock, &msg).await;
+            send_frame(&mut sock, r#"{"action":"ping","t":2}"#).await;
+            let _ = read_frame(&mut sock).await;
+            drop(sock);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let recorded = aborts.0.lock().unwrap().clone();
+            if recorded.len() >= 3 || tokio::time::Instant::now() >= deadline {
+                assert_eq!(recorded.len(), 3, "recorded aborts: {recorded:?}");
+                assert!(recorded.contains(&(1, "chat-task".to_owned())));
+                assert!(recorded.contains(&(1, "tasks-task".to_owned())));
+                assert!(recorded.contains(&(1, "admin-task".to_owned())));
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        shutdown.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+    })
+    .await
+    .expect("push scope test completed");
+}
+
+#[tokio::test]
 async fn active_timer_cancellation_is_native_and_owner_scoped() {
     let store = Wave6MockStore::new();
     store.timers.lock().unwrap().extend([

@@ -119,6 +119,7 @@ fn run(worker: &PaperBuildWorker, id: &str, params: &Value) -> (Result<Value, St
         let _building = fixture().builds.read().unwrap();
         worker.execute(id, params, &emit)
     };
+    assert!(leftovers("tofu-paper-").is_empty());
     (outcome, frames)
 }
 
@@ -210,7 +211,6 @@ fn resolve_and_build_stream_the_bundle_the_home_accepts() {
     assert_eq!(location["build_id"], json!(id));
     assert_eq!(location["page"], json!(1));
     assert_eq!(location["file"], "main.tex");
-    assert!(leftovers("tofu-paper-").is_empty());
 }
 
 #[test]

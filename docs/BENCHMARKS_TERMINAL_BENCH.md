@@ -29,6 +29,13 @@
 
 ## 2. Fairness Methodology & Measurement Controls
 
+The benchmark runners share the JSON-to-SSE encoder and request hashing in
+`scripts/bench_wire.mjs`. Harbor and AutomationBench also share its proxy.
+Harbor accepts connections from its Docker bridge and records tool-result
+previews. AutomationBench listens on loopback and supplies missing reasoning
+effort and the requested minimum output allowance. The headless runner
+keeps its own workspace mapping and serialized request handling.
+
 All 40 runs were executed via the zero-dependency transparent wire-audit proxy built into `scripts/bench_headless_vs_pi.mjs` under identical controls:
 
 - **Single model weight & provider**: `deepseek-v4.1-flash-1017` routed strictly to `opencode_go` (`billing_source: "go-plus"`) through local `http://127.0.0.1:15000/v1/chat/completions`. The proxy validates every upstream response and retries/rejects any silent cross-model fallback.

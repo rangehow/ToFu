@@ -2171,7 +2171,9 @@ probes, concurrent health sweeps, or zero-config local discovery.
   quota bars, breadcrumbs, preview, mkdir/write, and 1-click Chat handoff, a
   1-click Local Discovery modal (`discover-modal.ts`), Pause/Enable lifecycle
   controls, batch Probe All, keyboard `/` search shortcut, and collapsible
-  Supply Atlas.
+  Supply Atlas. Google Drive and mounted storage share the quota, search,
+  listing and preview controls in `frontend/src/features/devices/drive-view.ts`.
+  Each browser owns its navigation, file actions and cancellation.
 
 **Alternatives considered.** Shelling out to `rclone` or Python SDKs (rejected:
 violates Rust-only policy and forces external CLI installation); adding separate

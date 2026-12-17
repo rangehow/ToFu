@@ -84,6 +84,17 @@ describe('open-plan floor', () => {
     expect(fitOffice(768, 900, small).scale).toBeCloseTo(0.6, 5);
   });
 
+  it('uses the same row geometry for scale selection and the rendered floor', () => {
+    const teams: TeamShape[] = Array.from({ length: 12 }, (_, i) => ({
+      key: String(i), kind: i === 0 ? 'watchdog' : 'project', seats: (i % 5) * SEATS_PER_POD,
+    }));
+    for (const [width, height] of [[1280, 1], [1440, 840], [1920, 1200], [4800, 3000]]) {
+      const { scale, layout } = fitOffice(width, height, teams);
+      expect(layout).toEqual(layoutOffice(width, teams, height, scale));
+      expect(layout.zones.map(zone => zone.key)).toEqual(teams.slice(1).map(team => team.key));
+    }
+  });
+
   it('tests both sides of a possible row break and keeps the earlier team on ties', () => {
     const positions = (width: number, sizes: number[]) =>
       layoutOffice(width, sizes.map((n, i) => ({ key: String(i), kind: 'project', seats: n * SEATS_PER_POD })), 0, 1)

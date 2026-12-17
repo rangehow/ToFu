@@ -10,9 +10,16 @@ import {
 } from './project-bridge';
 import {
   fetchPaperProjectsList,
+  fetchProjectPaperOverview,
   getCachedPaperProjects,
+  getCachedProjectPaperOverview,
   type PaperProjectSummary,
 } from './project-overview-client';
+import {
+  classifyProjectManuscripts,
+  formatManuscriptDisplay,
+  formatProjectSummaryTitle,
+} from './project-paper-presenter';
 
 import {
   readBrowserStorage,
@@ -114,6 +121,8 @@ type PaperLibraryWindow = Window & {
   _destroyFulltextRuntime?: () => void;
   _cancelPaperDeepenJobs?: () => void;
   _cancelPaperNotes?: () => void;
+  _setPaperMobileView?: (view: string) => void;
+  _cancelProjectPaperHandoff?: () => void;
   _switchPaperTab?: (tab: string) => void;
   _fetchArxivPaper?: (arxivId: string, entryId?: string) => Promise<unknown>;
   _loadPaperFolders?: typeof loadPaperFolders;
@@ -734,62 +743,179 @@ export function deletePaperEntry(id: string): void {
   shared._updatePaperTitles?.();
 }
 
+const expandedProjects = new Set<string>();
+let paperProjectsRefreshing = false;
+
 export async function loadPaperProjects(force = false): Promise<PaperProjectSummary[]> {
-  const list = await fetchPaperProjectsList({ force });
+  if (force) {
+    paperProjectsRefreshing = true;
+    renderPaperLibrary();
+  }
+  try {
+    const list = await fetchPaperProjectsList({ force });
+    return list;
+  } finally {
+    paperProjectsRefreshing = false;
+    renderPaperLibrary();
+  }
+}
+
+function toggleProjectPapersExpanded(proj: PaperProjectSummary): void {
+  if (expandedProjects.has(proj.project_id)) {
+    expandedProjects.delete(proj.project_id);
+    renderPaperLibrary();
+    return;
+  }
+  expandedProjects.add(proj.project_id);
   renderPaperLibrary();
-  return list;
+  const cached = getCachedProjectPaperOverview(proj.project_path)
+    ?? getCachedProjectPaperOverview(proj.project_id);
+  if (!cached) {
+    void fetchProjectPaperOverview(proj.project_path || proj.project_id).then(() => {
+      if (expandedProjects.has(proj.project_id)) renderPaperLibrary();
+    });
+  }
 }
 
 function projectPapersSwitcherTemplate(): TemplateResult | typeof nothing {
   const projects = getCachedPaperProjects() ?? [];
   if (!projects.length) return nothing;
-  const activeProjId = getActiveProjectPaper()?.overview.project_id ?? '';
+  const activeState = getActiveProjectPaper();
+  const activeProjId = activeState?.overview.project_id ?? '';
+  const activeMsId = activeState?.manuscriptId ?? '';
   return html`<div class="paper-proj-switcher" data-paper-project-switcher="true">
     <div class="paper-proj-switcher-head">
-      <span>${translate('paper.projectSwitcher.title', 'Project Papers')}</span>
-      <span class="paper-proj-switcher-count">${projects.length}</span>
+      <span class="paper-proj-switcher-label">${translate('paper.projectSwitcher.title', 'Project Papers')}</span>
+      <span class="paper-proj-switcher-tools">
+        <span class="paper-proj-switcher-count">${projects.length}</span>
+        <button
+          type="button"
+          class=${`paper-proj-refresh-btn${paperProjectsRefreshing ? ' is-spinning' : ''}`}
+          title=${translate('paper.showcase.refresh', 'Refresh paper status')}
+          aria-label=${translate('paper.showcase.refresh', 'Refresh paper status')}
+          ?disabled=${paperProjectsRefreshing}
+          @click=${() => void loadPaperProjects(true)}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+            <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>
+            <path d="M3 21v-5h5"></path>
+          </svg>
+        </button>
+      </span>
     </div>
     ${repeat(
       projects,
       (proj) => proj.project_id,
       (proj) => {
-        const active = proj.project_id === activeProjId;
+        const isActiveProj = proj.project_id === activeProjId;
+        const cachedOv = getCachedProjectPaperOverview(proj.project_path)
+          ?? getCachedProjectPaperOverview(proj.project_id);
+        const classified = cachedOv?.is_paper_project ? classifyProjectManuscripts(cachedOv) : null;
+        const realCount = classified ? classified.papers.length : proj.manuscript_count;
+        const canExpand = realCount > 1 || proj.manuscript_count > 1;
+        const isExpanded = canExpand && (isActiveProj || expandedProjects.has(proj.project_id));
+        const isMultiPaper = classified ? classified.papers.length > 1 : proj.manuscript_count > 1;
+        const heading = isMultiPaper
+          ? { primary: proj.project_name || formatProjectSummaryTitle(proj).primary, secondary: '' }
+          : formatProjectSummaryTitle(proj);
         const metaParts = [
-          proj.project_name,
+          heading.secondary,
+          classified && classified.papers.length > 1
+            ? translate('paper.showcase.papersCount', `${classified.papers.length} papers`, { count: classified.papers.length })
+            : !classified && proj.manuscript_count > 1
+              ? translate('paper.projectSwitcher.manuscriptsCount', `${proj.manuscript_count} manuscripts`, { count: proj.manuscript_count })
+              : '',
           proj.venue_hint || '',
           proj.page_count > 0 ? translate('paper.showcase.pagesCount', `${proj.page_count}p`, { count: proj.page_count }) : '',
-          proj.manuscript_count > 1
-            ? translate('paper.projectSwitcher.manuscriptsCount', `${proj.manuscript_count} manuscripts`, { count: proj.manuscript_count })
-            : '',
         ].filter(Boolean);
-        return html`<button
-          type="button"
-          class=${`paper-proj-item${active ? ' active' : ''}`}
-          data-project-id=${proj.project_id}
-          title=${`${proj.title} (${proj.project_path})`}
-          @click=${() => openProjectInPaperMode({
-            projectPath: proj.project_path,
-            projectId: proj.project_id,
-            manuscriptId: proj.manuscript_id,
-            page: proj.page_count > 0 ? 1 : null,
-            tab: 'overview',
-          })}
-        >
-          <span class="paper-proj-dot" data-status=${proj.compile_status} aria-hidden="true"></span>
-          <span class="paper-proj-info">
-            <span class="paper-proj-title">${proj.title}</span>
-            <span class="paper-proj-meta">${metaParts.join(' · ')}</span>
-          </span>
-          ${proj.open_blocker_count > 0
-            ? html`<span class="paper-proj-blocker">${proj.open_blocker_count}</span>`
+        return html`<div class=${`paper-proj-group${isActiveProj ? ' active' : ''}${isExpanded ? ' is-expanded' : ''}`}>
+          <div class="paper-proj-row">
+            ${canExpand
+              ? html`<button
+                  type="button"
+                  class="paper-proj-caret-btn"
+                  aria-expanded=${String(isExpanded)}
+                  aria-label=${translate('paper.showcase.switchPaper', 'Switch paper')}
+                  @click=${(event: Event) => {
+                    event.stopPropagation();
+                    toggleProjectPapersExpanded(proj);
+                  }}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="9 6 15 12 9 18"></polyline>
+                  </svg>
+                </button>`
+              : nothing}
+            <button
+              type="button"
+              class=${`paper-proj-item${isActiveProj ? ' active' : ''}`}
+              data-project-id=${proj.project_id}
+              title=${`${heading.primary}${heading.secondary ? ` · ${heading.secondary}` : ''}`}
+              @click=${() => openProjectInPaperMode({
+                projectPath: proj.project_path,
+                projectId: proj.project_id,
+                manuscriptId: proj.manuscript_id,
+                page: proj.page_count > 0 ? 1 : null,
+                tab: 'overview',
+              })}
+            >
+              <span class="paper-proj-dot" data-status=${proj.compile_status} aria-hidden="true"></span>
+              <span class="paper-proj-info">
+                <span class="paper-proj-title">${heading.primary}</span>
+                ${metaParts.length ? html`<span class="paper-proj-meta">${metaParts.join(' · ')}</span>` : nothing}
+              </span>
+              ${proj.open_blocker_count > 0
+                ? html`<span class="paper-proj-blocker">${proj.open_blocker_count}</span>`
+                : nothing}
+            </button>
+          </div>
+          ${isExpanded && !classified
+            ? html`<div class="paper-proj-children"><span class="paper-proj-child-loading">${translate('common.loading', 'Loading…')}</span></div>`
+            : isExpanded && classified && classified.papers.length > 1
+            ? html`<div class="paper-proj-children">
+                ${repeat(
+                  classified.papers,
+                  (group) => group.primary.id,
+                  (group) => {
+                    const cand = group.primary;
+                    const display = formatManuscriptDisplay(cand, proj.project_name);
+                    const selected = isActiveProj && (cand.id === activeMsId || group.variants.some(v => v.id === activeMsId));
+                    const subMeta = [
+                      cand.venue_hint || '',
+                      cand.page_count > 0 ? translate('paper.showcase.pagesCount', `${cand.page_count}p`, { count: cand.page_count }) : '',
+                    ].filter(Boolean).join(' · ');
+                    return html`<button
+                      type="button"
+                      class=${`paper-proj-child${selected ? ' active' : ''}`}
+                      data-manuscript-id=${cand.id}
+                      title=${display.pathHint ? `${display.title} — ${display.pathHint}` : display.title}
+                      @click=${() => openProjectInPaperMode({
+                        projectPath: proj.project_path,
+                        projectId: proj.project_id,
+                        manuscriptId: cand.id,
+                        overview: cachedOv ?? undefined,
+                        page: cand.page_count > 0 ? 1 : null,
+                        tab: 'overview',
+                      })}
+                    >
+                      <span class="paper-proj-dot" data-status=${cand.compile_status} aria-hidden="true"></span>
+                      <span class="paper-proj-child-title">${display.title}</span>
+                      ${subMeta ? html`<span class="paper-proj-child-meta">${subMeta}</span>` : nothing}
+                    </button>`;
+                  },
+                )}
+              </div>`
             : nothing}
-        </button>`;
+        </div>`;
       },
     )}
   </div>`;
 }
 
 export async function openPaperEntry(entry: PaperEntry): Promise<void> {
+  globals()._cancelProjectPaperHandoff?.();
   clearActiveProjectPaper();
   const generation = ++openGeneration;
   const previousActive = getActivePaperEntry();

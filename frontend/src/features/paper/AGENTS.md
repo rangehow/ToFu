@@ -7,11 +7,13 @@
 `24-paper-preview-{shell,controls,responsive}.css` sheets.
 `preview-panel.ts` owns chat split/focus/drawers and the seven preview detail
 sheets. Paper, chat preview and Research import these same component owners.
-`project-overview-client.ts`, `project-bridge.ts`, `project-paper-showcase.ts`
-(with `03-paper-project-showcase.css`), and `fast-read-guide.ts` own automatic
-paper-project detection rendering, `#/world` / Project Coordinator showcase
-cards, bidirectional Project ↔ Paper Mode deep-link handoffs, the Paper Mode
-Fast-Read Guide rail, and inline LaTeX source inspection.
+`project-overview-client.ts`, `project-paper-presenter.ts`, `project-bridge.ts`,
+`project-paper-showcase.ts` (with `03-paper-project-showcase.css`), and
+`fast-read-guide.ts` own automatic paper-project detection rendering,
+multi-paper classification (real papers vs revisions vs auxiliary `.tex`),
+`#/world` / Project Coordinator showcase cards, bidirectional Project ↔ Paper
+Mode deep-link handoffs, the Paper Mode Fast-Read Guide rail, and inline LaTeX
+source inspection.
 The style manifest names the direct importer of every deferred sheet.
 
 Keep optional CSS on this actual module graph; an outer Paper-only entry would

@@ -14,6 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { featureRegistry } from '../../feature-registry';
 import {
   clearPaperProjectOverviewCaches,
+  fetchPaperProjectsList,
+  fetchProjectPaperOverview,
+  fetchProjectPaperOverviewResult,
   type PaperManuscriptOverview,
   type PaperProjectOverview,
   type PaperProjectSummary,
@@ -23,11 +26,24 @@ import {
   consumePendingProjectHandoff,
   getActiveProjectPaper,
   openProjectInPaperMode,
+  refreshActiveProjectPaper,
+  resetProjectPaperBridgeMemory,
+  selectActiveProjectManuscript,
   setActiveProjectPaper,
+  toggleFastReadStepCompleted,
   type ProjectPaperHandoff,
 } from './project-bridge';
+import {
+  classifyProjectManuscripts,
+  formatManuscriptDisplay,
+  formatPaperProse,
+  isInspectableSourceFile,
+  normalizeCheckIssues,
+  presentGuideStep,
+} from './project-paper-presenter';
 import { createProjectPaperShowcase } from './project-paper-showcase';
-import { renderProjectFastReadGuide } from './fast-read-guide';
+import { disposeProjectFastReadGuide, renderProjectFastReadGuide } from './fast-read-guide';
+import { applyProjectPaperHandoff, showProjectSourceOnlyLanding } from './session';
 import { loadPaperProjects, renderPaperLibrary } from './library';
 import {
   destroyPaperPdfViewer,
@@ -302,16 +318,16 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
   beforeEach(() => {
     document.body.replaceChildren();
     clearPaperProjectOverviewCaches();
-    clearActiveProjectPaper();
-    consumePendingProjectHandoff();
+    resetProjectPaperBridgeMemory();
+    disposeProjectFastReadGuide();
     destroyPaperPdfViewer();
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
     clearPaperProjectOverviewCaches();
-    clearActiveProjectPaper();
-    consumePendingProjectHandoff();
+    resetProjectPaperBridgeMemory();
+    disposeProjectFastReadGuide();
     destroyPaperPdfViewer();
     delete registry.paperMode;
     delete registry._applyProjectPaperHandoff;
@@ -357,7 +373,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     showcase.destroy();
   });
 
-  it('renders visual-first showcase for paper projects, switches manuscripts, and dispatches exact deep-link handoffs', async () => {
+  it('renders compact coordinator strip by default, expands into tabbed showcase, switches manuscripts, and dispatches exact deep-link handoffs', async () => {
     const ms1 = makeManuscript();
     const ms2 = makeManuscript({
       id: 'ms-appendix',
@@ -386,11 +402,18 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     });
     await flushMicrotasks();
 
+    // Coordinator starts as a calm collapsed strip so chat stays unobstructed
     expect(showcase.el.hidden).toBe(false);
+    expect(showcase.el.dataset.expanded).toBe('false');
     expect(host.firstElementChild).toBe(showcase.el);
+    expect(showcase.el.querySelector('.pps-strip')).not.toBeNull();
+    expect(showcase.el.querySelector('.paper-ms-picker-title')?.textContent).toBe(ms1.title);
+
+    // Expand the showcase to inspect hero, 5-step guide, figures, and paper rail
+    showcase.el.querySelector<HTMLButtonElement>('[data-action="toggle-showcase"]')?.click();
+    expect(showcase.el.dataset.expanded).toBe('true');
     expect(showcase.el.querySelector('.pps-title')?.textContent).toBe(ms1.title);
     expect(showcase.el.querySelector('.pps-venue-pill')?.textContent).toBe('NeurIPS 2026');
-    expect(showcase.el.querySelectorAll('.pps-fig-thumb').length).toBe(2);
     expect(showcase.el.querySelectorAll('.pps-guide-step').length).toBe(5);
     expect(showcase.el.querySelector<HTMLAnchorElement>('[data-action="open-paper-pdf"]')?.href)
       .toContain('/api/v4/paper/project-asset');
@@ -410,7 +433,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
       tab: 'overview',
     });
 
-    // Click first figure thumbnail -> routes to 'figures' sub-tab at page 3
+    // Switch to Figures tab -> click first figure thumbnail -> routes to 'figures' sub-tab at page 3
+    showcase.el.querySelector<HTMLButtonElement>('.pps-tab[data-showcase-tab="figures"]')?.click();
+    expect(showcase.el.querySelectorAll('.pps-fig-thumb').length).toBe(2);
     showcase.el.querySelector<HTMLButtonElement>('.pps-fig-thumb')?.click();
     expect(dispatches).toHaveLength(2);
     expect(dispatches[1]).toMatchObject({
@@ -421,7 +446,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
       line: 42,
     });
 
-    // Multi-manuscript switcher switches cleanly to ms2 (source_only -> hides PDF link)
+    // Multi-paper switcher rail switches cleanly to ms2 (source_only -> hides PDF link)
     const msTabs = showcase.el.querySelectorAll<HTMLButtonElement>('.pps-ms-pill');
     expect(msTabs.length).toBe(2);
     msTabs[1].click();
@@ -432,8 +457,13 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     showcase.el.querySelector<HTMLButtonElement>('[data-action="open-in-paper-mode"]')?.click();
     expect(dispatches[2]).toMatchObject({ manuscriptId: 'ms-appendix', tab: 'overview' });
 
+    // Opening picker and destroying showcase cleans up document listeners cleanly
+    showcase.el.querySelector<HTMLButtonElement>('[data-action="toggle-showcase"]')?.click();
+    showcase.el.querySelector<HTMLButtonElement>('.paper-ms-picker-trigger')?.click();
+    expect(showcase.el.querySelector('.paper-ms-picker-popover')?.hasAttribute('hidden')).toBe(false);
     showcase.destroy();
     expect(showcase.el.isConnected).toBe(false);
+    expect(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).not.toThrow();
   });
 
   it('renders Paper Mode Fast-Read Guide across roadmap, outline, figures filter, checks, and inline LaTeX source inspector', async () => {
@@ -497,13 +527,15 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="outline"]')?.click();
     expect(container.querySelectorAll('.pfr-outline-btn').length).toBe(3);
 
-    // Switch to Figures & Tables sub-tab and test filter buttons (all / figure / table)
+    // Switch to Figures & Tables sub-tab: figures render as gallery cards, tables render as compact rows
     container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="figures"]')?.click();
-    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(3);
-    const filterBtns = container.querySelectorAll<HTMLButtonElement>('.pfr-filter-btn');
-    filterBtns[2]?.click(); // Tables only
-    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(1);
-    expect(container.querySelector('.pfr-gallery-caption')?.textContent).toContain('6 long-context');
+    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(2);
+    expect(container.querySelectorAll('.pfr-table-row').length).toBe(1);
+    const tablesBtn = container.querySelector<HTMLButtonElement>('.pfr-filter-btn[data-filter="table"]');
+    tablesBtn?.click(); // Tables only
+    expect(container.querySelectorAll('.pfr-gallery-card').length).toBe(0);
+    expect(container.querySelectorAll('.pfr-table-row').length).toBe(1);
+    expect(container.querySelector('.pfr-table-caption')?.textContent).toContain('6 long-context');
 
     // Switch to Checks & Review sub-tab
     container.querySelector<HTMLButtonElement>('.pfr-subtab[data-subtab="checks"]')?.click();
@@ -609,5 +641,212 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     registry._paperScale = 0.01;
     syncZoomUI();
     expect((document.getElementById('paperZoomLevel') as HTMLInputElement).value).toBe('25%');
+  });
+
+  it('classifies multi-paper projects into distinct real papers, grouped revisions, and auxiliary figures/templates', () => {
+    const sharedC4lAbs = 'A sufficiently long unique abstract about counterfactually verified delegation credit in reinforcement learning for tool-using agents across multiple benchmarks.';
+    const sharedMainAbs = 'A sufficiently long unique abstract about dependency structure and information sufficiency in multi-round tool-using agents across closed and open families.';
+    const overview: PaperProjectOverview = {
+      project_id: '0db6ad439c8afc90',
+      project_name: 'parallel-restored',
+      project_path: '/mnt/rangehow/parallel-restored',
+      is_paper_project: true,
+      primary_manuscript_id: 'p-acl',
+      scanned_at_ms: 1,
+      manuscripts: [
+        makeManuscript({ id: 'p-acl', title: 'Parallel Width Is a Symptom', main_tex_path: 'paper/acl2027/main.tex', venue_hint: 'ACL', page_count: 17 }),
+        makeManuscript({ id: 'fig-1', title: 'figures', main_tex_path: 'paper/acl2027/figures/fig1_paradigm.tex', page_count: 1, sections: [], figure_count: 0, table_count: 0, citation_count: 0, abstract_text: '' }),
+        makeManuscript({ id: 'p3-acl', title: 'Delegation Is a System Decision', main_tex_path: 'paper3/acl2027/main.tex', venue_hint: 'ACL', page_count: 14, abstract_text: 'Different abstract about orchestrator-only roots and runtime-gated verification in agent systems.' }),
+        makeManuscript({ id: 'p-icml', title: 'paper', main_tex_path: 'paper/main.tex', venue_hint: 'ICML', page_count: 40, abstract_text: sharedMainAbs }),
+        makeManuscript({ id: 'p-anon', title: 'anonymous_submission', main_tex_path: 'paper/anonymous_submission/main.tex', venue_hint: 'ICML', compile_status: 'source_only', pdf_url: null, page_count: 0, abstract_text: sharedMainAbs }),
+        makeManuscript({ id: 'c4l-main', title: 'Paying for Delegation', main_tex_path: 'c4l/paper/main.tex', venue_hint: 'ICML', page_count: 12, abstract_text: sharedC4lAbs }),
+        makeManuscript({ id: 'c4l-icml', title: 'paper', main_tex_path: 'c4l/paper/main_icml.tex', venue_hint: 'ICML', page_count: 1, abstract_text: sharedC4lAbs }),
+        makeManuscript({ id: 'tpl-1', title: 'icml2027', main_tex_path: 'docs/vendor/icml2027/example_paper.tex', page_count: 1 }),
+        makeManuscript({ id: 'supp-dup', title: 'paper', main_tex_path: 'supplementary/out/analysis/paper/main.tex', compile_status: 'source_only', pdf_url: null, page_count: 0, abstract_text: sharedMainAbs }),
+      ],
+    };
+
+    const classified = classifyProjectManuscripts(overview);
+    // 4 distinct real papers remain equal first-class peers (none demoted to draft)
+    expect(classified.papers.map(g => g.primary.id)).toEqual(['p-acl', 'p3-acl', 'p-icml', 'c4l-main']);
+    // Same-paper copies attach cleanly as variants under their parent paper
+    expect(classified.papers.find(g => g.primary.id === 'p-icml')?.variants.map(v => v.id).sort()).toEqual(['p-anon', 'supp-dup']);
+    expect(classified.papers.find(g => g.primary.id === 'c4l-main')?.variants.map(v => v.id)).toEqual(['c4l-icml']);
+    // Standalone figure + vendor template go into collapsed auxiliary bucket
+    expect(classified.auxiliary.map(a => a.id).sort()).toEqual(['fig-1', 'tpl-1']);
+    expect(classified.orphanRevisions).toHaveLength(0);
+
+    // Display titles stay honest and never leak absolute paths
+    const genericDisplay = formatManuscriptDisplay(overview.manuscripts[3], 'parallel-restored');
+    expect(genericDisplay.title).toBe('parallel-restored (ICML)');
+    expect(genericDisplay.pathHint).toBe('paper/main.tex');
+    const figDisplay = formatManuscriptDisplay(overview.manuscripts[1], 'parallel-restored');
+    expect(figDisplay.title).toBe('fig1_paradigm');
+    expect(formatManuscriptDisplay(overview.manuscripts[0], 'parallel-restored').title).toBe('Parallel Width Is a Symptom');
+  });
+
+  it('sanitizes broken LaTeX prose, deduplicates guide bullets, skips directory source paths, and dedups/sorts issues', () => {
+    expect(formatPaperProse('A train$ $eval control ($0.7334$ vs.\\ $0.7797$, $q=0.5$).')).toBe(
+      'A train · eval control (0.7334 vs. 0.7797, q=0.5).',
+    );
+    expect(formatPaperProse('table[t] Hit rate with q \\{0.1, 0.5\\} and t=7\\, \\(x\\).')).toBe(
+      'Hit rate with q {0.1, 0.5} and t=7 x.',
+    );
+    expect(isInspectableSourceFile('paper3/acl2027/')).toBe(false);
+    expect(isInspectableSourceFile('paper/sections/intro.tex')).toBe(true);
+
+    const step = presentGuideStep({
+      step: 1,
+      id: 'problem_and_claims',
+      title: 'Core Problem',
+      summary: 'We report a negative result ($1.000$).',
+      bullets: ['We report a negative result ($1.000$).', 'Distinct second claim.'],
+      section_anchor: '',
+      section_title: '',
+      source_file: 'paper/sections/intro.tex',
+      line: 1,
+      page_hint: 1,
+      asset_urls: [],
+      status: 'ready',
+    });
+    expect(step.summary).toBe('We report a negative result (1.000).');
+    expect(step.bullets).toEqual(['Distinct second claim.']);
+
+    const infoOnlyReview = presentGuideStep({
+      step: 5,
+      id: 'open_review_items',
+      title: 'Review',
+      summary: '',
+      bullets: ['Add tie before ref.'],
+      section_anchor: '',
+      section_title: '',
+      source_file: '',
+      line: null,
+      page_hint: null,
+      asset_urls: [],
+      status: 'clean',
+    });
+    expect(infoOnlyReview.summary).toBe('');
+    expect(infoOnlyReview.bullets).toEqual(['Add tie before ref.']);
+
+    const sorted = normalizeCheckIssues([
+      { severity: 'info', code: 'I1', message: 'Minor note', source_file: 'a.tex', line: 10, page_hint: 2, source: 'check' },
+      { severity: 'warning', code: 'W1', message: 'Warn msg', source_file: 'a.tex', line: 5, page_hint: 1, source: 'check' },
+      { severity: 'warning', code: 'W1', message: 'Warn msg', source_file: 'a.tex', line: 5, page_hint: 1, source: 'check' },
+      { severity: 'error', code: 'E1', message: 'Blocker!', source_file: 'b.tex', line: 1, page_hint: 4, source: 'check' },
+    ]);
+    expect(sorted.map(i => i.code)).toEqual(['E1', 'W1', 'I1']);
+  });
+
+  it('prevents stale slow fetch from overwriting a cached project switch in showcase', async () => {
+    const resolvers = new Map<string, (res: Response) => void>();
+    const abortedSignals: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      init?.signal?.addEventListener('abort', () => abortedSignals.push(url));
+      return new Promise<Response>(resolve => {
+        resolvers.set(url, resolve);
+      });
+    }));
+
+    const ovA = { ...makePaperOverview([makeManuscript({ id: 'a', title: 'Paper A' })]), project_id: 'aaaa000000000001', project_path: '/proj/a' };
+    const ovB = { ...makePaperOverview([makeManuscript({ id: 'b', title: 'Paper B' })]), project_id: 'bbbb000000000002', project_path: '/proj/b' };
+
+    // Warm cache for B
+    const warmB = fetchProjectPaperOverview('/proj/b');
+    const keyB = [...resolvers.keys()].find(k => k.includes('proj%2Fb') || k.includes('L3Byb2ovYg'))!;
+    resolvers.get(keyB)!(new Response(JSON.stringify(ovB), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await warmB;
+
+    // Start slow fetch for A, then immediately switch to cached B
+    const showcase = createProjectPaperShowcase({ projectPath: '/proj/a', variant: 'world' });
+    const keyA = [...resolvers.keys()].find(k => k !== keyB)!;
+    showcase.setProjectPath('/proj/b');
+    expect(abortedSignals).toContain(keyA);
+    expect(showcase.el.querySelector('.pps-title')?.textContent).toBe('Paper B');
+
+    // Late resolution of A must NOT overwrite B
+    resolvers.get(keyA)!(new Response(JSON.stringify(ovA), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await flushMicrotasks();
+    expect(showcase.el.querySelector('.pps-title')?.textContent).toBe('Paper B');
+    showcase.destroy();
+  });
+
+  it('isolates shared in-flight abort signals and avoids caching empty list on failure', async () => {
+    let resolveReq!: (res: Response) => void;
+    let callCount = 0;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      callCount += 1;
+      if (url.includes('/api/v4/paper/projects')) {
+        if (callCount === 1) return Promise.resolve(new Response('err', { status: 500 }));
+        return Promise.resolve(new Response(JSON.stringify({ projects: [{ project_id: '1', project_name: 'p', project_path: '/p', manuscript_id: 'm', title: 'T', venue_hint: null, compile_status: 'compiled', compiled_at_ms: null, pdf_is_stale: false, pdf_url: null, page_count: 5, figure_count: 0, table_count: 0, citation_count: 0, review_score: null, open_blocker_count: 0, manuscript_count: 1 }] }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return new Promise<Response>(r => { resolveReq = r; });
+    }));
+
+    // Failed list fetch does not poison cache with []
+    expect(await fetchPaperProjectsList()).toEqual([]);
+    expect((await fetchPaperProjectsList()).length).toBe(1);
+
+    // Two waiters join the same overview fetch; aborting waiter A must not cancel waiter B
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = fetchProjectPaperOverviewResult('/proj/shared', { signal: ctrlA.signal });
+    const pB = fetchProjectPaperOverviewResult('/proj/shared', { signal: ctrlB.signal });
+    ctrlA.abort();
+    expect((await pA).status).toBe('aborted');
+    resolveReq(new Response(JSON.stringify(makePaperOverview()), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const resB = await pB;
+    expect(resB.status).toBe('ok');
+  });
+
+  it('scopes reading-guide progress per manuscript and fences refresh & rapid handoffs against project switches', async () => {
+    const ms1 = makeManuscript({ id: 'm1', title: 'First Paper' });
+    const ms2 = makeManuscript({ id: 'm2', title: 'Second Paper' });
+    const ov1 = { ...makePaperOverview([ms1, ms2]), project_id: '1111000000000001', project_path: '/proj/1' };
+    const ov2 = { ...makePaperOverview([makeManuscript({ id: 'm9', title: 'Other Project Paper' })]), project_id: '2222000000000002', project_path: '/proj/2' };
+
+    setActiveProjectPaper(ov1, { manuscriptId: 'm1' });
+    toggleFastReadStepCompleted('problem_and_claims');
+    expect(getActiveProjectPaper()?.completedSteps.has('problem_and_claims')).toBe(true);
+
+    selectActiveProjectManuscript('m2');
+    expect(getActiveProjectPaper()?.completedSteps.has('problem_and_claims')).toBe(false);
+    selectActiveProjectManuscript('m1');
+    expect(getActiveProjectPaper()?.completedSteps.has('problem_and_claims')).toBe(true);
+
+    // Refresh for ov1 aborted/ignored after switching to ov2
+    const pending: Array<{ url: string; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return new Promise<Response>(resolve => pending.push({ url, resolve }));
+    }));
+
+    const refreshP = refreshActiveProjectPaper();
+    setActiveProjectPaper(ov2, { manuscriptId: 'm9' });
+    pending[0].resolve(new Response(JSON.stringify(ov1), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    expect(await refreshP).toBeNull();
+    expect(getActiveProjectPaper()?.overview.project_id).toBe('2222000000000002');
+
+    // Rapid applyProjectPaperHandoff: A resolves after B -> B stays active
+    clearPaperProjectOverviewCaches();
+    resetProjectPaperBridgeMemory();
+    pending.length = 0;
+    registry.paperMode = true;
+    document.body.innerHTML = '<div id="paperPdfViewer"></div><div id="paperModeContainer"><div class="paper-pdf-toolbar"></div></div>';
+    const hA = applyProjectPaperHandoff({ projectPath: '/proj/1' });
+    const hB = applyProjectPaperHandoff({ projectPath: '/proj/2' });
+    pending[1].resolve(new Response(JSON.stringify(ov2), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await hB;
+    pending[0].resolve(new Response(JSON.stringify(ov1), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await hA;
+    expect(getActiveProjectPaper()?.overview.project_id).toBe('2222000000000002');
+
+    // showProjectSourceOnlyLanding clears stale page count & renders landing
+    registry._paperTotalPages = 48;
+    showProjectSourceOnlyLanding(makeManuscript({ compile_status: 'source_only', pdf_url: null, page_count: 0 }));
+    expect(registry._paperTotalPages).toBe(0);
+    expect(document.querySelector('[data-project-source-only="true"]')).not.toBeNull();
   });
 });

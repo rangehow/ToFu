@@ -122,6 +122,11 @@ export interface PaperManuscriptOverview {
   check_health: PaperCheckHealth;
   recent_changes: PaperRecentChanges;
   reading_guide: ReadingGuideStep[];
+  /** Optional classification emitted by newer backend versions. */
+  kind?: string;
+  role?: string;
+  category?: string;
+  is_auxiliary?: boolean;
 }
 
 export interface PaperProjectOverview {
@@ -154,12 +159,54 @@ export interface PaperProjectSummary {
   manuscript_count: number;
 }
 
+export type PaperOverviewFetchResult =
+  | { status: 'ok'; data: PaperProjectOverview }
+  | { status: 'aborted' }
+  | { status: 'error'; message: string };
+
+interface SharedFlight<T> {
+  promise: Promise<T>;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+}
+
 const overviewCache = new Map<string, PaperProjectOverview>();
-const overviewInflight = new Map<string, Promise<PaperProjectOverview | null>>();
+const overviewInflight = new Map<string, SharedFlight<PaperOverviewFetchResult>>();
 const thumbnailCache = new Map<string, string>();
-const thumbnailInflight = new Map<string, Promise<string | null>>();
+const thumbnailInflight = new Map<string, SharedFlight<string | null>>();
 let cachedProjectList: PaperProjectSummary[] | null = null;
-let inflightProjectList: Promise<PaperProjectSummary[]> | null = null;
+let inflightProjectList: SharedFlight<PaperProjectSummary[]> | null = null;
+
+function awaitSharedFlight<T>(
+  flight: SharedFlight<T>,
+  signal: AbortSignal | undefined,
+  onAbortValue: T,
+  onLastAbort?: () => void,
+): Promise<T> {
+  if (signal?.aborted) return Promise.resolve(onAbortValue);
+  flight.waiters += 1;
+  return new Promise<T>((resolve) => {
+    let done = false;
+    const finish = (value: T, aborted: boolean) => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener('abort', onAbort);
+      flight.waiters = Math.max(0, flight.waiters - 1);
+      if (aborted && !flight.settled && flight.waiters === 0) {
+        flight.controller.abort();
+        onLastAbort?.();
+      }
+      resolve(value);
+    };
+    const onAbort = () => finish(onAbortValue, true);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    flight.promise.then(
+      (value) => finish(value, false),
+      () => finish(onAbortValue, false),
+    );
+  });
+}
 
 function normalizeKey(projectPath: string): string {
   return projectPath.trim().replace(/[/\\]+$/, '');
@@ -193,6 +240,13 @@ export function getCachedPdfThumbnail(pdfUrl: string): string | null {
 }
 
 export function clearPaperProjectOverviewCaches(): void {
+  for (const flight of overviewInflight.values()) {
+    try { flight.controller.abort(); } catch { /* ignore */ }
+  }
+  for (const flight of thumbnailInflight.values()) {
+    try { flight.controller.abort(); } catch { /* ignore */ }
+  }
+  try { inflightProjectList?.controller.abort(); } catch { /* ignore */ }
   overviewCache.clear();
   overviewInflight.clear();
   thumbnailCache.clear();
@@ -201,82 +255,130 @@ export function clearPaperProjectOverviewCaches(): void {
   inflightProjectList = null;
 }
 
-export async function fetchProjectPaperOverview(
+export async function fetchProjectPaperOverviewResult(
   projectPathOrId: string,
   options: { force?: boolean; signal?: AbortSignal } = {},
-): Promise<PaperProjectOverview | null> {
+): Promise<PaperOverviewFetchResult> {
   const key = normalizeKey(projectPathOrId);
-  if (!key) return null;
+  if (!key) return { status: 'error', message: 'Empty project identifier' };
+  if (options.signal?.aborted) return { status: 'aborted' };
+
   if (!options.force) {
     const cached = overviewCache.get(key);
-    if (cached) return cached;
-    const active = overviewInflight.get(key);
-    if (active) return active;
+    if (cached) return { status: 'ok', data: cached };
+    const existing = overviewInflight.get(key);
+    if (existing && !existing.controller.signal.aborted) {
+      return awaitSharedFlight(existing, options.signal, { status: 'aborted' }, () => {
+        if (overviewInflight.get(key) === existing) overviewInflight.delete(key);
+      });
+    }
   }
 
   const isHexId = /^[0-9a-f]{16}$/i.test(key);
   const segment = isHexId ? key : encodeProjectIdSegment(key);
   const query = isHexId ? undefined : { path: key };
+  const controller = new AbortController();
 
-  const task = (async (): Promise<PaperProjectOverview | null> => {
+  const flight: SharedFlight<PaperOverviewFetchResult> = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: Promise.resolve({ status: 'aborted' }),
+  };
+
+  flight.promise = (async (): Promise<PaperOverviewFetchResult> => {
     try {
       const data = await transportRequest<PaperProjectOverview | null>(
         `/api/v4/projects/${encodeURIComponent(segment)}/paper-overview`,
         {
           method: 'GET',
           ...(query ? { query } : {}),
-          signal: options.signal,
+          signal: controller.signal,
           onError: 'null',
         },
       );
+      if (controller.signal.aborted) return { status: 'aborted' };
       if (!data || typeof data !== 'object' || typeof data.is_paper_project !== 'boolean') {
-        return null;
+        return { status: 'error', message: 'Invalid paper overview response' };
       }
       overviewCache.set(key, data);
       if (data.project_path) overviewCache.set(normalizeKey(data.project_path), data);
       if (data.project_id) overviewCache.set(data.project_id, data);
-      return data;
-    } catch {
-      return null;
+      return { status: 'ok', data };
+    } catch (err) {
+      if (controller.signal.aborted) return { status: 'aborted' };
+      return { status: 'error', message: err instanceof Error ? err.message : String(err ?? '') };
     } finally {
-      overviewInflight.delete(key);
+      flight.settled = true;
+      if (overviewInflight.get(key) === flight) overviewInflight.delete(key);
     }
   })();
 
-  overviewInflight.set(key, task);
-  return task;
+  overviewInflight.set(key, flight);
+  return awaitSharedFlight(flight, options.signal, { status: 'aborted' }, () => {
+    if (overviewInflight.get(key) === flight) overviewInflight.delete(key);
+  });
+}
+
+export async function fetchProjectPaperOverview(
+  projectPathOrId: string,
+  options: { force?: boolean; signal?: AbortSignal } = {},
+): Promise<PaperProjectOverview | null> {
+  const result = await fetchProjectPaperOverviewResult(projectPathOrId, options);
+  return result.status === 'ok' ? result.data : null;
 }
 
 export async function fetchPaperProjectsList(
   options: { force?: boolean; signal?: AbortSignal } = {},
 ): Promise<PaperProjectSummary[]> {
+  if (options.signal?.aborted) return cachedProjectList ?? [];
   if (!options.force) {
     if (cachedProjectList) return cachedProjectList;
-    if (inflightProjectList) return inflightProjectList;
+    if (inflightProjectList && !inflightProjectList.controller.signal.aborted) {
+      const shared = inflightProjectList;
+      return awaitSharedFlight(shared, options.signal, cachedProjectList ?? [], () => {
+        if (inflightProjectList === shared) inflightProjectList = null;
+      });
+    }
   }
 
-  const task = (async (): Promise<PaperProjectSummary[]> => {
+  const controller = new AbortController();
+  const flight: SharedFlight<PaperProjectSummary[]> = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: Promise.resolve([]),
+  };
+
+  flight.promise = (async (): Promise<PaperProjectSummary[]> => {
     try {
       const data = await transportRequest<{ projects?: PaperProjectSummary[] } | null>(
         '/api/v4/paper/projects',
         {
           method: 'GET',
-          signal: options.signal,
+          signal: controller.signal,
           onError: 'null',
         },
       );
-      const list = Array.isArray(data?.projects) ? data.projects : [];
-      cachedProjectList = list;
-      return list;
+      if (controller.signal.aborted) return cachedProjectList ?? [];
+      if (!data || !Array.isArray(data.projects)) {
+        // Do not poison cache with an empty list on transient transport failures.
+        return cachedProjectList ?? [];
+      }
+      cachedProjectList = data.projects;
+      return data.projects;
     } catch {
       return cachedProjectList ?? [];
     } finally {
-      inflightProjectList = null;
+      flight.settled = true;
+      if (inflightProjectList === flight) inflightProjectList = null;
     }
   })();
 
-  inflightProjectList = task;
-  return task;
+  inflightProjectList = flight;
+  return awaitSharedFlight(flight, options.signal, cachedProjectList ?? [], () => {
+    if (inflightProjectList === flight) inflightProjectList = null;
+  });
 }
 
 export async function fetchProjectPaperSourceText(
@@ -316,32 +418,52 @@ export function resolvePaperAssetUrl(url: string | null | undefined): string {
 
 /**
  * Render Page 1 of an authenticated PDF into a cached data URL thumbnail via
- * `pdfjs-dist` (`ensurePdfJs`). Always destroys the temporary PDF document so
- * zero worker/canvas memory leaks across project switches.
+ * `pdfjs-dist` (`ensurePdfJs`). Always destroys the loading task and temporary
+ * PDF document so zero worker/canvas memory leaks across project switches.
  */
 export async function renderPdfCoverThumbnail(
   rawPdfUrl: string,
   targetWidthPx = 220,
+  signal?: AbortSignal,
 ): Promise<string | null> {
-  if (!rawPdfUrl) return null;
+  if (!rawPdfUrl || signal?.aborted) return null;
   const url = resolvePaperAssetUrl(rawPdfUrl);
   const cached = thumbnailCache.get(url);
   if (cached) return cached;
-  const active = thumbnailInflight.get(url);
-  if (active) return active;
+  const existing = thumbnailInflight.get(url);
+  if (existing && !existing.controller.signal.aborted) {
+    return awaitSharedFlight(existing, signal, null, () => {
+      if (thumbnailInflight.get(url) === existing) thumbnailInflight.delete(url);
+    });
+  }
 
-  const task = (async (): Promise<string | null> => {
+  const controller = new AbortController();
+  const flight: SharedFlight<string | null> = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: Promise.resolve(null),
+  };
+
+  flight.promise = (async (): Promise<string | null> => {
+    let loadingTask: { promise: Promise<any>; destroy?: () => Promise<void> | void } | null = null;
     let doc: { getPage(n: number): Promise<any>; destroy(): Promise<void> } | null = null;
+    const onAbort = () => {
+      try { void loadingTask?.destroy?.(); } catch { /* best effort */ }
+    };
+    controller.signal.addEventListener('abort', onAbort, { once: true });
     try {
       const pdfjs = await ensurePdfJs();
-      const loadingTask = pdfjs.getDocument({
+      if (controller.signal.aborted) return null;
+      loadingTask = pdfjs.getDocument({
         url,
         withCredentials: true,
         isEvalSupported: false,
       });
       doc = await loadingTask.promise;
-      if (!doc) return null;
+      if (!doc || controller.signal.aborted) return null;
       const page = await doc.getPage(1);
+      if (controller.signal.aborted) return null;
       const baseViewport = page.getViewport({ scale: 1 });
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const scale = Math.max(0.25, Math.min(2, (targetWidthPx * dpr) / Math.max(baseViewport.width, 1)));
@@ -353,6 +475,7 @@ export async function renderPdfCoverThumbnail(
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       await page.render({ canvasContext: ctx, viewport }).promise;
+      if (controller.signal.aborted) return null;
       const dataUrl = canvas.toDataURL('image/png');
       if (dataUrl && dataUrl.startsWith('data:image/')) {
         thumbnailCache.set(url, dataUrl);
@@ -362,15 +485,21 @@ export async function renderPdfCoverThumbnail(
     } catch {
       return null;
     } finally {
-      thumbnailInflight.delete(url);
+      controller.signal.removeEventListener('abort', onAbort);
+      flight.settled = true;
+      if (thumbnailInflight.get(url) === flight) thumbnailInflight.delete(url);
       if (doc) {
         try { await doc.destroy(); } catch { /* best effort cleanup */ }
+      } else if (loadingTask?.destroy) {
+        try { await loadingTask.destroy(); } catch { /* best effort cleanup */ }
       }
     }
   })();
 
-  thumbnailInflight.set(url, task);
-  return task;
+  thumbnailInflight.set(url, flight);
+  return awaitSharedFlight(flight, signal, null, () => {
+    if (thumbnailInflight.get(url) === flight) thumbnailInflight.delete(url);
+  });
 }
 
 /** Synthesize clean plain-text context from a structured manuscript overview so

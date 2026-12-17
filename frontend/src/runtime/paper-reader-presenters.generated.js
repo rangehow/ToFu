@@ -1502,6 +1502,21 @@ Object.defineProperties(runtimeScope, {
     get: () => _paperHash,
     set: (value) => { _paperHash = String(value || ''); },
   },
+  _paperFileName: {
+    configurable: true,
+    get: () => _paperFileName,
+    set: (value) => { _paperFileName = String(value || ''); },
+  },
+  _paperPdfUrl: {
+    configurable: true,
+    get: () => _paperPdfUrl,
+    set: (value) => { _paperPdfUrl = String(value || ''); },
+  },
+  _paperTotalPages: {
+    configurable: true,
+    get: () => _paperTotalPages,
+    set: (value) => { _paperTotalPages = Number(value) || 0; },
+  },
 });
 
 // localStorage key holding a pending "regenerate in progress for (paperHash,

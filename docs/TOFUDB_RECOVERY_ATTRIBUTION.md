@@ -64,6 +64,33 @@ every block adds unbounded output proportional to recovery; treating unfinished
 stages as zero hides the location of failure. The single existing open owner
 provides the needed interval without any new execution path.
 
+## Reopening an embedded store
+
+An embedded store may have only an active WAL and loose blocks. Such a store
+used to build per-reference lookup tables even when CONTROL named neither
+a history catalog nor a packed payload catalog. The WAL reader also copied
+each payload from frame scratch into a second allocation.
+
+Read each bounded frame into a fixed header and trailer and its final owned
+payload. Compare the complete header with the canonical encoding of the
+expected sequence, parent and length. Check both length fields, CRC32C and
+BLAKE3 before accepting the record. An I/O error still propagates even when
+the frame header is damaged. The durable witness still decides whether an
+invalid suffix prevents opening the store or can be truncated.
+
+Only a named catalog needs a prepass to select IDs for lookup. Without
+either catalog, `selected_recovery_ids` is zero even when the WAL carries
+blocks. Replay still checks each payload hash, resolves identifier-only
+references and stages every loose-file sync obligation. The pending map
+allocates bytes only for a vacant content ID. Entity overlay replay loads and
+verifies the root once through the new page cache, including complete roots.
+
+Skipping the WAL scan on a clean shutdown would hide post-close damage.
+The CONTROL catch-up on close and its durability barrier remain necessary.
+The `startup_integrity` integration suite with `recovery-profile` checks
+catalog selection. WAL framing tests cover checksum-valid malformed headers,
+bad trailers and preservation of acknowledged bytes.
+
 ## Replay buffer ownership
 
 Problem: recovery retained every scanned WAL frame while cloning each admitted

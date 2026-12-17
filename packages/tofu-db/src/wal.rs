@@ -1155,63 +1155,6 @@ pub(crate) fn calculate_record_hash(
     Ok(calculate_frame_checksums(&header, payload).1)
 }
 
-fn decode_body(
-    body: &[u8],
-    expected_sequence: u64,
-    expected_parent: [u8; 32],
-    end_offset: u64,
-) -> io::Result<WalRecord> {
-    if body.len() < FIXED_BODY_BYTES || &body[..8] != MAGIC {
-        return Err(invalid_data("invalid WAL record header"));
-    }
-    let version_bytes: [u8; 4] = body[8..12]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL record version"))?;
-    let sequence_bytes: [u8; 8] = body[12..20]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL record sequence"))?;
-    let parent_hash: [u8; 32] = body[20..52]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL record parent hash"))?;
-    let payload_len_bytes: [u8; 4] = body[52..56]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL record payload length"))?;
-    let version = u32::from_le_bytes(version_bytes);
-    let sequence = u64::from_le_bytes(sequence_bytes);
-    let payload_len = u32::from_le_bytes(payload_len_bytes) as usize;
-    if version != FORMAT_VERSION || sequence != expected_sequence || parent_hash != expected_parent
-    {
-        return Err(invalid_data(
-            "WAL version, sequence, or parent witness mismatch",
-        ));
-    }
-    if payload_len > MAX_TRANSACTION_BYTES || 56 + payload_len + 4 + 32 != body.len() {
-        return Err(invalid_data("invalid WAL payload length"));
-    }
-    let crc_offset = 56 + payload_len;
-    let crc_bytes: [u8; 4] = body[crc_offset..crc_offset + 4]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL CRC32C slice"))?;
-    let stored_crc = u32::from_le_bytes(crc_bytes);
-    if crc32c::crc32c(&body[..crc_offset]) != stored_crc {
-        return Err(invalid_data("WAL CRC32C mismatch"));
-    }
-    let hash_offset = crc_offset + 4;
-    let stored_hash: [u8; 32] = body[hash_offset..]
-        .try_into()
-        .map_err(|_| invalid_data("invalid WAL BLAKE3 slice"))?;
-    if *blake3::hash(&body[..hash_offset]).as_bytes() != stored_hash {
-        return Err(invalid_data("WAL BLAKE3 mismatch"));
-    }
-    Ok(WalRecord {
-        sequence,
-        parent_hash,
-        record_hash: stored_hash,
-        payload: body[56..crc_offset].to_vec(),
-        end_offset,
-    })
-}
-
 impl ActiveLog {
     pub fn initialize(data_dir: &Path) -> io::Result<Self> {
         Self::initialize_generation_with_vfs(data_dir, 1, Arc::new(RealVfs))
@@ -1629,7 +1572,6 @@ impl ActiveLog {
             )));
         }
         let mut reader = reader::buffered_reader_from(self.file.as_mut(), start_offset, file_len);
-        let mut frame = Vec::new();
         let mut offset = start_offset;
         let mut previous_sequence = checkpoint_sequence;
         let mut parent = checkpoint_hash;
@@ -1656,41 +1598,41 @@ impl ActiveLog {
                 invalid_tail = true;
                 break;
             }
-            // Allocate only after the existing per-record framing bound has
-            // passed. Read-ahead and this scratch frame are independent of
-            // the accumulated durable backlog's length.
-            frame.resize(body_len + 4, 0);
-            std::io::Read::read_exact(&mut reader, &mut frame)?;
-            let Ok(suffix_bytes): Result<[u8; 4], _> = frame[body_len..].try_into() else {
+            // Read directly into the final owned payload. The outer
+            // length is already bounded above and below. Consume the
+            // complete frame before treating metadata damage as a tail,
+            // so a VFS error still propagates instead of truncating it.
+            let mut header = [0; HASH_HEADER_BYTES];
+            let mut payload = vec![0; body_len - FIXED_BODY_BYTES];
+            let mut trailer = [0; FRAME_TRAILER_BYTES];
+            std::io::Read::read_exact(&mut reader, &mut header)?;
+            std::io::Read::read_exact(&mut reader, &mut payload)?;
+            std::io::Read::read_exact(&mut reader, &mut trailer)?;
+            let Some(sequence) = previous_sequence.checked_add(1) else {
                 invalid_tail = true;
                 break;
             };
-            let suffix = u32::from_le_bytes(suffix_bytes) as usize;
-            if suffix != body_len {
+            if trailer[36..] != prefix
+                || header != record_hash_header(sequence, parent, payload.len())?
+            {
                 invalid_tail = true;
                 break;
             }
-            let Some(expected_sequence) = previous_sequence.checked_add(1) else {
+            let (crc, record_hash) = calculate_frame_checksums(&header, &payload);
+            if trailer[..4] != crc.to_le_bytes() || trailer[4..36] != record_hash {
                 invalid_tail = true;
                 break;
-            };
-            match decode_body(
-                &frame[..body_len],
-                expected_sequence,
-                parent,
-                offset + total_len as u64,
-            ) {
-                Ok(record) => {
-                    parent = record.record_hash;
-                    previous_sequence = record.sequence;
-                    records.push(record);
-                    offset += total_len as u64;
-                }
-                Err(_) => {
-                    invalid_tail = true;
-                    break;
-                }
             }
+            offset += total_len as u64;
+            records.push(WalRecord {
+                sequence,
+                parent_hash: parent,
+                record_hash,
+                payload,
+                end_offset: offset,
+            });
+            parent = record_hash;
+            previous_sequence = sequence;
         }
         drop(reader);
         let recovered_sequence = records
@@ -1843,6 +1785,47 @@ mod tests {
         let log = ActiveLog::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
         vfs.arm_fault(None).unwrap();
         (vfs, log)
+    }
+
+    #[test]
+    fn recovery_checks_the_entire_frame_before_admitting_a_record() {
+        let (_, mut log) = durable_simulated_log();
+        let first = log.append(1, [0; 32], b"prefix").unwrap();
+        let boundary = log.len();
+        let (valid, _) = encode(2, first, b"suffix").unwrap();
+        let trailer = valid.len() - FRAME_TRAILER_BYTES;
+        // With recomputed checksums, wrong magic, version, sequence,
+        // parent and embedded length must still fail admission.
+        for offset in [
+            4,
+            12,
+            16,
+            24,
+            56,
+            FRAME_PREFIX_BYTES,
+            trailer,
+            trailer + 4,
+            trailer + 36,
+        ] {
+            let mut frame = valid.clone();
+            frame[offset] ^= 1;
+            if offset < FRAME_PREFIX_BYTES {
+                let crc = crc32c::crc32c(&frame[4..trailer]);
+                frame[trailer..trailer + 4].copy_from_slice(&crc.to_le_bytes());
+                let hash = blake3::hash(&frame[4..trailer + 4]);
+                frame[trailer + 4..trailer + 36].copy_from_slice(hash.as_bytes());
+            }
+            log.file.write_all_at(boundary, &frame).unwrap();
+            assert_eq!(
+                log.recover(2).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(log.file.len().unwrap(), boundary + frame.len() as u64);
+            let recovered = log.recover(1).unwrap();
+            assert_eq!(recovered.records.len(), 1, "offset={offset}");
+            assert_eq!(recovered.truncated_bytes, frame.len() as u64);
+            assert_eq!(log.file.len().unwrap(), boundary);
+        }
     }
 
     #[test]

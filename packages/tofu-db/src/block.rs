@@ -735,12 +735,14 @@ impl PendingBlocks {
         self.staged_order.remove(&id);
     }
 
-    fn insert_staged(&mut self, id: BlockId, payload: Arc<Vec<u8>>) -> bool {
-        if self.payloads.contains_key(&id) {
+    fn insert_staged(&mut self, id: BlockId, payload: DeferredBlockInput<'_>) -> bool {
+        // The same carried content may occur in many records. Let the
+        // pending map itself deduplicate before taking ownership of bytes.
+        let std::collections::btree_map::Entry::Vacant(slot) = self.payloads.entry(id) else {
             return false;
-        }
+        };
         self.staged_bytes = self.staged_bytes.saturating_add(payload.len() as u64);
-        self.payloads.insert(id, payload);
+        slot.insert(payload.into_shared());
         self.next_stage_seq = self.next_stage_seq.wrapping_add(1);
         self.staged_order.entry(id).or_insert(self.next_stage_seq);
         true
@@ -3216,7 +3218,7 @@ impl BlockStore {
             return Ok(());
         }
         let payload_len = payload.len();
-        if pending.insert_staged(id, payload.into_shared()) {
+        if pending.insert_staged(id, payload) {
             self.sync_pending_count(&pending);
             self.blocks_staged.fetch_add(1, Ordering::Relaxed);
             self.bytes_staged.fetch_add(

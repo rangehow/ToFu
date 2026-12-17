@@ -1769,6 +1769,8 @@ fn session_cookie_redirect(uri: &Uri, token: &str) -> Response<BoxBody> {
     ) else {
         let mut resp = Response::new(full_body(Bytes::new()));
         *resp.status_mut() = StatusCode::BAD_REQUEST;
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return resp;
     };
     let mut resp = Response::new(full_body(Bytes::new()));
@@ -1872,6 +1874,19 @@ mod tests {
         let cookie = resp.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
         assert!(cookie.starts_with("tofu_session=tofu_admin_abc;"));
         assert!(cookie.contains("HttpOnly"));
+    }
+
+    #[test]
+    fn session_cookie_redirect_bad_request_sets_no_store() {
+        let uri: Uri = "/?token=bad".parse().unwrap();
+        let resp = session_cookie_redirect(&uri, "bad\r\nSet-Cookie: evil=1");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+        assert!(resp.headers().get(SET_COOKIE).is_none());
+        assert!(resp.headers().get(LOCATION).is_none());
     }
 
     #[test]

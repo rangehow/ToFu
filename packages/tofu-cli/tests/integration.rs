@@ -1903,6 +1903,95 @@ fn ctl_start_forwards_native_listener_and_reports_its_port_on_duplicate_start() 
 }
 
 #[test]
+fn ctl_start_verifies_an_explicit_worker_data_directory() {
+    let project = TempDir::new("start-data-directory");
+    init_fake_project(project.path());
+    let project_path = fs::canonicalize(project.path()).unwrap();
+    let original = project_path.join("original/data");
+    let requested = project_path.join("requested/data");
+    fs::create_dir_all(&original).unwrap();
+    let starting_new_worker = Arc::new(AtomicBool::new(false));
+    let omit_directory = Arc::new(AtomicBool::new(false));
+    let server = MockHttpServer::start({
+        let original = original.clone();
+        let starting_new_worker = Arc::clone(&starting_new_worker);
+        let omit_directory = Arc::clone(&omit_directory);
+        move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/start") if starting_new_worker.load(Ordering::SeqCst) => (
+                200,
+                json!({"ok": true, "launcherPid": 1001, "observed": "starting"}),
+            ),
+            ("POST", "/start") => (
+                200,
+                json!({
+                    "ok": true, "alreadyRunning": true, "observed": "starting",
+                    "workerDataDir": original, "launcherPid": 1001,
+                }),
+            ),
+            ("GET", "/status") => {
+                let mut status = json!({
+                    "ok": true, "observed": "running", "running": true, "liveness": true,
+                    "ready": true, "storageReady": true, "pid": 1002, "port": 15999,
+                });
+                if !omit_directory.load(Ordering::SeqCst) {
+                    status["workerDataDir"] = json!(original);
+                }
+                (200, status)
+            }
+            _ => (404, json!({"ok": false})),
+        }
+    });
+    let start = |args: &[&str], directory: Option<&str>| {
+        let mut command = Command::new(tofu_bin());
+        command
+            .args(["ctl", "start", "--json", "--project"])
+            .arg(&project_path)
+            .args(["--supervisor-port", &server.port.to_string()])
+            .args(args)
+            .env_remove("TOFU_DATA_DIR");
+        if let Some(directory) = directory {
+            command.env("TOFU_DATA_DIR", directory);
+        }
+        let output = command.output().unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), status)
+    };
+
+    for args in [&["--no-wait"][..], &["--wait", "2"][..]] {
+        let (code, status) = start(args, Some("requested/data"));
+        assert_eq!(code, Some(1), "{status}");
+        assert_eq!(status["ok"], false);
+        assert_eq!(status["workerDataDir"], json!(original));
+        assert_eq!(status["requestedWorkerDataDir"], json!(requested));
+    }
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "known mismatches should finish before polling"
+    );
+    assert_eq!(start(&["--wait", "2"], None).0, Some(0));
+    assert_eq!(start(&["--wait", "2"], Some("original/data")).0, Some(0));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(project_path.join("original"), project_path.join("alias"))
+            .unwrap();
+        assert_eq!(start(&["--wait", "2"], Some("alias/data")).0, Some(0));
+    }
+
+    starting_new_worker.store(true, Ordering::SeqCst);
+    let (code, status) = start(&["--wait", "2"], Some("requested/data"));
+    assert_eq!(code, Some(1), "{status}");
+    assert_eq!(status["requestedWorkerDataDir"], json!(requested));
+    assert_eq!(status["workerDataDir"], json!(original));
+
+    omit_directory.store(true, Ordering::SeqCst);
+    let (code, status) = start(&["--wait", "2"], Some("original/data"));
+    assert_eq!(code, Some(1), "{status}");
+    assert!(status["error"].as_str().unwrap().contains("did not report"));
+    assert_eq!(start(&["--no-wait"], Some("original/data")).0, Some(0));
+}
+
+#[test]
 fn ctl_start_wait_distinguishes_queued_maintenance_from_readiness() {
     let project = TempDir::new("start-maintenance");
     init_fake_project(project.path());

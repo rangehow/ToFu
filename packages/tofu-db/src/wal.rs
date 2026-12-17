@@ -1,6 +1,7 @@
 //! Append-only commit log with bounded frames, CRC32C, and BLAKE3 chaining.
 
-use std::io;
+use std::borrow::Cow;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1567,31 +1568,49 @@ impl ActiveLog {
                 invalid_tail = true;
                 break;
             }
-            // Read directly into the final owned payload. The outer
-            // length is already bounded above and below. Consume the
-            // complete frame before treating metadata damage as a tail,
-            // so a VFS error still propagates instead of truncating it.
-            let mut header = [0; HASH_HEADER_BYTES];
-            let mut payload = vec![0; body_len - FIXED_BODY_BYTES];
-            let mut trailer = [0; FRAME_TRAILER_BYTES];
-            std::io::Read::read_exact(&mut reader, &mut header)?;
-            std::io::Read::read_exact(&mut reader, &mut payload)?;
-            std::io::Read::read_exact(&mut reader, &mut trailer)?;
+            // Check the exact contiguous bytes on disk. Most frames can
+            // borrow the existing read-ahead window. When a frame straddles
+            // it, read the entire remainder before classifying damage so
+            // that a VFS error still takes precedence over tail truncation.
+            let remaining = body_len + prefix.len();
+            let frame = if let Some(bytes) = reader.fill_buf()?.get(..remaining) {
+                Cow::Borrowed(bytes)
+            } else {
+                let mut bytes = vec![0; remaining];
+                std::io::Read::read_exact(&mut reader, &mut bytes)?;
+                Cow::Owned(bytes)
+            };
             let Some(sequence) = previous_sequence.checked_add(1) else {
                 invalid_tail = true;
                 break;
             };
-            if trailer[36..] != prefix
-                || header != record_hash_header(sequence, parent, payload.len())?
+            let payload_len = body_len - FIXED_BODY_BYTES;
+            let crc_at = HASH_HEADER_BYTES + payload_len;
+            let hash_at = crc_at + 4;
+            if frame[body_len..] != prefix
+                || frame[..HASH_HEADER_BYTES] != record_hash_header(sequence, parent, payload_len)?
+                || frame[crc_at..hash_at] != crc32c::crc32c(&frame[..crc_at]).to_le_bytes()
             {
                 invalid_tail = true;
                 break;
             }
-            let (crc, record_hash) = calculate_frame_checksums(&header, &payload);
-            if trailer[..4] != crc.to_le_bytes() || trailer[4..36] != record_hash {
+            let record_hash = *blake3::hash(&frame[..hash_at]).as_bytes();
+            if frame[hash_at..body_len] != record_hash {
                 invalid_tail = true;
                 break;
             }
+            let payload = match frame {
+                Cow::Borrowed(bytes) => {
+                    let payload = bytes[HASH_HEADER_BYTES..crc_at].to_vec();
+                    reader.consume(remaining);
+                    payload
+                }
+                Cow::Owned(mut bytes) => {
+                    bytes.copy_within(HASH_HEADER_BYTES..crc_at, 0);
+                    bytes.truncate(payload_len);
+                    bytes
+                }
+            };
             offset += total_len as u64;
             records.push(WalRecord {
                 sequence,
@@ -1972,6 +1991,40 @@ mod tests {
         assert!(barrier
             .wait_witness(&witness, std::time::Instant::now())
             .is_err());
+    }
+
+    #[test]
+    fn recovery_preserves_frames_across_every_section_of_the_read_ahead_boundary() {
+        let window = crate::generated_tofudb_ir::WAL_RECOVERY_READ_BUFFER_BYTES;
+        let tail = b"second";
+        let crc = FRAME_PREFIX_BYTES + tail.len();
+        let frame_len = crc + FRAME_TRAILER_BYTES;
+        for split in [
+            0,
+            1,
+            4,
+            5,
+            FRAME_PREFIX_BYTES,
+            crc - 1,
+            crc + 1,
+            crc + 5,
+            frame_len - 1,
+            frame_len,
+        ] {
+            let (_, mut log) = durable_simulated_log();
+            let prefix = vec![0x5a; window - split - FRAME_PREFIX_BYTES - FRAME_TRAILER_BYTES];
+            let first = log.append(1, [0; 32], &prefix).unwrap();
+            let second = log.append(2, first, tail).unwrap();
+            let last = log.append(3, second, b"").unwrap();
+            let recovery = log.scan(0, [0; 32], 3).unwrap();
+            assert_eq!(recovery.records.len(), 3, "split={split}");
+            assert_eq!(recovery.records[0].payload, prefix);
+            assert_eq!(recovery.records[1].payload, tail);
+            assert_eq!(recovery.records[1].record_hash, second);
+            assert!(recovery.records[2].payload.is_empty());
+            assert_eq!(recovery.records[2].record_hash, last);
+            assert_eq!(recovery.records[2].end_offset, log.len());
+        }
     }
 
     #[test]

@@ -14,6 +14,33 @@ fn prepared_rotation_publication(engine: &mut Engine) -> Box<PreparedRotationPub
 }
 
 #[test]
+fn sealed_prefix_finishes_immutable_files_before_reserving_control() {
+    let (vfs, mut engine) = initialized_simulated_engine();
+    engine.attach_rotation_driver();
+    engine.commit_transaction(b"old", &[b"old payload"]).unwrap();
+    let snapshot = generation_snapshot(&mut engine);
+    engine.commit_transaction(b"new", &[b"new payload"]).unwrap();
+    let outcome = encode_rotation_segments(&snapshot);
+    vfs.arm_fault(None).unwrap();
+    let publication = engine.prepare_rotation_publication(snapshot, outcome).unwrap();
+    let RotationPublication::Prepared(prepared) = publication else {
+        panic!("sealed rotation must prepare publication")
+    };
+    let result = publish_rotation_publication(&prepared);
+    let trace = vfs.trace().unwrap();
+    engine.finish_rotation_publication(prepared, result).unwrap();
+    assert_eq!(trace.iter().filter(|&&op| op == Operation::Write).count(), 1);
+    assert!(!trace.contains(&Operation::Rename));
+    assert!(!trace.contains(&Operation::SyncDirectory));
+    let image = Arc::new(vfs.fork_durable().unwrap());
+    let recovered = Engine::open_with_vfs(Path::new("/data"), image).unwrap();
+    assert_eq!(recovered.state.checkpoint_sequence, 1);
+    assert_eq!(recovered.state.durable_sequence, 2);
+    assert_eq!(recovered.read_block(BlockId::for_payload(b"old payload")).unwrap(), b"old payload");
+    assert_eq!(recovered.read_block(BlockId::for_payload(b"new payload")).unwrap(), b"new payload");
+}
+
+#[test]
 fn rotation_publication_preparation_has_no_io_and_preserves_newer_successor_state() {
     for normal in [false, true] {
         let (vfs, mut engine) = initialized_simulated_engine();
@@ -49,6 +76,7 @@ fn rotation_publication_preparation_has_no_io_and_preserves_newer_successor_stat
         engine
             .finish_rotation_publication(prepared, published)
             .unwrap();
+        assert_eq!(engine.state.generation, newest.generation + 1);
         assert_eq!(engine.state.durable_sequence, newest.durable_sequence);
         assert_eq!(engine.state.root_hash, newest.root_hash);
         assert_eq!(
@@ -87,21 +115,35 @@ fn rotation_publication_every_io_fault_keeps_acknowledged_predecessor_and_succes
     seed.crash().unwrap();
     let perform = |engine: &mut Engine, vfs: &DeterministicVfs| {
         engine.attach_rotation_driver();
-        let prepared = prepared_rotation_publication(engine);
+        let snapshot = generation_snapshot(engine);
         engine
             .commit_transaction(b"concurrent", &[b"new payload"])
             .unwrap();
         vfs.arm_fault(None).unwrap();
-        prepared
+        snapshot
+    };
+    // Include all immutable writes in the fault matrix even when their
+    // preparation finishes before the CONTROL lane is reserved.
+    let publish = |engine: &mut Engine, snapshot: Box<PreparedRotationCheckpoint>| -> io::Result<()> {
+        let outcome = encode_rotation_segments(&snapshot);
+        let prepared = match engine.prepare_rotation_publication(snapshot, outcome)? {
+            RotationPublication::Prepared(prepared) => prepared,
+            RotationPublication::Complete(_) => panic!("expected a sealed prefix"),
+        };
+        let outcome = publish_rotation_publication(&prepared);
+        let failed = outcome.is_err();
+        let result = engine.finish_rotation_publication(prepared, outcome);
+        if failed {
+            assert!(result.is_err());
+        }
+        result.map(|_| ())
     };
     let sample = Arc::new(seed.fork_durable().unwrap());
     let mut engine = Engine::open_with_vfs(Path::new("/data"), sample.clone()).unwrap();
-    let prepared = perform(&mut engine, &sample);
-    let outcome = publish_rotation_publication(&prepared);
+    let snapshot = perform(&mut engine, &sample);
+    publish(&mut engine, snapshot).unwrap();
     let trace = sample.trace().unwrap();
-    engine
-        .finish_rotation_publication(prepared, outcome)
-        .unwrap();
+    assert!(trace.contains(&Operation::Rename));
     let mut cases = 0;
     for (index, operation) in trace.iter().enumerate() {
         let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::Other)];
@@ -117,22 +159,19 @@ fn rotation_publication_every_io_fault_keeps_acknowledged_predecessor_and_succes
         for action in actions {
             let vfs = Arc::new(seed.fork_durable().unwrap());
             let mut engine = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
-            let prepared = perform(&mut engine, &vfs);
+            let snapshot = perform(&mut engine, &vfs);
             let occurrence = trace[..=index]
                 .iter()
                 .filter(|candidate| *candidate == operation)
                 .count();
             vfs.arm_operation_fault(*operation, occurrence, action)
                 .unwrap();
-            let outcome = publish_rotation_publication(&prepared);
-            let failed = outcome.is_err();
-            let result = engine.finish_rotation_publication(prepared, outcome);
+            let result = publish(&mut engine, snapshot);
             assert!(
                 vfs.operation_fault_fired().unwrap(),
                 "fault {index} {operation:?} must fire"
             );
-            if failed {
-                assert!(result.is_err());
+            if result.is_err() {
                 assert!(engine.is_restart_required());
             }
             std::mem::forget(engine);
@@ -1283,7 +1322,7 @@ fn rotation_publication_skips_unchanged_history_manifest_pages() {
         .commit_transaction(b"rot-1", &[b"payload-1"])
         .unwrap();
     let prepared1 = prepared_rotation_publication(&mut engine);
-    assert!(prepared1.present_manifest_pages.is_empty());
+    assert!(prepared1.snapshot.as_ref().unwrap().present_manifest_pages.is_empty());
     let outcome1 = publish_rotation_publication(&prepared1);
     engine
         .finish_rotation_publication(prepared1, outcome1)
@@ -1299,6 +1338,7 @@ fn rotation_publication_skips_unchanged_history_manifest_pages() {
     let prepared2 = prepared_rotation_publication(&mut engine);
     assert!(
         prepared2
+            .snapshot.as_ref().unwrap()
             .present_manifest_pages
             .contains(&first_manifest_id),
         "rotation publication must track previously durable manifest pages"

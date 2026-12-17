@@ -350,14 +350,32 @@ search projection, backup closed store, restore and salvage targets).
 - A failed directory sync can leave a new name visible across a process
   restart until power loss. When `put_loose` or a loose batch reuses a file,
   it verifies the bytes, syncs the file if recovery marked it and syncs its
-  containing directory before retiring the staged copy. A batch shares one
-  barrier per directory across all its new and reused names.
+  containing directory before retiring the staged copy. A freshly written
+  file satisfies its own recovery mark when its creating handle syncs.
+  A batch shares one barrier per directory across all new and reused names.
+- Primary shard creation within a loose batch shares one `blocks` root
+  barrier. On a VFS supporting concurrent publication, workers can write
+  and sync temporary files during that barrier. Every rename waits for it
+  to succeed. A failed root sync leaves the shard creation marks and
+  staged data intact so a retry can publish them safely.
 - After reopen, the first writer placing a file in a shard under `blocks`
-  or `blocks-overflow` syncs that root before using the shard. This covers
+  or `blocks-overflow` syncs that root before exposing the file. This covers
   every shard name inherited under that root. Concurrent writers reuse the
   successful barrier, and creating a new shard also satisfies it. Read-only
   opens avoid both syncs. This handles an interrupted directory creation
   without scanning all the shards or rewriting any verified files.
+- A complete `store-format.v1` slot can remain visible after its sync
+  failed. Open checks that slot for reader compatibility. The first writer
+  needing an inherited newer format confirms the file and its parent
+  directory before publishing a block or payload segment. Subsequent
+  writes at the confirmed versions use the in-memory watermarks. On a VFS
+  supporting concurrent publication, the temporary file can sync alongside
+  the format update or confirmation. Rename waits for both to succeed.
+- If the watermark is absent, opening either store scans the headers of
+  loose blocks, overflow blocks and payload segments before creating the
+  shared marker. Each file family contributes its highest observed version
+  and a witness path for newer formats. This keeps the compatibility check
+  accurate on later opens without another directory scan.
 - Reads, presence and dedupe probes try the shard directory, then, only for an
   overflowed shard and only after a miss, the overflow leaf. Listings (online
   GC scan, offline GC, backup prune, verify, salvage, temporary-file planning)

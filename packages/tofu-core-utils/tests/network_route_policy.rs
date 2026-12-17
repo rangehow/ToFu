@@ -127,19 +127,18 @@ fn durable_settings_and_scope_preserve_precedence_and_pool_credential_binding() 
             .iter()
             .map(|route| route.id.as_str())
             .collect::<Vec<_>>(),
-        ["direct", "pool:subscription:g4", "pool:global:g4", "env:g4"]
+        ["pool:subscription:g4", "pool:global:g4", "env:g4"]
     );
     assert_eq!(
         urls(&subscription),
         [
-            None,
             Some("http://user:symbol%40%3A%2F@subscriber.test:3128/"),
             Some("http://global.test:8118/"),
             Some("https://saved-override.test:8443/")
         ]
     );
-    assert_eq!(subscription[1].priority, 1);
-    assert_eq!(subscription[1].pool_id.as_deref(), Some("subscription"));
+    assert_eq!(subscription[0].priority, 0);
+    assert_eq!(subscription[0].pool_id.as_deref(), Some("subscription"));
 
     let known_provider = destination("https://chatgpt.com");
     let automatic = policy
@@ -157,6 +156,50 @@ fn durable_settings_and_scope_preserve_precedence_and_pool_credential_binding() 
         )
         .unwrap();
     assert_eq!(global[1].pool_id.as_deref(), Some("global"));
+}
+
+#[test]
+fn explicit_subscription_keeps_proxy_intent_without_losing_direct_exceptions() {
+    let dir = Settings::new();
+    dir.save(json!({"proxy_bypass_domains":["bypass.test"]}));
+    let target = destination("https://opencode.ai/zen/go/v1/chat/completions");
+    let routes = |policy: &NetworkRoutePolicy, url: &Url| {
+        policy.specs(
+            url,
+            Some(RouteScope::Subscription),
+            RequestRoute::Managed,
+            |_| None,
+        )
+    };
+    let plain = dir.load(&[]).unwrap();
+    assert_eq!(urls(&routes(&plain, &target).unwrap()), [None]);
+    for key in ["https_proxy", "HTTPS_PROXY", "ALL_PROXY"] {
+        let policy = dir
+            .load(&[
+                (key, "http://proxy.test:8080"),
+                ("NO_PROXY", "internal.test"),
+            ])
+            .unwrap();
+        assert_eq!(
+            urls(&routes(&policy, &target).unwrap()),
+            [Some("http://proxy.test:8080/")]
+        );
+        for url in [
+            "http://127.0.0.1:8000",
+            "https://internal.test",
+            "https://bypass.test",
+        ] {
+            assert_eq!(urls(&routes(&policy, &destination(url)).unwrap()), [None]);
+        }
+    }
+    dir.save(
+        json!({"proxy_pool":[{"id":"locked","scope":"subscription","enabled":true,
+        "url":"http://proxy.test:3128","credential_vault":"proxy_locked_auth"}]}),
+    );
+    assert_eq!(
+        routes(&dir.load(&[]).unwrap(), &target).err(),
+        Some(RoutePolicyError::CredentialUnavailable)
+    );
 }
 
 #[test]

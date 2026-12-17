@@ -357,7 +357,13 @@ existing scheduler owner; no second polling loop is added.
      within each existing channel-tier/quality bucket (preserving the tier/quality
      policy of `compile_cost_optimal_fallbacks`: subscription/token-plan tier 0 before
      companion API credit tier 1 before standalone BYO tier 2, without surprise tuning
-     knobs). `session.rs` tracks providers that failed with 402/429/529/quota in the
+     knobs). [Traversal](../packages/tofu-model-routing/src/traversal.rs)
+     groups each provider's deployments and credentials by model in first-seen
+     order. Each group consumes one turn, even for nonadjacent duplicates.
+     Draining only active providers avoids rescanning all remaining candidates
+     at each turn. Account rows, price and latency are parsed lazily within
+     one traversal so a rejected route cannot introduce a new validation error.
+     `session.rs` tracks providers that failed with 402/429/529/quota in the
      current round, jumps straight to models on other healthy providers, preserves
      required `vision`/`video`/chat capabilities, annotates `model_fallback`
      `fallbackReason` and `FallbackRecord` with `(from_provider, to_provider)`, and

@@ -13,11 +13,11 @@
 //!    non-TTY graceful degradation, real multi-turn SSE `--server`, and
 //!    single-turn `SIGINT` cancellation that returns cleanly to the prompt).
 
-use std::io::{BufRead, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -992,9 +992,6 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
     // via `HeadlessSignalGuard`, returns cleanly to the prompt, and completes Turn 2!
     let ws = unique_temp_dir("chat-sigint-single-turn");
     let session_path = ws.join("sigint-session.jsonl");
-    let turn1_entered = Arc::new(AtomicBool::new(false));
-    let turn1_entered_bg = Arc::clone(&turn1_entered);
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling mock server");
     let addr = listener.local_addr().unwrap();
     let captured_count = Arc::new(AtomicUsize::new(0));
@@ -1005,12 +1002,13 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
         if let Ok((mut s1, _)) = listener.accept() {
             s1.set_read_timeout(Some(Duration::from_secs(5))).ok();
             let mut buf = [0u8; 4096];
-            let _ = s1.read(&mut buf);
+            assert!(s1.read(&mut buf).unwrap() > 0);
             captured_count_bg.fetch_add(1, Ordering::SeqCst);
             let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
             let _ = s1.write_all(hdr.as_bytes());
             let _ = s1.flush();
-            turn1_entered_bg.store(true, Ordering::Release);
+            // The request itself proves Turn 1 is active under HeadlessSignalGuard.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
             // Hold stream open with periodic SSE comments until client cancels & closes socket.
             let ping_chunk = b"6\r\n: ok\n\n\r\n";
             for _ in 0..80 {
@@ -1036,52 +1034,7 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
         }
     });
 
-    // Background thread waits until Turn 1 is live inside `run_turn` (with `HeadlessSignalGuard`
-    // active) and delivers a real `SIGINT` to this process.
-    let sig_sender = thread::spawn(move || {
-        for _ in 0..200 {
-            if turn1_entered.load(Ordering::Acquire) {
-                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("first Turn never reached the provider to receive SIGINT");
-    });
-
-    struct ScriptedReader {
-        lines: Vec<String>,
-        pos: usize,
-    }
-    impl Read for ScriptedReader {
-        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-            Ok(0)
-        }
-    }
-    impl BufRead for ScriptedReader {
-        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-            Ok(&[])
-        }
-        fn consume(&mut self, _amt: usize) {}
-        fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
-            if self.pos >= self.lines.len() {
-                return Ok(0);
-            }
-            let line = &self.lines[self.pos];
-            self.pos += 1;
-            buf.push_str(line);
-            Ok(line.len())
-        }
-    }
-
-    let mut reader = ScriptedReader {
-        lines: vec![
-            "Stalled turn 1\n".into(),
-            "Healthy turn 2\n".into(),
-            "/exit\n".into(),
-        ],
-        pos: 0,
-    };
+    let mut reader = Cursor::new(b"Stalled turn 1\nHealthy turn 2\n/exit\n");
 
     std::env::set_var("TOFU_TEST_SIGINT_KEY", "sk-test-sigint");
     let code = run_chat_cli_with_reader(
@@ -1102,9 +1055,6 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
         &mut reader,
         false,
     );
-    sig_sender.join().unwrap();
-    server.join().unwrap();
-
     assert_eq!(
         code, 0,
         "single-turn SIGINT must NOT terminate tofu chat; Turn 2 + /exit must exit 0"
@@ -1114,6 +1064,7 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
         2,
         "both stalled Turn 1 and follow-up Turn 2 must have been dispatched"
     );
+    server.join().unwrap();
     let reloaded = JsonlTreeSession::load(session_path).unwrap();
     let msgs = reloaded.active_branch_messages();
     assert!(

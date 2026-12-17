@@ -1,6 +1,6 @@
 //! Filesystem skill package discovery, sidecar parsing, file listing, and toggle/copy helpers.
 
-use super::vault::vault_has_env;
+use super::vault::vault_env_lookup;
 use super::{
     owner_global_skills_dir, resolve_realpath_lossy, server_global_skills_dir, skill_scan_dirs,
     CONFIG_EXTS, DOC_EXTS, MANIFEST_MAX_DIRECTORIES, MANIFEST_MAX_FILES,
@@ -11,8 +11,8 @@ use crate::routes::database_panel::{
     open_regular_nofollow, read_regular_nofollow_to_string_bounded, BoundedReadError,
 };
 use crate::routes::memory::{
-    coerce_str_list, parse_frontmatter, py_title_case, run_storage_migrations, value_as_py_str,
-    which_binary, write_text_file_atomic,
+    parse_frontmatter, project_memory_fields, run_storage_migrations, value_as_py_str,
+    write_text_file_atomic,
 };
 use crate::routes::{sha256_hex, sort_json_value};
 use serde_json::{json, Map, Value};
@@ -57,12 +57,11 @@ pub(super) fn read_skill_package_record(
     owner_user_id: i64,
 ) -> SkillReadOutcome {
     read_skill_package_record_with_metadata(
-        data_dir,
+        &vault_env_lookup(data_dir, owner_user_id),
         skill_md,
         scope,
         package_dir,
         skill_id,
-        owner_user_id,
         SkillMetadataRead::Standard,
     )
 }
@@ -73,26 +72,21 @@ pub(super) enum SkillMetadataRead {
     MemoryToggle,
 }
 
-pub(super) fn read_skill_package_record_with_metadata(
-    data_dir: &Path,
+fn read_skill_package_record_with_metadata(
+    has_env: &impl Fn(&str, &str) -> bool,
     skill_md: &Path,
     scope: &str,
     package_dir: &Path,
     skill_id: &str,
-    owner_user_id: i64,
     metadata: SkillMetadataRead,
 ) -> SkillReadOutcome {
     let Ok(text) = read_regular_nofollow_to_string_bounded(skill_md, SKILL_MD_MAX_BYTES as usize)
     else {
         return SkillReadOutcome::Skip;
     };
-    let parse_native = || {
-        let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
-        (meta.into_iter().collect(), body)
-    };
     let (mut meta, body) = match metadata {
         SkillMetadataRead::Standard => parse_frontmatter(&text).into_parts(),
-        SkillMetadataRead::MemoryToggle => parse_native(),
+        SkillMetadataRead::MemoryToggle => tofu_memory::frontmatter::parse_frontmatter_ref(&text),
     };
 
     // An explicit frontmatter policy takes precedence over the package sidecar.
@@ -118,112 +112,7 @@ pub(super) fn read_skill_package_record_with_metadata(
         }
     }
 
-    let default_name = py_title_case(&skill_id.replace(['_', '-'], " "));
-    let name = match meta.get("name") {
-        Some(v) if !value_as_py_str(Some(v)).is_empty() => value_as_py_str(Some(v)),
-        _ => default_name,
-    };
-
-    let md_block = meta
-        .get("metadata")
-        .and_then(Value::as_object)
-        .and_then(|md| {
-            md.get("openclaw")
-                .or_else(|| md.get("clawdbot"))
-                .and_then(Value::as_object)
-        });
-    let requires = md_block
-        .and_then(|b| b.get("requires"))
-        .and_then(Value::as_object);
-    let pkg_bins = coerce_str_list(requires.and_then(|r| r.get("bins")));
-    let pkg_any_bins = coerce_str_list(requires.and_then(|r| r.get("anyBins")));
-    let pkg_env = coerce_str_list(requires.and_then(|r| r.get("env")));
-    let pkg_tools = coerce_str_list(requires.and_then(|r| r.get("tools")));
-    let pkg_os = coerce_str_list(md_block.and_then(|b| b.get("os")));
-    let pkg_homepage = md_block
-        .and_then(|b| b.get("homepage"))
-        .or_else(|| meta.get("homepage"))
-        .map(|v| value_as_py_str(Some(v)))
-        .unwrap_or_default();
-    let pkg_always = md_block
-        .and_then(|b| b.get("always"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let pkg_primary_env = md_block
-        .and_then(|b| b.get("primaryEnv"))
-        .map(|v| value_as_py_str(Some(v)))
-        .unwrap_or_default();
-    let pkg_install_specs = md_block
-        .and_then(|b| b.get("install"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let legacy_bins = coerce_str_list(meta.get("requires_bins"));
-    let legacy_env = coerce_str_list(meta.get("requires_env"));
-    let legacy_tools = coerce_str_list(meta.get("requires_tools"));
-
-    let requires_bins = if !legacy_bins.is_empty() {
-        legacy_bins
-    } else {
-        pkg_bins
-    };
-    let requires_env = if !legacy_env.is_empty() {
-        legacy_env
-    } else {
-        pkg_env
-    };
-    let requires_tools = if !legacy_tools.is_empty() {
-        legacy_tools
-    } else {
-        pkg_tools
-    };
-
-    let allow_implicit = meta
-        .get("allow_implicit_invocation")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let enabled = meta.get("enabled").cloned().unwrap_or(Value::Bool(true));
-
-    // Eligibility check (env checks process env OR owner vault).
-    let mut reasons: Vec<String> = Vec::new();
-    if !pkg_always {
-        for bin in &requires_bins {
-            if !which_binary(bin) {
-                reasons.push(format!("binary `{bin}` not found on PATH"));
-            }
-        }
-        if !pkg_any_bins.is_empty() && !pkg_any_bins.iter().any(|bin| which_binary(bin)) {
-            reasons.push(format!(
-                "none of `{}` found on PATH",
-                pkg_any_bins.join("`/`")
-            ));
-        }
-        for var in &requires_env {
-            let present = std::env::var(var).is_ok_and(|v| !v.is_empty())
-                || vault_has_env(data_dir, skill_id, var, owner_user_id);
-            if !present {
-                reasons.push(format!("env var `{var}` not set"));
-            }
-        }
-        if !pkg_os.is_empty() {
-            let cur_os = std::env::consts::OS;
-            let py_os = if cur_os == "macos" {
-                "darwin"
-            } else if cur_os == "windows" {
-                "win32"
-            } else {
-                cur_os
-            };
-            if !pkg_os.iter().any(|o| o == py_os) {
-                reasons.push(format!(
-                    "requires OS {} (current: {py_os})",
-                    pkg_os.join("/")
-                ));
-            }
-        }
-    }
-    let eligible = reasons.is_empty();
+    let mut record = project_memory_fields(skill_id, scope, &meta, |var| has_env(skill_id, var));
 
     let (catalog_id, origin) = read_package_sidecars(package_dir);
     let origin_str = |key: &str, limit: usize| -> String {
@@ -237,68 +126,6 @@ pub(super) fn read_skill_package_record_with_metadata(
             .collect()
     };
 
-    let mut record = Map::new();
-    record.insert("id".to_owned(), Value::String(skill_id.to_owned()));
-    record.insert("name".to_owned(), Value::String(name));
-    record.insert(
-        "description".to_owned(),
-        Value::String(value_as_py_str(meta.get("description"))),
-    );
-    record.insert(
-        "trigger".to_owned(),
-        Value::String(value_as_py_str(meta.get("trigger"))),
-    );
-    record.insert("enabled".to_owned(), enabled);
-    record.insert(
-        "tags".to_owned(),
-        Value::Array(
-            coerce_str_list(meta.get("tags"))
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-    record.insert(
-        "requires_bins".to_owned(),
-        Value::Array(requires_bins.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_any_bins".to_owned(),
-        Value::Array(pkg_any_bins.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_env".to_owned(),
-        Value::Array(requires_env.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_tools".to_owned(),
-        Value::Array(requires_tools.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "requires_os".to_owned(),
-        Value::Array(pkg_os.into_iter().map(Value::String).collect()),
-    );
-    record.insert(
-        "allow_implicit_invocation".to_owned(),
-        Value::Bool(allow_implicit),
-    );
-    record.insert("always".to_owned(), Value::Bool(pkg_always));
-    record.insert("homepage".to_owned(), Value::String(pkg_homepage));
-    record.insert("primary_env".to_owned(), Value::String(pkg_primary_env));
-    record.insert("install_specs".to_owned(), Value::Array(pkg_install_specs));
-    record.insert(
-        "created".to_owned(),
-        meta.get("created")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-    );
-    record.insert(
-        "updated".to_owned(),
-        meta.get("updated")
-            .cloned()
-            .unwrap_or_else(|| Value::String(String::new())),
-    );
-    record.insert("scope".to_owned(), Value::String(scope.to_owned()));
     record.insert("body".to_owned(), Value::String(body.trim().to_owned()));
     record.insert(
         "filepath".to_owned(),
@@ -332,11 +159,6 @@ pub(super) fn read_skill_package_record_with_metadata(
     record.insert("provenance".to_owned(), Value::Object(Map::new()));
     record.insert("sensitive".to_owned(), Value::Bool(false));
     record.insert("recurrences".to_owned(), Value::Object(Map::new()));
-    record.insert("eligible".to_owned(), Value::Bool(eligible));
-    record.insert(
-        "ineligible_reasons".to_owned(),
-        Value::Array(reasons.into_iter().map(Value::String).collect()),
-    );
     SkillReadOutcome::Ok(record)
 }
 
@@ -355,6 +177,7 @@ pub(super) fn scan_skills(
         );
     }
 
+    let has_env = vault_env_lookup(data_dir, owner_user_id);
     let dirs = skill_scan_dirs(data_dir, project_path, owner_user_id);
     let mut skills: Vec<Map<String, Value>> = Vec::new();
     let mut winner_indices: HashMap<String, usize> = HashMap::new();
@@ -404,13 +227,13 @@ pub(super) fn scan_skills(
         packages.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (skill_id, pkg_dir, skill_md) in packages {
-            let mut rec = match read_skill_package_record(
-                data_dir,
+            let mut rec = match read_skill_package_record_with_metadata(
+                &has_env,
                 &skill_md,
                 scope,
                 &pkg_dir,
                 &skill_id,
-                owner_user_id,
+                SkillMetadataRead::Standard,
             ) {
                 SkillReadOutcome::Ok(r) => r,
                 SkillReadOutcome::Skip => continue,
@@ -623,12 +446,11 @@ pub(crate) fn toggle_memory_skill_package(
     let filepath = package_dir.join("SKILL.md");
     check_skill_instruction_file(&filepath)?;
     let SkillReadOutcome::Ok(skill) = read_skill_package_record_with_metadata(
-        data_dir,
+        &vault_env_lookup(data_dir, owner_user_id),
         &filepath,
         scope,
         &package_dir,
         skill_id,
-        owner_user_id,
         SkillMetadataRead::MemoryToggle,
     ) else {
         return Err(SkillToggleError::Unavailable);
@@ -721,7 +543,7 @@ pub(super) fn toggle_skill_record(
         write_text_atomic(filepath, &rendered_text).map_err(SkillToggleError::Io)?;
     }
     let SkillReadOutcome::Ok(mut updated) = read_skill_package_record_with_metadata(
-        data_dir,
+        &vault_env_lookup(data_dir, owner_user_id),
         filepath,
         scope,
         Path::new(pkg_dir_str),
@@ -729,7 +551,6 @@ pub(super) fn toggle_skill_record(
             .get("id")
             .and_then(Value::as_str)
             .ok_or(SkillToggleError::Unavailable)?,
-        owner_user_id,
         metadata,
     ) else {
         return Err(SkillToggleError::Unavailable);

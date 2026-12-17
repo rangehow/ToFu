@@ -7,8 +7,7 @@ use crate::skills::zip_safe::{
     DENYLIST_NAMES, MAX_DIRECTORIES, MAX_FILES, RESERVED_METADATA_NAMES,
 };
 use crate::skills::{
-    constant_time_eq, make_memory_id, parse_frontmatter, py_repr_str, py_val_to_str_or_empty,
-    to_sorted_compact_json,
+    constant_time_eq, make_memory_id, py_repr_str, py_val_to_str_or_empty, to_sorted_compact_json,
 };
 use crate::util::{opt_str, realpath_lenient};
 use chrono::Utc;
@@ -344,7 +343,7 @@ pub fn validate_skill_md(path: &Path) -> StudioResult<Map<String, Value>> {
         .ok_or_else(size_err)?;
     let text = String::from_utf8(raw)
         .map_err(|_| StudioError::installer_error("SKILL.md is not valid UTF-8"))?;
-    let (fm, _body) = parse_frontmatter(&text);
+    let (fm, _body) = tofu_memory::frontmatter::parse_frontmatter_ref(&text);
     let name = fm
         .get("name")
         .map(py_val_to_str_or_empty)

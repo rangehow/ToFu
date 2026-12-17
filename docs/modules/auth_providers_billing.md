@@ -63,7 +63,7 @@ saved snapshot intact. The read does not start or rerun a probe.
 | Storage-free run authority for child invocations | `packages/tofu-model-routing/` |
 | Caller-controlled egress policy | packages/tofu-core-utils/src |
 | Subscription OAuth | `packages/tofu-oauth/` |
-| Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
+| Unified subscription identity, companion API credits, and channel tiers | [Routing rules](../../packages/tofu-model-routing/src/subscriptions.rs) and [OAuth projection](../../packages/tofu-oauth/src/subscriptions.rs) |
 | Kimi Code plan-key connection and retained OAuth status | `frontend/src/features/settings/oauth-accounts.ts`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | OAuth PKCE browser flow, loopback relay, and local Codex shared login | `packages/tofu-front-rs/host/src/routes/oauth_flow.rs`, `packages/tofu-front-rs/host/src/routes/non_v4.rs`, `packages/tofu-core-rs/src/engine/oauth.rs` |
@@ -83,9 +83,12 @@ saved snapshot intact. The read does not start or rerun a probe.
 
 Problem: Subscriptions that grant companion/bonus API credits (e.g. OpenAI API credits beside ChatGPT Codex, Anthropic API credits beside Claude Pro/Max, Gemini API credits beside Antigravity, Moonshot API credits beside Kimi, DashScope/Volcengine API credits beside Coding Plans) had no unified slot. Primary subscription endpoints use OAuth cloaking, local CLI bindings, or coding-plan-only URLs that reject standard API keys; Kimi appeared as two separate entries (`kimi` and `kimi_code`); and routing treated manually added API keys as ordinary paid BYO providers rather than overflow capacity tied to the subscription.
 
-Decision: `packages/tofu-model-routing/src/subscriptions.rs` (used directly by
-the native traversal code; the retired PyO3 re-export modules were removed with
-the Python tree) is the single backend semantic authority for:
+Routing owns the subscription rules. OAuth projects the same typed presets
+to JSON and translates validation errors into its own error envelope.
+Both callers validate the selected URL directly. Keeping two preset tables
+would let their defaults diverge. The existing 2048 limit counts Unicode
+characters in OAuth forms and encoded bytes in routing.
+
 - **Canonical subscription identity & alias folding**: maps `oauth_<id>`, `sub_credit_<id>`, and `kimi_code` onto their canonical subscription ID (`kimi_code` folds into `kimi` as a single subscription supporting OAuth + plan-key + companion API credit).
 - **Companion API credit presets**: every built-in subscription declares its official companion API endpoint, discovery protocol, template key, console link, and optional custom `base_url` override (with custom-endpoint fallback for any future/custom subscription).
 - **Linked `sub_credit_<canonical>` provider lifecycle**: `method: "api_credit"` accounts on `/api/v4/oauth/accounts/commands` verify keys via `discover_models` after `validate_egress_url`, store secrets in the owner-scoped encrypted credential vault (`tofu.credential-secret/v1`), normalize companion offerings to default `priority = 100`, keep independent `api_credit` default-account selection from `primary` accounts (`account_default_scope`), preserve primary seat counts in `subscription_pricing`, and remove `sub_credit_<canonical>` cleanly when the last credit key is removed.

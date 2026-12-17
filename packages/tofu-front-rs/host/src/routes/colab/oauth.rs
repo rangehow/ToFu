@@ -89,22 +89,28 @@ pub(super) fn problem(
     path: &str,
     request_id: &str,
     status: StatusCode,
-    mut issue: Value,
+    issue: Value,
 ) -> Response<BoxBody> {
-    let fields = issue.as_object_mut().expect("typed Colab problem");
-    let code = fields.remove("code").expect("problem code");
-    let detail = fields.remove("detail").expect("problem detail");
+    let invalid = || {
+        super::super::v4_internal_error(method, "Invalid Colab error response.", path, request_id)
+    };
+    let Value::Object(mut fields) = issue else {
+        return invalid();
+    };
+    let (Some(Value::String(code)), Some(Value::String(detail))) =
+        (fields.remove("code"), fields.remove("detail"))
+    else {
+        return invalid();
+    };
     super::super::v4_problem_with_extensions(
         method,
         status,
-        code.as_str().unwrap_or("colab_oauth_error"),
+        &code,
         "Google Colab",
-        detail
-            .as_str()
-            .unwrap_or("Google Colab request could not be completed."),
+        &detail,
         path,
         request_id,
-        fields,
+        &fields,
     )
 }
 

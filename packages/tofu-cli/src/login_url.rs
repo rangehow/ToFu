@@ -193,6 +193,22 @@ pub fn resolve_auth_mode(worker_data_dir: &Path, ambient: &Env) -> String {
     "open".into()
 }
 
+/// Whether a single authority host (with optional `[...]` around IPv6) refers
+/// to a loopback peer (`localhost`, `127.0.0.0/8`, `::1`, or
+/// `::ffff:127.0.0.0/104`).
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<IpAddr>()
+        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
+}
+
 /// Whether the origin hostname refers to a loopback peer.
 pub fn origin_is_loopback(base_url: &str) -> bool {
     let Some((_, rest)) = base_url.split_once("://") else {
@@ -212,13 +228,9 @@ pub fn origin_is_loopback(base_url: &str) -> bool {
         return true;
     }
     let addr_text = host.split('%').next().unwrap_or(&host);
-    match addr_text.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
+    addr_text
+        .parse::<IpAddr>()
+        .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -492,7 +504,36 @@ mod tests {
         assert!(origin_is_loopback("http://127.0.0.1:15000"));
         assert!(origin_is_loopback("http://[::1]:15000"));
         assert!(origin_is_loopback("http://[::ffff:127.0.0.1]:15000"));
+        assert!(!origin_is_loopback("http://[::ffff:1.1.1.1]:15000"));
+        assert!(!origin_is_loopback("http://[::ffff:10.0.0.1]:15000"));
         assert!(!origin_is_loopback("https://app.example.com:15000"));
+
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::FFFF:7F00:1]",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(is_loopback_host(host), "expected loopback host: {host}");
+        }
+        for host in [
+            "[::ffff:1.1.1.1]",
+            "[::ffff:10.0.0.1]",
+            "[::127.0.0.1]",
+            "[::1",
+            "::1]",
+            "<local>",
+            "example.com",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "expected non-loopback host: {host}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -645,7 +645,7 @@ pub(crate) async fn handle(
             .unwrap_or(&Value::Null);
         let data_dir = routes.data_dir();
         let project_root = routes.project_root();
-        let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
+        let is_loopback = status_peer_is_loopback(peer_ip);
         let Ok((local_browser, served_ext_version, extension_path)) =
             crate::spawn_blocking(move || {
                 let repo_root = site_packs::repo_root_from(&data_dir, &project_root);
@@ -1284,6 +1284,10 @@ pub(crate) async fn handle(
     }
 }
 
+fn status_peer_is_loopback(peer_ip: Option<IpAddr>) -> bool {
+    peer_ip.is_none_or(tofu_contracts::net::is_loopback_or_mapped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,5 +1386,21 @@ mod tests {
             .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{header_name}");
         }
+    }
+
+    #[test]
+    fn status_peer_is_loopback_handles_ipv4_mapped_ipv6() {
+        assert!(status_peer_is_loopback(None));
+        assert!(status_peer_is_loopback(Some("127.0.0.1".parse().unwrap())));
+        assert!(status_peer_is_loopback(Some("::1".parse().unwrap())));
+        assert!(status_peer_is_loopback(Some(
+            "::ffff:127.0.0.1".parse().unwrap()
+        )));
+        assert!(!status_peer_is_loopback(Some(
+            "::ffff:1.1.1.1".parse().unwrap()
+        )));
+        assert!(!status_peer_is_loopback(Some(
+            "::ffff:10.0.0.1".parse().unwrap()
+        )));
     }
 }

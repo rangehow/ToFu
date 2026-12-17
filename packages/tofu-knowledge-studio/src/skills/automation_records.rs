@@ -6,13 +6,40 @@
 use crate::error::{StudioError, StudioResult};
 use crate::skills::to_sorted_compact_json;
 use crate::util::{opt_str, sha256_hex};
-use fancy_regex::Regex as FancyRegex;
-use regex::Regex;
+use fancy_regex::RegexBuilder as FancyRegexBuilder;
+use regex::{Regex, RegexBuilder};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
 const DEFAULT_SAFE_INT_MAX: i64 = 9_007_199_254_740_991;
+/// `regex::RegexBuilder` documented defaults (10 MiB NFA size limit, matching
+/// `tofu-core-rs/src/engine/tools/search.rs`, and 2 MiB hybrid DFA cache) and
+/// `regex_automata::meta::Config::get_dfa_size_limit` default (40 KiB) for
+/// `fancy_regex::RegexBuilder::delegate_dfa_size_limit`.
+const REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+const REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES: usize = 40 * (1 << 10);
+
+fn match_anchored_pattern(pat: &str, text: &str) -> StudioResult<bool> {
+    let anchored = format!(r"\A(?:{pat})\z");
+    let unsupported = || StudioError::value_error("Source setting schema has an unsupported field");
+    match RegexBuilder::new(&anchored)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT_BYTES)
+        .build()
+    {
+        Ok(re) => return Ok(re.is_match(text)),
+        Err(regex::Error::CompiledTooBig(_)) => return Err(unsupported()),
+        Err(_) => {}
+    }
+    let re = FancyRegexBuilder::new(&anchored)
+        .delegate_size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .delegate_dfa_size_limit(REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES)
+        .build()
+        .map_err(|_| unsupported())?;
+    Ok(re.is_match(text).unwrap_or(false))
+}
 
 static HEX_64_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A[0-9a-f]{64}\z").expect("valid HEX_64_RE"));
@@ -74,11 +101,7 @@ fn validate_field(schema: &Value, value: &Value, safe_int_max: i64) -> StudioRes
                 return Ok(false);
             }
             if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
-                let anchored = format!(r"\A(?:{pat})\z");
-                let re = FancyRegex::new(&anchored).map_err(|_| {
-                    StudioError::value_error("Source setting schema has an unsupported field")
-                })?;
-                return Ok(re.is_match(s).unwrap_or(false));
+                return match_anchored_pattern(pat, s);
             }
             Ok(true)
         }
@@ -733,5 +756,18 @@ mod tests {
             DEFAULT_SAFE_INT_MAX
         )
         .unwrap());
+
+        let simple_schema = json!({"type": "string", "pattern": r"[a-z]+-[0-9]+"});
+        assert!(validate_field(&simple_schema, &json!("ok-1"), DEFAULT_SAFE_INT_MAX).unwrap());
+        assert!(!validate_field(&simple_schema, &json!("ok-1\n"), DEFAULT_SAFE_INT_MAX).unwrap());
+        assert!(!validate_field(&simple_schema, &json!("x-ok-1"), DEFAULT_SAFE_INT_MAX).unwrap());
+
+        for bad in ["[unterminated", r"\p{L}{1000}", r"(?=a)\p{L}{1000}"] {
+            let bad_schema = json!({"type": "string", "pattern": bad});
+            assert!(
+                validate_field(&bad_schema, &json!("a"), DEFAULT_SAFE_INT_MAX).is_err(),
+                "expected invalid/oversized pattern to error: {bad}"
+            );
+        }
     }
 }

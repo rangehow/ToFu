@@ -285,12 +285,7 @@ pub(super) fn parse_api_origin(raw: &str) -> Result<(String, u16), String> {
     } else {
         (rest.to_owned(), 80)
     };
-    let loopback = host == "[::1]"
-        || host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
+    if !crate::login_url::is_loopback_host(&host) {
         return Err("--api-url must name a loopback address".into());
     }
     Ok((host, port))
@@ -659,5 +654,24 @@ mod tests {
         assert!(arr[0]["line"].as_str().unwrap().contains("line-2"));
         assert!(arr[1]["line"].as_str().unwrap().contains("line-1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_api_origin_accepts_ipv4_mapped_loopback_only() {
+        assert_eq!(
+            parse_api_origin("http://[::ffff:127.0.0.1]:15000").unwrap(),
+            ("[::ffff:127.0.0.1]".to_owned(), 15000)
+        );
+        assert_eq!(
+            parse_api_origin("http://[::1]:15000").unwrap(),
+            ("[::1]".to_owned(), 15000)
+        );
+        assert_eq!(
+            parse_api_origin("http://127.0.0.1:15000").unwrap(),
+            ("127.0.0.1".to_owned(), 15000)
+        );
+        assert!(parse_api_origin("http://[::ffff:1.1.1.1]:15000").is_err());
+        assert!(parse_api_origin("http://[::ffff:10.0.0.1]:15000").is_err());
+        assert!(parse_api_origin("http://[::127.0.0.1]:15000").is_err());
     }
 }

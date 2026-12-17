@@ -134,11 +134,29 @@ pub fn json_schema_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// `regex::RegexBuilder` documented defaults (10 MiB NFA size limit, matching
+/// `tofu-core-rs/src/engine/tools/search.rs`, and 2 MiB hybrid DFA cache) and
+/// `regex_automata::meta::Config::get_dfa_size_limit` default (40 KiB) for
+/// `fancy_regex::RegexBuilder::delegate_dfa_size_limit`.
+const REGEX_SIZE_LIMIT_BYTES: usize = 10 * (1 << 20);
+const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 2 * (1 << 20);
+const REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES: usize = 40 * (1 << 10);
+
 fn pattern_matches(pattern: &str, text: &str) -> bool {
-    if let Ok(re) = regex::Regex::new(pattern) {
-        return re.is_match(text);
+    match regex::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT_BYTES)
+        .build()
+    {
+        Ok(re) => return re.is_match(text),
+        Err(regex::Error::CompiledTooBig(_)) => return false,
+        Err(_) => {}
     }
-    if let Ok(re) = fancy_regex::Regex::new(pattern) {
+    if let Ok(re) = fancy_regex::RegexBuilder::new(pattern)
+        .delegate_size_limit(REGEX_SIZE_LIMIT_BYTES)
+        .delegate_dfa_size_limit(REGEX_AUTOMATA_DFA_SIZE_LIMIT_BYTES)
+        .build()
+    {
         return re.is_match(text).unwrap_or(false);
     }
     false
@@ -447,5 +465,16 @@ mod tests {
         assert_eq!(as_strict_i64(&json!(true)), None);
         assert_eq!(as_schema_i128(&json!(1.0)), Some(1));
         assert_eq!(as_schema_i128(&json!(true)), None);
+    }
+
+    #[test]
+    fn pattern_matches_rejects_invalid_and_oversized_patterns() {
+        assert!(pattern_matches(r"^[a-z]+$", "abc"));
+        assert!(!pattern_matches(r"^[a-z]+$", "123"));
+        assert!(pattern_matches(r"^(?=.*[a-z])[a-z0-9]+$", "a1"));
+        assert!(!pattern_matches(r"^(?=.*[a-z])[a-z0-9]+$", "12"));
+        assert!(!pattern_matches("[unterminated", "a"));
+        assert!(!pattern_matches(r"\p{L}{1000}", "a"));
+        assert!(!pattern_matches(r"(?=a)\p{L}{1000}", "a"));
     }
 }

@@ -1,9 +1,10 @@
 //! Report the installed native manager source and executable identities,
 //! and remember binary fingerprints whose file identity has not changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -180,6 +181,122 @@ pub fn checkout_source_fingerprint(project: &Path) -> std::io::Result<Option<Str
     source_identity::fingerprint(project, &paths).map(Some)
 }
 
+#[derive(Clone, Debug)]
+struct CachedCheckoutFingerprint {
+    dirs: Vec<(PathBuf, FileIdentity)>,
+    files: Vec<(PathBuf, FileIdentity)>,
+    fingerprint: Option<String>,
+}
+
+fn checkout_fingerprint_cache() -> &'static Mutex<HashMap<PathBuf, CachedCheckoutFingerprint>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCheckoutFingerprint>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn collect_source_dirs(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    out.push(rel.to_path_buf());
+    for entry in fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            collect_source_dirs(root, &rel.join(entry.file_name()), out)?;
+        }
+    }
+    Ok(())
+}
+
+fn witness_matches(project: &Path, entries: &[(PathBuf, FileIdentity)]) -> bool {
+    entries.iter().all(|(rel, expected)| {
+        fs::metadata(project.join(rel))
+            .map(|meta| FileIdentity::read(&meta) == *expected)
+            .unwrap_or(false)
+    })
+}
+
+/// Refresh the cached checkout source fingerprint for `project` using exact
+/// `(dev, ino, size, mtime, ctime)` witnesses across every source input file
+/// and `packages/tofu-manager/src` subdirectory.
+///
+/// Unchanged checkouts avoid reading or hashing any source bytes (no arbitrary
+/// TTL). Transient I/O errors return `None` without poisoning the cache.
+pub fn refresh_checkout_source_fingerprint(project: &Path) -> Option<String> {
+    let key = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let cached = checkout_fingerprint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned();
+    if let Some(entry) = cached {
+        let valid = match entry.fingerprint {
+            None => !source_identity::has_checkout(&key),
+            Some(_) => witness_matches(&key, &entry.dirs) && witness_matches(&key, &entry.files),
+        };
+        if valid {
+            return entry.fingerprint;
+        }
+    }
+    if !source_identity::has_checkout(&key) {
+        checkout_fingerprint_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                key,
+                CachedCheckoutFingerprint {
+                    dirs: Vec::new(),
+                    files: Vec::new(),
+                    fingerprint: None,
+                },
+            );
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let src_rel = Path::new("packages/tofu-manager/src");
+    if key.join(src_rel).is_dir() && collect_source_dirs(&key, src_rel, &mut dirs).is_err() {
+        return None;
+    }
+    dirs.sort_unstable();
+    let paths = source_identity::inputs(&key).ok()?;
+    // Record witnesses before hashing so a concurrent edit cannot cache a stale digest.
+    let mut dir_ids = Vec::with_capacity(dirs.len());
+    for rel in dirs {
+        let meta = fs::metadata(key.join(&rel)).ok()?;
+        dir_ids.push((rel, FileIdentity::read(&meta)));
+    }
+    let mut file_ids = Vec::with_capacity(paths.len());
+    for rel in &paths {
+        let meta = fs::metadata(key.join(rel)).ok()?;
+        file_ids.push((rel.clone(), FileIdentity::read(&meta)));
+    }
+    let digest = source_identity::fingerprint(&key, &paths).ok()?;
+    checkout_fingerprint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            key,
+            CachedCheckoutFingerprint {
+                dirs: dir_ids,
+                files: file_ids,
+                fingerprint: Some(digest.clone()),
+            },
+        );
+    Some(digest)
+}
+
+/// Return the last cached checkout source fingerprint for `project` without
+/// walking the filesystem on every `/health` request. Populates once on first
+/// lookup when `reconcile` / `Server::new` has not seeded it yet.
+pub fn cached_checkout_source_fingerprint(project: &Path) -> Option<String> {
+    let key = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    if let Some(entry) = checkout_fingerprint_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return entry.fingerprint;
+    }
+    refresh_checkout_source_fingerprint(&key)
+}
+
 pub fn supervisor_source_fingerprint(project: &Path) -> String {
     match checkout_source_fingerprint(project) {
         Ok(Some(digest)) => digest,
@@ -273,5 +390,39 @@ mod tests {
         assert_eq!(cache.sha256(&binary).unwrap(), value);
         assert_eq!(cache.counts(), (1, 0));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_checkout_source_fingerprint_serves_cache_and_refreshes_on_edit() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scratch = scratch("cached-checkout-fp");
+        for path in source_identity::inputs(&repo).unwrap() {
+            let destination = scratch.join(&path);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(repo.join(&path), destination).unwrap();
+        }
+        let initial = refresh_checkout_source_fingerprint(&scratch).unwrap();
+        assert_eq!(
+            cached_checkout_source_fingerprint(&scratch),
+            Some(initial.clone())
+        );
+
+        std::fs::write(
+            scratch.join("packages/tofu-manager/src/lib.rs"),
+            b"modified manager source for witness invalidation\n",
+        )
+        .unwrap();
+        // `cached_checkout_source_fingerprint` avoids walking disk on `/health` until refresh runs.
+        assert_eq!(
+            cached_checkout_source_fingerprint(&scratch),
+            Some(initial.clone())
+        );
+        let refreshed = refresh_checkout_source_fingerprint(&scratch).unwrap();
+        assert_ne!(refreshed, initial);
+        assert_eq!(
+            cached_checkout_source_fingerprint(&scratch),
+            Some(refreshed)
+        );
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 }

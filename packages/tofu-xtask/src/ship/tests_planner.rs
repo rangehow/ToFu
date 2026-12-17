@@ -75,6 +75,8 @@ pub(super) fn healthy_live() -> LiveSnapshot {
         live_frontend_degraded: false,
         manager_running_sha: Some("2".repeat(64)),
         manager_published_sha: Some("2".repeat(64)),
+        manager_published: Some(true),
+        manager_identity: Some("running".into()),
         has_slot_server: true,
         has_slot_engine: true,
         has_slot_sql_authority: true,
@@ -525,4 +527,54 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     degraded.live_frontend_degraded = true;
     let deg_plan = compute_ship_plan(&graph, &[], &degraded, false, false, false);
     assert_eq!(deg_plan.mode, ShipMode::ReverifyOnly);
+}
+
+#[test]
+fn ship_plan_flags_unpublished_or_path_replaced_manager_as_drifted_when_slot_exists() {
+    let graph = sample_graph();
+    let live = healthy_live();
+
+    // Baseline healthy published running manager -> NoOp, no activation.
+    let ok = compute_ship_plan(&graph, &[], &live, false, false, false);
+    assert_eq!(ok.mode, ShipMode::NoOp);
+    assert!(!ok.activate_manager);
+
+    // Same SHA, but running from unpublished target/release while manager-current exists -> drift.
+    let mut unpublished = live.clone();
+    unpublished.manager_published = Some(false);
+    let unpub_plan = compute_ship_plan(&graph, &[], &unpublished, false, false, false);
+    assert_eq!(unpub_plan.mode, ShipMode::Incremental);
+    assert!(unpub_plan.activate_manager);
+    assert!(!unpub_plan.build.manager);
+
+    // Same SHA and published path class, but inode was replaced (path-replaced) -> drift.
+    let mut replaced = live.clone();
+    replaced.manager_identity = Some("path-replaced".into());
+    let replaced_plan = compute_ship_plan(&graph, &[], &replaced, false, false, false);
+    assert_eq!(replaced_plan.mode, ShipMode::Incremental);
+    assert!(replaced_plan.activate_manager);
+
+    // When another Rust crate changes alongside path drift, activate_manager stays true.
+    let host_replaced = compute_ship_plan(
+        &graph,
+        &["packages/tofu-front-rs/host/src/lib.rs".into()],
+        &unpublished,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(host_replaced.mode, ShipMode::Incremental);
+    assert!(host_replaced.build.server && host_replaced.activate_manager);
+
+    // Without manager-current slot on disk, path drift alone does not trigger manager activation
+    // when running SHA is absent.
+    let mut no_slot = live;
+    no_slot.has_slot_manager = false;
+    no_slot.manager_running_sha = None;
+    no_slot.manager_published_sha = None;
+    no_slot.manager_published = Some(false);
+    no_slot.manager_identity = Some("path-replaced".into());
+    let no_slot_plan = compute_ship_plan(&graph, &[], &no_slot, false, false, false);
+    assert_eq!(no_slot_plan.mode, ShipMode::NoOp);
+    assert!(!no_slot_plan.activate_manager);
 }

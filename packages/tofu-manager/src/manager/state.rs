@@ -572,8 +572,26 @@ impl LifecycleManager {
                 .unwrap_or(true)
         {
             s.last_scratch_maintenance = Some(Instant::now());
-            crate::scratch_retention::request_sweep();
+            let data_root = self
+                .explicit_maintenance_data_dir(s)
+                .unwrap_or_else(|| self.data_dir.clone());
+            crate::scratch_retention::request_project_sweep(
+                self.project.clone(),
+                self.source_root.clone(),
+                data_root,
+                self.data_dir.clone(),
+            );
         }
+    }
+
+    fn explicit_maintenance_data_dir(&self, s: &Inner) -> Option<PathBuf> {
+        let server_env = Self::server_env(s);
+        let dotenv = envpolicy::read_dotenv(&self.project.join(".env")).unwrap_or_default();
+        let has_explicit = server_env
+            .get("TOFU_DATA_DIR")
+            .or_else(|| dotenv.get("TOFU_DATA_DIR"))
+            .is_some_and(|value| !value.trim().is_empty());
+        has_explicit.then(|| datapaths::worker_data_directory(&self.project, &dotenv, &server_env))
     }
 }
 

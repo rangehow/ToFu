@@ -133,7 +133,8 @@ impl<'a> Parser<'a> {
 
     fn close_para(&mut self) {
         if let Some(p) = self.cur.take() {
-            if !p.runs.is_empty() {
+            // An explicit empty <p> occupies a DrawingML paragraph index.
+            if p.list_kind.is_empty() || !p.runs.is_empty() {
                 self.paragraphs.push(p);
             }
         }
@@ -272,9 +273,7 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            "br" => {
-                self.handle_data("\n");
-            }
+            "br" => self.push_run("\n"),
             "ul" | "ol" => {
                 self.close_para();
                 self.list_stack.push(tag.to_string());
@@ -379,15 +378,14 @@ impl<'a> Parser<'a> {
     }
 
     fn handle_data(&mut self, data: &str) {
-        if data.is_empty() {
+        // Ignore indentation between blocks, but keep spaces between styled runs.
+        if data.is_empty() || (self.cur.is_none() && data.trim().is_empty()) {
             return;
         }
-        if data.trim().is_empty() && self.cur.is_none() {
-            return;
-        }
-        if data.trim().is_empty() && !data.contains('\n') {
-            return;
-        }
+        self.push_run(data);
+    }
+
+    fn push_run(&mut self, data: &str) {
         let mut run = self.current_flags();
         run.text = data.to_string();
         self.para_mut().runs.push(run);
@@ -577,31 +575,27 @@ pub fn parse_rich_text(text: &Value, theme: &Value) -> Vec<Paragraph> {
         Value::Null => "",
         other => return parse_rich_text(&Value::String(py_str(other)), theme),
     };
-    let raw = raw_s.trim();
-    if raw.is_empty() {
+    if raw_s.is_empty() {
         return Vec::new();
     }
-    if !rich_markup_re().is_match(raw) {
-        return raw
+    if !rich_markup_re().is_match(raw_s) {
+        return raw_s
             .split('\n')
-            .filter_map(|ln| {
-                let t = ln.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(Paragraph {
-                        runs: vec![Run {
-                            text: t.to_string(),
-                            ..Default::default()
-                        }],
+            .map(|line| {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                let mut paragraph = Paragraph::default();
+                if !line.is_empty() {
+                    paragraph.runs.push(Run {
+                        text: line.to_string(),
                         ..Default::default()
-                    })
+                    });
                 }
+                paragraph
             })
             .collect();
     }
     let mut parser = Parser::new(theme);
-    parser.feed(raw);
+    parser.feed(raw_s.trim());
     parser.paragraphs
 }
 

@@ -22,7 +22,7 @@ use super::tests_planner::{healthy_live, sample_graph};
 use super::verify_live::verify_live_usage;
 use super::*;
 
-fn spawn_loopback_http(
+pub(super) fn spawn_loopback_http(
     responses: Vec<(&'static str, String)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

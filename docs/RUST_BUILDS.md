@@ -82,7 +82,12 @@ For automated agent live verification and zero-friction local shipping, use
      isolated data directory, runs `scripts/smoke_server.sh` + declarative HTTP
      probes + custom verify commands, executes a real `SIGTERM` restart continuity
      check on the same data directory (verifying a new `bootId`), and cleans up via
-     RAII drop guards.
+     RAII drop guards. Startup requires a valid `storage.ready` port, a loopback
+     listener, a healthy response from the spawned server PID and a successful
+     readiness probe. The verifier distinguishes a startup deadline, a closed
+     stdout pipe, an invalid announcement and a child exit. On startup failure
+     it reaps the child before reporting the final status and sandbox stderr
+     tail, including an unterminated last line.
   2. `make ship` (`tofu-xtask ship [--plan] [--probe SPEC]... [--verify-cmd CMD]... [--json]`)
      reuses `test_behavior::WorkspaceGraph` to compute the exact minimal build set
      against the running release across all 5 runtime roles (`server`, multicall

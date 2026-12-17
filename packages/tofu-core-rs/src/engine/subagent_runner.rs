@@ -394,8 +394,9 @@ pub fn prepare_subagent_workspace(
     }
     let project_path = canonical_path_string(project_dir);
     let canon_project = PathBuf::from(&project_path);
-    if !wants_worktree || !is_git_worktree(&canon_project) {
-        let base_commit = if is_git_worktree(&canon_project) {
+    let in_git = is_git_worktree(&canon_project);
+    if !wants_worktree || !in_git {
+        let base_commit = if in_git {
             git_cmd_output(&canon_project, &["rev-parse", "HEAD"]).ok()
         } else {
             None
@@ -438,7 +439,7 @@ pub fn prepare_subagent_workspace(
         .as_str()
         .map(PathBuf::from)
         .ok_or_else(|| "missing worktree path from lanes_create_with_admin_lock".to_owned())?;
-    let base_commit = git_cmd_output(&wt_path, &["rev-parse", "HEAD"]).ok();
+    let base_commit = created["head"].as_str().map(str::to_owned);
     Ok(PreparedSubagentWorkspace {
         project_path,
         workspace: wt_path,
@@ -1601,6 +1602,14 @@ mod tests {
 
         let prepared = prepare_subagent_workspace(&repo, &wt_root, "run-v1", "coder-v", true, None)
             .expect("prepare worktree");
+        assert_eq!(
+            prepared.base_commit.as_deref(),
+            Some(
+                git_cmd_output(&repo, &["rev-parse", "HEAD"])
+                    .unwrap()
+                    .as_str()
+            )
+        );
         let branch = prepared.branch.clone().expect("branch");
 
         // Provider writes a broken file on round 1, tries to settle prematurely

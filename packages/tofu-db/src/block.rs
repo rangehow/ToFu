@@ -412,11 +412,22 @@ fn hex_nibble(value: u8) -> io::Result<u8> {
 /// resource budget on long-lived authorities.
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Byte-bounded CLOCK cache over verified block payloads. Population happens
-/// only after the full on-disk verification path (magic, version, CRC32C,
-/// content hash) has run, never at write time, so a corruption test that
-/// rewrites a block behind the store still observes the failure on its next
-/// read.
+/// A decompression result is never a verified block, even if its source
+/// and a requested payload happen to have the same content ID.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+enum BlockCacheKey {
+    Payload(BlockId),
+    HistoryChunk {
+        source: BlockId,
+        source_bytes: u32,
+        index: u32,
+    },
+}
+
+/// One byte-bounded CLOCK for verified block payloads and history chunks.
+/// Ordinary payloads enter only after on-disk verification. A history chunk
+/// can only save decompression after comparing the actual compressed bytes
+/// read from the source. Its requested slice still needs a full content hash.
 ///
 /// Each entry is charged its payload's allocated capacity plus a fixed
 /// metadata overhead (slot, index entry, shared-vector header), so the one
@@ -427,8 +438,8 @@ const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// exact byte-budget accounting. Each entry carries a monotonic generation so
 /// lazy removal tombstones in the CLOCK ring never alias a later reinsertion.
 struct BlockPayloadCache {
-    entries: HashMap<BlockId, CacheEntry>,
-    clock: VecDeque<(BlockId, u64)>,
+    entries: HashMap<BlockCacheKey, CacheEntry>,
+    clock: VecDeque<(BlockCacheKey, u64)>,
     next_generation: u64,
     resident_bytes: usize,
     capacity_bytes: usize,
@@ -459,6 +470,10 @@ impl BlockPayloadCache {
     }
 
     fn get(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
+        self.get_key(BlockCacheKey::Payload(id))
+    }
+
+    fn get_key(&self, id: BlockCacheKey) -> Option<Arc<Vec<u8>>> {
         let entry = self.entries.get(&id)?;
         if !entry.referenced.load(Ordering::Relaxed) {
             entry.referenced.store(true, Ordering::Relaxed);
@@ -470,11 +485,15 @@ impl BlockPayloadCache {
     /// full `get` would perform, and a miss never needed it.
     fn peek_shared(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
         self.entries
-            .get(&id)
+            .get(&BlockCacheKey::Payload(id))
             .map(|entry| Arc::clone(&entry.payload))
     }
 
     fn insert_shared(&mut self, id: BlockId, payload: Arc<Vec<u8>>) {
+        self.insert_key(BlockCacheKey::Payload(id), payload);
+    }
+
+    fn insert_key(&mut self, id: BlockCacheKey, payload: Arc<Vec<u8>>) {
         let charge = cache_charge(&payload);
         if self.capacity_bytes == 0 || charge > self.capacity_bytes {
             return;
@@ -524,6 +543,10 @@ impl BlockPayloadCache {
     }
 
     fn remove(&mut self, id: BlockId) {
+        self.remove_key(BlockCacheKey::Payload(id));
+    }
+
+    fn remove_key(&mut self, id: BlockCacheKey) {
         if let Some(removed) = self.entries.remove(&id) {
             self.resident_bytes -= removed.charge;
             if self.entries.is_empty() {
@@ -698,6 +721,7 @@ impl DeferredBlockInput<'_> {
 struct LooseShardBatch {
     payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
     sync_only: Vec<BlockId>,
+    notify_gc: bool,
 }
 
 /// WAL-backed blocks not yet owned by an ordinary file or indexed history.
@@ -887,6 +911,15 @@ impl Drop for BackgroundPackerRegistration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HistoryRead<'a> {
+    /// Only ordinary point reads may populate the shared chunk cache.
+    Point,
+    /// Bulk maintenance and dedup probes preserve foreground cache residency.
+    Uncached,
+    Recovery(&'a CarriedRecoveryLookup),
+}
+
 enum HistorySourceEncoding {
     Raw,
     ChunkedZstd { chunk_ends: Box<[u32]> },
@@ -901,7 +934,13 @@ struct HistorySourceHandle {
     encoding: HistorySourceEncoding,
 }
 impl HistorySourceHandle {
-    fn read_payload_slice(&self, offset: u32, bytes: &mut [u8]) -> io::Result<()> {
+    fn read_payload_slice(
+        &self,
+        source: BlockId,
+        offset: u32,
+        bytes: &mut [u8],
+        cache: Option<&RwLock<BlockPayloadCache>>,
+    ) -> io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -937,16 +976,47 @@ impl HistorySourceHandle {
                     let expected_chunk_len = (self.source_bytes as usize
                         - chunk_idx * V2_CHUNK_BYTES)
                         .min(V2_CHUNK_BYTES);
-                    let chunk = decompress_block_chunk(
-                        &comp_buf[c_start - comp_start..c_end - comp_start],
-                        expected_chunk_len,
-                    )?;
+                    let compressed = &comp_buf[c_start - comp_start..c_end - comp_start];
                     let chunk_logical_start = chunk_idx * V2_CHUNK_BYTES;
                     let slice_start = start.saturating_sub(chunk_logical_start);
                     let slice_end = (end - chunk_logical_start).min(expected_chunk_len);
                     let copy_len = slice_end - slice_start;
-                    bytes[dest_pos..dest_pos + copy_len]
-                        .copy_from_slice(&chunk[slice_start..slice_end]);
+                    let target = &mut bytes[dest_pos..dest_pos + copy_len];
+                    let key = BlockCacheKey::HistoryChunk {
+                        source,
+                        source_bytes: self.source_bytes,
+                        index: chunk_idx as u32,
+                    };
+                    // An immutable ID alone cannot detect a damaged file.
+                    // Re-read every requested frame, including on hits. The
+                    // cached suffix is the exact input to the Zstd decoder.
+                    let (cached, admit) =
+                        cache
+                            .and_then(|cache| cache.read().ok())
+                            .map_or((None, false), |cache| {
+                                let charge = expected_chunk_len
+                                    + compressed.len()
+                                    + BLOCK_PAYLOAD_CACHE_ENTRY_OVERHEAD_BYTES;
+                                (cache.get_key(key), charge <= cache.capacity_bytes)
+                            });
+                    if let Some(chunk) =
+                        cached.filter(|chunk| chunk.get(expected_chunk_len..) == Some(compressed))
+                    {
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                    } else {
+                        let mut chunk = decompress_block_chunk(compressed, expected_chunk_len)?;
+                        target.copy_from_slice(&chunk[slice_start..slice_end]);
+                        // Charge both buffers as a single allocation under
+                        // the existing shared CLOCK budget. No cache lock
+                        // spans I/O, decompression or validation.
+                        if let Some(cache) = cache.filter(|_| admit) {
+                            chunk.reserve_exact(compressed.len());
+                            chunk.extend_from_slice(compressed);
+                            if let Ok(mut cache) = cache.write() {
+                                cache.insert_key(key, Arc::new(chunk));
+                            }
+                        }
+                    }
                     dest_pos += copy_len;
                 }
                 Ok(())
@@ -1053,10 +1123,12 @@ pub struct BlockStore {
     /// deferred spills and off-lock overlay merges) before catalog adoption.
     /// Included in `protected_segment_ids()` so online GC never sweeps them.
     external_protected_segments: Mutex<BTreeSet<Uuid>>,
-    /// Hash shards (one per first content-ID byte) this store created whose
-    /// root barrier has not succeeded yet. The next writer into such a shard
-    /// repeats the barrier even though the directory already exists.
-    unpublished_shards: [AtomicBool; 256],
+    /// A previous opener may have created a visible shard without completing
+    /// its root barrier. One successful root sync covers all inherited names.
+    inherited_shards_published: Mutex<bool>,
+    /// Serialize creation and marking within each hash shard so a competing
+    /// writer cannot observe AlreadyExists before the creator records its debt.
+    unpublished_shards: [Mutex<bool>; 256],
     /// `<store>/blocks-overflow` ([`OVERFLOW_DIRECTORY`]).
     overflow_root: PathBuf,
     /// Hash shards whose directory refused a block's name. Their new blocks go
@@ -1064,14 +1136,21 @@ pub struct BlockStore {
     /// there after the shard directory. The durable mark is the shard's
     /// directory under `overflow_root`, which open lists.
     overflowed_shards: [AtomicBool; 256],
-    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
-    published_overflow_leaves: Mutex<HashSet<u16>>,
+    published_overflow: Mutex<PublishedOverflow>,
     /// Per hash shard, the overflow leaves holding renames or unlinks that no
     /// directory barrier covers yet (`sync_block_shard`, `sync_copy_shard`).
     unbarriered_overflow_leaves: [Mutex<UnbarrieredLeaves>; 256],
     /// Monotonic O(1) store-format watermark (`<data_dir>/store-format.v1`)
     /// shared with `PayloadSegmentStore`.
     store_format: Arc<crate::store_format::StoreFormatTracker>,
+}
+
+#[derive(Default)]
+struct PublishedOverflow {
+    /// A barrier on blocks-overflow has covered every shard found at open.
+    inherited_shards: bool,
+    /// Overflow leaves (`shard << 8 | leaf`) whose names this store made durable.
+    leaves: HashSet<u16>,
 }
 
 /// Overflow leaves of one hash shard awaiting a directory barrier. Each note
@@ -1508,7 +1587,7 @@ impl TraversalReader<'_> {
     fn get_after_location_table(&self, id: BlockId) -> io::Result<Vec<u8>> {
         let blocks = self.blocks;
         if self.locations.is_none() {
-            return blocks.get_uncached_recorded(id);
+            return blocks.get_uncached_recorded(id, HistoryRead::Uncached);
         }
         // Blocks written since the catalog was captured are mostly loose;
         // reading them directly skips the catalog-wide candidate walk.
@@ -1517,7 +1596,7 @@ impl TraversalReader<'_> {
                 return Ok(payload);
             }
         }
-        blocks.get_uncached_recorded(id)
+        blocks.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     /// [`TraversalReader::get`] for a batch of one pass, each listed block
@@ -1977,10 +2056,11 @@ impl BlockStore {
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            inherited_shards_published: Mutex::new(true),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -2082,10 +2162,11 @@ impl BlockStore {
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            inherited_shards_published: Mutex::new(false),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
-            published_overflow_leaves: Mutex::new(HashSet::new()),
+            published_overflow: Mutex::new(PublishedOverflow::default()),
             unbarriered_overflow_leaves: [const { Mutex::new(UnbarrieredLeaves::new()) }; 256],
             store_format,
         })
@@ -2188,6 +2269,7 @@ impl BlockStore {
         self.publish_overflow_directory(&self.overflow_root, data_dir)?;
         let shard_overflow = self.overflow_root.join(format!("{shard:02x}"));
         self.publish_overflow_directory(&shard_overflow, &self.overflow_root)?;
+        self.overflow_publication()?.inherited_shards = true;
         if !self.overflowed_shards[usize::from(shard)].swap(true, Ordering::AcqRel) {
             crate::engine_log::warn(
                 "block_store",
@@ -2217,21 +2299,26 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), parent)
     }
 
+    fn overflow_publication(&self) -> io::Result<std::sync::MutexGuard<'_, PublishedOverflow>> {
+        self.published_overflow
+            .lock()
+            .map_err(|_| io::Error::other("block overflow publication lock poisoned"))
+    }
+
     fn ensure_overflow_leaf(&self, id: BlockId) -> io::Result<PathBuf> {
         let leaf = self.overflow_leaf(id);
         let key = u16::from_be_bytes([id.0[0], id.0[1]]);
-        let published = |leaves: &Mutex<HashSet<u16>>| {
-            leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&key)
-        };
-        if !published(&self.published_overflow_leaves) {
+        let mut published = self.overflow_publication()?;
+        if !published.inherited_shards {
+            // A failed first overflow can leave <xx> visible on reopen.
+            // Publish its name before a leaf can depend on that directory.
+            sync_directory_barrier(self.vfs.as_ref(), &self.overflow_root)?;
+            published.inherited_shards = true;
+        }
+        if !published.leaves.contains(&key) {
+            drop(published);
             self.publish_overflow_directory(&leaf, leaf.parent().expect("a leaf has its shard"))?;
-            self.published_overflow_leaves
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key);
+            self.overflow_publication()?.leaves.insert(key);
         }
         Ok(leaf)
     }
@@ -2274,23 +2361,38 @@ impl BlockStore {
 
     fn ensure_shard(&self, id: BlockId) -> io::Result<PathBuf> {
         let shard = self.shard_directory(id);
-        let unpublished = &self.unpublished_shards[usize::from(id.0[0])];
+        let mut needs_barrier = self.unpublished_shards[usize::from(id.0[0])]
+            .lock()
+            .map_err(|_| io::Error::other("block shard creation lock poisoned"))?;
         match self.vfs.create_dir(&shard) {
-            Ok(()) => unpublished.store(true, Ordering::Release),
+            Ok(()) => *needs_barrier = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if self.vfs.metadata(&shard)? != FileKind::Directory {
                     return Err(invalid_data("block shard is not a real directory"));
                 }
-                if !unpublished.load(Ordering::Acquire) {
-                    return Ok(shard);
-                }
             }
             Err(error) => return Err(error),
         }
-        // Only a failed barrier leaves the mark, so an existing shard keeps
-        // one history-independent operation sequence.
-        sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
-        unpublished.store(false, Ordering::Release);
+        let inherited = || {
+            self.inherited_shards_published
+                .lock()
+                .map_err(|_| io::Error::other("block root publication lock poisoned"))
+        };
+        if *needs_barrier {
+            // New shards publish independently and their sync also covers
+            // all names inherited at open. A failure leaves the mark set.
+            sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+            *needs_barrier = false;
+            *inherited()? = true;
+        } else {
+            // Only the first writer into a preexisting shard after reopen
+            // may need this sync. Other writers share its successful result.
+            let mut published = inherited()?;
+            if !*published {
+                sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+                *published = true;
+            }
+        }
         Ok(shard)
     }
 
@@ -2470,13 +2572,13 @@ impl BlockStore {
         ids
     }
 
-    fn note_publication_window_write(&self, id: BlockId) {
+    fn note_publication_window_writes(&self, blocks: impl Iterator<Item = BlockId> + Clone) {
         let mut windows = self
             .publication_windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for ids in windows.open.values_mut() {
-            ids.insert(id);
+            ids.extend(blocks.clone());
         }
     }
 
@@ -2621,6 +2723,56 @@ impl BlockStore {
         self.put_loose_with_gc_notify(payload, true)
     }
 
+    /// Publish physical loose copies, including blocks that already exist in
+    /// a segment. Register the entire set before any worker can rename a file.
+    /// On failure all pending copies stay available. A retry verifies any
+    /// surviving names and repeats their directory barriers.
+    pub(crate) fn put_loose_batch(&self, inputs: &[(BlockId, Arc<Vec<u8>>)]) -> io::Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let mut unique = BTreeMap::new();
+        for (id, payload) in inputs {
+            if payload.len() > MAX_BLOCK_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "block exceeds 4 MiB",
+                ));
+            }
+            if BlockId::for_payload(payload) != *id {
+                return Err(invalid_data(
+                    "loose batch payload does not match its block ID",
+                ));
+            }
+            if unique
+                .insert(*id, payload)
+                .is_some_and(|prior| prior != payload)
+            {
+                return Err(invalid_data("content-addressed block collision"));
+            }
+        }
+        self.note_publication_window_writes(unique.keys().copied());
+        let sync_only = {
+            let pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            unique
+                .keys()
+                .copied()
+                .filter(|id| pending.sync_only.contains(id))
+                .collect()
+        };
+        self.publish_loose_selection(
+            unique
+                .into_iter()
+                .map(|(id, payload)| (id, Arc::clone(payload))),
+            sync_only,
+            None,
+            true,
+        )
+    }
+
     pub(crate) fn put_loose_with_gc_notify(
         &self,
         payload: &[u8],
@@ -2628,7 +2780,7 @@ impl BlockStore {
     ) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
         // Before the file can appear, so no scan lists an unregistered one.
-        self.note_publication_window_write(id);
+        self.note_publication_window_writes(std::iter::once(id));
         match self.loose_metadata(id)? {
             // An online-GC hold may unlink a redundant copy between the stat
             // and the open of a writer off the mutex: publish it again.
@@ -2638,16 +2790,32 @@ impl BlockStore {
                     if existing? != payload {
                         return Err(invalid_data("content-addressed block collision"));
                     }
-                    {
+                    // The rename can outlive a failed directory barrier, even
+                    // across reopen. The temp file was synced before rename,
+                    // except for legacy copies carrying a recovery sync mark.
+                    let sync_file = self
+                        .pending
+                        .lock()
+                        .map_err(|_| io::Error::other("pending block set poisoned"))?
+                        .sync_only
+                        .contains(&id);
+                    if !sync_file || self.sync_loose_file(&destination)? {
+                        sync_directory_barrier(
+                            self.vfs.as_ref(),
+                            destination
+                                .parent()
+                                .expect("a loose file has its directory"),
+                        )?;
                         let mut pending = self
                             .pending
                             .lock()
                             .map_err(|_| io::Error::other("pending block set poisoned"))?;
                         pending.remove(id);
                         self.sync_pending_count(&pending);
+                        drop(pending);
+                        self.note_relink(id);
+                        return Ok(id);
                     }
-                    self.note_relink(id);
-                    return Ok(id);
                 }
             },
             Some((_, FileKind::Directory)) => {
@@ -3116,7 +3284,7 @@ impl BlockStore {
         {
             return Ok(id);
         }
-        match self.get_from_history_with_lookup(id, Some(lookup)) {
+        match self.get_from_history_with_lookup(id, HistoryRead::Recovery(lookup)) {
             Ok(Some(existing)) if existing == payload => {
                 if let Some((_, verified)) = lookup.locations.get_mut(&id) {
                     *verified = true;
@@ -3221,7 +3389,7 @@ impl BlockStore {
         {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_with_history_lookup(id, Some(lookup))?;
+        let payload = self.get_uncached(id, HistoryRead::Recovery(lookup))?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -3823,6 +3991,16 @@ impl BlockStore {
         }
     }
 
+    /// An embedded checkpoint needs exclusive ownership through publication.
+    pub(crate) fn background_pack_active(&self) -> io::Result<bool> {
+        Ok(self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?
+            .active
+            .is_some())
+    }
+
     /// Test observation of a reservation still owned by an active create.
     #[cfg(test)]
     pub(crate) fn background_pack_creating(&self) -> io::Result<bool> {
@@ -4185,6 +4363,24 @@ impl BlockStore {
         include_all_sync_marks: bool,
         stop: Option<&AtomicBool>,
     ) -> io::Result<()> {
+        self.flush_pending_matching(|id| materialize.contains(id), include_all_sync_marks, stop)
+    }
+
+    /// Only the exclusive checkpoint caller can prove there is no concurrent
+    /// pack reservation. Avoid cloning the common case of fully covered pages.
+    pub(crate) fn flush_pending_outside_history(
+        &self,
+        indexed: &BTreeSet<BlockId>,
+    ) -> io::Result<()> {
+        self.flush_pending_matching(|id| !indexed.contains(id), true, None)
+    }
+
+    fn flush_pending_matching(
+        &self,
+        selected: impl Fn(&BlockId) -> bool,
+        include_all_sync_marks: bool,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         let (payloads, sync_only) = {
             let pending = self
                 .pending
@@ -4195,38 +4391,44 @@ impl BlockStore {
                     .payloads
                     .iter()
                     .chain(pending.rotation_draining.iter())
-                    .filter(|(id, _)| materialize.contains(*id))
+                    .filter(|(id, _)| selected(id))
                     .map(|(id, payload)| (*id, Arc::clone(payload)))
                     .collect::<Vec<_>>(),
                 pending
                     .sync_only
                     .iter()
                     .copied()
-                    .filter(|id| include_all_sync_marks || materialize.contains(id))
+                    .filter(|id| include_all_sync_marks || selected(id))
                     .collect::<Vec<_>>(),
             )
         };
         if payloads.is_empty() && sync_only.is_empty() {
             return Ok(());
         }
+        self.publish_loose_selection(payloads, sync_only, stop, false)
+    }
+
+    fn publish_loose_selection(
+        &self,
+        payloads: impl IntoIterator<Item = (BlockId, Arc<Vec<u8>>)>,
+        sync_only: Vec<BlockId>,
+        stop: Option<&AtomicBool>,
+        notify_gc: bool,
+    ) -> io::Result<()> {
         let mut shards: BTreeMap<PathBuf, LooseShardBatch> = BTreeMap::new();
         let mut materialized = BTreeSet::new();
         for (id, payload) in payloads {
             if materialized.insert(id) {
-                shards
-                    .entry(self.shard_directory(id))
-                    .or_default()
-                    .payloads
-                    .push((id, payload));
+                let shard = shards.entry(self.shard_directory(id)).or_default();
+                shard.notify_gc = notify_gc;
+                shard.payloads.push((id, payload));
             }
         }
-        let mut flushed = materialized.clone();
-        for id in sync_only {
+        for &id in &sync_only {
             // A marked block that is also a payload still needs its mark
             // synced: the payload path no longer fsyncs verified existing
             // copies, so deduping the mark away would drop the only sync
             // a legacy unsynced file receives.
-            flushed.insert(id);
             shards
                 .entry(self.shard_directory(id))
                 .or_default()
@@ -4244,7 +4446,11 @@ impl BlockStore {
         // just because its mark was synced would lose the only copy when an
         // incremental checkpoint step defers it to a later batch.
         pending.retire_staged(&materialized);
-        pending.sync_only.retain(|id| !flushed.contains(id));
+        // PendingBlocks::remove also clears marks on the materialized IDs.
+        // A metadata batch should not walk unrelated recovery marks.
+        for id in sync_only {
+            pending.sync_only.remove(&id);
+        }
         self.sync_pending_count(&pending);
         Ok(())
     }
@@ -4372,6 +4578,9 @@ impl BlockStore {
                     let (encoded_len, written) = self.write_loose_placed(*id, payload)?;
                     self.blocks_written.fetch_add(1, Ordering::Relaxed);
                     self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+                    if batch.notify_gc {
+                        self.note_loose_mutation();
+                    }
                     published_in(&written);
                 }
             }
@@ -4511,7 +4720,7 @@ impl BlockStore {
                 return Ok(payload);
             }
         }
-        let payload = self.get_uncached(id)?;
+        let payload = self.get_uncached(id, HistoryRead::Point)?;
         let shared = Arc::new(payload);
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
@@ -4645,7 +4854,7 @@ impl BlockStore {
             if !catalog.sources.contains(&location.source) {
                 return Ok(false);
             }
-            match self.read_history_location(id, location) {
+            match self.read_history_location_for(id, location, HistoryRead::Uncached) {
                 Ok(payload) => {
                     found = Some(payload);
                     Ok(true)
@@ -4746,13 +4955,13 @@ impl BlockStore {
     }
 
     fn get_from_history(&self, id: BlockId) -> io::Result<Option<Vec<u8>>> {
-        self.get_from_history_with_lookup(id, None)
+        self.get_from_history_with_lookup(id, HistoryRead::Uncached)
     }
 
     fn get_from_history_with_lookup(
         &self,
         id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
+        read: HistoryRead<'_>,
     ) -> io::Result<Option<Vec<u8>>> {
         let _resolve = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOCK_HISTORY_RESOLVE,
@@ -4768,7 +4977,7 @@ impl BlockStore {
         let mut found = None;
         let mut copy_error = None;
         let mut visit = |location: crate::history_payload::PayloadLocation| match self
-            .read_history_location(id, location)
+            .read_history_location_for(id, location, read)
         {
             Ok(payload) => {
                 found = Some(payload);
@@ -4785,9 +4994,11 @@ impl BlockStore {
             }
             Err(error) => Err(error),
         };
-        let prepared = lookup
-            .and_then(|lookup| lookup.history.as_ref())
-            .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
+        let prepared = match read {
+            HistoryRead::Recovery(lookup) => lookup.history.as_ref(),
+            _ => None,
+        }
+        .filter(|(captured, _)| Arc::ptr_eq(captured, &catalog));
         match prepared.and_then(|(_, prepared)| prepared.visit_locations(id, &mut visit)) {
             Some(result) => result?,
             None => catalog.visit_locations(self, id, &mut visit)?,
@@ -4926,10 +5137,38 @@ impl BlockStore {
         Ok(handle)
     }
 
+    fn invalidate_history_source(&self, source: BlockId, source_bytes: u32) -> io::Result<()> {
+        self.history_source_handles
+            .lock()
+            .map_err(|_| io::Error::other("history source cache lock poisoned"))?
+            .entries
+            .remove(&source);
+        if let Ok(mut cache) = self.cache.write() {
+            for index in 0..(source_bytes as usize).div_ceil(V2_CHUNK_BYTES) {
+                cache.remove_key(BlockCacheKey::HistoryChunk {
+                    source,
+                    source_bytes,
+                    index: index as u32,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn read_history_location(
         &self,
         id: BlockId,
         location: crate::history_payload::PayloadLocation,
+    ) -> io::Result<Vec<u8>> {
+        self.read_history_location_for(id, location, HistoryRead::Point)
+    }
+
+    fn read_history_location_for(
+        &self,
+        id: BlockId,
+        location: crate::history_payload::PayloadLocation,
+        read: HistoryRead<'_>,
     ) -> io::Result<Vec<u8>> {
         if location
             .offset
@@ -4947,13 +5186,14 @@ impl BlockStore {
         };
         match opened {
             Ok(handle) => {
-                let result = handle.read_payload_slice(location.offset, &mut payload);
+                let result = handle.read_payload_slice(
+                    location.source,
+                    location.offset,
+                    &mut payload,
+                    matches!(read, HistoryRead::Point).then_some(&self.cache),
+                );
                 if let Err(error) = result {
-                    self.history_source_handles
-                        .lock()
-                        .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                        .entries
-                        .remove(&location.source);
+                    self.invalidate_history_source(location.source, location.source_bytes)?;
                     return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
                         invalid_data("history payload source was truncated")
                     } else {
@@ -4976,11 +5216,7 @@ impl BlockStore {
             crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
         );
         if BlockId::for_payload(&payload) != id {
-            self.history_source_handles
-                .lock()
-                .map_err(|_| io::Error::other("history source cache lock poisoned"))?
-                .entries
-                .remove(&location.source);
+            self.invalidate_history_source(location.source, location.source_bytes)?;
             return Err(invalid_data("history payload content hash mismatch"));
         }
         Ok(payload)
@@ -5011,7 +5247,7 @@ impl BlockStore {
         if let Some(payload) = cache_hit {
             return Ok((*payload).clone());
         }
-        let payload = self.get_uncached_recorded(id)?;
+        let payload = self.get_uncached_recorded(id, HistoryRead::Point)?;
         self.cache
             .write()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
@@ -5038,7 +5274,7 @@ impl BlockStore {
         if let Some(payload) = cached {
             return Ok((*payload).clone());
         }
-        self.get_uncached_recorded(id)
+        self.get_uncached_recorded(id, HistoryRead::Uncached)
     }
 
     #[cfg(test)]
@@ -5410,9 +5646,9 @@ impl BlockStore {
         PublishedCatalogAnswer::Absent(published.publication)
     }
 
-    fn get_uncached_recorded(&self, id: BlockId) -> io::Result<Vec<u8>> {
+    fn get_uncached_recorded(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
         let uncached_probe = std::time::Instant::now();
-        let uncached = self.get_uncached(id);
+        let uncached = self.get_uncached(id, read);
         let uncached_nanos = uncached_probe.elapsed().as_nanos() as u64;
         match &uncached {
             Ok(_) => crate::fsync_stats::note_stage_elapsed(
@@ -5439,16 +5675,8 @@ impl BlockStore {
     /// probe as well. Content addressing makes the segment and loose
     /// copies interchangeable — both paths verify the payload hash on
     /// read.
-    fn get_uncached(&self, id: BlockId) -> io::Result<Vec<u8>> {
-        self.get_uncached_with_history_lookup(id, None)
-    }
-
-    fn get_uncached_with_history_lookup(
-        &self,
-        id: BlockId,
-        lookup: Option<&CarriedRecoveryLookup>,
-    ) -> io::Result<Vec<u8>> {
-        match self.get_from_history_with_lookup(id, lookup) {
+    fn get_uncached(&self, id: BlockId, read: HistoryRead<'_>) -> io::Result<Vec<u8>> {
+        match self.get_from_history_with_lookup(id, read) {
             Ok(Some(payload)) => return Ok(payload),
             Ok(None) => {}
             Err(error)
@@ -6466,6 +6694,21 @@ impl BlockStore {
         id: BlockId,
         references: &[PayloadSegmentReference],
     ) -> io::Result<Option<Vec<u8>>> {
+        let Some((segment_id, payload)) = self.read_payload_segment_references(id, references)?
+        else {
+            return Ok(None);
+        };
+        if let Ok(mut hints) = self.read_hints.write() {
+            hints.remember(id, segment_id);
+        }
+        Ok(Some(payload))
+    }
+
+    fn read_payload_segment_references(
+        &self,
+        id: BlockId,
+        references: &[PayloadSegmentReference],
+    ) -> io::Result<Option<(Uuid, Vec<u8>)>> {
         if references.is_empty() {
             return Ok(None);
         }
@@ -6479,10 +6722,7 @@ impl BlockStore {
         {
             let segment = self.open_catalogued_payload_segment(reference)?;
             if let Some(payload) = store.get_with_handle(&segment, id)? {
-                if let Ok(mut hints) = self.read_hints.write() {
-                    hints.remember(id, reference.segment_id);
-                }
-                return Ok(Some(payload));
+                return Ok(Some((reference.segment_id, payload)));
             }
         }
         Ok(None)
@@ -6498,9 +6738,12 @@ impl BlockStore {
         };
         // A stale/corrupt hint only loses its fast path. The ordinary read
         // below remains responsible for the final integrity/error verdict.
-        self.get_from_payload_segment_references(id, &[reference])
+        // This location was already learned. Re-admitting it would take a
+        // write lock and could overwrite a newer hint published during I/O.
+        self.read_payload_segment_references(id, &[reference])
             .ok()
             .flatten()
+            .map(|(_, payload)| payload)
     }
 
     pub(crate) fn save_read_hints(&self) -> io::Result<()> {

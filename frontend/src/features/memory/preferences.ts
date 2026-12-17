@@ -108,10 +108,14 @@ function memoryApi(): MemoryClearApi {
   return value;
 }
 
+let boundPanel: HTMLElement | null = null;
+
 function ensureLifecycle(): LifecycleScope {
-  if (lifecycle && !lifecycle.signal.aborted) return lifecycle;
-  lifecycle = createLifecycleScope();
   const panel = document.getElementById('settingsTab_preferences');
+  if (lifecycle && !lifecycle.signal.aborted && boundPanel === panel) return lifecycle;
+  lifecycle?.destroy();
+  lifecycle = createLifecycleScope();
+  boundPanel = panel;
   if (panel) {
     lifecycle.listen(panel, 'click', onClick);
     lifecycle.listen(panel, 'input', onInput);
@@ -123,6 +127,7 @@ export function destroyPreferences(): void {
   requestGeneration += 1;
   lifecycle?.destroy();
   lifecycle = null;
+  boundPanel = null;
 }
 
 function cleanItem(item: ContextItem): CleanContextItem {

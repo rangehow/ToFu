@@ -2,7 +2,7 @@
 //! missing-fact assessment, and aggregate admission — ported from
 //! `packages/tofu-model-routing/src` and `packages/tofu-model-routing/src`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 use url::Url;
@@ -343,16 +343,22 @@ fn build_official_pricing(row: Option<&Value>) -> Option<Value> {
 
 fn lookup_pricing_row_case_insensitive<'a>(
     rows: &'a Map<String, Value>,
+    rows_lower: &mut Option<HashMap<String, &'a Value>>,
     model_id: &str,
 ) -> Option<&'a Value> {
     if let Some(exact) = rows.get(model_id) {
         return Some(exact);
     }
-    let lower = model_id.to_ascii_lowercase();
-    for (k, v) in rows {
-        if k.to_ascii_lowercase() == lower {
-            return Some(v);
+    let lower_index = rows_lower.get_or_insert_with(|| {
+        let mut index = HashMap::with_capacity(rows.len());
+        for (k, v) in rows {
+            index.entry(k.to_ascii_lowercase()).or_insert(v);
         }
+        index
+    });
+    let lower = model_id.to_ascii_lowercase();
+    if let Some(found) = lower_index.get(&lower).copied() {
+        return Some(found);
     }
     // Fold ISO `-YYYY-MM-DD`, `-YYYYMMDD`, or `-MMDD` dated snapshot suffix for pricing lookup.
     let bytes = model_id.as_bytes();
@@ -383,26 +389,32 @@ fn lookup_pricing_row_case_insensitive<'a>(
             return Some(exact);
         }
         let lower_folded = folded.to_ascii_lowercase();
-        for (k, v) in rows {
-            if k.to_ascii_lowercase() == lower_folded {
-                return Some(v);
-            }
+        if let Some(found) = lower_index.get(&lower_folded).copied() {
+            return Some(found);
         }
     }
     None
 }
 
+/// Pre-lowercase pricing model identifiers once so batch callers avoid O(N·M)
+/// case-folding scans across every model.
+pub fn lowercased_pricing_model_ids(pricing_model_ids: &BTreeSet<String>) -> HashSet<String> {
+    let mut lower = HashSet::with_capacity(pricing_model_ids.len());
+    for id in pricing_model_ids {
+        lower.insert(id.to_ascii_lowercase());
+    }
+    lower
+}
+
 fn pricing_ids_contains_case_insensitive(
-    pricing_model_ids: &BTreeSet<String>,
+    pricing_model_ids_lower: &HashSet<String>,
     model_id: &str,
 ) -> bool {
-    if pricing_model_ids.contains(model_id) {
-        return true;
+    if model_id.bytes().all(|b| !b.is_ascii_uppercase()) {
+        pricing_model_ids_lower.contains(model_id)
+    } else {
+        pricing_model_ids_lower.contains(&model_id.to_ascii_lowercase())
     }
-    let lower = model_id.to_ascii_lowercase();
-    pricing_model_ids
-        .iter()
-        .any(|id| id.to_ascii_lowercase() == lower)
 }
 
 /// Apply read-boundary projections to an already-normalized document.
@@ -420,6 +432,7 @@ pub fn project_normalized_document(
     doc.remove("subscription_tiers");
     let mut ready_model_keys: BTreeSet<(String, String)> = BTreeSet::new();
     let mut model_kinds: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut pricing_rows_lower: Option<HashMap<String, &Value>> = None;
     if let Some(models) = doc.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut() {
             let Some(mobj) = model.as_object_mut() else {
@@ -459,6 +472,7 @@ pub fn project_normalized_document(
             if !positive_list_pricing(mobj.get("list_pricing")) {
                 if let Some(official) = build_official_pricing(lookup_pricing_row_case_insensitive(
                     official_pricing_rows,
+                    &mut pricing_rows_lower,
                     &model_id,
                 )) {
                     mobj.insert("official_pricing".into(), official);
@@ -731,14 +745,58 @@ pub fn registration_missing_fields(
     media_facts: &BTreeMap<(String, String), Value>,
     registered_dialects: &BTreeSet<String>,
 ) -> Vec<String> {
-    let mut missing = Vec::new();
     let Some(mobj) = as_plain_object(model) else {
-        return missing;
+        return Vec::new();
     };
+    let model_id = py_text_or_empty(mobj.get("model_id"));
+    let has_pricing_id = pricing_model_ids.contains(&model_id)
+        || pricing_model_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&model_id));
+    registration_missing_fields_inner(
+        mobj,
+        defaults,
+        has_pricing_id,
+        media_facts,
+        registered_dialects,
+    )
+}
+
+/// Variant of [`registration_missing_fields`] using a pre-lowercased pricing
+/// model-id set built via [`lowercased_pricing_model_ids`] for O(1) lookups.
+pub fn registration_missing_fields_with_lower_pricing_ids(
+    model: &Value,
+    defaults: &ModelDefaultsTable,
+    pricing_model_ids_lower: &HashSet<String>,
+    media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(mobj) = as_plain_object(model) else {
+        return Vec::new();
+    };
+    let model_id = py_text_or_empty(mobj.get("model_id"));
+    let has_pricing_id = pricing_ids_contains_case_insensitive(pricing_model_ids_lower, &model_id);
+    registration_missing_fields_inner(
+        mobj,
+        defaults,
+        has_pricing_id,
+        media_facts,
+        registered_dialects,
+    )
+}
+
+fn registration_missing_fields_inner(
+    mobj: &Map<String, Value>,
+    defaults: &ModelDefaultsTable,
+    has_pricing_id: bool,
+    media_facts: &BTreeMap<(String, String), Value>,
+    registered_dialects: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
     let creator_id = py_text_or_empty(mobj.get("creator_id"));
     let model_id = py_text_or_empty(mobj.get("model_id"));
     let exact_knowledge = defaults.resolve(&creator_id, &model_id).is_some()
-        || pricing_ids_contains_case_insensitive(pricing_model_ids, &model_id)
+        || has_pricing_id
         || media_facts.contains_key(&(creator_id.clone(), model_id.clone()));
 
     if !py_truthy(mobj.get("release_date"))
@@ -762,10 +820,7 @@ pub fn registration_missing_fields(
         && py_truthy(media_price)
         && media_pricing_unit_issues(media_price, &caps).is_empty();
 
-    if !valid_price(price)
-        && !pricing_ids_contains_case_insensitive(pricing_model_ids, &model_id)
-        && !media_priced
-    {
+    if !valid_price(price) && !has_pricing_id && !media_priced {
         if media_units.is_empty() {
             missing.push("list_pricing.input/output/currency/unit".to_owned());
         } else {
@@ -889,6 +944,7 @@ pub fn prepare_registration_document(
         .cloned()
         .unwrap_or_default();
 
+    let pricing_model_ids_lower = lowercased_pricing_model_ids(pricing_model_ids);
     if let Some(models) = candidate.get_mut("models").and_then(Value::as_array_mut) {
         for (index, (model, projected)) in models.iter_mut().zip(public_models.iter()).enumerate() {
             let Some(mobj) = model.as_object_mut() else {
@@ -912,10 +968,10 @@ pub fn prepare_registration_document(
             {
                 continue;
             }
-            let missing = registration_missing_fields(
+            let missing = registration_missing_fields_with_lower_pricing_ids(
                 projected,
                 defaults,
-                pricing_model_ids,
+                &pricing_model_ids_lower,
                 media_facts,
                 registered_dialects,
             );
@@ -1252,5 +1308,66 @@ mod tests {
         assert_eq!(m["release_date"], "2026-02-01");
         assert_eq!(m["official_pricing"]["input"], 2.0);
         assert_eq!(m["official_pricing"]["cache_read"], 0.5);
+    }
+
+    #[test]
+    fn pricing_ids_hashset_lookup_matches_case_insensitive_semantics() {
+        let pricing_ids = BTreeSet::from([
+            "MiniMax-M4".to_owned(),
+            "gpt-6.3-astra".to_owned(),
+            "CLAUDE-OPUS-4".to_owned(),
+        ]);
+        let lower_set = lowercased_pricing_model_ids(&pricing_ids);
+        let probes = [
+            "MiniMax-M4",
+            "minimax-m4",
+            "MINIMAX-M4",
+            "Gpt-6.3-Astra",
+            "claude-opus-4",
+            "CLAUDE-OPUS-4",
+            "missing-model",
+            "",
+        ];
+        let defaults = ModelDefaultsTable::default();
+        let media = BTreeMap::new();
+        let dialects = BTreeSet::new();
+        for probe in probes {
+            let expected = pricing_ids.contains(probe)
+                || pricing_ids
+                    .iter()
+                    .any(|id| id.to_ascii_lowercase() == probe.to_ascii_lowercase());
+            assert_eq!(
+                pricing_ids_contains_case_insensitive(&lower_set, probe),
+                expected,
+                "mismatch for probe {probe:?}"
+            );
+            let model = json!({
+                "creator_id": "acme",
+                "model_id": probe,
+                "release_date": "2026-01-01",
+                "capabilities": ["text"],
+                "inference_profile": {"reasoning": {"support": "unsupported"}},
+            });
+            assert_eq!(
+                registration_missing_fields_with_lower_pricing_ids(
+                    &model, &defaults, &lower_set, &media, &dialects
+                ),
+                registration_missing_fields(&model, &defaults, &pricing_ids, &media, &dialects),
+                "missing fields mismatch for probe {probe:?}"
+            );
+        }
+
+        let mut rows = Map::new();
+        rows.insert("MiniMax-M4".into(), json!({"input": 1.0, "output": 2.0}));
+        let mut rows_lower = None;
+        assert_eq!(
+            lookup_pricing_row_case_insensitive(&rows, &mut rows_lower, "minimax-m4-2026-03-05"),
+            Some(&json!({"input": 1.0, "output": 2.0}))
+        );
+        assert_eq!(
+            lookup_pricing_row_case_insensitive(&rows, &mut rows_lower, "MINIMAX-M4-0902"),
+            Some(&json!({"input": 1.0, "output": 2.0}))
+        );
+        assert!(lookup_pricing_row_case_insensitive(&rows, &mut rows_lower, "unknown").is_none());
     }
 }

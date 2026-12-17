@@ -32,7 +32,6 @@ mod replay;
 mod router_report_notice;
 mod segments;
 pub(super) use segments::projection_with_stable_segments;
-mod taskevents;
 mod trace;
 mod visible;
 mod worker;

@@ -25,12 +25,13 @@ PostgreSQL backends.
   - `conversations.rs` + `conversations/` (7 modules: `clone`, `diagnostic`,
     `legacy`, `portable_import`, `search`, `support`, `usage`). Clone and
     import use `turns::projection_with_stable_segments` for wire normalization.
-  - `turns.rs` + `turns/` (29 modules: `core`, `read`, `write`, `head`, `branch`,
-    `lifecycle`, `events`, `taskevents`, `segments`, `patch`, `pages`, `visible`,
+  - `turns.rs` + `turns/` (28 modules: `core`, `read`, `write`, `head`, `branch`,
+    `lifecycle`, `events`, `segments`, `patch`, `pages`, `visible`,
     `context`, `ledger`, `archives`, `background`, `dispatch`, `worker`, `recover`,
     `replay`, `trace`, `normalize`, `pyjson`, `automation`, `project_birth`,
     `coordinator_board`, `coordinator_deadline`, `coordinator_report`,
-    `router_report_notice`).
+    `router_report_notice`). Validated Turn carriers use `core/events.rs` for the
+    same codec, replay validation and read guards as standalone task events.
 - **Execution, workflow & scheduling domains**:
   - `archives.rs` + `archives/` (`continuation`, `invocations`,
     `task_result_codec`), `worker_jobs.rs` + `worker_jobs/` (shared process

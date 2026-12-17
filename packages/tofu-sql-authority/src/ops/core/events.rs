@@ -81,27 +81,60 @@ fn event_string_field(event: &Value, field: &str) -> String {
     }
 }
 
-/// `_append_event_row`.
-fn append_event_row(
+fn check_event_claim(
     session: &Session<'_>,
     payload: &Payload,
-    advance_read_guard: bool,
-    role_fenced: bool,
-) -> OpResult<Value> {
+    task_id: &str,
+    event_type: &str,
+    event: &Value,
+) -> OpResult<()> {
+    let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
+    let worker_root = worker_root_for_event_stream(session, task_id, payload.get("user_id"))?;
+    if worker_root.is_some() || !worker_claim.is_null() {
+        let owner = if !worker_claim.is_null() { integer(payload, "user_id", None, Some(1), None)? } else { 0 };
+        let root = worker_root.as_deref().unwrap_or(task_id);
+        let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or(root);
+        let after_cancel = if ["done", "error", "aborted"].contains(&event_type) {
+            AfterCancel::Settle
+        } else if starts_tool_effect(event) {
+            AfterCancel::Deny
+        } else {
+            AfterCancel::DrainEntered
+        };
+        Publication::Record.check(session, attempt_id, root, owner, worker_claim, after_cancel)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventSource {
+    Single,
+    Batch,
+    OrchestrationRole,
+    CheckedTurn,
+}
+
+/// The enclosing Turn transaction has validated both the worker claim and the carrier identity.
+pub(in crate::ops) fn append_carried_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    append_event_row(session, payload, EventSource::CheckedTurn)
+}
+
+fn append_event_row(session: &Session<'_>, payload: &Payload, source: EventSource) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
-    if crate::ops::workflows::text_role::is_task_id(&task_id) && !role_fenced {
+    if matches!(source, EventSource::Single | EventSource::Batch)
+        && crate::ops::workflows::text_role::is_task_id(&task_id)
+    {
         return protocol("Orchestration role events require their durable authority");
     }
     let sequence = match payload.get("sequence").and_then(json::as_strict_int) {
         Some(sequence) if sequence >= 0 => sequence,
         _ => return protocol("Invalid event sequence"),
     };
-    let raw_event = payload.get("event").cloned().unwrap_or(Value::Null);
-    let event = project_usage_container(&raw_event).unwrap_or(raw_event);
+    let raw_event = payload.get("event").unwrap_or(&Value::Null);
+    let event = project_usage_container(raw_event).unwrap_or_else(|| raw_event.clone());
     let event = stamp_event_format_envelope(event).map_err(crate::error::StorageError::protocol)?;
     let event_timestamp = execution_event_time_ms(&event, now_ms()).map_err(crate::error::StorageError::protocol)?;
-    let raw_encoded = dump(&event)?;
-    let encoded = encode_task_event_payload(raw_encoded.clone())?;
+    let encoded = encode_task_event_payload(dump(&event)?)?;
     let stream_value = payload.get("stream_kind").unwrap_or(&Value::Null);
     let stream_kind = if truthy(stream_value) { json::python_str(stream_value) } else { TASK_STREAM_KIND.to_owned() };
     if stream_kind != TASK_STREAM_KIND {
@@ -111,32 +144,17 @@ fn append_event_row(
     }
     let event_type = event_string_field(&event, "type");
     let event_kind = event_string_field(&event, "kind");
-    let worker_claim = payload.get("worker_claim").unwrap_or(&Value::Null);
-    let fenced = (|| -> OpResult<()> {
-        let worker_root = worker_root_for_event_stream(session, &task_id, payload.get("user_id"))?;
-        if worker_root.is_some() || !worker_claim.is_null() {
-            let owner = if !worker_claim.is_null() { integer(payload, "user_id", None, Some(1), None)? } else { 0 };
-            let root = worker_root.unwrap_or_else(|| task_id.clone());
-            let attempt_id = root.strip_prefix("conversation-attempt:").unwrap_or(&root).to_owned();
-            let after_cancel = if ["done", "error", "aborted"].contains(&event_type.as_str()) {
-                AfterCancel::Settle
-            } else if starts_tool_effect(&event) {
-                AfterCancel::Deny
-            } else {
-                AfterCancel::DrainEntered
-            };
-            Publication::Record.check(session, &attempt_id, &root, owner, worker_claim, after_cancel)?;
+    if source != EventSource::CheckedTurn {
+        let fenced = check_event_claim(session, payload, &task_id, &event_type, &event);
+        match fenced {
+            Ok(()) => {}
+            Err(Failure::Storage(error)) if error.code == "database_conflict" => {
+                return Ok(
+                    json!({"inserted": false, "rejected": "worker_claim_stale", "task_id": task_id, "sequence": sequence}),
+                );
+            }
+            Err(other) => return Err(other),
         }
-        Ok(())
-    })();
-    match fenced {
-        Ok(()) => {}
-        Err(Failure::Storage(error)) if error.code == "database_conflict" => {
-            return Ok(
-                json!({"inserted": false, "rejected": "worker_claim_stale", "task_id": task_id, "sequence": sequence}),
-            );
-        }
-        Err(other) => return Err(other),
     }
     if let Some(require_live) = payload.get("require_attempts_live").filter(|value| !value.is_null()) {
         let attempts = match require_live {
@@ -188,11 +206,12 @@ fn append_event_row(
                 Some(dump(&load(&SqlValue::Blob(decoded))?)?)
             }
         };
-        if existing.as_deref() != Some(raw_encoded.as_slice()) {
+        // Serialize again only on replay, avoiding a second full buffer on every new event.
+        if existing != Some(dump(&event)?) {
             return fail("database_conflict", "Event sequence has a conflicting payload");
         }
     }
-    if count > 0 && advance_read_guard {
+    if count > 0 && source != EventSource::Batch {
         advance_event_read_guard(session, &task_id, 1, 0)?;
     }
     Ok(json!({"inserted": count > 0, "task_id": task_id, "sequence": sequence}))
@@ -227,11 +246,11 @@ pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
         let sequence = integer(payload, "sequence", None, Some(2), None)?;
         require_next_chat_sequence(session, &task_id, sequence)?;
     }
-    append_event_row(session, payload, true, false)
+    append_event_row(session, payload, EventSource::Single)
 }
 
 pub(crate) fn append_orchestration_role_event(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    append_event_row(session, payload, true, true)
+    append_event_row(session, payload, EventSource::OrchestrationRole)
 }
 
 pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -264,7 +283,7 @@ pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<
     let mut appended_by_task: Vec<(String, i64)> = Vec::new();
     for event in events {
         let Value::Object(item) = event else { return protocol("Invalid event batch item") };
-        let result = append_event_row(session, item, false, false)?;
+        let result = append_event_row(session, item, EventSource::Batch)?;
         if client_tail.is_some_and(|tail| {
             result.get("rejected").is_some()
                 || (result["inserted"] == true && item["sequence"].as_u64().is_some_and(|seq| seq <= tail))

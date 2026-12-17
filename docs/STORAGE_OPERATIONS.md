@@ -83,6 +83,8 @@ throughput. PostgreSQL row-lock and native OCC tests cover the publication/claim
 race. Production chat worker admission remains unqualified; see
 [durable worker semantics](STORAGE.md) and [architecture](ARCHITECTURE.md).
 
+SQL task events share one codec and row writer in `core/events.rs`. A carried event uses the enclosing Turn publication check. Standalone and batched events check their own claims. Identical replay leaves the read guard unchanged, and conflicting payloads fail within the transaction.
+
 The same fixture now covers standalone replay rows, mixed-stream batches,
 Flow phases and task-result checkpoints. Proofs remain request-only; the
 existing task IDs, Turn rows and worker jobs are the retained authorities.

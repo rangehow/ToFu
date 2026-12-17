@@ -51,7 +51,7 @@ namespace 是搜索域：过滤时只保留该 namespace 下的工具，未过�
 
 披露是一次性投递，但 ledger 是持久的：搜索页本身会随轮次老化、被压缩摘要吞掉，而任务上的 ledger 不会。Composer 因此在每轮尾部注入 `disclosed_tools` 块（`tools.disclosure`，placement=tail，≤700 tokens），从 ledger 恢复“已披露但不在 wire”的 deferred 工具名单及其参数签名（至多 16 条、每条至多 8 个参数名），并明确指示“用 execute 按精确全名调用，不要重跑宽检索；需要完整 schema 时用单个精确名搜索重新披露”。块跳过 wire 已可见或已不在 executable catalog 的名字；ledger 不可用时静默省略（`state_unavailable`），不阻断组装。该块只恢复名字与签名，不重新渲染完整 schema——精确名搜索的 `already_disclosed` 路径仍是唯一的按需全文重披露通道。
 宽检索仍然省略两类身份；零结果且本任务已有披露时，提示会说明已披露工具被省略、可按精确名重新查看 schema。
-同一任务内再次请求已见过的工具时，仍按当前目录和披露状态生成结果。精确名称、批量描述和完整 schema 请求可能用于找回压缩后缺失的上下文。可复用的部分仅限于[来源未变的签名文本](#task-local-evidence-and-action-reconciliation)。
+同一任务内再次请求已见过的工具时，仍按当前目录和披露状态生成结果。精确名称、批量描述和完整 schema 请求可能用于找回压缩后缺失的上下文。可按工具复用[来源未变的签名和已核对的参数说明](#task-local-evidence-and-action-reconciliation)。批量描述只补算缺少的内容，按本次请求的顺序返回结果，并报告缺失或歧义名称。
 精确名称命中或请求完整 schema 时，`items[].description` 与 `arguments_schema` 一起返回。描述保留任务目录投影的全文和换行，工具使用条件、模板和示例可能位于摘要之后。`signature` 和 `summary` 仍是短预览。批量 `describe` 默认只给签名和参数备注，使用 `detail="full"` 或 `include_schema=true` 可索取全文，显式 `detail="compact"` 保持批量简版。有契约文档的单项或搜索完整结果还提供最多 1,200 字符的 `help` 和 8 个紧凑错误条目。
 
 完整 JSON 页沿用 24,000 字符预算。检索按排名、完整批量描述按请求顺序保留整条工具记录，后续记录通过 `next_cursor` 获取。单条完整记录也放不下时返回 `arguments_schema_too_large`，不裁剪描述、参数名或必填字段。模型将精确名称与匹配 schema 的参数交给 `execute`。搜索不会签发 admission receipt，也不会扩大 executable catalog。
@@ -465,11 +465,13 @@ Queued child lifecycle and program progress events for one parent can share an o
 
 Search and name resolution borrow the installed executable catalog for the duration of the request. A cold port still assembles and filters its own catalog. A model requesting the inventory of a single MCP server on a program-enabled port receives a short workflow guide alongside the names. It describes existing account, evidence and verification boundaries. Programmatic searches and individual signature requests omit this guide. An operation appearing in a catalog establishes neither live account access nor authorization to act.
 
-**Problem.** Overlapping discovery pages often need an earlier signature alongside new tools or a more detailed schema. Suppressing the page would lose required results.
+**Problem.** A batch can request tools already described across several pages alongside new tools. A signature alone does not establish whether the description contains argument notes. Suppressing an overlapping page would lose required results.
 
-**Decision.** Each task's tool port reuses signature text across model and program searches. Lookup requires the resolved name and a digest of the effective description and ordered parameters. Search builds a borrowed index over the current catalog, removes entries for absent names and replaces the last signature for a name when its inputs change. Rebinding the lifecycle projection clears the signatures. The port still resolves ambiguity, ranks results, paginates and returns the requested detail on every search. Full descriptions and schemas come from the current projection. Program searches do not advance the model's disclosure history.
+**Decision.** The task's tool port resolves exact names first and checks all remaining short names in one pass over the current catalog. It resolves ambiguity and namespace filters on every search. Model and program searches share one receipt per resolved name, keyed by a digest of the effective namespace, description and ordered parameters. A receipt holds the signature and records whether argument notes were examined. A completed check can be reused even when it found no notes. A signature-only hit still requires that check on the first description request. A fully covered batch reuses all its descriptions. Partial overlap reuses only the matching entries. Each response retains its own order, missing names, ranking, pagination and requested detail. Full descriptions and schemas come from the current projection.
 
-**Alternatives.** Caching a whole response could obscure catalog changes or stale disclosure state. An earlier successful operation cannot answer a new request for live data. Signature reuse never skips execution or changes how action receipts are retained.
+Search drops receipts for absent names and replaces each receipt when its inputs change. Rebinding the lifecycle projection clears the receipts. Program searches do not advance the model's disclosure history.
+
+**Alternatives.** Caching a whole response could obscure catalog changes or stale disclosure state. An earlier successful operation cannot answer a new request for live data. Discovery reuse never skips execution or changes how action receipts are retained.
 
 For a multi-action summary the host indexes retained receipts once per
 query, then counts each planned occurrence in its original order. A single

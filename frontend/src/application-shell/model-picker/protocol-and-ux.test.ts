@@ -375,6 +375,7 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     });
 
     picker.populate(models, { routingDocument: doc });
+    picker.toggle(new MouseEvent('click'));
 
     // 1. Default By-Creator view shows informative Auto summary on multi-provider `Muse Ember 1.1`!
     const museRow = list.querySelector<HTMLElement>('.preset-dropdown-item[data-value="muse-ember-1.1"]')!;
@@ -427,6 +428,7 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     expect(openedSettings).toEqual(['providers']);
 
     // 5. Switching to By-Provider mode groups directly under `OpenCode Go (2)` and persists in localStorage!
+    picker.toggle(new MouseEvent('click'));
     const byProviderBtn = document.querySelector<HTMLButtonElement>('.ps-dd-mode-btn[data-group-mode="by_provider"]')!;
     byProviderBtn.click();
     expect(window.localStorage.getItem('tofu_model_picker_group_mode')).toBe('by_provider');
@@ -536,8 +538,11 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     expect(list.getAttribute('role')).toBe('listbox');
     expect(trigger.title).toContain('Muse Ember 1.1');
     expect(trigger.title).toContain('OpenCode Go');
+    expect(list.querySelectorAll('.preset-dropdown-item')).toHaveLength(0);
 
-    // Only the active row renders the checkmark and aria-selected="true", plus formatted 1M context window.
+    // Open and verify only the active row renders the checkmark, aria-selected="true", and 1M context window.
+    picker.toggle(new MouseEvent('click'));
+    expect(wrapper.classList.contains('open')).toBe(true);
     const activeRows = list.querySelectorAll('.preset-dropdown-item.active');
     expect(activeRows).toHaveLength(1);
     expect(activeRows[0].getAttribute('aria-selected')).toBe('true');
@@ -545,9 +550,7 @@ describe('Model-routing protocol projection, By-Creator/By-Provider picker & Set
     expect(activeRows[0].querySelector('.ps-dd-ctx')?.textContent).toBe('1M');
     expect(activeRows[0].querySelector('button.ps-dd-provider-chip')?.getAttribute('data-pinned')).toBe('true');
 
-    // Open and verify clicking a section header never dismisses the picker.
-    picker.toggle(new MouseEvent('click'));
-    expect(wrapper.classList.contains('open')).toBe(true);
+    // Clicking a section header never dismisses the picker.
     const header = list.querySelector<HTMLElement>('.ps-dd-section-label')!;
     header.click();
     expect(wrapper.classList.contains('open')).toBe(true);

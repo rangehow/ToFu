@@ -6,7 +6,7 @@
 //!   and optional per-agent external CLI runtimes (`opencode_acp`, `codex_app_server`, `claude_code`)
 //!   reusing `antigravity::ExternalSessionCoordinator`.
 //! - Parallel multi-project coding & verification (`coder`, `worker`, `verifier`) with isolated Git
-//!   worktrees created under a narrow per-repo admin lock (`git_lanes_engine::lanes_create_with_admin_lock`),
+//!   worktrees created under a narrow per-repo admin lock (`git_lanes_engine::create_worker_lane`),
 //!   upstream commit chaining across `depends_on`, automatic checkpoint commits, optional `auto_land`,
 //!   and explicit safe landing via `manage_agents(action="land")` (`git_landing_engine::publication::land`).
 //! - Legacy zero-price loopback `native_launch` worker-queue dispatch when verified against the catalog

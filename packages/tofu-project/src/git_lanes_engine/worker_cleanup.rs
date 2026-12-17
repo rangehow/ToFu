@@ -40,9 +40,7 @@ pub fn reclaim_worker_lane(
         } if branch.starts_with("swarm/") => (Some(workspace), None, delete_branch, force),
         _ => return Err(lane_err("Refusing to clean a non-worker branch")),
     };
-    if !fs::symlink_metadata(owner_root).is_ok_and(|m| m.is_dir()) {
-        return Err(lane_err("Worker root is missing or linked"));
-    }
+    super::require_worker_root(owner_root)?;
     let root = fs::canonicalize(owner_root)?;
     let (project, common, admin) = checkout_paths(project)?;
     let git = |args: &[&str]| lanes_git(&project, args, &HashMap::new(), &[], "", None, true);

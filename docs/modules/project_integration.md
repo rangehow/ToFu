@@ -266,8 +266,8 @@ and have a different canonical checkout. Its Git-resolved administrative
 directory under the common `worktrees/` must link back to that checkout's
 `.git` file. Other layouts use Git's NUL-delimited inventory. The checkpoint
 lease uses the same verified common directory. For a fresh lane, Git checks
-branch uniqueness during `worktree add -b` under the repository lock. Spare
-reuse checks the branch before moving the spare. Replay and failed creation
+branch uniqueness during `worktree add -b` under the repository lock. A
+repository-specific pool checks the branch before moving a spare. Replay and failed creation
 still search for an existing owned lane. Branch locks retire after the final
 holder or waiter leaves. Coordinator workers pin the base before taking the
 registration lock. Swarm uses the commit returned by lane creation.
@@ -282,8 +282,8 @@ advance between workers.
 For `swarm/` and `dag/` names with nonempty components containing only ASCII
 letters, digits, underscores and hyphens, Git validates the name at branch
 creation without a separate `check-ref-format` process. Other names retain
-the preliminary check. The engine's worktree check, registration lock,
-duplicate and spare checks, and worker retirement rules are unchanged.
+the preliminary check. Registration and retirement use the same repository
+admin lock.
 
 Landing, lane and checkpoint Git calls drain both output pipes while sending
 batch input. Writing the full input first can deadlock if Git fills its output
@@ -294,6 +294,29 @@ the requested object IDs, type, size and framing before applying any file.
 could miss external moves or removals. Trusting a forward pointer alone would
 accept a copied `.git` file. Run `bench_integration_writer` in a linked
 development checkout with `cargo test --locked --offline --release -p tofu-project --lib bench_integration_writer -- --ignored --nocapture`.
+
+### Registering worker checkouts
+
+**Problem.** Swarm and DAG workers use per-owner directories shared by
+multiple repositories. Looking for spares there scanned every sibling under
+the repository lock and could move another project's checkout. Reclaiming
+dangling links by name could also replace a sibling's path.
+
+**Decision.** Both callers use `git_lanes_engine::create_worker_lane`.
+Creation and retirement require the owner root itself to be a directory,
+with no symlink at that location. Under the repository lock the worker
+reserves a fresh directory with an atomic create, trying the next suffix
+only on a name collision. This protects equal names across independent
+repository locks. Git still creates the branch exclusively with
+`worktree add --no-checkout -b`. Failed registration can release an empty
+reservation only. Checkout population and dependency bridging stay outside
+the lock. The DAG branch guard still covers replay and cleanup.
+
+**Alternatives considered.** Filtering the spare inventory by repository
+would retain the directory scan and require proving ownership of each
+candidate. Only repository-specific lane pools support spare reuse.
+The `worker_registration_` tests in `tofu-core-rs` exercise peer worktrees,
+links, same-name concurrent registrations and duplicate rollback.
 
 ### Retiring verified worker checkouts
 
@@ -336,7 +359,7 @@ to time cleanup alone in a private repository.
      for shared ref CAS (`apply_intent` / `update_integration_refs`), with
      explicit `FileExt::unlock` on drop so concurrently forked Git children
      never pin a flock.
-  2. DAG worktree creation (`lanes_create_with_admin_lock`) holds the per-repo
+  2. DAG worktree creation (`create_worker_lane`) holds the per-repo
      admin lock for `worktree add --no-checkout`. Working-tree population,
      dependency bridging and `verify_node`'s `publication::land` execute unlocked.
      Verified retirement uses the targeted checks above.

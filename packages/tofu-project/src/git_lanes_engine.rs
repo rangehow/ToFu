@@ -1492,6 +1492,77 @@ pub fn lanes_create_with_admin_lock<F, G>(
     base: Option<&str>,
     lane_root_str: &str,
     caller_env: &HashMap<String, String>,
+    lock_admin: F,
+) -> ProjectResult<Value>
+where
+    F: FnMut() -> G,
+{
+    create_lane(
+        top,
+        branch,
+        base,
+        LaneRoot::RepositoryPool(lane_root_str),
+        caller_env,
+        lock_admin,
+    )
+}
+
+/// Workers share an owner directory across repositories. Only a repository's
+/// dedicated lane pool has authority to move or repurpose existing checkouts.
+pub fn create_worker_lane(
+    top: &str,
+    branch: &str,
+    base: Option<&str>,
+    owner_root: &str,
+    caller_env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    let lock = repo_admin_lock(Path::new(top));
+    create_lane(
+        top,
+        branch,
+        base,
+        LaneRoot::Workers(owner_root),
+        caller_env,
+        || lock.lock().unwrap_or_else(|poison| poison.into_inner()),
+    )
+}
+
+enum LaneRoot<'a> {
+    RepositoryPool(&'a str),
+    Workers(&'a str),
+}
+
+fn require_worker_root(root: &Path) -> ProjectResult<()> {
+    if !fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(lane_err("Worker root is missing or linked"));
+    }
+    Ok(())
+}
+
+// Repository locks are independent across projects. Reserve the name
+// atomically, treating every occupied path (even a dangling link) as taken.
+fn reserve_worker_path(root: &Path, slug: &str) -> ProjectResult<PathBuf> {
+    require_worker_root(root)?;
+    let mut target = root.join(slug);
+    let mut suffix = 1usize;
+    loop {
+        match fs::create_dir(&target) {
+            Ok(()) => return Ok(target),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                target = root.join(format!("{slug}-{suffix}"));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn create_lane<F, G>(
+    top: &str,
+    branch: &str,
+    base: Option<&str>,
+    root: LaneRoot<'_>,
+    caller_env: &HashMap<String, String>,
     mut lock_admin: F,
 ) -> ProjectResult<Value>
 where
@@ -1515,7 +1586,9 @@ where
         )?;
     }
     let start = lane_start_commit(top_p, base, caller_env)?;
-    let root_p = Path::new(lane_root_str);
+    let root_p = match root {
+        LaneRoot::RepositoryPool(path) | LaneRoot::Workers(path) => Path::new(path),
+    };
     fs::create_dir_all(root_p)
         .map_err(|e| ProjectError::os(format!("cannot create lane root: {e}")))?;
     let slug = lanes_branch_slug(branch);
@@ -1529,12 +1602,18 @@ where
     // needs an advance check before moving an existing checkout.
     let (target, recycled) = {
         let _admin = lock_admin();
-        let spares = spare_paths(root_p);
-        if !spares.is_empty() && !branch_tip(top_p, branch, caller_env).is_empty() {
-            return Err(duplicate());
-        }
-        let target = PathBuf::from(ln_free_path(lane_root_str, &slug));
-        let recycled = take_spare_rust(spares, &target, caller_env);
+        let (target, recycled) = match root {
+            LaneRoot::Workers(_) => (reserve_worker_path(root_p, &slug)?, false),
+            LaneRoot::RepositoryPool(path) => {
+                let spares = spare_paths(root_p);
+                if !spares.is_empty() && !branch_tip(top_p, branch, caller_env).is_empty() {
+                    return Err(duplicate());
+                }
+                let target = PathBuf::from(ln_free_path(path, &slug));
+                let recycled = take_spare_rust(spares, &target, caller_env);
+                (target, recycled)
+            }
+        };
         if recycled {
             lanes_git(
                 top_p,
@@ -1575,6 +1654,11 @@ where
                 None,
                 true,
             ) {
+                if matches!(root, LaneRoot::Workers(_)) {
+                    // Release only our empty reservation. Never recurse into a
+                    // checkout or delete a ref after a failed registration.
+                    let _ = fs::remove_dir(&target);
+                }
                 drop(_admin);
                 return Err(if branch_tip(top_p, branch, caller_env).is_empty() {
                     error

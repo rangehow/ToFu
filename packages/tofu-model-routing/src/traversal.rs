@@ -4,7 +4,7 @@
 //! Ported from `packages/tofu-model-routing/src` and `src/traversal_py.rs`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
@@ -996,10 +996,147 @@ pub fn compile_cost_optimal_fallbacks(
         }
     });
 
+    let deprioritized = failed_selection.preferred_provider_id.trim();
+    let mut diversified =
+        diversify_fallback_candidates(all_candidates, deprioritized, prefer_cheap_fast);
     if let Some(limit) = opts.max_candidates {
-        all_candidates.truncate(limit);
+        diversified.truncate(limit);
     }
-    Ok(all_candidates)
+    Ok(diversified)
+}
+
+/// Deterministically reorder ranked fallback candidates to diversify across
+/// distinct upstream providers (`provider_id`):
+/// 1. Candidates on providers other than `deprioritized_provider_id` precede
+///    candidates on `deprioritized_provider_id` (so a 429/quota exhaustion on
+///    provider X jumps straight to another source instead of trying other models
+///    on X first, while keeping X's models as a tail fallback for model-specific
+///    failures when no other source remains).
+/// 2. Within each ranking bucket (by `channel_tier` when `group_by_channel_tier`
+///    is true, otherwise by `(quality_rank, channel_tier)` in the order buckets
+///    first appear), distinct providers are interleaved round-robin in order of
+///    each provider's best-ranked candidate while preserving each provider's own
+///    internal rank order.
+pub fn diversify_fallback_candidates(
+    candidates: Vec<CompiledCandidate>,
+    deprioritized_provider_id: &str,
+    group_by_channel_tier: bool,
+) -> Vec<CompiledCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let deprioritized = deprioritized_provider_id.trim();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BucketKey {
+        Tier(u8),
+        QualityAndTier(u64, u8),
+    }
+
+    struct ProviderQueue {
+        provider_id: String,
+        items: VecDeque<CompiledCandidate>,
+    }
+
+    struct Bucket {
+        key: BucketKey,
+        providers: Vec<ProviderQueue>,
+    }
+
+    let bucket_of = |c: &CompiledCandidate| -> BucketKey {
+        if group_by_channel_tier {
+            BucketKey::Tier(c.score.channel_tier)
+        } else {
+            let qual = c
+                .model
+                .as_ref()
+                .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
+                .unwrap_or(0.0);
+            let normalized = if qual == 0.0 { 0.0 } else { qual };
+            BucketKey::QualityAndTier(normalized.to_bits(), c.score.channel_tier)
+        }
+    };
+
+    let mut other_buckets: Vec<Bucket> = Vec::new();
+    let mut same_buckets: Vec<Bucket> = Vec::new();
+
+    for cand in candidates {
+        let is_same = !deprioritized.is_empty() && cand.score.provider_id == deprioritized;
+        let buckets = if is_same {
+            &mut same_buckets
+        } else {
+            &mut other_buckets
+        };
+        let key = bucket_of(&cand);
+        let bucket = match buckets.iter_mut().position(|b| b.key == key) {
+            Some(idx) => &mut buckets[idx],
+            None => {
+                buckets.push(Bucket {
+                    key,
+                    providers: Vec::new(),
+                });
+                let last = buckets.len() - 1;
+                &mut buckets[last]
+            }
+        };
+        match bucket
+            .providers
+            .iter_mut()
+            .position(|pq| pq.provider_id == cand.score.provider_id)
+        {
+            Some(idx) => bucket.providers[idx].items.push_back(cand),
+            None => {
+                let mut items = VecDeque::new();
+                let provider_id = cand.score.provider_id.clone();
+                items.push_back(cand);
+                bucket.providers.push(ProviderQueue { provider_id, items });
+            }
+        }
+    }
+
+    let model_slot_key = |c: &CompiledCandidate| -> String {
+        if let Some(m) = c.model.as_ref() {
+            let cid = py_text_or_empty(m.get("creator_id"));
+            let mid = py_text_or_empty(m.get("model_id"));
+            if !mid.is_empty() {
+                return format!("{cid}/{mid}");
+            }
+        }
+        py_text_or_empty(c.offering.get("offering_id"))
+    };
+
+    let mut out = Vec::new();
+    for buckets in [other_buckets, same_buckets] {
+        for mut bucket in buckets {
+            loop {
+                let mut progressed = false;
+                for pq in &mut bucket.providers {
+                    let Some(first) = pq.items.pop_front() else {
+                        continue;
+                    };
+                    let slot = model_slot_key(&first);
+                    out.push(first);
+                    // Emit adjacent deployments/credentials for the same
+                    // (provider, model) together so duplicate offerings do not
+                    // consume an extra round-robin turn.
+                    let mut deferred = VecDeque::new();
+                    while let Some(next) = pq.items.pop_front() {
+                        if model_slot_key(&next) == slot {
+                            out.push(next);
+                        } else {
+                            deferred.push_back(next);
+                        }
+                    }
+                    pq.items = deferred;
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1550,6 +1687,65 @@ mod tests {
                 .iter()
                 .any(|c| c.score.credential_id == "k-oa-1"),
             "credential should be admissible once exact upstream reset passes"
+        );
+    }
+
+    #[test]
+    fn diversify_fallback_candidates_deprioritizes_failed_provider_and_interleaves_others() {
+        let make_cand = |provider: &str, model: &str, tier: u8, qual: f64| -> CompiledCandidate {
+            let mut score = make_score();
+            score.provider_id = provider.into();
+            score.channel_tier = tier;
+            score.deployment_id = format!("d-{provider}-{model}");
+            CompiledCandidate {
+                model: Some(json!({
+                    "creator_id": "c",
+                    "model_id": model,
+                    "quality_rank": qual,
+                })),
+                provider: json!({"provider_id": provider}),
+                provider_access: json!({}),
+                offering: json!({"offering_id": format!("off-{provider}-{model}")}),
+                deployment: json!({"deployment_id": format!("d-{provider}-{model}")}),
+                connection: json!({}),
+                credential: json!({}),
+                score,
+                selection_reasons: Vec::new(),
+                codex_account_fingerprints: Vec::new(),
+                subscription_account_id: String::new(),
+            }
+        };
+
+        let input = vec![
+            make_cand("bailian_token_plan", "qwen-a", 0, 50.0),
+            make_cand("bailian_token_plan", "qwen-b", 0, 50.0),
+            make_cand("oauth_codex", "gpt-a", 0, 50.0),
+            make_cand("oauth_codex", "gpt-b", 0, 50.0),
+            make_cand("opencode_go", "ds-a", 0, 50.0),
+            make_cand("sub_credit_codex", "gpt-credit", 1, 50.0),
+        ];
+
+        let out = diversify_fallback_candidates(input, "bailian_token_plan", true);
+        let labels: Vec<String> = out
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{}",
+                    c.score.provider_id,
+                    c.model.as_ref().unwrap()["model_id"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "oauth_codex:gpt-a",
+                "opencode_go:ds-a",
+                "oauth_codex:gpt-b",
+                "sub_credit_codex:gpt-credit",
+                "bailian_token_plan:qwen-a",
+                "bailian_token_plan:qwen-b",
+            ]
         );
     }
 }

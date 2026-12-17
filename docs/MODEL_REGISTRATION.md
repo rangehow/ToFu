@@ -309,6 +309,69 @@ existing scheduler owner; no second polling loop is added.
   failover to unauthorized providers or unattributed model swaps was rejected under
   Standing Principle 1 and catalog truthfulness rules.
 
+## Zero-wait cross-source 429/402/529 failover (2026-12-17)
+
+- **Problem.** Even with exact-reset quota tracking, token-plan and free-pool `429`
+  responses still blocked instead of switching immediately to another source because:
+  1. `ResilientStreamingProvider::stream_with_policy` slept up to `retry.max_backoff`
+     across retry passes on the current model before returning to `session.rs` for
+     cross-model failover (and ignored `stream.retry_after_secs` when building
+     `exact_reset_ms`, left 429 circuits `Closed` until `failure_threshold` when
+     `Retry-After` was absent, and probed non-quota `Open` endpoints anyway).
+  2. `is_quota_exhausted_http_error` missed common token-plan / free-pool / `RESOURCE_EXHAUSTED` /
+     credit / daily-weekly-monthly / Chinese balance-and-quota exhaustion strings.
+  3. `bootstrap_turn.rs` pinned `resolve_all` to a single `offeringId` (hiding sibling
+     sources of the same canonical model), did not deprioritize the primary provider or
+     interleave providers round-robin in `compile_cost_optimal_fallbacks`, hydrated
+     multi-account `oauth_*` quota exhaustions under the shared `credential` key, and
+     left explicit `fallback_model` active when `disableModelFallback: true` (while
+     `session.rs` hardcoded `fallback_disabled = false`).
+  4. `FallbackState` / `session.rs` walked into other models on the same exhausted
+     provider, emitted no provider-pair attribution, and retried blindly across
+     `AUTO_TURN_BACKOFF_MAX_S` when an upstream reset timestamp was already further out.
+  5. `compat_llm` lacked `529` in `is_failover_status`, passed `"upstream_http_error"`
+     instead of quota classification to `route_health`, and biased cross-model fallbacks
+     toward the failing `orig_provider`.
+- **Decision.**
+  1. **Single quota classifier authority**: move `is_quota_exhausted_http_error` into
+     `tofu_model_routing::health` (reused by `provider_wire`, `fallback`, and
+     `compat_llm`), preserving transient per-minute/per-second burst `429`s as
+     `"ratelimit"`.
+  2. **0 ms immediate failover while alternatives exist**: open `ProviderCircuitBreaker`
+     immediately on `429`/`529` (honoring exact `Retry-After` / reset headers / body
+     timestamps, or the existing `cooldown_ms` contract when absent); try the next
+     healthy sibling source of the same model with 0 ms wait; when all sources of the
+     current model are cooling down and another healthy model exists in `routes` (and
+     `!disableModelFallback`), return immediately with 0 ms wait (and 0 wire calls on
+     subsequent turns). When no healthy alternative exists, skip sleeping if every tried
+     target declared an upstream reset strictly exceeding `retry.max_backoff` /
+     `AUTO_TURN_BACKOFF_MAX_S`, and return a structured error listing failed sources and
+     the earliest reset time.
+  3. **Same-model sibling expansion & `disableModelFallback`**: keep a Web-picker-selected
+     `offeringId` at index 0 and append remaining authorized sibling sources of the same
+     confirmed canonical model behind it (even when `disableModelFallback: true`); clear
+     stale `offeringId` / `local_cli:*` pins on `FallbackToNative`; strictly disable
+     cross-model fallback when `disableModelFallback: true`.
+  4. **Source diversification & capability preservation**: `diversify_fallback_candidates`
+     deprioritizes the primary provider and interleaves remaining providers round-robin
+     within each existing channel-tier/quality bucket (preserving the tier/quality
+     policy of `compile_cost_optimal_fallbacks`: subscription/token-plan tier 0 before
+     companion API credit tier 1 before standalone BYO tier 2, without surprise tuning
+     knobs). `session.rs` tracks providers that failed with 402/429/529/quota in the
+     current round, jumps straight to models on other healthy providers, preserves
+     required `vision`/`video`/chat capabilities, annotates `model_fallback`
+     `fallbackReason` and `FallbackRecord` with `(from_provider, to_provider)`, and
+     records same-model `usage._dispatch.provider_failover` + `model_fallback_receipt_with_sources`.
+  5. **Keep `/v1/*` concrete-model compatibility**: preserve
+     `explicit_concrete_model_disables_cross_model_fallback_by_default`, while adding
+     `529`, quota-scoped cooldowns, same-request exhausted-scope skipping (streaming),
+     and source-diversified cross-model fallbacks when cross-model fallback is permitted.
+- **Alternatives considered.** Adding a new fixed cooldown/sleep cap or truncating the
+  fallback chain to a magic top-k was rejected under Standing Principle 5 (reuse upstream
+  `Retry-After`/reset timestamps, `ProviderCircuitBreaker::cooldown_ms`,
+  `RetryBackoffConfig::max_backoff`, and `AUTO_TURN_BACKOFF_MAX_S`). Adding uncontracted
+  fields to `ModelFallbackEvent` was rejected to avoid drifting from `contracts/events_v1.json`.
+
 ## Cloud model catalog hot-update (`tofu.model-catalog-bundle/v1`)
 
 - **Problem.** Publishing a newly released official model (such as `gpt-6.3-astra`) previously required shipping a full binary release because curated catalog data and `pricing_tables.json` were compiled into the server. Meanwhile, provider `/models` listings stripped vendor/gateway prefixes inconsistently and discarded upstream-declared context windows, output ceilings, modalities, and pricing, causing healthy models to render as a wall of "未注册" badges.

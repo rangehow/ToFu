@@ -276,9 +276,15 @@ where
     F: FnMut(&routing::CompatCandidate) -> (String, Vec<(String, String)>, Vec<u8>),
 {
     let mut last_err: Option<(StatusCode, String)> = None;
+    let mut exhausted_scopes: HashSet<String> = HashSet::new();
     for (idx, cand) in candidates.iter().enumerate() {
-        let (url, hdrs, req_bytes) = build_req(cand);
         let has_more = idx + 1 < candidates.len();
+        if last_err.is_some()
+            && routing::quota_scope_key(cand).is_some_and(|k| exhausted_scopes.contains(&k))
+        {
+            continue;
+        }
+        let (url, hdrs, req_bytes) = build_req(cand);
         match open_post_stream(&url, &hdrs, req_bytes, 180).await {
             Ok(opened) if (200..300).contains(&opened.status) => {
                 routing::record_candidate_success(routes, cand);
@@ -287,14 +293,16 @@ where
             Ok(opened) => {
                 let status = opened.status;
                 let err_body = opened.read_error_body(64 * 1024).await;
+                let raw_body = String::from_utf8_lossy(&err_body);
                 let detail = extract_upstream_error_detail(status, &err_body);
                 if is_failover_status(status) {
-                    routing::record_candidate_failure(
-                        routes,
-                        cand,
-                        Some(status as i64),
-                        "upstream_http_error",
-                    );
+                    let kind = routing::classify_http_failure_kind(status, &raw_body);
+                    routing::record_candidate_failure(routes, cand, Some(status as i64), kind);
+                    if kind == "insufficient_quota" {
+                        if let Some(scope) = routing::quota_scope_key(cand) {
+                            exhausted_scopes.insert(scope);
+                        }
+                    }
                 }
                 last_err = Some((map_upstream_status(status), detail));
                 if has_more && is_failover_status(status) {
@@ -484,7 +492,7 @@ fn map_upstream_status(upstream_status: u16) -> StatusCode {
 fn is_failover_status(status: u16) -> bool {
     matches!(
         status,
-        401 | 402 | 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504
+        401 | 402 | 403 | 404 | 408 | 429 | 500 | 502 | 503 | 504 | 529
     )
 }
 
@@ -1194,13 +1202,15 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &response_json));
                     }
                     Ok(r) => {
+                        let raw_body = String::from_utf8_lossy(&r.body);
                         let detail = extract_upstream_error_detail(r.status, &r.body);
                         if is_failover_status(r.status) {
+                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
                             routing::record_candidate_failure(
                                 routes,
                                 cand,
                                 Some(r.status as i64),
-                                "upstream_http_error",
+                                kind,
                             );
                         }
                         last_err = Some((map_upstream_status(r.status), detail));
@@ -1601,13 +1611,15 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &response_json));
                     }
                     Ok(r) => {
+                        let raw_body = String::from_utf8_lossy(&r.body);
                         let detail = extract_upstream_error_detail(r.status, &r.body);
                         if is_failover_status(r.status) {
+                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
                             routing::record_candidate_failure(
                                 routes,
                                 cand,
                                 Some(r.status as i64),
-                                "upstream_http_error",
+                                kind,
                             );
                         }
                         last_err = Some((map_upstream_status(r.status), detail));
@@ -1773,13 +1785,15 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
                     Ok(r) => {
+                        let raw_body = String::from_utf8_lossy(&r.body);
                         let detail = extract_upstream_error_detail(r.status, &r.body);
                         if is_failover_status(r.status) {
+                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
                             routing::record_candidate_failure(
                                 routes,
                                 cand,
                                 Some(r.status as i64),
-                                "upstream_http_error",
+                                kind,
                             );
                         }
                         last_err = Some((map_upstream_status(r.status), detail));
@@ -2082,13 +2096,15 @@ pub(crate) async fn handle(
                         return Some(raw_json_response(method, StatusCode::OK, &response_json));
                     }
                     Ok(r) => {
+                        let raw_body = String::from_utf8_lossy(&r.body);
                         let detail = extract_upstream_error_detail(r.status, &r.body);
                         if is_failover_status(r.status) {
+                            let kind = routing::classify_http_failure_kind(r.status, &raw_body);
                             routing::record_candidate_failure(
                                 routes,
                                 cand,
                                 Some(r.status as i64),
-                                "upstream_http_error",
+                                kind,
                             );
                         }
                         last_err = Some((map_upstream_status(r.status), detail));
@@ -2703,5 +2719,120 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn compat_llm_fails_over_on_529_and_records_credential_scope_on_quota_429() {
+        assert!(is_failover_status(529));
+        assert!(is_failover_status(429));
+        assert!(is_failover_status(402));
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&primary_hits);
+        let primary_url = spawn_mock_llm(move |_req| {
+            let n = ph.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                (
+                    529,
+                    "application/json",
+                    br#"{"error":{"type":"overloaded_error","message":"overloaded"}}"#.to_vec(),
+                )
+            } else {
+                (
+                    429,
+                    "application/json",
+                    br#"{"error":{"code":"insufficient_quota","message":"quota exhausted"}}"#
+                        .to_vec(),
+                )
+            }
+        })
+        .await;
+        let backup_url = spawn_mock_llm(|_req| {
+            let body = json!({
+                "id": "chatcmpl-ok",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-test",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok-backup"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(CompatTestStore {
+            doc: dual_route_doc(&primary_url, &backup_url),
+            records: Mutex::new(HashMap::new()),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let owner1 = chat_ctx(1);
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", "application/json".parse().unwrap());
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-529-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent request skips cooled primary and hits backup directly.
+        let resp2 = handle(
+            &routes,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-529-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+        // Fresh routes: quota-exhausted 429 records a credential-scoped cooldown on `cred_a`
+        // (and NOT `cred_b`), then fails over immediately to backup.
+        let store_q = Arc::new(CompatTestStore {
+            doc: dual_route_doc(&primary_url, &backup_url),
+            records: Mutex::new(HashMap::new()),
+        });
+        let routes_q = NativeRoutes::with_store(store_q).with_data_dir(tmp.path());
+        let resp_q = handle(
+            &routes_q,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-quota-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_q.status(), StatusCode::OK);
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        let now_s = crate::routes::now_seconds();
+        let health = routes_q
+            .route_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(health.target_unavailable(
+            &tofu_model_routing::health::HealthTarget::new("credential", "cred_a", ""),
+            now_s,
+        ));
     }
 }

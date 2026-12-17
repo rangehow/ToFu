@@ -25,7 +25,7 @@
 //! The loop is synchronous and deterministic: time and randomness enter only
 //! through ports (`Ports::pause`), so a scripted session replays exactly.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub(super) mod attended_tool_budget;
@@ -45,7 +45,10 @@ use super::context::{
 use super::context::{ScheduledSummary, ScheduledSummarySource};
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
-use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
+use super::fallback::{
+    auto_retry_turn, http_error_kind, FailureKind, FallbackDecision, FallbackState,
+    AUTO_TURN_BACKOFF_MAX_S, FALLBACK_REASON_CHAR_LIMIT,
+};
 use super::intent_stall::{
     delivered_answer, detect_failing_cycle, detect_redundant_cycle, detect_same_error_stall,
     format_command_timeout_recovery_suffix, format_failing_cycle_recovery_suffix,
@@ -149,6 +152,24 @@ pub struct RuntimeOptions<'a> {
     /// (explicit `fallback_model` first, followed by cost-optimal healthy
     /// owner-authorized alternatives for automatic quota failover).
     pub fallback_models: Vec<String>,
+    /// When true (`disableModelFallback`), never cross-model switch on failure
+    /// (same-model multi-source failover inside the provider still runs).
+    pub fallback_disabled: bool,
+    /// Optional per-request cap override for `FallbackState`'s same-model
+    /// transient 429 retry budget (`fallbackMax429Attempts`).
+    pub fallback_429_max_override: Option<i64>,
+    /// Ranked upstream provider identifiers for each logical model in the route
+    /// map, used to diversify cross-source failover and annotate fallback notices.
+    pub model_providers: HashMap<String, Vec<String>>,
+    /// Declared capability tags (e.g. `"text"`, `"vision"`, `"video"`) per
+    /// logical model, used to preserve required multimodal/tool capabilities
+    /// during automatic cross-model failover.
+    pub model_capabilities: HashMap<String, Vec<String>>,
+    /// Optional live availability probe returning currently healthy (non-Open)
+    /// provider identifiers for a logical model. When `Some`, models with zero
+    /// healthy providers are skipped in 0 ms and candidates on providers other
+    /// than those already rate-limited/exhausted this round are preferred.
+    pub healthy_providers_for_model: Option<&'a (dyn Fn(&str) -> Vec<String> + Sync)>,
     /// Composable lifecycle hooks executed around tool calls and round boundaries.
     pub hooks: Vec<Arc<dyn HarnessHook>>,
 }
@@ -192,6 +213,8 @@ pub struct FallbackRecord {
     pub from: String,
     pub to: String,
     pub kind: String,
+    pub from_provider: Option<String>,
+    pub to_provider: Option<String>,
 }
 
 /// Everything observable about one run: the settled terminal and the trace
@@ -453,11 +476,18 @@ pub fn run_with_runtime(
         .unwrap_or(&config.primary_model)
         .clone();
     let mut fallback_chain = Vec::new();
-    if let Some(fb) = config.fallback_model.as_deref().filter(|s| !s.is_empty()) {
-        fallback_chain.push(fb.to_owned());
+    if !runtime.fallback_disabled {
+        if let Some(fb) = config.fallback_model.as_deref().filter(|s| !s.is_empty()) {
+            fallback_chain.push(fb.to_owned());
+        }
+        fallback_chain.extend(runtime.fallback_models.iter().cloned());
     }
-    fallback_chain.extend(runtime.fallback_models.iter().cloned());
-    let fallback = FallbackState::with_fallback_chain(primary, &fallback_chain, false, None);
+    let fallback = FallbackState::with_fallback_chain(
+        primary,
+        &fallback_chain,
+        runtime.fallback_disabled,
+        runtime.fallback_429_max_override,
+    );
     let mut state = Loop {
         config,
         ports,
@@ -1484,6 +1514,8 @@ impl Loop<'_> {
         // The refusal handler resends the refused request on the fallback
         // itself; only a later request probes the primary.
         let mut resend_on_fallback = false;
+        let mut deprioritized_providers: HashSet<String> = HashSet::new();
+        let mut failed_sources: Vec<Value> = Vec::new();
         for attempt in 0.. {
             let in_refused_tool_loop =
                 resend_on_fallback || self.fallback.take_refused_tool_loop(&self.history);
@@ -1496,6 +1528,7 @@ impl Loop<'_> {
                 .fallback
                 .begin_request(in_refused_tool_loop)
                 .to_string();
+            let (dispatched_providers, _) = self.providers_for_model(&model);
             let planner_text_only = self.ports.tools.planner_text_only();
             let mut request_msgs = self
                 .request_messages
@@ -2024,7 +2057,112 @@ impl Loop<'_> {
                     }
                 }
             }
-            match self.fallback.on_outcome(python_round, &outcome) {
+            let now_ms = super::serve::now_unix_ms();
+            let mut outcome_failed_provider: Option<String> = None;
+            let mut upstream_wait_s: Option<f64> = None;
+            if let ProviderOutcome::HttpError { status, detail, .. } = &outcome {
+                let err_kind = http_error_kind(*status, detail);
+                if matches!(*status, 402 | 429 | 529) || err_kind == "quota" {
+                    upstream_wait_s = extract_retry_after_secs(detail, now_ms);
+                    let extracted = extract_failed_sources_from_detail(detail);
+                    if !extracted.is_empty() {
+                        for src in extracted {
+                            if let Some(pid) = src
+                                .get("provider_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if outcome_failed_provider.is_none() {
+                                    outcome_failed_provider = Some(pid.to_owned());
+                                }
+                                deprioritized_providers.insert(pid.to_owned());
+                            }
+                            let mut entry = src;
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.entry("model".to_owned())
+                                    .or_insert_with(|| json!(&request.model));
+                            }
+                            failed_sources.push(entry);
+                        }
+                    } else {
+                        for pid in &dispatched_providers {
+                            if !pid.is_empty() {
+                                if outcome_failed_provider.is_none() {
+                                    outcome_failed_provider = Some(pid.clone());
+                                }
+                                deprioritized_providers.insert(pid.clone());
+                            }
+                        }
+                        let mut entry = json!({
+                            "model": request.model,
+                            "provider_id": outcome_failed_provider.as_deref().unwrap_or(""),
+                            "status": status,
+                            "kind": if *status == 529 { "overloaded" } else { err_kind },
+                        });
+                        if let Some(wait) = upstream_wait_s {
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert(
+                                    "retry_after_seconds".to_owned(),
+                                    json!(wait.ceil() as u64),
+                                );
+                                obj.insert(
+                                    "resets_at".to_owned(),
+                                    json!((now_ms / 1000).saturating_add(wait.ceil() as u64)),
+                                );
+                            }
+                        }
+                        failed_sources.push(entry);
+                    }
+                }
+            }
+            let needs_vision = request
+                .messages
+                .iter()
+                .any(|m| !m.is_meta && !m.images.is_empty());
+            let needs_video = request
+                .messages
+                .iter()
+                .any(|m| !m.is_meta && !m.videos.is_empty());
+            let requires_tools =
+                request.allow_tools && self.runtime.tool_schemas.is_some_and(|s| !s.is_empty());
+            let runtime_ref = self.runtime;
+            let deprioritized_ref = &deprioritized_providers;
+            let decision = self.fallback.on_outcome_with_selector(
+                python_round,
+                &outcome,
+                |remaining, current, _kind| {
+                    let mut secondary: Option<usize> = None;
+                    for (idx, candidate) in remaining.iter().enumerate() {
+                        if candidate.is_empty() || candidate.as_str() == current {
+                            continue;
+                        }
+                        if !model_supports_request_capabilities(
+                            runtime_ref,
+                            candidate,
+                            needs_vision,
+                            needs_video,
+                            requires_tools,
+                        ) {
+                            continue;
+                        }
+                        let (providers, available) =
+                            providers_for_model_from_runtime(runtime_ref, candidate);
+                        if !available {
+                            continue;
+                        }
+                        let all_deprioritized = !providers.is_empty()
+                            && providers.iter().all(|p| deprioritized_ref.contains(p));
+                        if !all_deprioritized {
+                            return Some(idx);
+                        }
+                        if secondary.is_none() {
+                            secondary = Some(idx);
+                        }
+                    }
+                    secondary
+                },
+            );
+            match decision {
                 FallbackDecision::Accept { .. } => {
                     self.consecutive_repetition_aborts = 0;
                     let ProviderOutcome::Completed {
@@ -2081,7 +2219,25 @@ impl Loop<'_> {
                 FallbackDecision::RetrySameModel { backoff_s, .. } => {
                     self.discard_announced_tools(round, &announced);
                     self.reset_live_text(round, &streamed, &streamed_thinking);
-                    (self.ports.pause)(backoff_s);
+                    if upstream_wait_s.is_some_and(|wait| wait > AUTO_TURN_BACKOFF_MAX_S) {
+                        let raw_detail = match &outcome {
+                            ProviderOutcome::HttpError { detail, .. } => detail.as_str(),
+                            _ => "",
+                        };
+                        return RoundEnd::Failed {
+                            finish_reason: "error".to_owned(),
+                            kind: "ratelimit".to_owned(),
+                            detail: format_exhausted_sources_detail(
+                                &failed_sources,
+                                raw_detail,
+                                "ratelimit",
+                            ),
+                        };
+                    }
+                    let effective_backoff = upstream_wait_s
+                        .filter(|wait| *wait > backoff_s && *wait <= AUTO_TURN_BACKOFF_MAX_S)
+                        .unwrap_or(backoff_s);
+                    (self.ports.pause)(effective_backoff);
                     canonical_text_retry &= text_only
                         && matches!(
                             &outcome,
@@ -2126,7 +2282,7 @@ impl Loop<'_> {
                     }
                 }
                 FallbackDecision::RetryOnFallback {
-                    event,
+                    mut event,
                     billing_label,
                     discard_partial,
                 } => {
@@ -2137,7 +2293,25 @@ impl Loop<'_> {
                     }
                     self.trace.billing_labels.push(billing_label);
                     let refusal = event.fallback_kind == super::fallback::CONTENT_FILTER_KIND;
-                    self.publish_fallback(*event);
+                    let from_provider = outcome_failed_provider
+                        .clone()
+                        .or_else(|| dispatched_providers.first().cloned())
+                        .filter(|s| !s.is_empty());
+                    let (next_providers, _) = self.providers_for_model(&event.fallback_model);
+                    let to_provider = next_providers
+                        .iter()
+                        .find(|p| !deprioritized_providers.contains(*p))
+                        .or_else(|| next_providers.first())
+                        .cloned()
+                        .filter(|s| !s.is_empty());
+                    if !refusal && (from_provider.is_some() || to_provider.is_some()) {
+                        annotate_fallback_reason(
+                            &mut event,
+                            from_provider.as_deref(),
+                            to_provider.as_deref(),
+                        );
+                    }
+                    self.publish_fallback_with_providers(*event, from_provider, to_provider);
                     if refusal {
                         self.fallback.record_refused_history(&self.history);
                     }
@@ -2148,9 +2322,20 @@ impl Loop<'_> {
                     if kind == FailureKind::ModelRefusal {
                         self.reset_live_text(round, &streamed, &streamed_thinking);
                     }
-                    let (finish_reason, kind, detail) = failure_text(&kind, &outcome);
-                    if let Some(backoff_s) = self.turn_retry(&kind) {
-                        return RoundEnd::RetryTurn { backoff_s, kind };
+                    let (finish_reason, kind, mut detail) = failure_text(&kind, &outcome);
+                    let wait_exceeds_max =
+                        upstream_wait_s.is_some_and(|wait| wait > AUTO_TURN_BACKOFF_MAX_S);
+                    if matches!(kind.as_str(), "quota" | "ratelimit")
+                        && (failed_sources.len() > 1 || wait_exceeds_max)
+                    {
+                        detail = format_exhausted_sources_detail(&failed_sources, &detail, &kind);
+                    }
+                    let skip_turn_retry = kind == "ratelimit"
+                        && (self.fallback.fallback_429_attempts() > 0 || wait_exceeds_max);
+                    if !skip_turn_retry {
+                        if let Some(backoff_s) = self.turn_retry(&kind) {
+                            return RoundEnd::RetryTurn { backoff_s, kind };
+                        }
                     }
                     return RoundEnd::Failed {
                         finish_reason,
@@ -2335,6 +2520,36 @@ impl Loop<'_> {
     /// Streamed calls are announced as they arrive on a round's first
     /// attempt; a retried attempt announces them after its reset.
     fn record_reply_usage(&mut self, round: u32, model: &str, usage: &Value) {
+        if let Some(pf) = usage
+            .get("_dispatch")
+            .and_then(|d| d.get("provider_failover"))
+            .and_then(Value::as_object)
+        {
+            let from_p = pf
+                .get("from_provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let to_p = pf
+                .get("to_provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let reason = pf
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("ratelimit")
+                .trim();
+            if !to_p.is_empty() && from_p != to_p {
+                self.trace.fallbacks.push(FallbackRecord {
+                    from: model.to_owned(),
+                    to: model.to_owned(),
+                    kind: reason.to_owned(),
+                    from_provider: (!from_p.is_empty()).then(|| from_p.to_owned()),
+                    to_provider: Some(to_p.to_owned()),
+                });
+            }
+        }
         let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
         if has_usage && !self.runtime.omit_trace_history {
             self.trace.usage_rounds.push(usage.clone());
@@ -2553,11 +2768,26 @@ impl Loop<'_> {
         );
     }
 
+    fn providers_for_model(&self, model: &str) -> (Vec<String>, bool) {
+        providers_for_model_from_runtime(self.runtime, model)
+    }
+
     fn publish_fallback(&mut self, event: tofu_contracts::generated_events_v1::ModelFallbackEvent) {
+        self.publish_fallback_with_providers(event, None, None);
+    }
+
+    fn publish_fallback_with_providers(
+        &mut self,
+        event: tofu_contracts::generated_events_v1::ModelFallbackEvent,
+        from_provider: Option<String>,
+        to_provider: Option<String>,
+    ) {
         self.trace.fallbacks.push(FallbackRecord {
             from: event.fallback_from.clone(),
             to: event.fallback_model.clone(),
             kind: event.fallback_kind.clone(),
+            from_provider,
+            to_provider,
         });
         let fields = serde_json::to_value(&event).expect("generated events serialize");
         self.emit("model_fallback", fields);
@@ -4258,6 +4488,202 @@ pub fn retry_terminal(
             Err(error)
         }
     }
+}
+
+/// `(finishReason, error kind, detail)` of a settled provider failure.
+fn providers_for_model_from_runtime(
+    runtime: &RuntimeOptions<'_>,
+    model: &str,
+) -> (Vec<String>, bool) {
+    if let Some(probe) = runtime.healthy_providers_for_model {
+        let healthy = probe(model);
+        let available = !healthy.is_empty();
+        return (healthy, available);
+    }
+    if let Some(configured) = runtime.model_providers.get(model) {
+        return (configured.clone(), !configured.is_empty());
+    }
+    (Vec::new(), true)
+}
+
+fn model_supports_request_capabilities(
+    runtime: &RuntimeOptions<'_>,
+    model: &str,
+    needs_vision: bool,
+    needs_video: bool,
+    requires_tools: bool,
+) -> bool {
+    const CHAT_EXCLUDED_CAPS: &[&str] = &[
+        "audio_gen",
+        "embedding",
+        "image_gen",
+        "reranking",
+        "transcription",
+        "tts",
+        "video_gen",
+    ];
+    if let Some(caps) = runtime
+        .model_capabilities
+        .get(model)
+        .filter(|c| !c.is_empty())
+    {
+        if needs_vision
+            && !caps
+                .iter()
+                .any(|c| matches!(c.as_str(), "vision" | "image" | "images" | "multimodal"))
+        {
+            return false;
+        }
+        if needs_video && !caps.iter().any(|c| c == "video") {
+            return false;
+        }
+        if requires_tools
+            && caps
+                .iter()
+                .any(|c| CHAT_EXCLUDED_CAPS.contains(&c.as_str()))
+        {
+            return false;
+        }
+        return true;
+    }
+    if needs_vision && !super::provider_wire::model_supports_vision(model, None) {
+        return false;
+    }
+    if needs_video && !model.to_ascii_lowercase().contains("gemini") {
+        return false;
+    }
+    true
+}
+
+fn extract_failed_sources_from_detail(detail: &str) -> Vec<Value> {
+    serde_json::from_str::<Value>(detail.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("sources"))
+                .or_else(|| v.get("sources"))
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_retry_after_secs(detail: &str, now_ms: u64) -> Option<f64> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(detail.trim()) {
+        for obj in [
+            parsed.get("error").and_then(Value::as_object),
+            parsed.as_object(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for key in ["retry_after_seconds", "resets_in_seconds", "retry_after"] {
+                if let Some(secs) = obj
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    super::provider_wire::parse_rate_limit_reset_from_body(detail, now_ms)
+        .filter(|&reset_ms| reset_ms > now_ms)
+        .map(|reset_ms| (reset_ms.saturating_sub(now_ms) as f64) / 1000.0)
+}
+
+fn annotate_fallback_reason(
+    event: &mut tofu_contracts::generated_events_v1::ModelFallbackEvent,
+    from_provider: Option<&str>,
+    to_provider: Option<&str>,
+) {
+    let from = from_provider.unwrap_or("unknown");
+    let to = to_provider.unwrap_or("unknown");
+    let tag = format!("[{from} -> {to}]");
+    let prefix = format!("{}: ", event.fallback_kind);
+    let updated = if let Some(rest) = event.fallback_reason.strip_prefix(&prefix) {
+        format!("{prefix}{tag} {rest}")
+    } else if event.fallback_reason == event.fallback_kind {
+        format!("{}: {tag}", event.fallback_kind)
+    } else {
+        format!("{tag} {}", event.fallback_reason)
+    };
+    event.fallback_reason = updated.chars().take(FALLBACK_REASON_CHAR_LIMIT).collect();
+}
+
+fn format_exhausted_sources_detail(
+    failed_sources: &[Value],
+    raw_detail: &str,
+    kind: &str,
+) -> String {
+    let earliest_resets_at = failed_sources
+        .iter()
+        .filter_map(|s| s.get("resets_at").and_then(Value::as_u64))
+        .min();
+    let earliest_retry_secs = failed_sources
+        .iter()
+        .filter_map(|s| s.get("retry_after_seconds").and_then(Value::as_u64))
+        .min();
+    let mut labels = Vec::new();
+    for src in failed_sources {
+        let model = src.get("model").and_then(Value::as_str).unwrap_or("");
+        let provider = src.get("provider_id").and_then(Value::as_str).unwrap_or("");
+        let status = src.get("status").and_then(Value::as_u64).unwrap_or(429);
+        let label = match (model.is_empty(), provider.is_empty()) {
+            (false, false) => format!("{model}@{provider} ({status})"),
+            (false, true) => format!("{model} ({status})"),
+            (true, false) => format!("{provider} ({status})"),
+            (true, true) => format!("unknown ({status})"),
+        };
+        if !labels.iter().any(|existing| existing == &label) {
+            labels.push(label);
+        }
+    }
+    let reset_note = match (earliest_retry_secs, earliest_resets_at) {
+        (Some(secs), Some(ts)) => format!(" Earliest reset in {secs}s (unix={ts})."),
+        (Some(secs), None) => format!(" Earliest reset in {secs}s."),
+        (None, Some(ts)) => format!(" Earliest reset at unix={ts}."),
+        (None, None) => String::new(),
+    };
+    let last_msg = serde_json::from_str::<Value>(raw_detail.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| v.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| raw_detail.trim().to_owned());
+    let summary = format!(
+        "All eligible sources hit {kind}: {}.{}",
+        labels.join(", "),
+        reset_note
+    );
+    let mut err_obj = Map::new();
+    err_obj.insert("kind".to_owned(), json!(kind));
+    err_obj.insert(
+        "code".to_owned(),
+        json!(if kind == "quota" {
+            "insufficient_quota"
+        } else {
+            "rate_limit_exceeded"
+        }),
+    );
+    err_obj.insert("message".to_owned(), json!(summary));
+    if !last_msg.is_empty() {
+        err_obj.insert("last_error".to_owned(), json!(last_msg));
+    }
+    if let Some(ts) = earliest_resets_at {
+        err_obj.insert("earliest_resets_at".to_owned(), json!(ts));
+        err_obj.insert("resets_at".to_owned(), json!(ts));
+    }
+    if let Some(secs) = earliest_retry_secs {
+        err_obj.insert("retry_after_seconds".to_owned(), json!(secs));
+    }
+    err_obj.insert("sources".to_owned(), Value::Array(failed_sources.to_vec()));
+    json!({ "error": err_obj }).to_string()
 }
 
 /// `(finishReason, error kind, detail)` of a settled provider failure.
@@ -6702,5 +7128,640 @@ mod streaming_delta_tests {
             .any(|e| e["type"] == "round_end" && e["reason"] == "before_settle_veto"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod smart_429_failover_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::super::provider_wire::{
+        ProviderCircuitBreaker, ResilientStreamingProvider, RetryBackoffConfig, StreamingHttpBody,
+        StreamingTransportPort, TransportFailure, UpstreamResponseMeta, WireEndpointTarget,
+    };
+    use super::super::types::{MessageImage, MessageVideo};
+    use crate::wire::{Protocol, SealedRequest};
+
+    struct NoopTools;
+    impl ToolPort for NoopTools {
+        fn has_working_facts(&self) -> bool {
+            false
+        }
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::ReadOnly
+        }
+        fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+            unreachable!()
+        }
+    }
+
+    struct NoopStore;
+    impl DurableStore for NoopStore {
+        fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn publish(&self, _: &Value) {}
+    }
+
+    struct RoutingScriptTransport {
+        handler: Box<dyn Fn(&str, &str) -> (u16, Option<u64>, String) + Send + Sync>,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl StreamingTransportPort for RoutingScriptTransport {
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _trace_id: &str,
+            _cancel: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            let body_json: Value = serde_json::from_slice(&request.payload).unwrap_or(Value::Null);
+            let model = body_json["model"].as_str().unwrap_or("").to_owned();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.url.clone(), model.clone()));
+            let (status, retry_after, body) = (self.handler)(&request.url, &model);
+            Ok(StreamingHttpBody {
+                status,
+                retry_after_secs: retry_after,
+                response_meta: UpstreamResponseMeta::default(),
+                reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+            })
+        }
+    }
+
+    fn sse_ok(text: &str) -> String {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})
+        )
+    }
+
+    fn target(provider: &str, host: &str, model: &str, cred: &str) -> WireEndpointTarget {
+        WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: format!("https://{host}/v1"),
+            api_key: format!("sk-{cred}"),
+            wire_model_id: model.into(),
+            provider_id: provider.into(),
+            credential_id: cred.into(),
+            max_tokens: 256,
+            ..WireEndpointTarget::default()
+        }
+    }
+
+    #[test]
+    fn cross_model_failover_skips_same_exhausted_source_and_records_source_receipt_with_zero_sleep()
+    {
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        // model-a (prov X), model-c (also prov X, DIFFERENT cred so only deprioritized on transient 429),
+        // model-b (prov Y, healthy).
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target(
+                "bailian_token_plan",
+                "x.example",
+                "model-a",
+                "cred-x1",
+            )],
+        );
+        routes.insert(
+            "model-c".into(),
+            vec![target(
+                "bailian_token_plan",
+                "x.example",
+                "model-c",
+                "cred-x2",
+            )],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("opencode_go", "y.example", "model-b", "cred-y")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let wire_sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let wire_sleeps_r = Arc::clone(&wire_sleeps);
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(|url, _| {
+                    if url.contains("x.example") {
+                        (
+                            429,
+                            Some(30),
+                            r#"{"error":{"code":"insufficient_quota","message":"Your token plan usage limit has been reached"}}"#.into(),
+                        )
+                    } else {
+                        (200, None, sse_ok("answered-from-y"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-cm".into(),
+            sleep_fn: Some(Arc::new(move |d, _| {
+                wire_sleeps_r.lock().unwrap().push(d);
+                true
+            })),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let pauses = Mutex::new(Vec::<f64>::new());
+        let pause = |s: f64| pauses.lock().unwrap().push(s);
+        let probe = |m: &str| provider.healthy_providers_for_model(m);
+        let mut model_providers = HashMap::new();
+        model_providers.insert("model-a".into(), vec!["bailian_token_plan".into()]);
+        model_providers.insert("model-c".into(), vec!["bailian_token_plan".into()]);
+        model_providers.insert("model-b".into(), vec!["opencode_go".into()]);
+
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let runtime = RuntimeOptions {
+            // Put model-c (same exhausted source) BEFORE model-b (different healthy source)
+            // to prove dynamic source deprioritization jumps directly to model-b!
+            fallback_models: vec!["model-c".into(), "model-b".into()],
+            model_providers,
+            healthy_providers_for_model: Some(&probe),
+            ..Default::default()
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hello")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &pause,
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.content, "answered-from-y");
+        assert!(wire_sleeps.lock().unwrap().is_empty());
+        assert!(pauses.lock().unwrap().is_empty());
+        let calls: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["model-a", "model-b"],
+            "must skip model-c on exhausted provider X"
+        );
+        assert_eq!(outcome.fallbacks.len(), 1);
+        assert_eq!(outcome.fallbacks[0].from, "model-a");
+        assert_eq!(outcome.fallbacks[0].to, "model-b");
+        assert_eq!(outcome.fallbacks[0].kind, "quota");
+        assert_eq!(
+            outcome.fallbacks[0].from_provider.as_deref(),
+            Some("bailian_token_plan")
+        );
+        assert_eq!(
+            outcome.fallbacks[0].to_provider.as_deref(),
+            Some("opencode_go")
+        );
+        let fb_ev = outcome
+            .events
+            .iter()
+            .find(|e| e["type"] == "model_fallback")
+            .expect("model_fallback event emitted");
+        assert_eq!(fb_ev["fallbackKind"], "quota");
+        assert!(
+            fb_ev["fallbackReason"]
+                .as_str()
+                .unwrap()
+                .contains("[bailian_token_plan -> opencode_go]"),
+            "{}",
+            fb_ev["fallbackReason"]
+        );
+    }
+
+    #[test]
+    fn disable_model_fallback_allows_same_model_source_switch_but_blocks_cross_model_and_fails_fast(
+    ) {
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        // Subcase 1: same-model 2-source succeeds with disableModelFallback=true.
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![
+                target("bailian_token_plan", "x.example", "model-a", "cred-x"),
+                target("opencode_go", "y.example", "model-a", "cred-y"),
+            ],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(|url, _| {
+                    if url.contains("x.example") {
+                        (402, None, r#"{"error":{"message":"余额不足"}}"#.into())
+                    } else {
+                        (200, None, sse_ok("same-model-y"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-dis1".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(Arc::clone(&cb)),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let probe = |m: &str| provider.healthy_providers_for_model(m);
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: Some("model-b".into()),
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let runtime = RuntimeOptions {
+            fallback_models: vec!["model-b".into()],
+            fallback_disabled: true,
+            healthy_providers_for_model: Some(&probe),
+            ..Default::default()
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &|s| panic!("unexpected pause {s}"),
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "same-model-y");
+
+        // Subcase 2: sole source hits hard quota exhaustion -> never touches model-b, 0ms fail fast.
+        let mut routes2 = HashMap::new();
+        routes2.insert(
+            "model-a".into(),
+            vec![target(
+                "bailian_token_plan",
+                "x.example",
+                "model-a",
+                "cred-x2",
+            )],
+        );
+        routes2.insert(
+            "model-b".into(),
+            vec![target("opencode_go", "y.example", "model-b", "cred-y2")],
+        );
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let provider2 = ResilientStreamingProvider {
+            routes: routes2,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen2),
+                handler: Box::new(|_, _| {
+                    (
+                        429,
+                        Some(3600),
+                        r#"{"error":{"message":"当前账户余额不足，请充值"}}"#.into(),
+                    )
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-dis2".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let out2 = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider2,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &|s| panic!("unexpected pause {s}"),
+            },
+            &RuntimeOptions {
+                fallback_models: vec!["model-b".into()],
+                fallback_disabled: true,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(out2.kind, TerminalKind::Done);
+        assert_eq!(out2.finish_reason.as_deref(), Some("error"));
+        assert_eq!(out2.error_kind.as_deref(), Some("quota"));
+        let models_tried: Vec<String> = seen2
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(models_tried, vec!["model-a"]);
+    }
+
+    #[test]
+    fn all_sources_exhausted_with_long_retry_after_fails_fast_with_structured_sources_and_reset() {
+        let now_ms = 1_800_000_000_000u64;
+        let clock = Arc::new(AtomicU64::new(now_ms));
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+        );
+        let mut routes = HashMap::new();
+        routes.insert(
+            "model-a".into(),
+            vec![target("prov_a", "a.example", "model-a", "cred-a")],
+        );
+        routes.insert(
+            "model-b".into(),
+            vec![target("prov_b", "b.example", "model-b", "cred-b")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(|url, _| {
+                    if url.contains("a.example") {
+                        (429, Some(60), "rate limit a".into())
+                    } else {
+                        (429, Some(120), "rate limit b".into())
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-all".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(cb),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let probe = |m: &str| provider.healthy_providers_for_model(m);
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "model-a".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: AUTO_TURN_RETRY_MAX,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "hi")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &|s| panic!("unexpected pause {s}"),
+            },
+            &RuntimeOptions {
+                fallback_models: vec!["model-b".into()],
+                healthy_providers_for_model: Some(&probe),
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.finish_reason.as_deref(), Some("error"));
+        assert_eq!(out.error_kind.as_deref(), Some("ratelimit"));
+        let detail: Value = serde_json::from_str(out.error_detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["error"]["retry_after_seconds"], 60);
+        assert_eq!(detail["error"]["earliest_resets_at"], (now_ms / 1000) + 60);
+        let sources = detail["error"]["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        let msg = detail["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("model-a@prov_a") && msg.contains("model-b@prov_b"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn fallback_selection_preserves_vision_and_video_capabilities() {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "primary-vl".into(),
+            vec![target("prov_a", "a.example", "primary-vl", "cred-a")],
+        );
+        routes.insert(
+            "text-only".into(),
+            vec![target("prov_b", "b.example", "text-only", "cred-b")],
+        );
+        routes.insert(
+            "vision-ok".into(),
+            vec![target("prov_c", "c.example", "vision-ok", "cred-c")],
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: RoutingScriptTransport {
+                seen: Arc::clone(&seen),
+                handler: Box::new(|_, m| {
+                    if m == "primary-vl" {
+                        (429, Some(30), "rate limit".into())
+                    } else {
+                        (200, None, sse_ok("saw-image"))
+                    }
+                }),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "t-vis".into(),
+            sleep_fn: Some(Arc::new(|d, _| panic!("unexpected sleep {d:?}"))),
+            circuit_breaker: Some(ProviderCircuitBreaker::new(3, Duration::from_secs(30))),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let mut caps = HashMap::new();
+        caps.insert("text-only".into(), vec!["text".into()]);
+        caps.insert("vision-ok".into(), vec!["text".into(), "vision".into()]);
+        let img_ref = tofu_contracts::image_attachments::ImageReference::from_projection(&json!({
+            "kind": "image",
+            "attachmentId": "att-1",
+            "imageDigest": "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
+        }))
+        .unwrap();
+        let mut msg = Message::text(Role::User, "describe");
+        msg.images
+            .push(MessageImage::verified(img_ref, "image/png", vec![1, 2, 3]));
+        let probe = |m: &str| provider.healthy_providers_for_model(m);
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "turn1".into(),
+            owner_user_id: 1,
+            primary_model: "primary-vl".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let out = run_with_runtime(
+            &cfg,
+            vec![msg],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &NoopTools,
+                store: &NoopStore,
+                sink: &NoopSink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &RuntimeOptions {
+                fallback_models: vec!["text-only".into(), "vision-ok".into()],
+                model_capabilities: caps.clone(),
+                healthy_providers_for_model: Some(&probe),
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        let calls: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(calls, vec!["primary-vl", "vision-ok"]);
+
+        // Video capability filter rejects text-only and vision-only models.
+        let vid_ref = tofu_contracts::video_attachments::VideoReference::from_projection(&json!({
+            "kind": "video",
+            "attachmentId": "vid-1",
+            "videoDigest": "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
+        }))
+        .unwrap();
+        let mut vid_msg = Message::text(Role::User, "watch");
+        vid_msg.videos.push(MessageVideo::verified(
+            vid_ref,
+            "video/mp4".into(),
+            vec![0, 1],
+        ));
+        caps.insert(
+            "video-ok".into(),
+            vec!["text".into(), "vision".into(), "video".into()],
+        );
+        let rt_vid = RuntimeOptions {
+            model_capabilities: caps,
+            ..Default::default()
+        };
+        assert!(!model_supports_request_capabilities(
+            &rt_vid,
+            "text-only",
+            false,
+            true,
+            false
+        ));
+        assert!(!model_supports_request_capabilities(
+            &rt_vid,
+            "vision-ok",
+            false,
+            true,
+            false
+        ));
+        assert!(model_supports_request_capabilities(
+            &rt_vid, "video-ok", false, true, false
+        ));
     }
 }

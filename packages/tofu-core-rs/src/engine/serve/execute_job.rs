@@ -1167,22 +1167,34 @@ fn execute_conversation_attempt(
             return;
         }
     };
-    let fallback_model = attempt_config
-        .get("fallbackModel")
-        .or_else(|| attempt_config.get("fallback_model"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            let cfg_dir = if ctx.data_root.join("config").is_dir() {
-                ctx.data_root.join("config")
-            } else {
-                ctx.data_root.clone()
-            };
-            let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
-            let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
-            (!fb.is_empty() && fb != model).then_some(fb)
-        });
+    let fallback_disabled = attempt_config
+        .get("disableModelFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fallback_429_max_override = attempt_config
+        .get("fallbackMax429Attempts")
+        .or_else(|| attempt_config.get("fallback_max_429_attempts"))
+        .and_then(Value::as_i64);
+    let fallback_model = if fallback_disabled {
+        None
+    } else {
+        attempt_config
+            .get("fallbackModel")
+            .or_else(|| attempt_config.get("fallback_model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let cfg_dir = if ctx.data_root.join("config").is_dir() {
+                    ctx.data_root.join("config")
+                } else {
+                    ctx.data_root.clone()
+                };
+                let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+                let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+                (!fb.is_empty() && fb != model).then_some(fb)
+            })
+    };
     let auto_turn_retry_max = attempt_config
         .get("autoTurnRetryMax")
         .or_else(|| attempt_config.get("auto_turn_retry_max"))
@@ -1331,6 +1343,35 @@ fn execute_conversation_attempt(
                     trail.len()
                 );
                 attempt_config.remove("externalRuntime");
+                for stale_pin in ["offeringId", "offering_id", "deploymentId", "deployment_id"] {
+                    attempt_config.remove(stale_pin);
+                }
+                for provider_key in ["preferredProviderId", "providerId", "provider_id"] {
+                    if attempt_config
+                        .get(provider_key)
+                        .and_then(Value::as_str)
+                        .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                    {
+                        attempt_config.remove(provider_key);
+                    }
+                }
+                let stale_model_ref = attempt_config
+                    .get("modelRef")
+                    .and_then(Value::as_object)
+                    .is_some_and(|mr| {
+                        mr.get("provider_id")
+                            .or_else(|| mr.get("providerId"))
+                            .and_then(Value::as_str)
+                            .is_some_and(tofu_model_routing::subscriptions::is_local_cli_provider)
+                            || mr
+                                .get("model_id")
+                                .or_else(|| mr.get("modelId"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|mid| !mid.is_empty() && mid != native_model)
+                    });
+                if stale_model_ref {
+                    attempt_config.remove("modelRef");
+                }
                 attempt_config.insert("model".into(), json!(native_model));
                 model = native_model;
                 attempt_config.insert(
@@ -2941,6 +2982,9 @@ fn execute_conversation_attempt(
         runtime_hooks.push(Arc::clone(hook) as Arc<dyn super::super::ports::HarnessHook>);
     }
 
+    let healthy_providers_probe = |candidate_model: &str| -> Vec<String> {
+        provider.healthy_providers_for_model(candidate_model)
+    };
     let runtime_opts = RuntimeOptions {
         context_budget,
         scheduled_summary: None,
@@ -2956,6 +3000,11 @@ fn execute_conversation_attempt(
         require_action_on_open_work,
         omit_trace_history: true,
         fallback_models: route_context.fallback_models,
+        fallback_disabled,
+        fallback_429_max_override,
+        model_providers: route_context.model_providers,
+        model_capabilities: route_context.model_capabilities,
+        healthy_providers_for_model: Some(&healthy_providers_probe),
         hooks: runtime_hooks,
     };
 

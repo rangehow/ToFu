@@ -24,13 +24,15 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Value};
 
-use super::ports::{HarnessHook, HookDecision};
+use super::cancel::CancelToken;
+use super::ports::{HarnessHook, HookDecision, SettleDecision};
 use super::tools::checkpoint_git::is_workspace_mutating_tool;
 use super::types::ToolCall;
 
@@ -666,6 +668,7 @@ pub struct DeclarativeHookRunner {
     records: Mutex<Vec<HookFeedback>>,
     post_tool_executed: Mutex<HashSet<String>>,
     stop_outcomes: Mutex<Vec<HookFeedback>>,
+    stop_followup_issued: AtomicBool,
 }
 
 impl DeclarativeHookRunner {
@@ -676,7 +679,17 @@ impl DeclarativeHookRunner {
             records: Mutex::new(Vec::new()),
             post_tool_executed: Mutex::new(HashSet::new()),
             stop_outcomes: Mutex::new(Vec::new()),
+            stop_followup_issued: AtomicBool::new(false),
         }
+    }
+
+    /// Reset per-turn `Stop` hook state when a cached runner begins a new turn.
+    pub fn reset_stop_followup(&self) {
+        self.stop_followup_issued.store(false, Ordering::Release);
+        self.stop_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn config(&self) -> &DeclarativeHookConfig {
@@ -856,34 +869,49 @@ impl HarnessHook for DeclarativeHookRunner {
         HookDecision::Continue
     }
 
-    fn after_tool(&self, round: u32, call: &ToolCall, result: &str, is_error: bool) {
-        let _ = self.run_post_tool_and_collect_feedback(round, call, result, is_error);
-    }
-
-    fn on_round_complete(
+    fn after_tool(
         &self,
         round: u32,
-        model: &str,
-        tool_call_count: usize,
-        finish_reason: &str,
-    ) {
-        if tool_call_count > 0 {
-            return;
+        call: &ToolCall,
+        result: &str,
+        is_error: bool,
+    ) -> Option<String> {
+        self.run_post_tool_and_collect_feedback(round, call, result, is_error)
+    }
+
+    fn before_settle(&self, round: u32, final_text: &str, cancel: &CancelToken) -> SettleDecision {
+        if cancel.is_cancelled() || self.stop_followup_issued.load(Ordering::Acquire) {
+            return SettleDecision::Accept;
         }
+        let mut stop_denials = Vec::new();
         for rule in &self.config.rules {
             if rule.event != HookEventKind::Stop {
                 continue;
+            }
+            if cancel.is_cancelled() {
+                return SettleDecision::Accept;
             }
             let payload = json!({
                 "event": HookEventKind::Stop.as_str(),
                 "hook_event_name": HookEventKind::Stop.as_str(),
                 "round": round,
-                "model": model,
-                "tool_call_count": tool_call_count,
-                "finish_reason": finish_reason,
+                "tool_call_count": 0,
+                "finish_reason": "stop",
+                "final_text": final_text,
                 "workspace": self.workspace.to_string_lossy(),
             });
             let outcome = execute_hook_rule(rule, &self.workspace, &payload, None, None);
+            if outcome.decision == HookDecisionKind::Deny {
+                if let Some(detail) = outcome
+                    .feedback
+                    .clone()
+                    .or_else(|| outcome.reason.clone())
+                    .or_else(|| outcome.additional_context.clone())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    stop_denials.push(detail);
+                }
+            }
             self.stop_outcomes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -892,6 +920,17 @@ impl HarnessHook for DeclarativeHookRunner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(outcome);
+        }
+        if !cancel.is_cancelled()
+            && !stop_denials.is_empty()
+            && !self.stop_followup_issued.swap(true, Ordering::AcqRel)
+        {
+            SettleDecision::ContinueWithFeedback(format!(
+                "[Stop hook requested follow-up before completing]:\n{}",
+                stop_denials.join("\n")
+            ))
+        } else {
+            SettleDecision::Accept
         }
     }
 }
@@ -1312,10 +1351,23 @@ mod tests {
             1
         );
 
-        // 4. Stop hook fires when tool_call_count == 0 (ignored when tool_call_count > 0).
+        // 4. Stop hook runs inside `before_settle` (never in `on_round_complete`,
+        //    including `before_settle_veto`), denies once with feedback, and then
+        //    accepts on the follow-up round.
         runner.on_round_complete(1, "gpt-5.4", 1, "tool_calls");
+        runner.on_round_complete(1, "gpt-5.4", 0, "before_settle_veto");
+        runner.on_round_complete(1, "gpt-5.4", 0, "stop");
         assert!(runner.take_stop_outcomes().is_empty());
-        runner.on_round_complete(2, "gpt-5.4", 0, "stop");
+        let decision = runner.before_settle(2, "All done", &CancelToken::new());
+        match decision {
+            SettleDecision::ContinueWithFeedback(msg) => {
+                assert!(
+                    msg.contains("Verify unit tests pass before stopping"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected ContinueWithFeedback, got {other:?}"),
+        }
         let stops = runner.take_stop_outcomes();
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].decision, HookDecisionKind::Deny);
@@ -1323,6 +1375,12 @@ mod tests {
             stops[0].feedback.as_deref(),
             Some("Verify unit tests pass before stopping")
         );
+        // Single follow-up guard: a subsequent settlement does not re-fire or veto again.
+        assert_eq!(
+            runner.before_settle(3, "Verified tests", &CancelToken::new()),
+            SettleDecision::Accept
+        );
+        assert!(runner.take_stop_outcomes().is_empty());
 
         let _ = std::fs::remove_dir_all(&ws);
     }

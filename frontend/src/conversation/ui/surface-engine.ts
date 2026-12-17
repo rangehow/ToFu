@@ -182,9 +182,14 @@ export function createConversationSurfaceEngine(
         reconciler.clearInteractionChoices();
         residency.resetForConversation();
       }
+      const cachedViewportHeight = scrollAnchor?.cachedClientHeight?.();
+      const viewportHeight = typeof cachedViewportHeight === 'number'
+        && Number.isFinite(cachedViewportHeight) && cachedViewportHeight > 0
+        ? cachedViewportHeight
+        : (options.scrollViewport?.clientHeight ?? 0);
       const prepared = prepareSurfaceWindows(
         viewModel, state.laneWindows, windowOptions, {
-          reset, viewportHeight: options.scrollViewport?.clientHeight ?? 0,
+          reset, viewportHeight,
           geometric: Boolean(options.scrollViewport), following: scrollAnchor?.following,
         }, initialTail,
       );

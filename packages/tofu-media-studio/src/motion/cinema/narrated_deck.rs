@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,6 +36,7 @@ use super::score::{
     synthesize_ambient_bgm_wav, write_wav_file, AudioBuffer, NarrationSegmentInput,
 };
 use super::typography::{rasterize_html_batch_default, HtmlBatchRasterizer};
+use super::{run_command_bounded, MEDIA_PROBE_TIMEOUT, PIPE_CAPTURE_MAX_BYTES};
 use crate::common::{compact_ws, py_str_or_empty};
 use crate::slides::deck_composer::{
     extract_deck_narration_segments, load_sidecar_deck, render_deck_page_html_from_disk,
@@ -336,49 +338,95 @@ pub fn estimate_spoken_duration_s(text: &str, speed: Option<f64>) -> f64 {
     (raw / spd).clamp(2.4, 90.0)
 }
 
+fn is_safe_tts_voice(voice: &str) -> bool {
+    !voice.trim_start().starts_with('-') && !voice.contains('\0')
+}
+
 /// Try zero-cost local CLI TTS engines (`espeak-ng`, `espeak`, macOS `say`) to synthesize
 /// a real spoken WAV with zero API spend.
 fn try_local_cli_tts(text: &str, voice: &str, out_wav: &Path) -> Option<String> {
+    if !is_safe_tts_voice(voice) || text.contains('\0') {
+        return None;
+    }
     let has_cjk = text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     for bin in ["espeak-ng", "espeak"] {
         if let Some(exe) = super::resolve_binary(None, "", bin) {
-            let v_arg = if !voice.is_empty() {
-                voice
-            } else if has_cjk {
-                "cmn"
-            } else {
-                "en-us"
-            };
-            let ok = Command::new(&exe)
-                .args(["-v", v_arg, "-w"])
-                .arg(out_wav)
-                .arg(text)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if ok
-                && out_wav.is_file()
-                && std::fs::metadata(out_wav).map(|m| m.len()).unwrap_or(0) > 64
-            {
+            if synthesize_with_espeak(&exe, text, voice, has_cjk, out_wav, MEDIA_PROBE_TIMEOUT) {
                 return Some(bin.to_owned());
             }
         }
     }
     if cfg!(target_os = "macos") {
         if let Some(exe) = super::resolve_binary(None, "", "say") {
-            let mut cmd = Command::new(&exe);
-            if !voice.is_empty() {
-                cmd.args(["-v", voice]);
-            }
-            cmd.args(["--data-format=LEI16@48000", "-o"])
-                .arg(out_wav)
-                .arg(text);
-            if cmd.output().map(|o| o.status.success()).unwrap_or(false) && out_wav.is_file() {
+            if synthesize_with_macos_say(&exe, text, voice, out_wav, MEDIA_PROBE_TIMEOUT) {
                 return Some("macos_say".to_owned());
             }
         }
     }
     None
+}
+
+fn synthesize_with_espeak(
+    exe: &Path,
+    text: &str,
+    voice: &str,
+    has_cjk: bool,
+    out_wav: &Path,
+    timeout: Duration,
+) -> bool {
+    if !is_safe_tts_voice(voice) || text.contains('\0') {
+        return false;
+    }
+    let v_arg = if !voice.is_empty() {
+        voice
+    } else if has_cjk {
+        "cmn"
+    } else {
+        "en-us"
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["-v", v_arg, "-w"])
+        .arg(out_wav)
+        .arg("--")
+        .arg(text);
+    let ok = run_command_bounded(
+        &mut cmd,
+        timeout,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::try_local_cli_tts::espeak",
+    )
+    .is_ok_and(|o| o.status.success());
+    ok && out_wav.is_file() && std::fs::metadata(out_wav).map(|m| m.len()).unwrap_or(0) > 64
+}
+
+fn synthesize_with_macos_say(
+    exe: &Path,
+    text: &str,
+    voice: &str,
+    out_wav: &Path,
+    timeout: Duration,
+) -> bool {
+    if !is_safe_tts_voice(voice) || text.contains('\0') {
+        return false;
+    }
+    let mut cmd = Command::new(exe);
+    if !voice.is_empty() {
+        cmd.args(["-v", voice]);
+    }
+    cmd.args(["--data-format=LEI16@48000", "-o"])
+        .arg(out_wav)
+        .arg("--")
+        .arg(text);
+    run_command_bounded(
+        &mut cmd,
+        timeout,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::try_local_cli_tts::macos_say",
+    )
+    .is_ok_and(|o| o.status.success())
+        && out_wav.is_file()
 }
 
 /// Deterministic zero-cost paced narration bed (soft slide-change harmonic cue + natural
@@ -1177,5 +1225,208 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
         p.to_path_buf()
     } else {
         base_dir.join(p)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod narrated_deck_tts_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_test_root(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-narrated-tts-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+    }
+
+    #[test]
+    fn local_tts_rejects_leading_dash_and_nul_voice() {
+        let root = make_test_root("reject-voice");
+        let stub = root.join("espeak-ng");
+        let invoked = root.join("invoked");
+        let out_wav = root.join("out.wav");
+        write_script(
+            &stub,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\ndd if=/dev/zero of='{}' bs=128 count=1 2>/dev/null\n",
+                invoked.display(),
+                out_wav.display()
+            ),
+        );
+        for bad_voice in ["-f", "--stdout", " --path", "en\0us"] {
+            assert!(
+                try_local_cli_tts("hello", bad_voice, &out_wav).is_none(),
+                "try_local_cli_tts accepted bad voice {bad_voice:?}"
+            );
+            assert!(
+                !synthesize_with_espeak(
+                    &stub,
+                    "hello",
+                    bad_voice,
+                    false,
+                    &out_wav,
+                    Duration::from_secs(2)
+                ),
+                "espeak accepted bad voice {bad_voice:?}"
+            );
+            assert!(
+                !synthesize_with_macos_say(
+                    &stub,
+                    "hello",
+                    bad_voice,
+                    &out_wav,
+                    Duration::from_secs(2)
+                ),
+                "say accepted bad voice {bad_voice:?}"
+            );
+        }
+        assert!(
+            !invoked.exists(),
+            "stub binary must not be invoked for rejected voices"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_tts_passes_double_dash_before_leading_dash_text() {
+        let root = make_test_root("double-dash");
+        let stub = root.join("tts-stub");
+        let args_log = root.join("args.txt");
+        let out_wav = root.join("out.wav");
+        write_script(
+            &stub,
+            &format!(
+                "#!/bin/sh\n: > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\ndd if=/dev/zero of='{}' bs=128 count=1 2>/dev/null\n",
+                args_log.display(),
+                args_log.display(),
+                out_wav.display()
+            ),
+        );
+
+        let text = "--version";
+        assert!(synthesize_with_espeak(
+            &stub,
+            text,
+            "en-us",
+            false,
+            &out_wav,
+            Duration::from_secs(2),
+        ));
+        let recorded: Vec<String> = std::fs::read_to_string(&args_log)
+            .expect("read espeak args")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "-v".to_owned(),
+                "en-us".to_owned(),
+                "-w".to_owned(),
+                out_wav.display().to_string(),
+                "--".to_owned(),
+                text.to_owned(),
+            ]
+        );
+
+        let _ = std::fs::remove_file(&out_wav);
+        assert!(synthesize_with_macos_say(
+            &stub,
+            text,
+            "Alex",
+            &out_wav,
+            Duration::from_secs(2),
+        ));
+        let say_recorded: Vec<String> = std::fs::read_to_string(&args_log)
+            .expect("read say args")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            say_recorded,
+            vec![
+                "-v".to_owned(),
+                "Alex".to_owned(),
+                "--data-format=LEI16@48000".to_owned(),
+                "-o".to_owned(),
+                out_wav.display().to_string(),
+                "--".to_owned(),
+                text.to_owned(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_tts_times_out_and_kills_hanging_child() {
+        let root = make_test_root("hang");
+        let stub = root.join("espeak-hang");
+        let pidfile = root.join("child.pid");
+        let out_wav = root.join("out.wav");
+        write_script(
+            &stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let stub_clone = stub.clone();
+        let out_clone = out_wav.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(synthesize_with_espeak(
+                &stub_clone,
+                "hello",
+                "",
+                false,
+                &out_clone,
+                Duration::from_millis(80),
+            ));
+        });
+        let ok = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(ok) => {
+                let _ = handle.join();
+                ok
+            }
+            Err(_) => {
+                if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+                    let pid = raw.trim();
+                    if !pid.is_empty() {
+                        let _ = Command::new("kill").args(["-9", pid]).status();
+                    }
+                }
+                drop(handle);
+                let _ = std::fs::remove_dir_all(&root);
+                panic!("local TTS subprocess did not time out promptly");
+            }
+        };
+        assert!(!ok, "timed-out TTS must return false");
+        if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let alive = Command::new("kill")
+                    .args(["-0", pid])
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(!alive, "hanging TTS child pid {pid} survived timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

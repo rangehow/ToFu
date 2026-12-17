@@ -14,9 +14,12 @@ class FakeResizeObserver {
   observe(target: Element) { this.targets.add(target); }
   unobserve(target: Element) { this.targets.delete(target); }
   disconnect() { this.targets.clear(); }
-  static deliver() {
+  static deliver(entries: Array<{ contentRect: { height: number } }> = []) {
     for (const observer of FakeResizeObserver.live) {
-      if (observer.targets.size) observer.callback([], observer as unknown as ResizeObserver);
+      if (observer.targets.size) observer.callback(
+        entries as unknown as ResizeObserverEntry[],
+        observer as unknown as ResizeObserver,
+      );
     }
   }
 }
@@ -392,7 +395,7 @@ it('uses native instant scrollTo without mutating viewport inline style when ava
   f.grow();
   f.port.followLatest?.(f.root, { force: true });
   f.flush();
-  expect(scrollCalls).toEqual([{ top: 1200, behavior: 'instant' }]);
+  expect(scrollCalls).toEqual([{ top: 1000, behavior: 'instant' }]);
   expect(styleWrites).toBe(0);
   expect(f.viewport.scrollTop).toBe(1000);
 });
@@ -456,4 +459,188 @@ it('defers scrollHeight/clientHeight reads during streaming followLatest({ force
   port.followLatest?.(root, { force: true });
   expect(viewport.scrollTop).toBe(1200);
   expect(scrollHeightReads).toBeGreaterThan(0);
+});
+
+it('ignores zero-height ResizeObserver entries without reading layout or scrolling', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('div');
+  document.body.append(viewport);
+  let clientHeight = 400;
+  let scrollHeight = 1200;
+  let scrollTop = 800;
+  let clientHeightReads = 0;
+  let scrollHeightReads = 0;
+  let scrollTopReads = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return clientHeight; } },
+    scrollHeight: { configurable: true, get: () => { scrollHeightReads += 1; return scrollHeight; } },
+    scrollTop: {
+      configurable: true,
+      get: () => { scrollTopReads += 1; return scrollTop; },
+      set: (value: number) => { scrollTop = value; },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+  }) as unknown as typeof viewport.scrollTo;
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: () => () => {},
+  });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  expect(port.cachedClientHeight?.()).toBe(400);
+  clientHeight = 0;
+  scrollHeight = 0;
+  scrollTop = 0;
+  clientHeightReads = 0;
+  scrollHeightReads = 0;
+  scrollTopReads = 0;
+
+  FakeResizeObserver.deliver([{ contentRect: { height: 0 } }]);
+
+  expect(port.cachedClientHeight?.()).toBeNull();
+  expect(clientHeightReads).toBe(0);
+  expect(scrollHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(scrollCalls).toEqual([]);
+});
+
+it('pins to maxTop from positive ResizeObserver entries without re-reading clientHeight or post-write scrollTop', () => {
+  Object.defineProperty(document.defaultView!, 'ResizeObserver', {
+    value: FakeResizeObserver, configurable: true, writable: true,
+  });
+  const viewport = document.createElement('div');
+  const root = document.createElement('div');
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 1400;
+  let scrollTop = 200;
+  let clientHeightReads = 0;
+  let wroteScrollTo = false;
+  let postWriteScrollTopReads = 0;
+  const scrollCalls: ScrollToOptions[] = [];
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return 999; } },
+    scrollHeight: { configurable: true, get: () => scrollHeight },
+    scrollTop: {
+      configurable: true,
+      get: () => {
+        if (wroteScrollTo) postWriteScrollTopReads += 1;
+        return scrollTop;
+      },
+      set: (value: number) => { scrollTop = value; },
+    },
+  });
+  viewport.scrollTo = ((options: ScrollToOptions) => {
+    scrollCalls.push(options);
+    wroteScrollTo = true;
+    if (typeof options.top === 'number') scrollTop = Math.max(0, options.top);
+  }) as unknown as typeof viewport.scrollTo;
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: () => () => {},
+  });
+  cleanups.push(() => {
+    port.dispose?.();
+    viewport.remove();
+    FakeResizeObserver.live = [];
+    delete (document.defaultView as { ResizeObserver?: unknown }).ResizeObserver;
+  });
+
+  clientHeightReads = 0;
+  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+
+  expect(port.cachedClientHeight?.()).toBe(500);
+  expect(clientHeightReads).toBe(0);
+  expect(scrollCalls).toEqual([{ top: 900, behavior: 'instant' }]);
+  expect(postWriteScrollTopReads).toBe(0);
+  expect(scrollTop).toBe(900);
+
+  // Already within 0.5px of maxTop skips scrollTo cleanly.
+  scrollCalls.length = 0;
+  wroteScrollTo = false;
+  scrollTop = 899.6;
+  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+  expect(scrollCalls).toEqual([]);
+  expect(clientHeightReads).toBe(0);
+
+  // When content is shorter than the viewport, maxTop clamps to 0.
+  scrollHeight = 300;
+  scrollCalls.length = 0;
+  wroteScrollTo = false;
+  FakeResizeObserver.deliver([{ contentRect: { height: 500 } }]);
+  expect(scrollCalls).toEqual([{ top: 0, behavior: 'instant' }]);
+  expect(postWriteScrollTopReads).toBe(0);
+  expect(clientHeightReads).toBe(0);
+
+  // Empty-entry ResizeObserver fallback still reads clientHeight and pins cleanly.
+  scrollHeight = 1600;
+  scrollTop = 100;
+  scrollCalls.length = 0;
+  wroteScrollTo = false;
+  FakeResizeObserver.deliver([]);
+  expect(clientHeightReads).toBe(1);
+  expect(port.cachedClientHeight?.()).toBe(999);
+  expect(scrollCalls).toEqual([{ top: 601, behavior: 'instant' }]);
+  expect(postWriteScrollTopReads).toBe(0);
+
+  // Delayed native scroll event matching our written maxTop preserves follow.
+  viewport.dispatchEvent(new Event('scroll'));
+  expect(port.following).toBe(true);
+});
+
+it('skips eager scrollTop/clientHeight reads at construction while hidden under the world workspace', () => {
+  const prevWorkspace = document.body.dataset.workspace;
+  const prevDock = document.body.dataset.conversationDock;
+  const prevLanding = document.documentElement.dataset.landing;
+  const viewport = document.createElement('div');
+  document.body.append(viewport);
+  let clientHeightReads = 0;
+  let scrollTopReads = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { configurable: true, get: () => { clientHeightReads += 1; return 480; } },
+    scrollTop: { configurable: true, get: () => { scrollTopReads += 1; return 120; }, set: () => {} },
+  });
+  cleanups.push(() => {
+    viewport.remove();
+    if (prevWorkspace === undefined) delete document.body.dataset.workspace;
+    else document.body.dataset.workspace = prevWorkspace;
+    if (prevDock === undefined) delete document.body.dataset.conversationDock;
+    else document.body.dataset.conversationDock = prevDock;
+    if (prevLanding === undefined) delete document.documentElement.dataset.landing;
+    else document.documentElement.dataset.landing = prevLanding;
+  });
+
+  document.body.dataset.workspace = 'world';
+  delete document.body.dataset.conversationDock;
+  const hiddenPort = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => hiddenPort.dispose?.());
+  expect(clientHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(hiddenPort.cachedClientHeight?.()).toBeNull();
+
+  // Pre-paint html[data-landing="world"] without data-workspace also hides classic chat.
+  delete document.body.dataset.workspace;
+  document.documentElement.dataset.landing = 'world';
+  const landingPort = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => landingPort.dispose?.());
+  expect(clientHeightReads).toBe(0);
+  expect(scrollTopReads).toBe(0);
+  expect(landingPort.cachedClientHeight?.()).toBeNull();
+
+  // Docked chat inside world IS visible and reads initial geometry normally.
+  document.body.dataset.workspace = 'world';
+  document.body.dataset.conversationDock = 'chat';
+  const dockedPort = createConversationViewportPort(viewport, { scheduleAfterLayout: () => () => {} });
+  cleanups.push(() => dockedPort.dispose?.());
+  expect(clientHeightReads).toBe(1);
+  expect(scrollTopReads).toBe(1);
+  expect(dockedPort.cachedClientHeight?.()).toBe(480);
 });

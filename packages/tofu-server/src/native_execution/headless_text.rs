@@ -449,18 +449,33 @@ fn is_loopback_url(raw_url: &str) -> bool {
         .is_ok_and(tofu_contracts::net::is_loopback_or_mapped)
 }
 
+fn build_direct_loopback_client(
+    connect_timeout: std::time::Duration,
+    read_timeout: std::time::Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    tofu_front_host::ensure_tls_crypto_provider();
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
+/// Loopback-only direct HTTP client matching `tofu_mcp::network::NetworkClient::exact`'s
+/// connect and per-read timeouts (no total `.timeout()` cap so slow or streaming
+/// local-model completions are not aborted while still making progress).
 fn direct_loopback_client() -> Result<reqwest::Client, TaskExecutionFailure> {
     static LOOPBACK_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
     LOOPBACK_CLIENT
         .get_or_init(|| {
-            tofu_front_host::ensure_tls_crypto_provider();
-            reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .map_err(|err| format!("Failed to build loopback HTTP client: {err}"))
+            build_direct_loopback_client(
+                tofu_mcp::network::MCP_DEFAULT_TIMEOUT,
+                tofu_mcp::network::MCP_DEFAULT_SSE_READ_TIMEOUT,
+            )
+            .map_err(|err| format!("Failed to build loopback HTTP client: {err}"))
         })
         .clone()
         .map_err(|detail| {
@@ -658,5 +673,34 @@ mod tests {
         ] {
             assert!(!is_loopback_url(url), "expected non-loopback URL: {url}");
         }
+    }
+
+    #[tokio::test]
+    async fn direct_loopback_client_times_out_against_silent_listener() {
+        use std::time::Duration;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let client = super::build_direct_loopback_client(
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        let url = format!("http://{addr}/v1/chat/completions");
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(2), client.post(&url).body("{}").send()).await;
+        let _ = done_tx.send(());
+        let _ = server.await;
+
+        let err = outcome
+            .expect("client must time out promptly against an accepting-but-silent listener")
+            .expect_err("silent listener must yield a request error");
+        assert!(err.is_timeout(), "expected timeout error, got: {err}");
     }
 }

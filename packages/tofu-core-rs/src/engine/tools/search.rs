@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::RegexBuilder;
 use serde_json::{json, Value};
@@ -859,16 +859,18 @@ pub fn tool_find_files(workspace: &Path, args: &Value) -> (String, bool) {
 
 // ── Workspace-confined grep_search / search_files ────────────────────────────
 
+fn run_rg_command(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    let cancel = crate::engine::cancel::CancelToken::new();
+    super::domain_cli::run_domain_command(cmd, &cancel, Some(Instant::now() + timeout)).ok()
+}
+
 fn rg_binary_available() -> bool {
     static HAS_RG: OnceLock<bool> = OnceLock::new();
     *HAS_RG.get_or_init(|| {
-        Command::new("rg")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("rg");
+        cmd.arg("--version");
+        run_rg_command(&mut cmd, super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT)
+            .is_some_and(|s| s.status.success())
     })
 }
 
@@ -937,7 +939,7 @@ fn try_rg_search(
         .unwrap_or_else(|_| ".".to_owned());
     cmd.arg(&rel_target);
 
-    let output = cmd.output().ok()?;
+    let output = run_rg_command(&mut cmd, super::domain_cli::DEFAULT_DOMAIN_CLI_TIMEOUT)?;
     let code = output.status.code().unwrap_or(2);
     if code == 2 {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -955,6 +957,9 @@ fn try_rg_search(
         return Some(("(no matches found)".into(), false));
     }
     if count_only {
+        if output.stdout.len() >= super::command_background::PIPE_CAPTURE_MAX_BYTES {
+            return None;
+        }
         let mut total: usize = 0;
         let mut lines = Vec::new();
         for l in trimmed.lines() {
@@ -1685,5 +1690,46 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_rg_command_times_out_hanging_stub_and_caps_chatty_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("rg-hang.pid");
+        let pid_for_thread = pid_file.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1"; exec sleep 30"#,
+                "_",
+                pid_for_thread.to_str().unwrap(),
+            ]);
+            let _ = tx.send(run_rg_command(&mut cmd, Duration::from_millis(150)));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        if outcome.is_err() {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                let _ = Command::new("kill").args(["-9", pid.trim()]).status();
+            }
+            let _ = handle.join();
+            panic!("run_rg_command did not time out hanging stub promptly");
+        }
+        let _ = handle.join();
+        assert!(outcome.unwrap().is_none());
+
+        let cap = super::super::command_background::PIPE_CAPTURE_MAX_BYTES;
+        let blocks = (cap / 4096) + 32;
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            &format!("dd if=/dev/zero bs=4096 count={blocks} 2>/dev/null | tr '\\0' 'x'"),
+        ]);
+        let out = run_rg_command(&mut chatty, Duration::from_secs(5))
+            .expect("chatty rg stub must drain without deadlocking");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), cap);
     }
 }

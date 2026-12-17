@@ -35,7 +35,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 use tofu_core_utils::runtime_layout::{
     classify_working_tree_path, WorkingTreeClass, GENERATED_OUTPUT_PREFIXES,
 };
@@ -46,7 +48,7 @@ const DEFAULT_UPDATE_REPO: &str = "rangehow/ToFu";
 const GIT_TIMEOUT_SECS: u64 = 120;
 const GITHUB_TIMEOUT_SECS: u64 = 10;
 const GITHUB_TAGS_MAX_BYTES: usize = 4 * 1024 * 1024;
-const VERSION_READ_TIMEOUT_SECS: u64 = 10;
+pub(crate) const VERSION_READ_TIMEOUT_SECS: u64 = 10;
 const SOURCE_IDENTITY_ENV: &str = "TOFU_SERVER_SOURCE_REVISION";
 const RUNTIME_IDENTITY_ENV: &str = "TOFU_RUNTIME_SOURCE_REVISION";
 
@@ -172,12 +174,7 @@ fn format_version(version: (u64, u64, u64)) -> String {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = run_git_with_timeout(repo, args, Duration::from_secs(VERSION_READ_TIMEOUT_SECS))?;
     if !output.status.success() {
         return None;
     }
@@ -188,12 +185,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Option<String> {
 /// insignificant. `git status --porcelain` uses a leading space for unstaged
 /// edits, so trimming the whole output would shift every path by one byte.
 fn run_git_raw(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .ok()?;
+    let output = run_git_with_timeout(repo, args, Duration::from_secs(GIT_TIMEOUT_SECS))?;
     if !output.status.success() {
         return None;
     }
@@ -204,65 +196,48 @@ fn run_git_raw(repo: &Path, args: &[&str]) -> Option<String> {
     )
 }
 
+/// Run `command` with `stdin` detached (`Stdio::null()`), a hard wall-clock
+/// `timeout`, process-group termination + bounded reap on timeout, and
+/// concurrent stdout/stderr draining capped at `max_stream_bytes` per stream
+/// (discarding excess bytes until EOF so chatty children cannot deadlock on a
+/// full OS pipe buffer).
+pub(crate) fn run_command_bounded_with_cap(
+    command: &mut Command,
+    timeout: Duration,
+    max_stream_bytes: usize,
+    context: &str,
+) -> Option<std::process::Output> {
+    command.stdin(Stdio::null());
+    let output = tofu_paper::build_runner::toolchain::run_command_bounded(
+        command,
+        timeout,
+        max_stream_bytes,
+        context,
+    )
+    .ok()?;
+    Some(std::process::Output {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+pub(crate) fn run_command_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    context: &str,
+) -> Option<std::process::Output> {
+    run_command_bounded_with_cap(command, timeout, crate::MAX_NATIVE_JSON_BODY_BYTES, context)
+}
+
 fn run_git_with_timeout(
     repo: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    use std::io::Read as _;
-
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    // Drain stdout and stderr concurrently with `try_wait`: a large `git diff`
-    // (> 64 KiB on Linux) fills the OS pipe buffer and blocks the child forever
-    // if the parent waits for exit before reading the pipes.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_reader.join().ok()?;
-                let stderr = stderr_reader.join().ok()?;
-                return Some(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
-                return None;
-            }
-        }
-    }
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args(args);
+    run_command_bounded(&mut command, timeout, "routes::update::git")
 }
 
 /// Git pathspecs that remove generated tracked output from source identity and
@@ -439,19 +414,15 @@ fn parse_working_tree_status(stdout: &str) -> TreeStatus {
 }
 
 fn git_success(repo: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    run_git_with_timeout(repo, args, Duration::from_secs(VERSION_READ_TIMEOUT_SECS))
+        .is_some_and(|output| output.status.success())
 }
 
 fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
-    git_success(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
+    git_success(
+        repo,
+        &["merge-base", "--is-ancestor", "--", ancestor, descendant],
+    )
 }
 
 fn count_commits(repo: &Path, range: &str) -> i64 {
@@ -2288,5 +2259,92 @@ mod tests {
         let identity = observe_source_identity(repo);
         assert_eq!(identity.dirty, Some(true));
         assert!(identity.digest.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_with_timeout_caps_output_at_max_body_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("huge.txt"), "base\n").unwrap();
+        git(repo, &["add", "huge.txt"]);
+        git(repo, &["commit", "-q", "-m", "base"]);
+        let huge_body = "x".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 128 * 1024) + "\n";
+        std::fs::write(repo.join("huge.txt"), &huge_body).unwrap();
+        let diff = run_git_with_timeout(repo, &["diff", "HEAD"], Duration::from_secs(10))
+            .expect("oversized git diff must drain without deadlocking");
+        assert!(diff.status.success());
+        assert!(
+            diff.stdout.len() <= crate::MAX_NATIVE_JSON_BODY_BYTES,
+            "expected stdout <= {}, got {}",
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+            diff.stdout.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_kills_hanging_child_and_caps_chatty_streams() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("hang.pid");
+        let pid_file_for_thread = pid_file.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"echo $$ > "$1"; exec sleep 30"#,
+                "_",
+                pid_file_for_thread.to_str().unwrap(),
+            ]);
+            let _ = tx.send(run_command_bounded_with_cap(
+                &mut cmd,
+                Duration::from_millis(150),
+                1024,
+                "test_hang",
+            ));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        let pid = std::fs::read_to_string(&pid_file)
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        if outcome.is_err() {
+            if let Some(ref pid) = pid {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+            let _ = handle.join();
+            panic!("run_command_bounded_with_cap did not time out hanging child promptly");
+        }
+        let _ = handle.join();
+        assert!(
+            outcome.unwrap().is_none(),
+            "hanging child must time out and return None"
+        );
+        if let Some(ref pid) = pid {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "hanging child pid {pid} survived timeout");
+        }
+
+        let cap = 1024;
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'a'; dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'b' >&2",
+        ]);
+        let out =
+            run_command_bounded_with_cap(&mut chatty, Duration::from_secs(5), cap, "test_chatty")
+                .expect("chatty child must drain both pipes without deadlocking");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), cap);
+        assert_eq!(out.stderr.len(), cap);
+        assert!(out.stdout.iter().all(|&b| b == b'a'));
+        assert!(out.stderr.iter().all(|&b| b == b'b'));
     }
 }

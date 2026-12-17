@@ -92,17 +92,18 @@ pub(super) async fn provision_router_home_fs(
             .map_err(|e| format!("Failed to create router home directory: {e}"))?;
         std::fs::create_dir_all(&watchdog_for_fs)
             .map_err(|e| format!("Failed to create watchdog directory: {e}"))?;
-        if !home_for_fs.join(".git").exists() {
-            let _ = std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&home_for_fs)
-                .status();
-        }
-        if !watchdog_for_fs.join(".git").exists() {
-            let _ = std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(&watchdog_for_fs)
-                .status();
+        let git_timeout =
+            std::time::Duration::from_secs(crate::routes::update::VERSION_READ_TIMEOUT_SECS);
+        for dir in [&home_for_fs, &watchdog_for_fs] {
+            if !dir.join(".git").exists() {
+                let mut cmd = std::process::Command::new("git");
+                cmd.args(["init", "-q"]).current_dir(dir);
+                let _ = crate::routes::update::run_command_bounded(
+                    &mut cmd,
+                    git_timeout,
+                    "routes::router::provision::git_init",
+                );
+            }
         }
         let seeds = tofu_channels_router::router::owner_ops::router_home_seeds();
         write_seed_once(&home_for_fs.join("README.md"), seeds.readme)

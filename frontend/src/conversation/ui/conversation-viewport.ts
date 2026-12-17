@@ -30,6 +30,22 @@ function writeTopInstantly(viewport: HTMLElement, top: number): void {
   }
 }
 
+/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while the
+ * full-viewport `#/world` workspace hides classic chat chrome (no docked chat),
+ * the pane is `display: none` so initial scrollTop/clientHeight are 0 without
+ * forcing a style/layout flush. */
+function isHiddenByWorldWorkspace(viewport: HTMLElement): boolean {
+  const doc = viewport.ownerDocument;
+  const body = doc?.body;
+  if (!body || body.dataset.conversationDock === 'chat') return false;
+  if (viewport.closest?.('#worldPageContainer')) return false;
+  const workspace = body.dataset.workspace;
+  if (workspace) return workspace === 'world';
+  if (doc.documentElement?.dataset.landing === 'world') return true;
+  const hash = doc.defaultView?.location?.hash ?? '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
+
 /**
  * Own the user's follow/suspend latch and scoped block anchor for one scroll
  * viewport. Durable Turns remain in the store; only DOM geometry lives here.
@@ -46,9 +62,10 @@ export function createConversationViewportPort(
     queueMicrotask(() => { if (!cancelled) callback(); });
     return () => { cancelled = true; };
   });
+  const initiallyHidden = isHiddenByWorldWorkspace(viewport);
   let following = true;
-  let lastScrollTop = viewport.scrollTop;
-  let lastClientHeight = viewport.clientHeight;
+  let lastScrollTop = initiallyHidden ? 0 : viewport.scrollTop;
+  let lastClientHeight = initiallyHidden ? 0 : viewport.clientHeight;
   let touchY: number | null = null;
   let cancelScheduled: (() => void) | null = null;
   let disposed = false;
@@ -118,16 +135,23 @@ export function createConversationViewportPort(
   viewport.addEventListener('scroll', onScroll, { passive: true });
   viewport.addEventListener('keydown', onKeyDown);
 
-  const writeBottom = (): void => {
+  const writeBottom = (knownClientHeight?: number): void => {
     if (disposed || !following) return;
-    const target = viewport.scrollHeight;
-    const maxTop = Math.max(0, target - viewport.clientHeight);
-    if (Math.abs(viewport.scrollTop - maxTop) <= 0.5) {
-      lastScrollTop = viewport.scrollTop;
+    const scrollHeight = viewport.scrollHeight;
+    const clientHeight = typeof knownClientHeight === 'number'
+      && Number.isFinite(knownClientHeight) && knownClientHeight >= 0
+      ? knownClientHeight
+      : (lastClientHeight = viewport.clientHeight);
+    const maxTop = Math.max(0, scrollHeight - clientHeight);
+    const currentTop = viewport.scrollTop;
+    if (Math.abs(currentTop - maxTop) <= 0.5) {
+      lastScrollTop = currentTop;
       return;
     }
-    writeTopInstantly(viewport, target);
-    lastScrollTop = viewport.scrollTop;
+    writeTopInstantly(viewport, maxTop);
+    // Record maxTop directly instead of reading viewport.scrollTop right after
+    // writing, which forces a synchronous layout flush on content-visibility turns.
+    lastScrollTop = maxTop;
   };
   /* Chrome around the pane (a composer notice rendered after the commit, the
    * project strip above it, the window) resizes it without a Surface write.
@@ -137,10 +161,22 @@ export function createConversationViewportPort(
    * records the offset a growing pane clamps, which is not reader intent. */
   const Resize = viewport.ownerDocument.defaultView?.ResizeObserver;
   const paneResize = Resize ? new Resize((entries) => {
-    const observed = entries?.[0]?.contentRect?.height;
-    lastClientHeight = typeof observed === 'number' && Number.isFinite(observed) && observed > 0
-      ? observed : viewport.clientHeight;
-    if (following && (options.canFollowLatest?.() ?? true)) writeBottom();
+    if (disposed) return;
+    if (entries && entries.length > 0) {
+      const rawHeight = entries[0]?.contentRect?.height;
+      if (typeof rawHeight === 'number' && Number.isFinite(rawHeight)) {
+        if (rawHeight <= 0) {
+          lastClientHeight = 0;
+          return;
+        }
+        lastClientHeight = rawHeight;
+        if (following && (options.canFollowLatest?.() ?? true)) writeBottom(rawHeight);
+        return;
+      }
+    }
+    const measured = viewport.clientHeight;
+    lastClientHeight = measured;
+    if (following && (options.canFollowLatest?.() ?? true)) writeBottom(measured);
   }) : null;
   paneResize?.observe(viewport);
   const followLatest = (force = true): void => {
@@ -167,6 +203,7 @@ export function createConversationViewportPort(
   return {
     get following() { return following; },
     isNearBottom: nearBottom,
+    cachedClientHeight: () => (lastClientHeight > 0 ? lastClientHeight : null),
     scrollToTurn(root, turnId, onScroll, target) {
       if (disposed || !viewport.contains(root)) return false;
       const findTurn = (): HTMLElement | undefined => {

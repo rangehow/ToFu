@@ -9,6 +9,7 @@
 //! `record.put`, and notifies `PushHub` (`coordinator_progress`).
 
 use super::*;
+use crate::routes::sorted_json_sha256_hex;
 use tofu_contracts::project_dispatch::{DispatchDocument, CUTOVER_FORMAT, LEGACY_NAMESPACE};
 use tofu_project::dispatch_repo_ext::seg_key;
 use tofu_turn_lifecycle::commitments::merge_commitments;
@@ -19,6 +20,47 @@ use tofu_turn_lifecycle::task_history::{
 };
 
 const WORKER_ASSIGNMENT_NAMESPACE: &str = "project.worker.assignment.v1";
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn progress_prune_put_command_id(
+    owner: i64,
+    kind: &str,
+    request_id: &str,
+    attempt: usize,
+    short_key: Option<&str>,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = match short_key {
+        Some(key) => format!("{kind}:{request_id}:{attempt}:{key}:{}", &digest[..16]),
+        None => format!("{kind}:{request_id}:{attempt}:{}", &digest[..16]),
+    };
+    let cmd_id = if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let req_digest = sha256_hex(request_id.as_bytes());
+        format!("{kind}:{owner}:{attempt}:{req_digest}:{digest}")
+    };
+    (payload_out, cmd_id)
+}
 
 #[derive(Debug)]
 struct PruneRequest {
@@ -1041,14 +1083,16 @@ pub(super) async fn handle_coordination_progress_prune(
                 ("user_id".to_owned(), Value::from(owner)),
                 ("value".to_owned(), entry.clone()),
             ]);
+            let (put_hist, hist_cmd_id) = progress_prune_put_command_id(
+                owner,
+                "progress-prune-hist",
+                request_id,
+                attempt,
+                Some(short_key),
+                put_hist,
+            );
             if let Err(err) = routes
-                .command(
-                    "record.put",
-                    put_hist,
-                    Some(format!(
-                        "progress-prune-hist:{request_id}:{attempt}:{short_key}"
-                    )),
-                )
+                .command("record.put", put_hist, Some(hist_cmd_id))
                 .await
             {
                 return v4_storage_problem(method, &err, path, request_id, false);
@@ -1086,12 +1130,16 @@ pub(super) async fn handle_coordination_progress_prune(
             ("expected_version".to_owned(), Value::from(expected_version)),
             ("value".to_owned(), Value::Object(next_head)),
         ]);
+        let (put_head, head_cmd_id) = progress_prune_put_command_id(
+            owner,
+            "progress-prune-head",
+            request_id,
+            attempt,
+            None,
+            put_head,
+        );
         match routes
-            .command(
-                "record.put",
-                put_head,
-                Some(format!("progress-prune-head:{request_id}:{attempt}")),
-            )
+            .command("record.put", put_head, Some(head_cmd_id))
             .await
         {
             Ok(_) => {
@@ -1796,5 +1844,150 @@ mod tests {
         assert!(removed.contains(&"Pending zombie dispatch"));
         assert!(!removed.contains(&"Actionable GPU wait"));
         assert!(!removed.contains(&"Pending live dispatch"));
+    }
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[test]
+    fn progress_prune_put_command_id_is_content_addressed_and_bounded() {
+        let p1 = Map::from_iter([
+            ("namespace".into(), json!(PROGRESS_HEAD_NAMESPACE)),
+            ("key".into(), json!("7:proj-hash")),
+            ("user_id".into(), json!(7)),
+            ("expected_version".into(), json!(5)),
+            (
+                "value".into(),
+                json!({
+                    "board": {"revision": 6, "summary": "pruned", "tasks": []},
+                    "scope": {"owner": 7, "projectPath": "/workspace/p"},
+                }),
+            ),
+        ]);
+        let p2 = Map::from_iter([
+            (
+                "value".into(),
+                json!({
+                    "scope": {"projectPath": "/workspace/p", "owner": 7},
+                    "board": {"tasks": [], "summary": "pruned", "revision": 6},
+                }),
+            ),
+            ("expected_version".into(), json!(5)),
+            ("user_id".into(), json!(7)),
+            ("key".into(), json!("7:proj-hash")),
+            ("namespace".into(), json!(PROGRESS_HEAD_NAMESPACE)),
+        ]);
+
+        for (kind, short_key, expected_prefix) in [
+            (
+                "progress-prune-hist",
+                Some("k1"),
+                "progress-prune-hist:req-1:0:k1:",
+            ),
+            ("progress-prune-head", None, "progress-prune-head:req-1:0:"),
+        ] {
+            let (ret1, id1) =
+                progress_prune_put_command_id(7, kind, "req-1", 0, short_key, p1.clone());
+            let (_, id2) =
+                progress_prune_put_command_id(7, kind, "req-1", 0, short_key, p2.clone());
+            assert_eq!(ret1, p1);
+            assert_eq!(id1, id2, "{kind}: key order must not change cmd_id");
+            let suffix = id1
+                .strip_prefix(expected_prefix)
+                .unwrap_or_else(|| panic!("{kind}: expected {expected_prefix}, got {id1}"));
+            assert!(is_lower_hex_of_len(suffix, 16));
+
+            let mut p_changed = p1.clone();
+            p_changed.insert("expected_version".into(), json!(6));
+            let (_, id_changed) =
+                progress_prune_put_command_id(7, kind, "req-1", 0, short_key, p_changed);
+            assert_ne!(id1, id_changed, "{kind}: distinct payload must differ");
+
+            let (_, id_attempt) =
+                progress_prune_put_command_id(7, kind, "req-1", 1, short_key, p1.clone());
+            assert_ne!(id1, id_attempt, "{kind}: distinct attempt must differ");
+
+            let (_, id_req) =
+                progress_prune_put_command_id(7, kind, "req-2", 0, short_key, p1.clone());
+            assert_ne!(id1, id_req, "{kind}: distinct request_id must differ");
+
+            let (_, id_owner) =
+                progress_prune_put_command_id(8, kind, "req-1", 0, short_key, p1.clone());
+            assert_ne!(id1, id_owner, "{kind}: distinct owner must differ");
+
+            for (bad_req, bad_key) in [
+                ("r".repeat(250), short_key.map(str::to_owned)),
+                ("请".repeat(100), short_key.map(str::to_owned)),
+                ("req\0bad".to_owned(), short_key.map(str::to_owned)),
+                ("req\rbad".to_owned(), short_key.map(str::to_owned)),
+            ] {
+                let (_, fb1) = progress_prune_put_command_id(
+                    7,
+                    kind,
+                    &bad_req,
+                    0,
+                    bad_key.as_deref(),
+                    p1.clone(),
+                );
+                let (_, fb2) = progress_prune_put_command_id(
+                    7,
+                    kind,
+                    &bad_req,
+                    0,
+                    bad_key.as_deref(),
+                    p1.clone(),
+                );
+                let other_req = format!("{bad_req}x");
+                let (_, fb_other_req) = progress_prune_put_command_id(
+                    7,
+                    kind,
+                    &other_req,
+                    0,
+                    bad_key.as_deref(),
+                    p1.clone(),
+                );
+                let mut p_diff = p1.clone();
+                p_diff.insert("expected_version".into(), json!(9));
+                let (_, fb_diff) =
+                    progress_prune_put_command_id(7, kind, &bad_req, 0, bad_key.as_deref(), p_diff);
+                assert_eq!(fb1, fb2);
+                assert_ne!(fb1, fb_other_req);
+                assert_ne!(fb1, fb_diff);
+                assert!(fb1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(fb1.chars().count() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+                assert!(!fb1.bytes().any(|b| b.is_ascii_control()));
+                let rest = fb1
+                    .strip_prefix(&format!("{kind}:7:0:"))
+                    .unwrap_or_else(|| panic!("{kind}: bad fallback {fb1}"));
+                let (req_hex, payload_hex) = rest
+                    .split_once(':')
+                    .unwrap_or_else(|| panic!("{kind}: missing digest separator in {fb1}"));
+                assert!(is_lower_hex_of_len(req_hex, 64));
+                assert!(is_lower_hex_of_len(payload_hex, 64));
+            }
+
+            let (_, fb_extreme) = progress_prune_put_command_id(
+                i64::MIN,
+                kind,
+                &"r".repeat(250),
+                usize::MAX,
+                short_key,
+                p1.clone(),
+            );
+            assert!(fb_extreme.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+            assert!(!fb_extreme.bytes().any(|b| b.is_ascii_control()));
+        }
+
+        let (_, fb_long_key) = progress_prune_put_command_id(
+            7,
+            "progress-prune-hist",
+            "req-1",
+            0,
+            Some(&"s".repeat(250)),
+            p1,
+        );
+        assert!(fb_long_key.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
+        assert!(!fb_long_key.bytes().any(|b| b.is_ascii_control()));
     }
 }

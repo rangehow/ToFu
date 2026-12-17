@@ -32,7 +32,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 # falling back to `cargo run` whenever missing or stale (fail-closed).
 XTASK_RUN = sh -eu -c 'bin="$${CARGO_TARGET_DIR:-target}/debug/tofu-xtask"; if [ -x "$$bin" ] && out="$$(find Cargo.toml Cargo.lock packages/tofu-xtask packages/tofu-api-contracts packages/tofu-bytes-util -newer "$$bin" -print -quit)" && [ -z "$$out" ]; then exec "$$bin" "$$@"; else exec $(CARGO) run --quiet --locked --offline -p tofu-xtask -- "$$@"; fi' _
 
-.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist build-portable-cli build-portable-dist verify-portable-cli desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
+.PHONY: help status verify-live ship ship-plan deploy deploy-frontend build-native build-dist build-portable-cli build-portable-dist verify-portable-cli desktop-bundle check-rust-locks test test-behavior test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-contract-wiring test-tool-presentation-contract test-mcp test-trading test-trading-e2e test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-skill-runtime test-source-bound build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check architecture-check guardrails-check guardrails-baseline retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -129,6 +129,14 @@ test-native: ## Run the composed native runtime suites
 test-trading: ## Verify native historical replay, fees, fills and equity calculations
 	$(RUST_TEST_PARALLEL) -p tofu-trading
 
+test-trading-e2e: ## Run the real HTTP trading replay on SQLite and TofuDB
+	$(CARGO) build --locked --offline -p tofu-trading --bin tofu-trading
+	@set -eu; \
+		TOFU_TRADING_CERTIFICATION_BIN=$$(realpath "$${CARGO_TARGET_DIR:-target}/debug/tofu-trading"); \
+		test -x "$$TOFU_TRADING_CERTIFICATION_BIN"; \
+		export TOFU_TRADING_CERTIFICATION_BIN; \
+		$(RUST_TEST_PARALLEL) --with-server-test-authority -p tofu-server --test storage_backed_route -- trading_replay_job:: --include-ignored
+
 test-unit: test ## Alias for fast core workspace tests
 
 test-api: ## Test native HTTP, SSE, WebSockets and production composition
@@ -202,7 +210,7 @@ test-slow: test-native ## Run composed runtime suites, including process tests
 test-visual: build-frontend-tools ## Verify production bundle startup in Chromium
 	npm run build:frontend
 
-test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suites
+test-e2e: test-api test-chaos test-trading-e2e ## Run HTTP and process-recovery integration suites
 
 test-skill-runtime: ## Verify the resident skill provider with local Node fixtures
 	$(RUST_TEST) -p tofu-core-rs --lib engine::serve::automation::skill_source -- --include-ignored

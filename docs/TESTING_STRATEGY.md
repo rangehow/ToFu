@@ -35,17 +35,18 @@ still govern the Rust and browser suites.
   `test-mcp`, `test-harness-index` and the other `test-*` targets select one
   owner.
 - `make test-chaos` exercises real engine and storage process recovery.
+- `make test-trading-e2e` builds the native trading plugin and runs the HTTP,
+  resident worker, and replay settlement cases against SQLite and TofuDB.
+  Both `make test-e2e` and the HTTP CI job run this gate.
 - `make test-frontend` builds the Rust note registry, checks the browser API
   inventory and runs the Node/Vitest suites plus the Vite production build.
 - `make test-sdk` builds and tests the public TypeScript SDK.
 - `make test-all` adds contracts, frontend and SDK gates.
 
-Use the owning manifest for case-level debugging, for example
-`cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml
---test engine_resident_serve <test_name>`. The root workspace excludes the
-standalone server, front host, execution host, engine, storage authorities and
-native project tooling, so `cargo test --workspace` is not a substitute for the
-matching `make test-*` target.
+Select the owning crate for case-level debugging, for example
+`cargo test --locked --offline -p tofu-engine-e2e --test engine_resident_serve <test_name>`.
+The workspace contains the first-party crates. Composed `make test-*` targets
+also prepare the process fixtures their suites require.
 
 ## Test layers
 
@@ -56,7 +57,7 @@ matching `make test-*` target.
 | Composed HTTP | Authenticated native routes over the composed server | `make test-server` |
 | Fault injection | Real Turns through an isolated two-process instance under one injected fault each | `make test-chaos` |
 | Frontend owner | TypeScript module, generated artifact and serving contracts | `make test-frontend` |
-| Browser journey | A small set of user-critical flows through the real app | `make test-e2e` |
+| Live checkout | Serves the built frontend and verifies native HTTP startup and restart | `make verify-live` |
 | Visual | Layout and interaction behavior that requires a browser | `make test-visual` |
 | Supply chain / release | Contracts, packaging, vulnerability and deployment gates | `make test-all`, CI release jobs |
 

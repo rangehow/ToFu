@@ -78,6 +78,8 @@ export interface LicensingStatusResponse {
   features: Partial<Record<CommercialFeatureId, AccessDecision>>;
   has_stored_license?: boolean;
   trusted_keys_configured?: number;
+  /** Release verification source and a digest of its public key set. */
+  verification?: string;
   commercial_enforced?: boolean;
   plans?: PlanCatalogEntry[];
 }

@@ -893,6 +893,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
         // Persist every future quota exhaustion to the owner's durable SupplyHealthLedger.
         let obs_client = Arc::clone(&authority.client);
+        // TODO(enterprise): `ProviderCircuitBreaker` is shared process-wide and
+        // `QuotaExhaustedObserver` in `provider_wire.rs` does not carry a per-attempt
+        // `owner_user_id` (only OAuth targets carry `oauth_context.owner_user_id`),
+        // so quota exhaustion currently persists under `authority.owner_user_id`.
         let obs_owner = authority.owner_user_id;
         circuit_breaker.set_quota_observer(Some(Arc::new(
             move |target, reset_until_ms, detail| {

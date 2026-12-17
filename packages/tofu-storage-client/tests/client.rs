@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use fake_daemon::{Action, FakeDaemon};
 use serde_json::{json, Map, Value};
 use tofu_storage_client::{
-    Cancellation, ClientConfig, KnownCredentialRedactor, RuntimeRecovery, StorageError,
-    StorageObserver, StorageResult, StorageV2Client,
+    Cancellation, ClientConfig, KnownCredentialRedactor, RetryNotice, RuntimeRecovery,
+    StorageError, StorageObserver, StorageResult, StorageV2Client,
 };
 
 const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -283,6 +283,75 @@ struct Recorder {
     operations: Mutex<Vec<String>>,
 }
 
+fn mixed_batch_peer() -> FakeDaemon {
+    FakeDaemon::start(|request, n| match request.operation.as_str() {
+        "conversation.get" if n == 1 => Action::Error("database_busy", "again", true),
+        "conversation.list" => Action::Error("database_not_found", "gone", false),
+        _ => Action::Ok(json!([request.operation, n])),
+    })
+}
+
+fn mixed_batch() -> Vec<(String, Option<Map<String, Value>>)> {
+    vec![
+        ("Bad name".into(), None),
+        ("conversation.get".into(), None),
+        ("turn.cleanup".into(), Some(object(json!({"limit": 0})))),
+        ("conversation.list".into(), None),
+        ("conversation.count".into(), None),
+    ]
+}
+
+fn check_mixed_batch(peer: &FakeDaemon, results: Vec<StorageResult<Value>>) {
+    assert_eq!(results.len(), 5);
+    assert_eq!(
+        results[0].as_ref().unwrap_err().message,
+        "Invalid storage operation name"
+    );
+    assert_eq!(
+        results[1].as_ref().unwrap(),
+        &json!(["conversation.get", 2])
+    );
+    assert_eq!(
+        results[2].as_ref().unwrap_err().message,
+        "Invalid turn.cleanup limit"
+    );
+    assert_eq!(results[3].as_ref().unwrap_err().code, "database_not_found");
+    assert_eq!(
+        results[4].as_ref().unwrap(),
+        &json!(["conversation.count", 1])
+    );
+    let seen = peer.seen();
+    assert_eq!(
+        seen.iter()
+            .map(|s| s.operation.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "conversation.get",
+            "conversation.list",
+            "conversation.count",
+            "conversation.get"
+        ]
+    );
+    assert!(seen
+        .iter()
+        .all(|s| s.payload["user_id"] == 7 && s.command_id.is_none()));
+}
+
+#[test]
+fn mixed_batch_preserves_independent_results_and_replays_only_transients() {
+    let peer = mixed_batch_peer();
+    check_mixed_batch(&peer, client(&peer).query_many(&mixed_batch(), None));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "current_thread")]
+async fn mux_mixed_batch_has_the_same_order_and_failure_isolation() {
+    let peer = mixed_batch_peer();
+    let storage = Arc::new(client(&peer));
+    assert!(storage.has_async_mux());
+    check_mixed_batch(&peer, storage.query_many_async(&mixed_batch(), None).await);
+}
+
 impl StorageObserver for Recorder {
     fn committed_events(&self, events: &[Value]) {
         self.events.lock().unwrap().extend_from_slice(events);
@@ -520,6 +589,90 @@ fn a_cold_hello_is_cancellable() {
 struct Generation {
     next: Arc<StorageV2Client>,
     calls: AtomicUsize,
+}
+
+#[derive(Default)]
+struct CancelOnRetry {
+    cancel: Arc<Cancellation>,
+    finished: Mutex<Vec<(String, u32)>>,
+}
+
+impl StorageObserver for CancelOnRetry {
+    fn retry(&self, retry: &RetryNotice<'_>) {
+        assert_eq!(retry.next_attempt, 2);
+        self.cancel.cancel();
+    }
+
+    fn rpc(
+        &self,
+        _: &str,
+        _: &str,
+        _: Duration,
+        outcome: &str,
+        _: &str,
+        _: Option<&str>,
+        attempts: u32,
+    ) {
+        self.finished
+            .lock()
+            .unwrap()
+            .push((outcome.into(), attempts));
+    }
+}
+
+#[test]
+fn stop_on_retry_skips_recovery_and_reports_only_dispatched_attempts() {
+    let peer = FakeDaemon::start(|_, _| Action::Error("database_busy", "again", true));
+    let storage = client(&peer);
+    let recovery = Arc::new(Generation {
+        next: Arc::new(client(&peer)),
+        calls: AtomicUsize::new(0),
+    });
+    storage.bind_runtime_recovery(recovery.clone());
+    let observer = Arc::new(CancelOnRetry::default());
+    storage.set_observer(observer.clone());
+    let err = storage
+        .query("conversation.get", None, None, Some(&observer.cancel))
+        .unwrap_err();
+    assert_eq!(recovery.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.seen().len(), 1);
+    assert_eq!(err.code, "database_busy");
+    assert_eq!(
+        *observer.finished.lock().unwrap(),
+        [("cancelled".to_owned(), 1)]
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "current_thread")]
+async fn mux_command_reuses_generated_receipt_and_payload_across_generations() {
+    let peer = FakeDaemon::start(|_, n| {
+        if n == 1 {
+            Action::Error("database_busy", "busy", true)
+        } else {
+            Action::Ok(json!("done"))
+        }
+    });
+    let storage = Arc::new(client(&peer));
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    storage.bind_runtime_recovery(Arc::new(Generation {
+        next: Arc::new(client(&peer)),
+        calls: AtomicUsize::new(0),
+    }));
+    assert_eq!(
+        storage
+            .command_async("record.put", Some(&object(json!({"key": "a"}))), None, None)
+            .await
+            .unwrap(),
+        json!("done")
+    );
+    let seen = peer.seen();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0].connection, seen[1].connection);
+    assert!(seen[0].command_id.is_some());
+    assert_eq!(seen[0].command_id, seen[1].command_id);
+    assert_eq!(seen[0].payload["key"], "a");
+    assert_eq!(seen[0].payload, seen[1].payload);
 }
 
 impl RuntimeRecovery for Generation {

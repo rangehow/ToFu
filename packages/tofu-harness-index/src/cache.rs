@@ -293,12 +293,13 @@ impl HybridReadCache {
         };
         let snapshot = self.get_or_create_snapshot(&key);
 
-        let vec_snap = snapshot.get_or_load_vector(index, kv)?;
+        let meta = snapshot.vector_query_meta(index, kv, query)?;
+        let vec_snap = snapshot.get_or_load_vector(index, kv, meta)?;
 
-        let slots = vec_snap.search_slots(index.metric(), query, limit)?;
         let Some(meta) = vec_snap.meta else {
             return Ok(Vec::new());
         };
+        let slots = vec_snap.search_slots(query, limit);
         Ok(slots
             .into_iter()
             .map(|(slot, dist)| {
@@ -343,6 +344,9 @@ impl HybridReadCache {
         if text_query.is_none() && vec_query.is_none() {
             return Ok(Vec::new());
         }
+        if let Some(emb) = vec_query {
+            validate_vector(emb)?;
+        }
 
         let filter = SearchFilter {
             namespace: query.namespace.clone(),
@@ -361,6 +365,13 @@ impl HybridReadCache {
             root_fingerprint,
         };
         let snapshot = self.get_or_create_snapshot(&key);
+
+        // A caller may retry incompatible embeddings as text-only. Check the
+        // stored shape before either leg scans the corpus or computes ranks.
+        let vector_meta = match vec_query {
+            Some(emb) => snapshot.vector_query_meta(index.vector(), kv, emb)?,
+            None => None,
+        };
 
         // 1. Both legs need the same document table for filters, timestamps and hit details.
         // Only a query with text terms needs the inverted index.
@@ -381,10 +392,7 @@ impl HybridReadCache {
 
         // 2. Vector retrieval leg.
         let vec_snap_opt = match vec_query {
-            Some(emb) => {
-                validate_vector(emb)?;
-                Some(snapshot.get_or_load_vector(index.vector(), kv)?)
-            }
+            Some(_) => Some(snapshot.get_or_load_vector(index.vector(), kv, vector_meta)?),
             None => None,
         };
 
@@ -395,20 +403,17 @@ impl HybridReadCache {
         let vec_ranked = match (vec_query, &vec_snap_opt, &vec_to_bm25_opt) {
             (Some(emb), Some(vec_snap), Some(vec_to_bm25)) => {
                 if filter.is_empty() {
-                    vec_snap.search_slots(index.vector().metric(), emb, candidate_limit)?
+                    vec_snap.search_slots(emb, candidate_limit)
                 } else {
-                    vec_snap.search_slots_filtered(
-                        index.vector().metric(),
-                        emb,
-                        candidate_limit,
-                        |slot| match vec_to_bm25[slot as usize] {
+                    vec_snap.search_slots_filtered(emb, candidate_limit, |slot| {
+                        match vec_to_bm25[slot as usize] {
                             Some(doc_idx) => {
                                 let doc = &table.docs[doc_idx as usize];
                                 filter.matches(&doc.namespace, &doc.metadata)
                             }
                             None => false,
-                        },
-                    )?
+                        }
+                    })
                 }
             }
             _ => Vec::new(),
@@ -577,6 +582,8 @@ impl HybridReadCache {
 pub struct LoadedBranchIndex {
     documents: RwLock<Option<Arc<DocumentTable>>>,
     bm25: RwLock<Option<Arc<LoadedBm25>>>,
+    // Outer None means unread. An absent vmeta is also a valid snapshot result.
+    vector_meta: RwLock<Option<Option<VectorIndexMeta>>>,
     vector: RwLock<Option<Arc<LoadedVector>>>,
     vec_to_bm25: RwLock<Option<Arc<Vec<Option<u32>>>>>,
 }
@@ -586,6 +593,7 @@ impl LoadedBranchIndex {
         Self {
             documents: RwLock::new(None),
             bm25: RwLock::new(None),
+            vector_meta: RwLock::new(None),
             vector: RwLock::new(None),
             vec_to_bm25: RwLock::new(None),
         }
@@ -630,7 +638,9 @@ impl LoadedBranchIndex {
         index: &Bm25Index,
         kv: &K,
     ) -> Result<Arc<DocumentTable>, IndexError> {
-        load_once(&self.documents, || DocumentTable::load(index, kv))
+        load_once(&self.documents, || {
+            DocumentTable::load(index, kv).map(Arc::new)
+        })
     }
 
     fn get_or_load_bm25<K: KvRead + ?Sized>(
@@ -640,16 +650,32 @@ impl LoadedBranchIndex {
     ) -> Result<Arc<LoadedBm25>, IndexError> {
         load_once(&self.bm25, || {
             let table = self.get_or_load_documents(index, kv)?;
-            LoadedBm25::load(index, kv, table)
+            LoadedBm25::load(index, kv, table).map(Arc::new)
         })
+    }
+
+    fn vector_query_meta<K: KvRead + ?Sized>(
+        &self,
+        index: &VectorIndex,
+        kv: &K,
+        query: &[f32],
+    ) -> Result<Option<VectorIndexMeta>, IndexError> {
+        let meta = load_once(&self.vector_meta, || index.metadata(kv))?;
+        if let Some(meta) = meta {
+            meta.validate_query(index.metric(), query)?;
+        }
+        Ok(meta)
     }
 
     fn get_or_load_vector<K: KvRead + ?Sized>(
         &self,
         index: &VectorIndex,
         kv: &K,
+        meta: Option<VectorIndexMeta>,
     ) -> Result<Arc<LoadedVector>, IndexError> {
-        load_once(&self.vector, || LoadedVector::load(index, kv))
+        load_once(&self.vector, || {
+            LoadedVector::load(index, kv, meta).map(Arc::new)
+        })
     }
 
     fn get_or_build_vec_to_bm25(
@@ -692,19 +718,19 @@ impl LoadedBranchIndex {
 
 // First callers share a single load. Publish only complete components so a failed scan
 // can be retried. Only BM25 acquires a second lock, always BM25 then documents.
-fn load_once<T>(
-    slot: &RwLock<Option<Arc<T>>>,
+fn load_once<T: Clone>(
+    slot: &RwLock<Option<T>>,
     load: impl FnOnce() -> Result<T, IndexError>,
-) -> Result<Arc<T>, IndexError> {
+) -> Result<T, IndexError> {
     if let Some(existing) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        return Ok(Arc::clone(existing));
+        return Ok(existing.clone());
     }
     let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_ref() {
-        return Ok(Arc::clone(existing));
+        return Ok(existing.clone());
     }
-    let loaded = Arc::new(load()?);
-    *guard = Some(Arc::clone(&loaded));
+    let loaded = load()?;
+    *guard = Some(loaded.clone());
     Ok(loaded)
 }
 
@@ -1478,11 +1504,11 @@ struct LoadedVector {
 }
 
 impl LoadedVector {
-    fn load<K: KvRead + ?Sized>(index: &VectorIndex, kv: &K) -> Result<Self, IndexError> {
-        let meta = match kv.get(&index.vmeta_key())? {
-            None => None,
-            Some(bytes) => Some(VectorIndexMeta::decode(&bytes)?),
-        };
+    fn load<K: KvRead + ?Sized>(
+        index: &VectorIndex,
+        kv: &K,
+        meta: Option<VectorIndexMeta>,
+    ) -> Result<Self, IndexError> {
         let Some(meta) = meta else {
             return Ok(Self::empty(None));
         };
@@ -1711,40 +1737,9 @@ impl LoadedVector {
         }
     }
 
-    fn validate_query(
-        &self,
-        expected_metric: DistanceMetric,
-        query: &[f32],
-    ) -> Result<Option<VectorIndexMeta>, IndexError> {
-        let Some(meta) = self.meta else {
-            return Ok(None);
-        };
-        if meta.count == 0 {
-            return Ok(None);
-        }
-        if meta.dim as usize != query.len() {
-            return Err(IndexError::DimensionMismatch {
-                expected: meta.dim as usize,
-                actual: query.len(),
-            });
-        }
-        if meta.metric != expected_metric {
-            return Err(IndexError::MetricMismatch {
-                expected: meta.metric,
-                actual: expected_metric,
-            });
-        }
-        Ok(Some(meta))
-    }
-
-    fn search_slots(
-        &self,
-        expected_metric: DistanceMetric,
-        query: &[f32],
-        limit: usize,
-    ) -> Result<Vec<(u32, f32)>, IndexError> {
-        let Some(meta) = self.validate_query(expected_metric, query)? else {
-            return Ok(Vec::new());
+    fn search_slots(&self, query: &[f32], limit: usize) -> Vec<(u32, f32)> {
+        let Some(meta) = self.meta.filter(|m| m.count > 0) else {
+            return Vec::new();
         };
         let qv = QueryVector::new(query);
 
@@ -1760,11 +1755,11 @@ impl LoadedVector {
                     .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
             });
             scored.truncate(limit);
-            return Ok(scored.into_iter().map(|(d, s)| (s, d)).collect());
+            return scored.into_iter().map(|(d, s)| (s, d)).collect();
         }
 
         let Some(entry_slot) = self.entry_slot else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
 
         let (curr_ep, curr_dist) = if meta.max_level > 0 {
@@ -1784,21 +1779,20 @@ impl LoadedVector {
             a.0.total_cmp(&b.0)
                 .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
         });
-        Ok(hits.into_iter().map(|(d, s)| (s, d)).collect())
+        hits.into_iter().map(|(d, s)| (s, d)).collect()
     }
 
     fn search_slots_filtered<F>(
         &self,
-        expected_metric: DistanceMetric,
         query: &[f32],
         limit: usize,
         mut predicate: F,
-    ) -> Result<Vec<(u32, f32)>, IndexError>
+    ) -> Vec<(u32, f32)>
     where
         F: FnMut(u32) -> bool,
     {
-        let Some(meta) = self.validate_query(expected_metric, query)? else {
-            return Ok(Vec::new());
+        let Some(meta) = self.meta.filter(|m| m.count > 0) else {
+            return Vec::new();
         };
         let qv = QueryVector::new(query);
 
@@ -1817,11 +1811,11 @@ impl LoadedVector {
                     .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
             });
             scored.truncate(limit);
-            return Ok(scored.into_iter().map(|(d, s)| (s, d)).collect());
+            return scored.into_iter().map(|(d, s)| (s, d)).collect();
         }
 
         let Some(entry_slot) = self.entry_slot else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
 
         let (curr_ep, curr_dist) = if meta.max_level > 0 {
@@ -1842,7 +1836,7 @@ impl LoadedVector {
                 .then_with(|| self.doc_ids[a.1 as usize].cmp(&self.doc_ids[b.1 as usize]))
         });
         hits.truncate(limit);
-        Ok(hits.into_iter().map(|(d, s)| (s, d)).collect())
+        hits.into_iter().map(|(d, s)| (s, d)).collect()
     }
 
     fn greedy_descend(
@@ -2310,33 +2304,32 @@ mod tests {
         assert!(cache.hits() >= 190);
     }
 
-    #[test]
-    fn vector_query_defers_postings_and_reuses_documents_for_text() {
-        use std::cell::Cell;
+    #[derive(Default)]
+    struct SnapshotKv {
+        inner: MemKv,
+        scanned: std::cell::Cell<usize>,
+        gets: std::cell::Cell<usize>,
+        fail_prefix: Option<Vec<u8>>,
+    }
 
-        #[derive(Default)]
-        struct CountingKv {
-            inner: MemKv,
-            scanned: Cell<usize>,
-            gets: Cell<usize>,
-            fail_prefix: Option<Vec<u8>>,
-        }
-        impl KvRead for CountingKv {
-            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-                self.gets.set(self.gets.get() + 1);
-                self.inner.get(key)
-            }
-            fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
-                if self.fail_prefix.as_deref() == Some(prefix) {
-                    return Err(IndexError::Storage("scan failed".into()));
-                }
-                let rows = self.inner.scan_prefix(prefix)?;
-                self.scanned.set(self.scanned.get() + rows.len());
-                Ok(rows)
-            }
+    impl KvRead for SnapshotKv {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+            self.gets.set(self.gets.get() + 1);
+            self.inner.get(key)
         }
 
-        let mut kv = CountingKv::default();
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
+            if self.fail_prefix.as_deref() == Some(prefix) {
+                return Err(IndexError::Storage("scan failed".into()));
+            }
+            let rows = self.inner.scan_prefix(prefix)?;
+            self.scanned.set(self.scanned.get() + rows.len());
+            Ok(rows)
+        }
+    }
+
+    fn snapshot_fixture() -> (HybridIndex, SnapshotKv) {
+        let mut kv = SnapshotKv::default();
         let idx = HybridIndex::cosine(IndexScope::for_tenant("lazy", "mem").unwrap());
         let text = (0..16)
             .map(|i| format!("term{i}"))
@@ -2356,6 +2349,77 @@ mod tests {
             )
             .unwrap();
         }
+        (idx, kv)
+    }
+
+    #[test]
+    fn cached_vector_validation_precedes_corpus_scans_and_allows_retry() {
+        let (idx, mut kv) = snapshot_fixture();
+        let root = kv.inner.root_fingerprint();
+        let cache = HybridReadCache::new();
+        let mut query = HybridQuery::hybrid("term1 term2", vec![f32::NAN, 0.0], 5);
+        query.namespace = Some("ns0".into());
+        query.metadata_eq.insert("visible".into(), json!(true));
+        assert!(matches!(
+            idx.search_cached(&kv, &cache, root, &query),
+            Err(IndexError::InvalidVector(_))
+        ));
+        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 0));
+
+        query.embedding = Some(vec![1.0; 3]);
+        let mismatch = IndexError::DimensionMismatch {
+            expected: 2,
+            actual: 3,
+        };
+        assert_eq!(
+            idx.search_cached(&kv, &cache, root, &query),
+            Err(mismatch.clone())
+        );
+        // Another handle on the same snapshot must still check its own metric.
+        let l2 = VectorIndex::new(idx.scope().clone(), DistanceMetric::L2);
+        assert_eq!(
+            l2.search_vectors_cached(&kv, &cache, root, &[1.0, 0.0], 5),
+            Err(IndexError::MetricMismatch {
+                expected: DistanceMetric::Cosine,
+                actual: DistanceMetric::L2,
+            })
+        );
+        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 1));
+
+        // The caller's text-only retry must not touch any vector rows.
+        kv.fail_prefix = Some(idx.vector().vvec_prefix());
+        query.embedding = None;
+        let text_hits = idx.search(&kv.inner, &query).unwrap();
+        assert_eq!(text_hits.len(), 5);
+        assert_eq!(
+            idx.search_cached(&kv, &cache, root, &query).unwrap(),
+            text_hits
+        );
+        assert_eq!(kv.scanned.replace(0), 64 + 16 + 64 * 16);
+
+        query.embedding = Some(vec![1.0, 0.0]);
+        assert_eq!(
+            idx.search_cached(&kv, &cache, root, &query),
+            Err(IndexError::Storage("scan failed".into()))
+        );
+        assert_eq!(kv.scanned.replace(0), 64); // vdoc before failed vvec
+        kv.fail_prefix = None;
+        assert_eq!(
+            idx.search_cached(&kv, &cache, root, &query).unwrap(),
+            idx.search(&kv.inner, &query).unwrap()
+        );
+        assert_eq!(kv.scanned.replace(0), 2 * 64);
+        assert_eq!(
+            idx.vector()
+                .search_vectors_cached(&kv, &cache, root, &[1.0; 3], 5),
+            Err(mismatch)
+        );
+        assert_eq!((kv.scanned.get(), kv.gets.get()), (0, 2));
+    }
+
+    #[test]
+    fn vector_query_defers_postings_and_reuses_documents_for_text() {
+        let (idx, mut kv) = snapshot_fixture();
         let root = kv.inner.root_fingerprint();
         let cache = HybridReadCache::new();
         let mut q = HybridQuery::vector(vec![1.0, 0.0], 5);
@@ -2409,9 +2473,11 @@ mod tests {
         struct CountingKv {
             inner: MemKv,
             scans: Arc<AtomicUsize>,
+            gets: AtomicUsize,
         }
         impl KvRead for CountingKv {
             fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
                 self.inner.get(key)
             }
             fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<crate::KvEntry>, IndexError> {
@@ -2443,6 +2509,7 @@ mod tests {
         let counting = CountingKv {
             inner: kv,
             scans: Arc::clone(&scans),
+            gets: AtomicUsize::new(0),
         };
         let cache = Arc::new(HybridReadCache::new());
         let q = HybridQuery::hybrid("single flight", vec![0.5; 8], 5);
@@ -2468,6 +2535,7 @@ mod tests {
         // Exactly one BM25 load (3 scans) + one vector load (2 scans),
         // however the eight first-callers raced.
         assert_eq!(scans.load(Ordering::SeqCst), 5);
+        assert_eq!(counting.gets.load(Ordering::SeqCst), 2); // meta and vmeta
     }
 
     #[test]
@@ -2483,7 +2551,8 @@ mod tests {
         idx_fp32
             .upsert_vector(&mut kv_fp32, "b", &[0.0, 1.0, 0.0, 0.0])
             .unwrap();
-        let loaded_fp32 = LoadedVector::load(&idx_fp32, &kv_fp32).unwrap();
+        let loaded_fp32 =
+            LoadedVector::load(&idx_fp32, &kv_fp32, idx_fp32.metadata(&kv_fp32).unwrap()).unwrap();
         assert!(matches!(loaded_fp32.slab, VectorSlab::Fp32 { .. }));
 
         // 2. Uniform Sq8 -> VectorSlab::Sq8
@@ -2495,7 +2564,8 @@ mod tests {
         idx_sq8
             .upsert_vector(&mut kv_sq8, "b", &[0.0, 1.0, 0.0, 0.0])
             .unwrap();
-        let loaded_sq8 = LoadedVector::load(&idx_sq8, &kv_sq8).unwrap();
+        let loaded_sq8 =
+            LoadedVector::load(&idx_sq8, &kv_sq8, idx_sq8.metadata(&kv_sq8).unwrap()).unwrap();
         assert!(matches!(loaded_sq8.slab, VectorSlab::Sq8 { .. }));
 
         // 3. Mixed Fp32 + Sq8 -> VectorSlab::Mixed with bit-for-bit search parity
@@ -2503,7 +2573,8 @@ mod tests {
         idx_sq8
             .upsert_vector(&mut kv_mixed, "c", &[0.7, 0.7, 0.0, 0.0])
             .unwrap();
-        let loaded_mixed = LoadedVector::load(&idx_sq8, &kv_mixed).unwrap();
+        let loaded_mixed =
+            LoadedVector::load(&idx_sq8, &kv_mixed, idx_sq8.metadata(&kv_mixed).unwrap()).unwrap();
         assert!(matches!(loaded_mixed.slab, VectorSlab::Mixed { .. }));
         let cache = HybridReadCache::new();
         let q = [0.8, 0.6, 0.0, 0.0];

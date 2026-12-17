@@ -309,7 +309,8 @@ mod tests {
                 .unwrap();
             }
         };
-        let presence = || super::super::read_desktop_presence(&routes, 1, "tenant-1");
+        let presence =
+            || super::super::desktop_release::read_desktop_presence(&routes, 1, "tenant-1");
         let now = now_seconds();
         register(
             "browser_relay",

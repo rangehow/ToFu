@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import proxySource from '../../runtime/sections/presence_proxy.js?raw';
 import presenceSource from '../../runtime/sections/presence.js?raw';
+import bgProxySource from '../../runtime/sections/background_activity_proxy.js?raw';
+import coreSource from '../../runtime/sections/core.js?raw';
 import { createSameTaskReadJoin } from '../project-coordination-read-join';
 
 interface ProgressObservation {
@@ -417,6 +419,133 @@ describe('presence_proxy.js world chrome deferral', () => {
     expect(rawScope._loadPresenceRuntime).toHaveBeenCalledTimes(1);
     expect(hookReads).toBeLessThanOrEqual(10);
   });
+
+  it('defers draining proxy observe/recover when load resolves while hidden and drains once on visible flush', async () => {
+    const loadGate = deferred<void>();
+    const observe = vi.fn<(item: ProgressObservation) => void>();
+    const recover = vi.fn<() => void>();
+    const wiredFlush = vi.fn<() => void>();
+    const loader = vi.fn(async () => {
+      await loadGate.promise;
+      proxy.scope.__presenceWired = true;
+      proxy.scope.observeCoordinatorProgress = observe;
+      proxy.scope.recoverProjectCoordination = recover;
+      proxy.scope.flushDeferredPresence = wiredFlush;
+    });
+    const proxy = mountProxy({ initialHidden: true, loader });
+    const p1 = progress({ revision: 2 });
+    const p2 = progress({ projectPath: '/proj-b', conversationId: 'coord-b', revision: 1 });
+
+    proxy.scope.observeCoordinatorProgress!(p1);
+    proxy.scope.observeCoordinatorProgress!(p2);
+    proxy.scope.recoverProjectCoordination!();
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+    await flushMicrotasks();
+
+    proxy.setHidden(true);
+    loadGate.resolve();
+    await flushMicrotasks();
+
+    expect(observe).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+
+    // Still hidden: flush stays a no-op and preserves pending state.
+    proxy.scope.flushDeferredPresence!();
+    expect(observe).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+
+    // Returning to visible chrome drains once and delegates to the wired flush.
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+    expect(observe.mock.calls).toEqual([[p1], [p2]]);
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(wiredFlush).toHaveBeenCalledTimes(1);
+
+    // Subsequent flush does not replay proxy state again.
+    proxy.scope.flushDeferredPresence!();
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(wiredFlush).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers draining when load resolves while hidden without replacing flushDeferredPresence', async () => {
+    const loadGate = deferred<void>();
+    const observe = vi.fn<(item: ProgressObservation) => void>();
+    const recover = vi.fn<() => void>();
+    const loader = vi.fn(async () => {
+      await loadGate.promise;
+      proxy.scope.__presenceWired = true;
+      proxy.scope.observeCoordinatorProgress = observe;
+      proxy.scope.recoverProjectCoordination = recover;
+    });
+    const proxy = mountProxy({ initialHidden: true, loader });
+    const p = progress({ revision: 4 });
+
+    proxy.scope.observeCoordinatorProgress!(p);
+    proxy.scope.recoverProjectCoordination!();
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+    await flushMicrotasks();
+
+    proxy.setHidden(true);
+    loadGate.resolve();
+    await flushMicrotasks();
+    expect(observe).not.toHaveBeenCalled();
+    expect(recover).not.toHaveBeenCalled();
+
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+    await flushMicrotasks();
+    expect(observe.mock.calls).toEqual([[p]]);
+    expect(recover).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not invoke wired presence.js hooks while hidden and coalesces with newer post-load progress on flush', async () => {
+    const loadGate = deferred<void>();
+    let mounted!: ReturnType<typeof mountPresence>;
+    let observeSpy!: ReturnType<typeof vi.fn<(item: ProgressObservation) => void>>;
+    let recoverSpy!: ReturnType<typeof vi.fn<() => void>>;
+    const loader = vi.fn(async () => {
+      await loadGate.promise;
+      mounted = mountPresence({ scope: proxy.scope });
+      const realObserve = proxy.scope.observeCoordinatorProgress!;
+      const realRecover = proxy.scope.recoverProjectCoordination!;
+      observeSpy = vi.fn((item: ProgressObservation) => realObserve(item));
+      recoverSpy = vi.fn(() => realRecover());
+      proxy.scope.observeCoordinatorProgress = observeSpy;
+      proxy.scope.recoverProjectCoordination = recoverSpy;
+    });
+    const proxy = mountProxy({ initialHidden: true, loader });
+    const pStale = progress({ revision: 1 });
+    const pNewer = progress({ revision: 7 });
+
+    proxy.scope.observeCoordinatorProgress!(pStale);
+    proxy.scope.recoverProjectCoordination!();
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+    await flushMicrotasks();
+
+    proxy.setHidden(true);
+    loadGate.resolve();
+    await flushMicrotasks();
+
+    expect(observeSpy).not.toHaveBeenCalled();
+    expect(recoverSpy).not.toHaveBeenCalled();
+    expect(mounted.beginEpoch).not.toHaveBeenCalled();
+
+    // Newer progress arrives directly in wired presence.js while still hidden.
+    proxy.scope.observeCoordinatorProgress!(pNewer);
+    proxy.setHidden(false);
+    proxy.scope.flushDeferredPresence!();
+
+    expect(mounted.beginEpoch).toHaveBeenCalledTimes(1);
+    expect(mounted.canvasSurface.observeProgress.mock.calls).toEqual([[pNewer]]);
+    expect(mounted.sidebarSurface.observeProgress.mock.calls).toEqual([[pNewer]]);
+    expect(mounted.canvasSurface.recover).toHaveBeenCalledTimes(1);
+    expect(mounted.sidebarSurface.recover).toHaveBeenCalledTimes(1);
+    expect(mounted.globalRouter.recover).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('presence.js world chrome deferral', () => {
@@ -545,5 +674,511 @@ describe('presence.js world chrome deferral', () => {
     expect(mounted.canvasSurface.observeProgress).not.toHaveBeenCalled();
     expect(mounted.canvasSurface.recover).not.toHaveBeenCalled();
     expect(mounted.globalRouter.recover).not.toHaveBeenCalled();
+  });
+});
+
+interface BgProxyScope {
+  _loadBackgroundActivityRuntime?: () => Promise<void>;
+  _updateBackgroundActivityImpl?: (options?: { refresh?: boolean }) => void;
+  ensureBackgroundActivityRuntime?: () => Promise<void>;
+  updateBackgroundActivity?: (options?: { refresh?: boolean }) => void;
+}
+
+function mountBgProxy(options: { initialHidden: boolean; loader: () => Promise<void>; impl: ReturnType<typeof vi.fn> }) {
+  let hidden = options.initialHidden;
+  const scope: BgProxyScope = {
+    _loadBackgroundActivityRuntime: async () => {
+      await options.loader();
+      scope._updateBackgroundActivityImpl = options.impl as (opts?: { refresh?: boolean }) => void;
+    },
+  };
+  new Function('runtimeScope', '_worldHidesClassicChrome', bgProxySource)(scope, () => hidden);
+  return {
+    scope,
+    setHidden(next: boolean) { hidden = next; },
+  };
+}
+
+describe('background_activity_proxy.js world chrome deferral', () => {
+  it('skips _updateBackgroundActivityImpl when load resolves while hidden and replays once on visible ensure', async () => {
+    const loadGate = deferred<void>();
+    const loader = vi.fn(() => loadGate.promise);
+    const impl = vi.fn();
+    const { scope, setHidden } = mountBgProxy({ initialHidden: false, loader, impl });
+
+    scope.updateBackgroundActivity!({ refresh: true });
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    setHidden(true);
+    loadGate.resolve();
+    await flushMicrotasks();
+    expect(impl).not.toHaveBeenCalled();
+
+    // Still hidden: ensure does not flush the deferred update.
+    await scope.ensureBackgroundActivityRuntime!();
+    expect(impl).not.toHaveBeenCalled();
+
+    // Returning to visible chrome replays the deferred update once.
+    setHidden(false);
+    await scope.ensureBackgroundActivityRuntime!();
+    expect(impl).toHaveBeenCalledTimes(1);
+    expect(impl).toHaveBeenCalledWith({ refresh: true });
+
+    await scope.ensureBackgroundActivityRuntime!();
+    expect(impl).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers loading when updateBackgroundActivity is called while hidden and loads on visible ensure', async () => {
+    const loader = vi.fn(async () => {});
+    const impl = vi.fn();
+    const { scope, setHidden } = mountBgProxy({ initialHidden: true, loader, impl });
+
+    scope.updateBackgroundActivity!({ refresh: false });
+    scope.updateBackgroundActivity!({ refresh: true });
+    await flushMicrotasks();
+    expect(loader).not.toHaveBeenCalled();
+    expect(impl).not.toHaveBeenCalled();
+
+    setHidden(false);
+    await scope.ensureBackgroundActivityRuntime!();
+    await flushMicrotasks();
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(impl).toHaveBeenCalledTimes(1);
+    expect(impl).toHaveBeenCalledWith({ refresh: true });
+  });
+
+  it('invokes _updateBackgroundActivityImpl immediately when load resolves while visible', async () => {
+    const loader = vi.fn(async () => {});
+    const impl = vi.fn();
+    const { scope } = mountBgProxy({ initialHidden: false, loader, impl });
+
+    scope.updateBackgroundActivity!({ refresh: false });
+    expect(loader).not.toHaveBeenCalled();
+
+    scope.updateBackgroundActivity!({ refresh: true });
+    await flushMicrotasks();
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(impl).toHaveBeenCalledTimes(1);
+    expect(impl).toHaveBeenCalledWith({ refresh: true });
+  });
+});
+
+describe('core.js scrollToBottom button update deferral', () => {
+  function mountCoreScroll(nearLatest: boolean) {
+    document.body.innerHTML = '<button id="scrollToBottomBtn"></button>';
+    const followLatest = vi.fn();
+    const isNearLatest = vi.fn(() => nearLatest);
+    const scope = {
+      ConversationSurfacePresentation: { followLatest, isNearLatest },
+    };
+    const { scrollToBottom } = new Function(
+      'runtimeScope',
+      `${coreSource}\nreturn { scrollToBottom };`,
+    )(scope) as { scrollToBottom: (force?: boolean) => void };
+    const btn = document.getElementById('scrollToBottomBtn')!;
+    return { scrollToBottom, followLatest, isNearLatest, btn };
+  }
+
+  it('defers and coalesces scroll button visibility reads to rAF when force is falsy', () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const { scrollToBottom, followLatest, isNearLatest, btn } = mountCoreScroll(false);
+
+    scrollToBottom();
+    scrollToBottom(false);
+
+    expect(followLatest).toHaveBeenNthCalledWith(1, { force: false });
+    expect(followLatest).toHaveBeenNthCalledWith(2, { force: false });
+    expect(isNearLatest).not.toHaveBeenCalled();
+    expect(btn.classList.contains('visible')).toBe(false);
+    expect(frames).toHaveLength(1);
+
+    frames[0](16);
+    expect(isNearLatest).toHaveBeenCalledTimes(1);
+    expect(isNearLatest).toHaveBeenCalledWith(120);
+    expect(btn.classList.contains('visible')).toBe(true);
+  });
+
+  it('updates scroll button visibility synchronously when force is true', () => {
+    const raf = vi.spyOn(window, 'requestAnimationFrame');
+    const { scrollToBottom, followLatest, isNearLatest, btn } = mountCoreScroll(false);
+
+    scrollToBottom(true);
+
+    expect(followLatest).toHaveBeenCalledWith({ force: true });
+    expect(isNearLatest).toHaveBeenCalledTimes(1);
+    expect(isNearLatest).toHaveBeenCalledWith(120);
+    expect(btn.classList.contains('visible')).toBe(true);
+    expect(raf).not.toHaveBeenCalled();
+  });
+});
+
+describe('application.ts world-return stale async guards', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) cleanups.pop()!();
+    vi.resetModules();
+    vi.doUnmock('../../runtime/app-runtime.js');
+    vi.doUnmock('../../i18n');
+    vi.doUnmock('../../i18n/language-mirror');
+    vi.doUnmock('../../ui');
+    vi.doUnmock('../../api/transport');
+    vi.doUnmock('../../surfaces/provenance');
+    vi.doUnmock('../../application-shell/page-host');
+    vi.doUnmock('../../core/feature-load-recovery');
+    vi.doUnmock('../../core/page-wake-coordinator');
+    vi.doUnmock('../../conversation/application/turn-intent');
+    vi.doUnmock('../../boot-splash');
+    vi.doUnmock('../../features/devices-pill');
+    vi.doUnmock('../../surfaces/conversation-dock');
+    vi.doUnmock('../../features/world');
+    vi.doUnmock('../../features/paper');
+    vi.doUnmock('../../features/background');
+    localStorage.clear();
+    window.location.hash = '';
+  });
+
+  async function bootApplicationHarness(options: {
+    initialHash?: string;
+    devicesPillLoader?: () => Promise<{ mountDevicesPill: () => void }>;
+    convDockLoader?: () => Promise<{
+      createRuntimeDockHostPorts: (...args: unknown[]) => unknown;
+      mountConversationDock: (...args: unknown[]) => {
+        refresh: () => { activityBadge: number; hasLiveWork: boolean };
+        setOpen: (open: boolean) => void;
+        isOpen: () => boolean;
+        getModel: () => { activityBadge: number; hasLiveWork: boolean };
+      };
+    }>;
+  } = {}) {
+    vi.resetModules();
+    document.body.innerHTML =
+      '<div id="convDock" hidden></div>' +
+      '<div id="convDockBackdrop" hidden></div>' +
+      '<button id="convDockToggleBtn" aria-expanded="false"></button>';
+    window.location.hash = options.initialHash ?? '#/world';
+    document.body.dataset.workspace = 'world';
+
+    const origWinAdd = window.addEventListener.bind(window);
+    const origDocAdd = document.addEventListener.bind(document);
+    vi.spyOn(window, 'addEventListener').mockImplementation((...args: Parameters<typeof window.addEventListener>) => {
+      origWinAdd(...args);
+      cleanups.push(() => window.removeEventListener(...args));
+    });
+    vi.spyOn(document, 'addEventListener').mockImplementation((...args: Parameters<typeof document.addEventListener>) => {
+      origDocAdd(...args);
+      cleanups.push(() => document.removeEventListener(...args));
+    });
+    const prevIdle = (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback;
+    (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback = vi.fn(() => 0);
+    cleanups.push(() => {
+      (window as Window & { requestIdleCallback?: unknown }).requestIdleCallback = prevIdle;
+    });
+
+    const services = new Map<string, unknown>();
+    const ensureBg = vi.fn(async () => {});
+    services.set('ensureBackgroundActivityRuntime', ensureBg);
+    let navigateLoader!: (page: 'chat' | 'paper' | 'world' | 'devices' | 'knowledge') => Promise<void>;
+
+    const actualPageHost = await vi.importActual<typeof import('../../application-shell/page-host')>(
+      '../../application-shell/page-host',
+    );
+    const mountDevicesPill = vi.fn();
+    let dockOpenState = false;
+    const dockCtrl = {
+      refresh: vi.fn(() => ({ activityBadge: 0, hasLiveWork: false })),
+      setOpen: vi.fn((next: boolean) => { dockOpenState = next; }),
+      isOpen: vi.fn(() => dockOpenState),
+      getModel: vi.fn(() => ({ activityBadge: 2, hasLiveWork: true })),
+    };
+    const mountConversationDock = vi.fn(() => dockCtrl);
+
+    vi.doMock('../../runtime/app-runtime.js', () => ({
+      getRuntimeService: (name: string) => services.get(name),
+      setRuntimeService: (name: string, value: unknown) => { services.set(name, value); },
+      resolveRuntimeAction: () => undefined,
+      runtimeReady: Promise.resolve(),
+    }));
+    vi.doMock('../../i18n', () => ({
+      _i18nLang: 'en',
+      _onLanguageChange: vi.fn(),
+      ensureI18nDomains: vi.fn(async () => {}),
+      t: (key: string) => key,
+      UI_LANGUAGES: [{ code: 'en' }],
+    }));
+    vi.doMock('../../i18n/language-mirror', () => ({
+      createLanguageMirror: () => ({
+        initialize: vi.fn(),
+        choose: vi.fn(),
+        dispose: vi.fn(),
+      }),
+    }));
+    vi.doMock('../../ui', () => ({
+      installPageVisibilityAnimationGuard: vi.fn(),
+      setUiTranslator: vi.fn(),
+      toast: vi.fn(() => ({ el: document.createElement('div'), dismiss: vi.fn() })),
+    }));
+    vi.doMock('../../api/transport', () => ({
+      ApiError: class extends Error { status = 500; },
+      installLegacyApiBindings: vi.fn(),
+      observeAuthExpired: vi.fn(),
+      request: vi.fn(async () => ({})),
+    }));
+    vi.doMock('../../surfaces/provenance', () => ({ inspectSurfaceTree: () => ({}) }));
+    vi.doMock('../../application-shell/page-host', () => ({
+      workspacePath: actualPageHost.workspacePath,
+      workspaceFromPath: actualPageHost.workspaceFromPath,
+      goToWorkspace: vi.fn((path: string) => { window.location.hash = `/${path}`; }),
+      showWorkspace: vi.fn((page: string) => { document.body.dataset.workspace = page; }),
+      installWorkspaceNavigation: vi.fn((loader: typeof navigateLoader) => {
+        navigateLoader = loader;
+        return () => {};
+      }),
+    }));
+    vi.doMock('../../core/feature-load-recovery', () => ({
+      createFeatureLoadRecovery: () => ({
+        offerRecovery: vi.fn(),
+        consumePendingFeature: () => null,
+      }),
+      installFeatureLoadRecovery: vi.fn(),
+    }));
+    vi.doMock('../../core/page-wake-coordinator', () => ({
+      getSharedPageWakeCoordinator: () => ({ subscribe: () => () => {} }),
+    }));
+    vi.doMock('../../conversation/application/turn-intent', () => ({}));
+    vi.doMock('../../boot-splash', () => ({ startBootSplash: vi.fn() }));
+    vi.doMock('../../features/background', () => ({ preload: vi.fn(async () => {}) }));
+    vi.doMock('../../features/world', () => ({
+      invoke: vi.fn(async () => {}),
+      prepare: vi.fn(async () => {}),
+    }));
+    vi.doMock('../../features/paper', () => ({
+      invoke: vi.fn(async () => {}),
+      prepare: vi.fn(async () => {}),
+    }));
+    vi.doMock('../../features/devices-pill', async () => (
+      options.devicesPillLoader ? options.devicesPillLoader() : { mountDevicesPill }
+    ));
+    vi.doMock('../../surfaces/conversation-dock', async () => (
+      options.convDockLoader
+        ? options.convDockLoader()
+        : {
+            createRuntimeDockHostPorts: () => ({}),
+            mountConversationDock,
+          }
+    ));
+
+    const { startApplication } = await import('../../application');
+    await startApplication();
+    return {
+      services,
+      ensureBg,
+      mountDevicesPill,
+      mountConversationDock,
+      dockCtrl,
+      navigate: async (page: 'chat' | 'paper' | 'world' | 'devices' | 'knowledge') => {
+        window.location.hash = `#/${page}`;
+        await navigateLoader(page);
+      },
+    };
+  }
+
+  async function flushModuleLoads() {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flushMicrotasks(12);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await flushMicrotasks(12);
+  }
+
+  it('skips mountDevicesPill if navigated to #/world before chunk resolves and retries once on next chat visit', async () => {
+    const pillGate = deferred<void>();
+    const mountDevicesPill = vi.fn();
+    let loads = 0;
+    const harness = await bootApplicationHarness({
+      devicesPillLoader: async () => {
+        loads += 1;
+        await pillGate.promise;
+        return { mountDevicesPill };
+      },
+    });
+    localStorage.setItem('tofu_conv_dock_open', '0');
+
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(loads).toBe(1), { timeout: 1000 });
+    // Rapid return to #/world before devices-pill finishes loading.
+    window.location.hash = '#/world';
+    pillGate.resolve();
+    await flushModuleLoads();
+
+    expect(loads).toBe(1);
+    expect(mountDevicesPill).not.toHaveBeenCalled();
+
+    // Returning to #/chat retries cleanly and mounts exactly once.
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(mountDevicesPill).toHaveBeenCalledTimes(1), { timeout: 1000 });
+
+    // Further navigation does not double-mount.
+    await harness.navigate('paper');
+    await flushModuleLoads();
+    expect(mountDevicesPill).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not double-mount devices-pill across concurrent chat visits while in flight and retries after rejection', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let shouldFail = true;
+    let secondStarts = 0;
+    const secondGate = deferred<void>();
+    const mountDevicesPill = vi.fn();
+    const harness = await bootApplicationHarness({
+      devicesPillLoader: async () => {
+        if (shouldFail) {
+          shouldFail = false;
+          throw new Error('pill load failed');
+        }
+        secondStarts += 1;
+        await secondGate.promise;
+        return { mountDevicesPill };
+      },
+    });
+    localStorage.setItem('tofu_conv_dock_open', '0');
+
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1), { timeout: 1000 });
+    expect(mountDevicesPill).not.toHaveBeenCalled();
+
+    // Retry while toggling #/chat -> #/world -> #/chat before the chunk resolves.
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(secondStarts).toBe(1), { timeout: 1000 });
+    window.location.hash = '#/world';
+    await harness.navigate('chat');
+    secondGate.resolve();
+    await vi.waitFor(() => expect(mountDevicesPill).toHaveBeenCalledTimes(1), { timeout: 1000 });
+    await flushModuleLoads();
+    expect(mountDevicesPill).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets conv dock state when setConversationDockOpen resolves after returning to #/world without docked chat', async () => {
+    let dockStarts = 0;
+    const dockGate = deferred<void>();
+    let dockOpen = false;
+    const dockCtrl = {
+      refresh: vi.fn(() => ({ activityBadge: 0, hasLiveWork: false })),
+      setOpen: vi.fn((next: boolean) => { dockOpen = next; }),
+      isOpen: vi.fn(() => dockOpen),
+      getModel: vi.fn(() => ({ activityBadge: 3, hasLiveWork: true })),
+    };
+    const harness = await bootApplicationHarness({
+      convDockLoader: async () => {
+        dockStarts += 1;
+        await dockGate.promise;
+        return {
+          createRuntimeDockHostPorts: () => ({}),
+          mountConversationDock: () => dockCtrl,
+        };
+      },
+    });
+    localStorage.setItem('tofu_conv_dock_open', '1');
+    const host = document.getElementById('convDock')!;
+    const backdrop = document.getElementById('convDockBackdrop')!;
+    const toggleBtn = document.getElementById('convDockToggleBtn')!;
+
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(dockStarts).toBe(1), { timeout: 1000 });
+    expect(document.body.classList.contains('conv-dock-open')).toBe(true);
+    expect(host.hidden).toBe(false);
+
+    // Navigate back to #/world (no docked chat) while conversation-dock chunk is loading.
+    window.location.hash = '#/world';
+    delete document.body.dataset.conversationDock;
+    dockGate.resolve();
+    await vi.waitFor(() => expect(document.body.classList.contains('conv-dock-open')).toBe(false), { timeout: 1000 });
+
+    expect(dockCtrl.setOpen).not.toHaveBeenCalledWith(true);
+    expect(host.hidden).toBe(true);
+    expect(backdrop.hidden).toBe(true);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(localStorage.getItem('tofu_conv_dock_open')).toBe('1');
+
+    // Returning to #/chat re-opens the dock because convDockOpen was reset to false.
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(dockCtrl.setOpen).toHaveBeenCalledWith(true), { timeout: 1000 });
+    expect(document.body.classList.contains('conv-dock-open')).toBe(true);
+    expect(host.hidden).toBe(false);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('ignores superseded open calls across concurrent toggle sequences while conversation dock loads', async () => {
+    let dockStarts = 0;
+    const dockGate = deferred<void>();
+    let dockOpen = false;
+    const dockCtrl = {
+      refresh: vi.fn(() => ({ activityBadge: 0, hasLiveWork: false })),
+      setOpen: vi.fn((next: boolean) => { dockOpen = next; }),
+      isOpen: vi.fn(() => dockOpen),
+      getModel: vi.fn(() => ({ activityBadge: 1, hasLiveWork: false })),
+    };
+    const harness = await bootApplicationHarness({
+      convDockLoader: async () => {
+        dockStarts += 1;
+        await dockGate.promise;
+        return {
+          createRuntimeDockHostPorts: () => ({}),
+          mountConversationDock: () => dockCtrl,
+        };
+      },
+    });
+    localStorage.setItem('tofu_conv_dock_open', '0');
+    const openDock = harness.services.get('openConversationDock') as () => void;
+    const closeDock = harness.services.get('closeConversationDock') as () => void;
+
+    await harness.navigate('chat');
+    openDock();
+    await vi.waitFor(() => expect(dockStarts).toBe(1), { timeout: 1000 });
+    closeDock();
+    openDock();
+    dockGate.resolve();
+    await vi.waitFor(() => expect(dockCtrl.setOpen).toHaveBeenCalledTimes(1), { timeout: 1000 });
+    await flushModuleLoads();
+
+    expect(dockCtrl.setOpen).toHaveBeenCalledTimes(1);
+    expect(dockCtrl.setOpen).toHaveBeenCalledWith(true);
+    expect(document.body.classList.contains('conv-dock-open')).toBe(true);
+  });
+
+  it('allows conversation dock to finish opening in #/world when docked chat is active', async () => {
+    let dockStarts = 0;
+    const dockGate = deferred<void>();
+    let dockOpen = false;
+    const dockCtrl = {
+      refresh: vi.fn(() => ({ activityBadge: 0, hasLiveWork: false })),
+      setOpen: vi.fn((next: boolean) => { dockOpen = next; }),
+      isOpen: vi.fn(() => dockOpen),
+      getModel: vi.fn(() => ({ activityBadge: 1, hasLiveWork: false })),
+    };
+    const harness = await bootApplicationHarness({
+      convDockLoader: async () => {
+        dockStarts += 1;
+        await dockGate.promise;
+        return {
+          createRuntimeDockHostPorts: () => ({}),
+          mountConversationDock: () => dockCtrl,
+        };
+      },
+    });
+    localStorage.setItem('tofu_conv_dock_open', '1');
+
+    await harness.navigate('chat');
+    await vi.waitFor(() => expect(dockStarts).toBe(1), { timeout: 1000 });
+    window.location.hash = '#/world';
+    document.body.dataset.conversationDock = 'chat';
+    dockGate.resolve();
+    await vi.waitFor(() => expect(dockCtrl.setOpen).toHaveBeenCalledTimes(1), { timeout: 1000 });
+
+    expect(dockCtrl.setOpen).toHaveBeenCalledWith(true);
+    expect(document.body.classList.contains('conv-dock-open')).toBe(true);
   });
 });

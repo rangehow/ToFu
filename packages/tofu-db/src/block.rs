@@ -1054,10 +1054,12 @@ pub struct BlockStore {
     /// deferred spills and off-lock overlay merges) before catalog adoption.
     /// Included in `protected_segment_ids()` so online GC never sweeps them.
     external_protected_segments: Mutex<BTreeSet<Uuid>>,
-    /// Hash shards (one per first content-ID byte) this store created whose
-    /// root barrier has not succeeded yet. The next writer into such a shard
-    /// repeats the barrier even though the directory already exists.
-    unpublished_shards: [AtomicBool; 256],
+    /// A previous opener may have created a visible shard without completing
+    /// its root barrier. One successful root sync covers all inherited names.
+    inherited_shards_published: Mutex<bool>,
+    /// Serialize creation and marking within each hash shard so a competing
+    /// writer cannot observe AlreadyExists before the creator records its debt.
+    unpublished_shards: [Mutex<bool>; 256],
     /// `<store>/blocks-overflow` ([`OVERFLOW_DIRECTORY`]).
     overflow_root: PathBuf,
     /// Hash shards whose directory refused a block's name. Their new blocks go
@@ -1978,7 +1980,8 @@ impl BlockStore {
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            inherited_shards_published: Mutex::new(true),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
             published_overflow_leaves: Mutex::new(HashSet::new()),
@@ -2083,7 +2086,8 @@ impl BlockStore {
             relink_fence: Mutex::new(RelinkFence::default()),
             publication_windows: Mutex::new(PublicationWindows::default()),
             external_protected_segments: Mutex::new(BTreeSet::new()),
-            unpublished_shards: [const { AtomicBool::new(false) }; 256],
+            inherited_shards_published: Mutex::new(false),
+            unpublished_shards: [const { Mutex::new(false) }; 256],
             overflow_root: data_dir.join(OVERFLOW_DIRECTORY),
             overflowed_shards,
             published_overflow_leaves: Mutex::new(HashSet::new()),
@@ -2275,23 +2279,38 @@ impl BlockStore {
 
     fn ensure_shard(&self, id: BlockId) -> io::Result<PathBuf> {
         let shard = self.shard_directory(id);
-        let unpublished = &self.unpublished_shards[usize::from(id.0[0])];
+        let mut needs_barrier = self.unpublished_shards[usize::from(id.0[0])]
+            .lock()
+            .map_err(|_| io::Error::other("block shard creation lock poisoned"))?;
         match self.vfs.create_dir(&shard) {
-            Ok(()) => unpublished.store(true, Ordering::Release),
+            Ok(()) => *needs_barrier = true,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if self.vfs.metadata(&shard)? != FileKind::Directory {
                     return Err(invalid_data("block shard is not a real directory"));
                 }
-                if !unpublished.load(Ordering::Acquire) {
-                    return Ok(shard);
-                }
             }
             Err(error) => return Err(error),
         }
-        // Only a failed barrier leaves the mark, so an existing shard keeps
-        // one history-independent operation sequence.
-        sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
-        unpublished.store(false, Ordering::Release);
+        let inherited = || {
+            self.inherited_shards_published
+                .lock()
+                .map_err(|_| io::Error::other("block root publication lock poisoned"))
+        };
+        if *needs_barrier {
+            // New shards publish independently and their sync also covers
+            // all names inherited at open. A failure leaves the mark set.
+            sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+            *needs_barrier = false;
+            *inherited()? = true;
+        } else {
+            // Only the first writer into a preexisting shard after reopen
+            // may need this sync. Other writers share its successful result.
+            let mut published = inherited()?;
+            if !*published {
+                sync_directory_barrier(self.vfs.as_ref(), &self.root)?;
+                *published = true;
+            }
+        }
         Ok(shard)
     }
 
@@ -2689,16 +2708,32 @@ impl BlockStore {
                     if existing? != payload {
                         return Err(invalid_data("content-addressed block collision"));
                     }
-                    {
+                    // The rename can outlive a failed directory barrier, even
+                    // across reopen. The temp file was synced before rename,
+                    // except for legacy copies carrying a recovery sync mark.
+                    let sync_file = self
+                        .pending
+                        .lock()
+                        .map_err(|_| io::Error::other("pending block set poisoned"))?
+                        .sync_only
+                        .contains(&id);
+                    if !sync_file || self.sync_loose_file(&destination)? {
+                        sync_directory_barrier(
+                            self.vfs.as_ref(),
+                            destination
+                                .parent()
+                                .expect("a loose file has its directory"),
+                        )?;
                         let mut pending = self
                             .pending
                             .lock()
                             .map_err(|_| io::Error::other("pending block set poisoned"))?;
                         pending.remove(id);
                         self.sync_pending_count(&pending);
+                        drop(pending);
+                        self.note_relink(id);
+                        return Ok(id);
                     }
-                    self.note_relink(id);
-                    return Ok(id);
                 }
             },
             Some((_, FileKind::Directory)) => {

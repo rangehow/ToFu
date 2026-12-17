@@ -46,6 +46,7 @@ use super::ports::{
     CompactionWorkerPort, CompiledRoundContext, ContextLedgerPort, LedgerFrame, LedgerTickets,
     LedgerViewWatermark, ProviderPort, ProviderRequest, StoreError, StreamItem,
 };
+use super::process_recovery::bounded_receipt_command_id;
 use super::seal_codec::{
     format_episode_seal_prompt, format_era_rollup_prompt, validate_episode_seal,
     validate_era_rollup, EpisodeRollupInput, SpanSummaryInput, EPISODE_SEAL_SYSTEM_PROMPT,
@@ -441,15 +442,7 @@ impl ContextLedgerPort for StorageLedgerPort {
     ) -> Result<(), StoreError> {
         let mut payload = self.frame_payload(frame);
         payload.insert("op".to_owned(), json!("settle_cold_resume"));
-        let token = if resume_token.is_empty() {
-            "default"
-        } else {
-            resume_token
-        };
-        let command_id = format!(
-            "ledger-settle:{}:{}:{}:{token}",
-            frame.owner_user_id, frame.conversation_id, frame.frame_id
-        );
+        let command_id = ledger_settle_command_id(frame, resume_token);
         self.client
             .command(
                 "turn.frame.fold",
@@ -532,10 +525,7 @@ impl ContextLedgerPort for StorageLedgerPort {
         payload.insert("child_frame_id".to_owned(), json!(child_frame_id));
         payload.insert("receipt_text".to_owned(), json!(receipt_text));
         payload.insert("created_at_ms".to_owned(), json!(now_ms()));
-        let command_id = format!(
-            "ledger-fold:{}:{}:{}:{}:{fold_token}",
-            frame.owner_user_id, frame.conversation_id, frame.frame_id, child_frame_id
-        );
+        let command_id = ledger_fold_command_id(frame, child_frame_id, fold_token);
         self.client
             .command(
                 "turn.frame.fold",
@@ -559,6 +549,72 @@ impl ContextLedgerPort for StorageLedgerPort {
         let compiled = self.compile_round_context(frame, system_prompt)?;
         Ok((!compiled.is_empty()).then_some(compiled))
     }
+}
+
+fn ledger_settle_command_id(frame: &LedgerFrame, resume_token: &str) -> String {
+    let token = if resume_token.is_empty() {
+        "default"
+    } else {
+        resume_token
+    };
+    let frame_id = frame.frame_id.to_string();
+    let candidate = format!(
+        "ledger-settle:{}:{}:{frame_id}:{token}",
+        frame.owner_user_id, frame.conversation_id
+    );
+    bounded_receipt_command_id(
+        "ledger-settle",
+        frame.owner_user_id,
+        candidate,
+        &[&frame.conversation_id, &frame_id, token],
+    )
+}
+
+fn ledger_fold_command_id(frame: &LedgerFrame, child_frame_id: u64, fold_token: &str) -> String {
+    let frame_id = frame.frame_id.to_string();
+    let child_id = child_frame_id.to_string();
+    let candidate = format!(
+        "ledger-fold:{}:{}:{frame_id}:{child_id}:{fold_token}",
+        frame.owner_user_id, frame.conversation_id
+    );
+    bounded_receipt_command_id(
+        "ledger-fold",
+        frame.owner_user_id,
+        candidate,
+        &[&frame.conversation_id, &frame_id, &child_id, fold_token],
+    )
+}
+
+fn ledger_seal_episode_command_id(frame: &LedgerFrame, covered: (u64, u64)) -> String {
+    let frame_id = frame.frame_id.to_string();
+    let start = covered.0.to_string();
+    let end = covered.1.to_string();
+    let candidate = format!(
+        "ledger-seal-episode:{}:{}:{frame_id}:{start}:{end}",
+        frame.owner_user_id, frame.conversation_id
+    );
+    bounded_receipt_command_id(
+        "ledger-seal-episode",
+        frame.owner_user_id,
+        candidate,
+        &[&frame.conversation_id, &frame_id, &start, &end],
+    )
+}
+
+fn ledger_seal_era_command_id(frame: &LedgerFrame, covered: (u64, u64)) -> String {
+    let frame_id = frame.frame_id.to_string();
+    let start = covered.0.to_string();
+    let end = covered.1.to_string();
+    let candidate = format!(
+        "ledger-seal-era:{}:{}:{frame_id}:{start}:{end}",
+        frame.owner_user_id, frame.conversation_id
+    );
+    bounded_receipt_command_id(
+        "ledger-seal-era",
+        frame.owner_user_id,
+        candidate,
+        &[&frame.conversation_id, &frame_id, &start, &end],
+    )
 }
 
 fn group_command_id(frame: &LedgerFrame, group_token: &str, spans: &[Value]) -> String {
@@ -1255,14 +1311,7 @@ fn run_episode_job(
     } else {
         seal.insert("fallback_deterministic".to_owned(), json!(true));
     }
-    let command_id = format!(
-        "ledger-seal-episode:{}:{}:{}:{}:{}",
-        job.frame.owner_user_id,
-        job.frame.conversation_id,
-        job.frame.frame_id,
-        covered.0,
-        covered.1
-    );
+    let command_id = ledger_seal_episode_command_id(&job.frame, covered);
     match storage.seal_episode(&seal, &command_id) {
         Ok(reply) => {
             if let (Some(target), Some(ep_json)) =
@@ -1426,14 +1475,7 @@ fn run_era_job(
     } else {
         seal.insert("fallback_deterministic".to_owned(), json!(true));
     }
-    let command_id = format!(
-        "ledger-seal-era:{}:{}:{}:{}:{}",
-        job.frame.owner_user_id,
-        job.frame.conversation_id,
-        job.frame.frame_id,
-        covered.0,
-        covered.1
-    );
+    let command_id = ledger_seal_era_command_id(&job.frame, covered);
     match storage.seal_era(&seal, &command_id) {
         Ok(reply) => {
             if let (Some(target), Some(era_json)) = (&job.project_memory, &era_payload_for_memory) {
@@ -2540,5 +2582,134 @@ mod tests {
             &frame,
             &json!({"seal_seq_range": [3, 4], "expected_prev_sealed_seq": 2}),
         ));
+    }
+
+    #[test]
+    fn ledger_command_ids_preserve_short_and_bound_overflow_or_control() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        let frame = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: "conv-1".into(),
+            frame_id: 2,
+        };
+        assert_eq!(
+            ledger_settle_command_id(&frame, ""),
+            "ledger-settle:7:conv-1:2:default"
+        );
+        assert_eq!(
+            ledger_settle_command_id(&frame, "tok"),
+            "ledger-settle:7:conv-1:2:tok"
+        );
+        assert_eq!(
+            ledger_fold_command_id(&frame, 3, "ft"),
+            "ledger-fold:7:conv-1:2:3:ft"
+        );
+        assert_eq!(
+            ledger_seal_episode_command_id(&frame, (1, 5)),
+            "ledger-seal-episode:7:conv-1:2:1:5"
+        );
+        assert_eq!(
+            ledger_seal_era_command_id(&frame, (1, 16)),
+            "ledger-seal-era:7:conv-1:2:1:16"
+        );
+
+        let long_conv = "c".repeat(220);
+        let utf8_conv = "测".repeat(80);
+        for bad in [
+            long_conv.as_str(),
+            utf8_conv.as_str(),
+            "conv\r1",
+            "conv\n1",
+            "conv\x001",
+            "conv\x7f1",
+        ] {
+            let f1 = LedgerFrame {
+                owner_user_id: 7,
+                conversation_id: bad.into(),
+                frame_id: 2,
+            };
+            let f2 = LedgerFrame {
+                owner_user_id: 8,
+                conversation_id: bad.into(),
+                frame_id: 2,
+            };
+            for (a, b, other_owner) in [
+                (
+                    ledger_settle_command_id(&f1, "tok"),
+                    ledger_settle_command_id(&f1, "tok"),
+                    ledger_settle_command_id(&f2, "tok"),
+                ),
+                (
+                    ledger_fold_command_id(&f1, 3, "ft"),
+                    ledger_fold_command_id(&f1, 3, "ft"),
+                    ledger_fold_command_id(&f2, 3, "ft"),
+                ),
+                (
+                    ledger_seal_episode_command_id(&f1, (1, 5)),
+                    ledger_seal_episode_command_id(&f1, (1, 5)),
+                    ledger_seal_episode_command_id(&f2, (1, 5)),
+                ),
+                (
+                    ledger_seal_era_command_id(&f1, (1, 16)),
+                    ledger_seal_era_command_id(&f1, (1, 16)),
+                    ledger_seal_era_command_id(&f2, (1, 16)),
+                ),
+            ] {
+                assert_eq!(a, b, "{bad:?}");
+                assert_ne!(a, other_owner, "{bad:?}");
+                assert!(a.len() <= limit, "{bad:?}: {a}");
+                assert!(
+                    !a.bytes().any(|byte| byte.is_ascii_control()),
+                    "{bad:?}: {a:?}"
+                );
+                assert!(tofu_db::receipt::command_receipt_key(&a).is_ok());
+            }
+            // Control/long token on clean conversation also hashes cleanly.
+            let settle_tok = ledger_settle_command_id(&frame, bad);
+            assert!(settle_tok.len() <= limit);
+            assert!(!settle_tok.bytes().any(|byte| byte.is_ascii_control()));
+            let fold_tok = ledger_fold_command_id(&frame, 3, bad);
+            assert!(fold_tok.len() <= limit);
+            assert!(!fold_tok.bytes().any(|byte| byte.is_ascii_control()));
+        }
+
+        // Distinct kinds and ranges cannot collide on fallback.
+        let long_frame = LedgerFrame {
+            owner_user_id: u64::MAX,
+            conversation_id: "c".repeat(220),
+            frame_id: 2,
+        };
+        assert_ne!(
+            ledger_seal_episode_command_id(&long_frame, (1, 5)),
+            ledger_seal_era_command_id(&long_frame, (1, 5))
+        );
+        assert_ne!(
+            ledger_seal_episode_command_id(&long_frame, (1, 5)),
+            ledger_seal_episode_command_id(&long_frame, (1, 6))
+        );
+        assert_ne!(
+            ledger_settle_command_id(&long_frame, "a"),
+            ledger_settle_command_id(&long_frame, "b")
+        );
+        assert_ne!(
+            ledger_fold_command_id(&long_frame, 3, "a"),
+            ledger_fold_command_id(&long_frame, 4, "a")
+        );
+        // Delimiter-shifted oversized scopes stay distinct via JSON-array hashing.
+        let pad = "c".repeat(220);
+        let shift_a = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: format!("{pad}:x"),
+            frame_id: 1,
+        };
+        let shift_b = LedgerFrame {
+            owner_user_id: 7,
+            conversation_id: pad,
+            frame_id: 1,
+        };
+        assert_ne!(
+            ledger_settle_command_id(&shift_a, "y"),
+            ledger_settle_command_id(&shift_b, "x:y")
+        );
     }
 }

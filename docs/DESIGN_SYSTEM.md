@@ -391,12 +391,14 @@ The assistant byline, narration, process labels, localized **Answer** title and
 answer text share `--conversation-reading-inset`; the avatar occupies the gutter
 instead of shifting a separate grid column. For at least three direct Markdown
 headings the answer toolbar carries a bounded **On this page** menu (at most 32
-headings). Navigation focuses the actual
-current heading; replay retains menu focus. The first answer heading is 28px on
-desktop / 22px on phones, with 16px prose. The Answer title identifies settled
-authored content and never declares success. During generation every content block keeps
-the narration treatment, regardless of translation progress; only authoritative
-Turn settlement enables the answer title, hierarchy and bilingual disclosure.
+headings). When a rich card loads, the menu follows the prose sections on both
+sides of the card. Card titles and headings inside quotes stay out of the menu.
+Navigation focuses the current heading and replay retains menu focus.
+The first answer heading is 28px on desktop / 22px on phones, with 16px prose.
+The Answer title identifies settled authored content and never declares success.
+During generation every content block keeps the narration treatment,
+regardless of translation progress. Only authoritative Turn settlement enables
+the answer title, hierarchy and bilingual disclosure.
 
 **Grouped reply card (2026-10-31).** Problem (owner report): once calls were
 grouped, the panel still used the compact action grammar — one glyph-less

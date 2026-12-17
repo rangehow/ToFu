@@ -14,6 +14,10 @@ pub const MOBILE_TOKEN_PREFIX: &str = "Mobile / Remote Access";
 pub const ERROR_CODE_QUICK_TUNNEL_RATE_LIMITED: &str = "quick_tunnel_rate_limited";
 pub const QUICK_TUNNEL_RATE_LIMITED_DETAIL: &str =
     "Cloudflare Quick Tunnel (trycloudflare.com) temporarily rate-limited this egress IP (HTTP 429).";
+pub const QUICK_TUNNEL_RATE_LIMITED_DIRECT_TIMEOUT_DETAIL: &str =
+    "Cloudflare Quick Tunnel hit HTTP 429 via the outbound proxy, and the direct fallback timed out without connecting. Switch to a Cloudflare Named Tunnel or Tailscale.";
+pub const ERROR_CODE_TAILSCALE_SERVE_NOT_ENABLED: &str = "tailscale_serve_not_enabled";
+pub const ERROR_CODE_TAILSCALE_SERVE_FAILED: &str = "tailscale_serve_failed";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +249,8 @@ pub struct TunnelRuntimeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_enable_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
@@ -338,6 +344,41 @@ pub fn extract_tailscale_auth_url(line: &str) -> Option<String> {
         return None;
     }
     Some(candidate)
+}
+
+/// Extract a Tailscale Serve activation URL (`https://login.tailscale.com/f/serve...`)
+/// from `tailscale serve` stdout/stderr when Serve is not enabled on the tailnet.
+pub fn extract_tailscale_serve_enable_url(text: &str) -> Option<String> {
+    for (start, _) in text.match_indices("https://") {
+        let tail = &text[start..];
+        let raw_candidate: String = tail
+            .chars()
+            .take_while(|c| {
+                !c.is_whitespace() && !matches!(*c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+            })
+            .collect();
+        let candidate = raw_candidate.trim_end_matches('.');
+        let Ok(parsed) = Url::parse(candidate) else {
+            continue;
+        };
+        if parsed.scheme() != "https"
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            continue;
+        }
+        let Some(host) = parsed.host_str() else {
+            continue;
+        };
+        if !host.eq_ignore_ascii_case("login.tailscale.com") {
+            continue;
+        }
+        let path = parsed.path();
+        if path == "/f/serve" || path.starts_with("/f/serve/") {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
 }
 
 /// Official Tailscale static tarball architecture key under
@@ -669,5 +710,36 @@ mod tests {
             RemoteAccessBinary::parse("cloudflared"),
             Some(RemoteAccessBinary::Cloudflared)
         );
+    }
+
+    #[test]
+    fn extracts_tailscale_serve_enable_url_and_keeps_snapshot_json_compatible() {
+        let output = "See https://tailscale.com/kb/1312/serve first.\nServe is not enabled on your tailnet.\nTo enable, visit:\n\n\thttps://login.tailscale.com/f/serve?node=n12345CNTRL.\n";
+        assert_eq!(
+            extract_tailscale_serve_enable_url(output).as_deref(),
+            Some("https://login.tailscale.com/f/serve?node=n12345CNTRL")
+        );
+        assert_eq!(
+            extract_tailscale_serve_enable_url("https://login.tailscale.com/f/serve/n99"),
+            Some("https://login.tailscale.com/f/serve/n99".to_owned())
+        );
+        assert_eq!(
+            extract_tailscale_serve_enable_url("https://login.tailscale.com/a/not-serve"),
+            None
+        );
+        assert_eq!(
+            extract_tailscale_serve_enable_url("https://evil.example.com/f/serve?node=n1"),
+            None
+        );
+        assert_eq!(
+            extract_tailscale_serve_enable_url("https://user:pass@login.tailscale.com/f/serve"),
+            None
+        );
+
+        let legacy: TunnelRuntimeSnapshot =
+            serde_json::from_str(r#"{"state":"stopped","provider":"tailscale"}"#).unwrap();
+        assert_eq!(legacy.serve_enable_url, None);
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized.contains("serve_enable_url"));
     }
 }

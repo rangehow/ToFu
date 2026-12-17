@@ -94,6 +94,9 @@ from borrowed payloads. The protocol encoder counts the header with the same
 field writer and reserves space for the complete frame before appending it.
 This avoids reallocating a payload-sized buffer to append its checksum.
 Both transports borrow streamed upload chunks from the encoded body.
+The synchronous client and async multiplexer both reject a response
+terminator before the final chunk with `database_protocol_error`. They
+do not retry the request or return a partial value.
 
 ## Conversation data
 

@@ -816,24 +816,30 @@ pub fn preflight_url_check(payload: &JsonValue) -> JsonValue {
 
 pub fn evaluate_resolved_addrs(payload: &JsonValue) -> JsonValue {
     let addrs = json_str_list(payload.get("addrs"));
-    let mut teredo = Vec::new();
+    if addrs.is_empty() {
+        return JsonValue::Object(vec![
+            ("safe".into(), j_bool(false)),
+            ("blocked_addr".into(), JsonValue::Null),
+            ("teredo_addrs".into(), JsonValue::Array(Vec::new())),
+        ]);
+    }
     for addr in &addrs {
-        if safety::ip_str_is_blocked(addr) {
-            if safety::is_teredo_str(addr) {
-                teredo.push(j_str(addr));
-                continue;
-            }
+        let trimmed = addr.trim().trim_matches(['[', ']']);
+        let is_allowed = trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !safety::ip_is_blocked(ip));
+        if !is_allowed {
             return JsonValue::Object(vec![
                 ("safe".into(), j_bool(false)),
                 ("blocked_addr".into(), j_str(addr)),
-                ("teredo_addrs".into(), JsonValue::Array(teredo)),
+                ("teredo_addrs".into(), JsonValue::Array(Vec::new())),
             ]);
         }
     }
     JsonValue::Object(vec![
         ("safe".into(), j_bool(true)),
         ("blocked_addr".into(), JsonValue::Null),
-        ("teredo_addrs".into(), JsonValue::Array(teredo)),
+        ("teredo_addrs".into(), JsonValue::Array(Vec::new())),
     ])
 }
 
@@ -2323,6 +2329,34 @@ mod tests {
             JsonValue::Array(vec![j_str("93.184.216.34")]),
         )]));
         assert_eq!(pub_res.get_bool("safe"), Some(true));
+
+        // Empty, missing, unparseable, and Teredo resolved addresses must fail closed.
+        let empty_res = evaluate_resolved_addrs(&JsonValue::Object(vec![(
+            "addrs".into(),
+            JsonValue::Array(Vec::new()),
+        )]));
+        assert_eq!(empty_res.get_bool("safe"), Some(false));
+        assert!(matches!(
+            empty_res.get("blocked_addr"),
+            Some(JsonValue::Null)
+        ));
+
+        let missing_res = evaluate_resolved_addrs(&JsonValue::Object(Vec::new()));
+        assert_eq!(missing_res.get_bool("safe"), Some(false));
+
+        let teredo_res = evaluate_resolved_addrs(&JsonValue::Object(vec![(
+            "addrs".into(),
+            JsonValue::Array(vec![j_str("93.184.216.34"), j_str("2001::82d3:f96")]),
+        )]));
+        assert_eq!(teredo_res.get_bool("safe"), Some(false));
+        assert_eq!(teredo_res.get_str("blocked_addr"), Some("2001::82d3:f96"));
+
+        let invalid_res = evaluate_resolved_addrs(&JsonValue::Object(vec![(
+            "addrs".into(),
+            JsonValue::Array(vec![j_str("not-an-ip")]),
+        )]));
+        assert_eq!(invalid_res.get_bool("safe"), Some(false));
+        assert_eq!(invalid_res.get_str("blocked_addr"), Some("not-an-ip"));
 
         // Link extraction resolves relative URLs, formats markdown bullets, deduplicates, and filters nav/short/non-http links
         let links = extract_links_from_html(

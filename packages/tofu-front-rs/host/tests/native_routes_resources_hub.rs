@@ -329,9 +329,12 @@ fn assert_hub_problem(
 #[tokio::test]
 async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     let tmp = tempfile::tempdir().unwrap();
+    let mount_tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
     let store = Arc::new(HubMockStore::default());
     let routes = NativeRoutes::with_store(store)
-        .with_data_dir(tmp.path().to_path_buf())
+        .with_data_dir(&data_dir)
         .with_resource_endpoint_probe(Arc::new(FakeProbe(StatusCode::OK)));
 
     let admin_a = principal(1, &["capabilities", "admin"]);
@@ -440,8 +443,8 @@ async fn resource_hub_crud_probe_redaction_and_owner_isolation() {
     assert_eq!(probed["data"]["probe"]["http_status"], 200);
     assert_eq!(probed["data"]["item"]["version"], 2);
 
-    // 6. Local mount drive probe verifies real mounted directory.
-    let mount_dir = tmp.path().join("gdrive-mount");
+    // 6. Local mount drive probe verifies real mounted directory outside protected dirs.
+    let mount_dir = mount_tmp.path().join("gdrive-mount");
     std::fs::create_dir_all(&mount_dir).unwrap();
     let (status, _) = send(
         &routes,
@@ -1588,6 +1591,12 @@ impl EnvVarGuard {
         std::env::set_var(key, value);
         Self { key, previous }
     }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -1901,6 +1910,48 @@ async fn local_mount_blocks_symlink_escape_on_nonexistent_targets_single_and_mul
     );
 }
 
+fn seed_local_mount(store: &HubMockStore, owner: i64, id: &str, mount_path: &std::path::Path) {
+    use tofu_resource_fabric::hub::{
+        CustomResourceRecord, HubAccessMode, HubCategory, HUB_ITEMS_NAMESPACE,
+    };
+    let record = CustomResourceRecord {
+        id: id.to_owned(),
+        category: HubCategory::Storage,
+        subtype: "local_folder".to_owned(),
+        name: format!("Seeded {id}"),
+        provider: None,
+        endpoint: None,
+        mount_path: Some(mount_path.to_string_lossy().into_owned()),
+        region: None,
+        access_mode: Some(HubAccessMode::ReadWrite),
+        linked_subscription: None,
+        tags: Vec::new(),
+        notes: None,
+        enabled: true,
+        sealed_secret: None,
+        last_probe: None,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+    };
+    let key = CustomResourceRecord::storage_key(owner, id);
+    let value = serde_json::to_value(&record).unwrap();
+    store
+        .records
+        .lock()
+        .unwrap()
+        .insert((HUB_ITEMS_NAMESPACE.to_owned(), key), (value, 1));
+}
+
+fn normalized_forbidden_probe(probe: &Value) -> Value {
+    assert!(
+        probe.get("probed_at_ms").and_then(Value::as_i64).is_some(),
+        "expected probed_at_ms in probe={probe}"
+    );
+    let mut normalized = probe.as_object().expect("probe must be object").clone();
+    normalized.remove("probed_at_ms");
+    Value::Object(normalized)
+}
+
 #[tokio::test]
 async fn local_mount_rejects_config_data_log_dirs_and_fails_closed() {
     let base = tempfile::tempdir().unwrap();
@@ -1908,29 +1959,143 @@ async fn local_mount_rejects_config_data_log_dirs_and_fails_closed() {
     let config_dir = data_dir.join("config");
     let config_sub = config_dir.join("nested");
     let data_sub = data_dir.join("nested");
+    let data_missing = data_dir.join("does-not-exist");
     let logs_dir = base.path().join("custom-logs");
     let logs_sub = logs_dir.join("nested");
+    let uploads_dir = base.path().join("custom-uploads");
+    let uploads_sub = uploads_dir.join("nested");
+    let uploads_missing = uploads_dir.join("does-not-exist");
     let ok_mount = base.path().join("ok-mount");
-    for dir in [&config_sub, &data_sub, &logs_sub, &ok_mount] {
+    let ok_unmounted = ok_mount.join("not-mounted-yet");
+    for dir in [&config_sub, &data_sub, &logs_sub, &uploads_sub, &ok_mount] {
         std::fs::create_dir_all(dir).unwrap();
     }
 
     let store = Arc::new(HubMockStore::default());
-    let routes = NativeRoutes::with_store(store)
+    let routes = NativeRoutes::with_store(store.clone())
         .with_data_dir(&data_dir)
-        .with_logs_dir(&logs_dir);
+        .with_logs_dir(&logs_dir)
+        .with_uploads_dir(&uploads_dir);
     let admin = principal(1, &["capabilities", "admin"]);
 
-    for (id, forbidden_path) in [
-        ("cfg", config_dir.as_path()),
-        ("cfg-sub", config_sub.as_path()),
-        ("data", data_dir.as_path()),
-        ("data-sub", data_sub.as_path()),
-        ("logs", logs_dir.as_path()),
-        ("logs-sub", logs_sub.as_path()),
-        ("parent", base.path()),
-    ] {
-        register_local_mount(&routes, &admin, id, forbidden_path).await;
+    // Allowed regular file inside an allowed directory still reports degraded.
+    let ok_file = ok_mount.join("placeholder.txt");
+    std::fs::write(&ok_file, "file").unwrap();
+    register_local_mount(&routes, &admin, "ok-file", &ok_file).await;
+    let (st, file_probe) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/ok-file/probe",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "allowed file probe: {file_probe}");
+    assert_eq!(file_probe["data"]["probe"]["status"], "degraded");
+    register_local_mount(&routes, &admin, "ok", &ok_mount).await;
+    let (st, body) = send(
+        &routes,
+        Method::GET,
+        "/api/v4/resources/hub/items/ok/files",
+        Some("path=/"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ok mount failed: {body}");
+
+    // Unmounted directory inside an allowed parent is permitted on create and reports offline.
+    register_local_mount(&routes, &admin, "ok-absent", &ok_unmounted).await;
+    let (st, absent_probe) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/ok-absent/probe",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "absent allowed probe: {absent_probe}");
+    assert_eq!(absent_probe["data"]["probe"]["status"], "offline");
+
+    let mut forbidden_cases: Vec<(&str, std::path::PathBuf)> = vec![
+        ("cfg", config_dir.clone()),
+        ("cfg-sub", config_sub.clone()),
+        ("data", data_dir.clone()),
+        ("data-sub", data_sub.clone()),
+        ("data-missing", data_missing),
+        ("logs", logs_dir.clone()),
+        ("logs-sub", logs_sub.clone()),
+        ("uploads", uploads_dir.clone()),
+        ("uploads-sub", uploads_sub.clone()),
+        ("uploads-missing", uploads_missing),
+        ("parent", base.path().to_path_buf()),
+    ];
+    #[cfg(unix)]
+    {
+        let uploads_link = ok_mount.join("uploads-link");
+        std::os::unix::fs::symlink(&uploads_dir, &uploads_link).unwrap();
+        forbidden_cases.push(("uploads-link", uploads_link));
+    }
+
+    for (id, forbidden_path) in &forbidden_cases {
+        // POST rejects forbidden mount_path with 403 and persists nothing.
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &admin,
+            Some(json!({
+                "id": id,
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": format!("Blocked {id}"),
+                "mount_path": forbidden_path.to_string_lossy(),
+                "access_mode": "read_write"
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+
+        let (get_st, _) = send(
+            &routes,
+            Method::GET,
+            &format!("/api/v4/resources/hub/items/{id}"),
+            None,
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(get_st, StatusCode::NOT_FOUND, "{id} must not be persisted");
+
+        // PATCH rejects updating an existing allowed item to a forbidden mount_path.
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::PATCH,
+            "/api/v4/resources/hub/items/ok",
+            None,
+            &admin,
+            Some(json!({ "mount_path": forbidden_path.to_string_lossy() })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+
+        // Pre-existing seeded records remain blocked on files list & write.
+        seed_local_mount(&store, 1, id, forbidden_path);
         let (st, headers, body) = send_full(
             &routes,
             Method::GET,
@@ -1966,25 +2131,40 @@ async fn local_mount_rejects_config_data_log_dirs_and_fails_closed() {
         );
     }
 
-    // Sibling directory outside protected dirs succeeds.
-    register_local_mount(&routes, &admin, "ok", &ok_mount).await;
-    let (st, body) = send(
+    // Existing item mount_path remained intact after rejected PATCH attempts, and can be cleared.
+    let (st, ok_item) = send(
         &routes,
         Method::GET,
-        "/api/v4/resources/hub/items/ok/files",
-        Some("path=/"),
+        "/api/v4/resources/hub/items/ok",
+        None,
         &admin,
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "ok mount failed: {body}");
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ok_item["data"]["item"]["mount_path"],
+        ok_mount.to_string_lossy().as_ref()
+    );
+    let (st, cleared) = send(
+        &routes,
+        Method::PATCH,
+        "/api/v4/resources/hub/items/ok",
+        None,
+        &admin,
+        Some(json!({ "mount_path": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clearing mount_path failed: {cleared}");
+    assert!(cleared["data"]["item"].get("mount_path").is_none());
 
-    // Legitimate fixture where config_dir and logs_dir do not exist yet still allows sibling mounts.
+    // Legitimate fixture where config_dir, logs_dir, and uploads_dir do not exist yet still allows sibling mounts.
     let fresh_data = base.path().join("fresh-data");
     std::fs::create_dir_all(&fresh_data).unwrap();
     let fresh_routes = NativeRoutes::with_store(Arc::new(HubMockStore::default()))
         .with_data_dir(&fresh_data)
-        .with_logs_dir(base.path().join("absent-logs"));
+        .with_logs_dir(base.path().join("absent-logs"))
+        .with_uploads_dir(base.path().join("absent-uploads"));
     register_local_mount(&fresh_routes, &admin, "ok-fresh", &ok_mount).await;
     let (st, body) = send(
         &fresh_routes,
@@ -2018,32 +2198,469 @@ async fn local_mount_rejects_config_data_log_dirs_and_fails_closed() {
             StatusCode::FORBIDDEN,
             "mount_forbidden",
         );
+        let (st, headers, body) = send_full(
+            &fresh_routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &admin,
+            Some(json!({
+                "id": "ok-fresh-2",
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": "Fail Closed",
+                "mount_path": ok_mount.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
     }
 
-    // Default logs_dir (sibling of data_dir) is also rejected when not overridden.
+    // Default logs_dir and uploads_dir (siblings of data_dir) are rejected when not overridden.
     let default_data = base.path().join("default-data");
     let default_logs = base.path().join("logs");
-    std::fs::create_dir_all(&default_data).unwrap();
-    std::fs::create_dir_all(&default_logs).unwrap();
-    let default_log_routes =
-        NativeRoutes::with_store(Arc::new(HubMockStore::default())).with_data_dir(&default_data);
-    register_local_mount(&default_log_routes, &admin, "def-logs", &default_logs).await;
-    let (st, headers, body) = send_full(
-        &default_log_routes,
-        Method::GET,
-        "/api/v4/resources/hub/items/def-logs/files",
-        Some("path=/"),
+    let default_uploads = base.path().join("uploads");
+    for dir in [&default_data, &default_logs, &default_uploads] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let default_store = Arc::new(HubMockStore::default());
+    let default_routes =
+        NativeRoutes::with_store(default_store.clone()).with_data_dir(&default_data);
+    for (id, default_dir) in [
+        ("def-logs", &default_logs),
+        ("def-uploads", &default_uploads),
+    ] {
+        let (st, headers, body) = send_full(
+            &default_routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &admin,
+            Some(json!({
+                "id": id,
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": id,
+                "mount_path": default_dir.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+        seed_local_mount(&default_store, 1, id, default_dir);
+        let (st, headers, body) = send_full(
+            &default_routes,
+            Method::GET,
+            &format!("/api/v4/resources/hub/items/{id}/files"),
+            Some("path=/"),
+            &admin,
+            None,
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_mount_multitenant_rejects_outside_root_on_create_update_and_probe() {
+    let _env_lock = TENANT_MOUNTS_ENV_LOCK.lock().await;
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let logs_dir = base.path().join("logs");
+    let uploads_dir = base.path().join("uploads");
+    let outside = base.path().join("outside");
+    let outside_dir = outside.join("secret-dir");
+    let outside_file = outside.join("secret.txt");
+    let outside_missing = outside.join("missing");
+    let tenant_root = base.path().join("tenants");
+    let tenant_home = tenant_root.join("acme").join("u7");
+    let tenant_drive = tenant_home.join("drive");
+    let tenant_future = tenant_home.join("future-drive");
+    let other_owner_drive = tenant_root.join("acme").join("u8").join("drive");
+    let other_tenant_drive = tenant_root.join("beta").join("u7").join("drive");
+    for dir in [
+        &data_dir,
+        &logs_dir,
+        &uploads_dir,
+        &outside_dir,
+        &tenant_drive,
+        &other_owner_drive,
+        &other_tenant_drive,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&outside_file, "classified").unwrap();
+    std::fs::write(data_dir.join("db.sqlite"), "internal").unwrap();
+
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir)
+        .with_uploads_dir(&uploads_dir);
+    let mut tenant_admin = principal(7, &["capabilities", "admin"]);
+    tenant_admin.tenant_id = Some("acme".to_owned());
+
+    // Without TOFU_TENANT_MOUNTS_ROOT, even tenant_drive is rejected on POST and probe.
+    {
+        let _unset = EnvVarGuard::remove("TOFU_TENANT_MOUNTS_ROOT");
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &tenant_admin,
+            Some(json!({
+                "id": "no-root",
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": "No Root",
+                "mount_path": tenant_drive.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden_multitenant",
+        );
+
+        seed_local_mount(&store, 7, "no-root-seeded", &tenant_drive);
+        let (st, probed) = send(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items/no-root-seeded/probe",
+            None,
+            &tenant_admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "unset-root probe: {probed}");
+        let norm = normalized_forbidden_probe(&probed["data"]["probe"]);
+        assert_eq!(norm["status"], "attention");
+        assert!(norm.get("storage_used_bytes").is_none_or(Value::is_null));
+        assert!(norm.get("storage_total_bytes").is_none_or(Value::is_null));
+    }
+
+    let _env_guard = EnvVarGuard::set_path("TOFU_TENANT_MOUNTS_ROOT", &tenant_root);
+
+    // Allowed existing and absent-leaf paths inside <root>/<tenant>/u<owner> succeed.
+    register_local_mount(&routes, &tenant_admin, "t-ok", &tenant_drive).await;
+    let (st, ok_probe) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/t-ok/probe",
+        None,
+        &tenant_admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "tenant ok probe: {ok_probe}");
+    assert_eq!(ok_probe["data"]["probe"]["status"], "online");
+
+    register_local_mount(&routes, &tenant_admin, "t-future", &tenant_future).await;
+    let (st, future_probe) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/t-future/probe",
+        None,
+        &tenant_admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "tenant future probe: {future_probe}");
+    assert_eq!(future_probe["data"]["probe"]["status"], "offline");
+
+    let mut rejected_cases: Vec<(&str, std::path::PathBuf)> = vec![
+        ("out-dir", outside_dir),
+        ("out-file", outside_file.clone()),
+        ("out-file-child", outside_file.join("child")),
+        ("out-missing", outside_missing),
+        ("other-owner", other_owner_drive),
+        ("other-tenant", other_tenant_drive),
+        ("tenant-parent", tenant_root.join("acme")),
+        ("data-exists", data_dir.join("db.sqlite")),
+        ("data-missing", data_dir.join("missing")),
+        ("uploads-dir", uploads_dir.clone()),
+    ];
+    #[cfg(unix)]
+    {
+        let escape_link = tenant_home.join("escape");
+        let dangling_link = tenant_home.join("dangling");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+        std::os::unix::fs::symlink(outside.join("nope"), &dangling_link).unwrap();
+        rejected_cases.push(("escape-link", escape_link));
+        rejected_cases.push(("dangling-link", dangling_link));
+    }
+
+    let mut expected_problem_detail: Option<String> = None;
+    let mut expected_probe: Option<Value> = None;
+    for (id, forbidden_path) in &rejected_cases {
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &tenant_admin,
+            Some(json!({
+                "id": id,
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": id,
+                "mount_path": forbidden_path.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden_multitenant",
+        );
+        let detail = body["detail"].as_str().unwrap().to_owned();
+        if let Some(ref want) = expected_problem_detail {
+            assert_eq!(
+                &detail, want,
+                "POST detail oracle leak for {id}: got {detail:?} vs {want:?}"
+            );
+        } else {
+            expected_problem_detail = Some(detail);
+        }
+
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::PATCH,
+            "/api/v4/resources/hub/items/t-ok",
+            None,
+            &tenant_admin,
+            Some(json!({ "mount_path": forbidden_path.to_string_lossy() })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden_multitenant",
+        );
+        assert_eq!(
+            body["detail"].as_str(),
+            expected_problem_detail.as_deref(),
+            "PATCH detail oracle leak for {id}"
+        );
+
+        // Pre-existing seeded records return an identical generic non-oracle probe snapshot.
+        seed_local_mount(&store, 7, id, forbidden_path);
+        let (st, probed) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{id}/probe"),
+            None,
+            &tenant_admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "probe {id}: {probed}");
+        let norm = normalized_forbidden_probe(&probed["data"]["probe"]);
+        assert_eq!(norm["status"], "attention", "probe {id}: {norm}");
+        assert!(norm.get("storage_used_bytes").is_none_or(Value::is_null));
+        assert!(norm.get("storage_total_bytes").is_none_or(Value::is_null));
+        assert!(norm.get("latency_ms").is_none_or(Value::is_null));
+        assert!(norm.get("http_status").is_none_or(Value::is_null));
+        if let Some(ref want) = expected_probe {
+            assert_eq!(&norm, want, "probe oracle leak for {id}: {norm} vs {want}");
+        } else {
+            expected_probe = Some(norm);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_mount_probe_is_non_oracle_for_protected_dirs_and_leaks_no_disk_bytes() {
+    let base = tempfile::tempdir().unwrap();
+    let data_dir = base.path().join("data");
+    let config_dir = data_dir.join("config");
+    let logs_dir = base.path().join("logs");
+    let uploads_dir = base.path().join("ext-uploads");
+    let ok_dir = base.path().join("allowed");
+    let data_existing_dir = data_dir.join("present");
+    let data_existing_file = data_dir.join("secret.db");
+    let data_missing = data_dir.join("absent");
+    let uploads_existing = uploads_dir.join("files");
+    let uploads_missing = uploads_dir.join("absent");
+    for dir in [
+        &config_dir,
+        &logs_dir,
+        &uploads_existing,
+        &ok_dir,
+        &data_existing_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&data_existing_file, "secret-payload").unwrap();
+
+    let store = Arc::new(HubMockStore::default());
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(&data_dir)
+        .with_logs_dir(&logs_dir)
+        .with_uploads_dir(&uploads_dir);
+    let admin = principal(1, &["capabilities", "admin"]);
+
+    // Allowed mount still reports online (and disk totals on Unix via fstatvfs).
+    register_local_mount(&routes, &admin, "ok-mount", &ok_dir).await;
+    let (st, ok_probe) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/items/ok-mount/probe",
+        None,
         &admin,
         None,
     )
     .await;
-    assert_hub_problem(
-        st,
-        &headers,
-        &body,
-        StatusCode::FORBIDDEN,
-        "mount_forbidden",
+    assert_eq!(st, StatusCode::OK, "ok probe: {ok_probe}");
+    assert_eq!(ok_probe["data"]["probe"]["status"], "online");
+    #[cfg(unix)]
+    assert!(
+        ok_probe["data"]["probe"]["storage_total_bytes"]
+            .as_u64()
+            .is_some(),
+        "expected storage_total_bytes for allowed mount: {ok_probe}"
     );
+
+    let mut forbidden_cases: Vec<(&str, std::path::PathBuf)> = vec![
+        ("data-dir", data_existing_dir.clone()),
+        ("data-file", data_existing_file.clone()),
+        ("data-file-child", data_existing_file.join("nested")),
+        ("data-missing", data_missing.clone()),
+        ("cfg-dir", config_dir.clone()),
+        ("logs-dir", logs_dir.clone()),
+        ("uploads-exists", uploads_existing),
+        ("uploads-missing", uploads_missing),
+    ];
+    #[cfg(unix)]
+    {
+        let link_to_data = ok_dir.join("to-data");
+        let dangling_to_data = ok_dir.join("dangling-to-data");
+        std::os::unix::fs::symlink(&data_existing_dir, &link_to_data).unwrap();
+        std::os::unix::fs::symlink(&data_missing, &dangling_to_data).unwrap();
+        forbidden_cases.push(("link-to-data", link_to_data));
+        forbidden_cases.push(("dangling-to-data", dangling_to_data));
+    }
+
+    let mut expected_post_detail: Option<String> = None;
+    let mut expected_probe: Option<Value> = None;
+    for (id, forbidden_path) in &forbidden_cases {
+        let (st, headers, body) = send_full(
+            &routes,
+            Method::POST,
+            "/api/v4/resources/hub/items",
+            None,
+            &admin,
+            Some(json!({
+                "id": id,
+                "category": "storage",
+                "subtype": "local_folder",
+                "name": id,
+                "mount_path": forbidden_path.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_hub_problem(
+            st,
+            &headers,
+            &body,
+            StatusCode::FORBIDDEN,
+            "mount_forbidden",
+        );
+        let detail = body["detail"].as_str().unwrap().to_owned();
+        if let Some(ref want) = expected_post_detail {
+            assert_eq!(
+                &detail, want,
+                "POST detail oracle leak for {id}: got {detail:?} vs {want:?}"
+            );
+        } else {
+            expected_post_detail = Some(detail);
+        }
+
+        seed_local_mount(&store, 1, id, forbidden_path);
+        let (st, probed) = send(
+            &routes,
+            Method::POST,
+            &format!("/api/v4/resources/hub/items/{id}/probe"),
+            None,
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "probe {id}: {probed}");
+        let norm = normalized_forbidden_probe(&probed["data"]["probe"]);
+        assert_eq!(norm["status"], "attention", "probe {id}: {norm}");
+        let detail = norm["detail"].as_str().unwrap_or("");
+        assert!(!detail.is_empty(), "expected generic detail: {norm}");
+        assert!(
+            !detail.contains(&forbidden_path.to_string_lossy().into_owned()),
+            "probe detail must not echo forbidden path: {norm}"
+        );
+        assert!(norm.get("storage_used_bytes").is_none_or(Value::is_null));
+        assert!(norm.get("storage_total_bytes").is_none_or(Value::is_null));
+        assert!(norm.get("latency_ms").is_none_or(Value::is_null));
+        assert!(norm.get("http_status").is_none_or(Value::is_null));
+        assert!(norm.get("account_label").is_none_or(Value::is_null));
+        assert!(norm.get("remote_drive_id").is_none_or(Value::is_null));
+        if let Some(ref want) = expected_probe {
+            assert_eq!(&norm, want, "probe oracle leak for {id}: {norm} vs {want}");
+        } else {
+            expected_probe = Some(norm);
+        }
+    }
+
+    // Batch probe-all returns the exact same generic non-oracle snapshot for every forbidden item.
+    let (st, batch) = send(
+        &routes,
+        Method::POST,
+        "/api/v4/resources/hub/probe-all",
+        None,
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "probe-all: {batch}");
+    assert_eq!(batch["data"]["online"], 1);
+    assert_eq!(batch["data"]["attention"], forbidden_cases.len());
+    assert_eq!(batch["data"]["offline"], 0);
+    let results = batch["data"]["results"].as_array().unwrap();
+    for entry in results {
+        let id = entry["id"].as_str().unwrap();
+        if id == "ok-mount" {
+            assert_eq!(entry["probe"]["status"], "online");
+        } else {
+            let norm = normalized_forbidden_probe(&entry["probe"]);
+            assert_eq!(
+                Some(&norm),
+                expected_probe.as_ref(),
+                "probe-all oracle leak for {id}: {norm}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

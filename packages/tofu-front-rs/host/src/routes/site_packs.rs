@@ -9,6 +9,7 @@
 //! Also exports `pack_auth_catalog_async()` for `routes/auth_sources.rs`.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, require_owner_id,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
@@ -113,11 +114,7 @@ fn bundle_site_pack_dirs(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn parse_pack_file(path: &Path, layer: &'static str) -> Option<LoadedSitePack> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_PACK_FILE_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = read_regular_nofollow_to_string_bounded(path, MAX_PACK_FILE_BYTES as usize).ok()?;
     let raw: Value = serde_json::from_str(&text).ok()?;
     let obj = raw.as_object()?;
     let id = obj.get("id")?.as_str()?.trim().to_owned();
@@ -1840,6 +1837,74 @@ mod tests {
                 "leaked OS permission message: {text}"
             );
             assert!(!text.contains(tmp_str.as_ref()), "leaked path: {text}");
+        }
+    }
+
+    #[test]
+    fn parse_pack_file_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(parse_pack_file(&tmp.path().join("missing.json"), "user").is_none());
+
+        let normal = tmp.path().join("demo.json");
+        std::fs::write(
+            &normal,
+            r#"{"id":"demo_pack","name":"Demo","domains":["example.com"],"operations":[]}"#,
+        )
+        .unwrap();
+        let pack = parse_pack_file(&normal, "user").expect("regular site pack parses");
+        assert_eq!(pack.id, "demo_pack");
+
+        let oversized = tmp.path().join("oversized.json");
+        let prefix =
+            r#"{"id":"demo_pack","name":"Demo","domains":["example.com"],"operations":[],"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(MAX_PACK_FILE_BYTES as usize + 1 - prefix.len() - suffix.len());
+        std::fs::write(&oversized, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(
+            parse_pack_file(&oversized, "user").is_none(),
+            "oversized site pack must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("demo-link.json");
+            std::os::unix::fs::symlink(&normal, &link).unwrap();
+            assert!(
+                parse_pack_file(&link, "user").is_none(),
+                "symlinked site pack must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_pack_file_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pack.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(parse_pack_file(&fifo_bg, "user").is_none());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(is_none) => assert!(is_none, "FIFO site pack must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("parse_pack_file blocked on FIFO");
+            }
         }
     }
 }

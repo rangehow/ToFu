@@ -4352,7 +4352,9 @@ mod stdin_tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready.is_file() {
+        // The shell can run before its parent has registered the interrupt
+        // token. Require both the partial output and an interruptible slot.
+        while !ready.is_file() || !registry.task_has_live_commands("task-intr") {
             assert!(Instant::now() < deadline, "command did not become ready");
             thread::sleep(Duration::from_millis(10));
         }

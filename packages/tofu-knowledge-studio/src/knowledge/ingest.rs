@@ -462,13 +462,45 @@ fn decode_cp1252_byte(b: u8) -> char {
     cow.chars().next().unwrap_or('\u{FFFD}')
 }
 
-fn rtf_multi_nl_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\n{3,}").expect("valid rtf nl regex"))
+/// Maximum RTF control token length enforced by the parser grammar:
+/// `\` + up to 32 ASCII letters + optional `-` + up to 10 ASCII digits + optional space.
+const RTF_MAX_CONTROL_WORD_BYTES: usize = 32;
+const RTF_MAX_CONTROL_ARG_BYTES: usize = 10;
+const RTF_MAX_TOKEN_BYTES: usize =
+    1 + RTF_MAX_CONTROL_WORD_BYTES + 1 + RTF_MAX_CONTROL_ARG_BYTES + 1;
+
+/// Streaming read buffer size matching `ByteSource::read_prefix` / `detect_document_kind`
+/// (`std::io::BufReader` default buffer size).
+const STREAM_READ_CHUNK_BYTES: usize = 8192;
+
+/// Maximum BOM length (UTF-32 LE/BE) and encoded bytes per Unicode scalar value
+/// across UTF-8 (RFC 3629), UTF-16, UTF-32, GB18030, GBK, and Latin-1.
+const MAX_PLAINTEXT_BOM_BYTES: usize = 4;
+const MAX_PLAINTEXT_BYTES_PER_CHAR: usize = 4;
+
+fn is_py_ws(ch: char) -> bool {
+    let mut buf = [0u8; 4];
+    py_trim(ch.encode_utf8(&mut buf)).is_empty()
 }
 
-pub(super) fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
-    let destinations: &[&str] = &[
+struct RtfExtractor {
+    limit: usize,
+    stack: Vec<(usize, bool)>,
+    out: String,
+    out_chars: usize,
+    total_chars: usize,
+    last_non_ws_chars: usize,
+    last_non_ws_byte_len: usize,
+    seen_non_ws: bool,
+    nl_run: u8,
+    truncated: bool,
+    ucskip: usize,
+    curskip: usize,
+    ignorable: bool,
+}
+
+impl RtfExtractor {
+    const DESTINATIONS: &'static [&'static str] = &[
         "fonttbl",
         "colortbl",
         "datastore",
@@ -481,160 +513,251 @@ pub(super) fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
         "footer",
         "fldinst",
     ];
-    let mut stack: Vec<(usize, bool)> = Vec::new();
-    let mut out = String::new();
-    let mut ucskip: usize = 1;
-    let mut curskip: usize = 0;
-    let mut ignorable = false;
 
-    let mut i = 0usize;
-    let len = raw.len();
-    while i < len {
-        let b = raw[i];
-        if b == b'{' {
-            stack.push((ucskip, ignorable));
-            i += 1;
-            continue;
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            stack: Vec::new(),
+            out: String::new(),
+            out_chars: 0,
+            total_chars: 0,
+            last_non_ws_chars: 0,
+            last_non_ws_byte_len: 0,
+            seen_non_ws: false,
+            nl_run: 0,
+            truncated: false,
+            ucskip: 1,
+            curskip: 0,
+            ignorable: false,
         }
-        if b == b'}' {
-            if let Some((u, ig)) = stack.pop() {
-                ucskip = u;
-                ignorable = ig;
+    }
+
+    fn push_char(&mut self, ch: char) {
+        if self.truncated {
+            return;
+        }
+        let ws = is_py_ws(ch);
+        if !self.seen_non_ws {
+            if ws {
+                return;
             }
-            i += 1;
-            continue;
+            self.seen_non_ws = true;
         }
-        if b == b'\r' || b == b'\n' {
-            while i < len && (raw[i] == b'\r' || raw[i] == b'\n') {
+        if ch == '\n' {
+            if self.nl_run >= 2 {
+                return;
+            }
+            self.nl_run += 1;
+        } else {
+            self.nl_run = 0;
+        }
+        self.total_chars = self.total_chars.saturating_add(1);
+        if self.out_chars < self.limit {
+            self.out.push(ch);
+            self.out_chars += 1;
+        }
+        if !ws {
+            self.last_non_ws_chars = self.total_chars;
+            self.last_non_ws_byte_len = self.out.len();
+            if self.last_non_ws_chars > self.limit {
+                self.truncated = true;
+            }
+        }
+    }
+
+    fn feed(&mut self, raw: &[u8], eof: bool) -> usize {
+        let mut i = 0usize;
+        let len = raw.len();
+        let min_avail = if eof { 1 } else { RTF_MAX_TOKEN_BYTES };
+        while !self.truncated && len.saturating_sub(i) >= min_avail {
+            let b = raw[i];
+            if b == b'{' {
+                self.stack.push((self.ucskip, self.ignorable));
                 i += 1;
+                continue;
             }
-            continue;
-        }
-        if b == b'\\' && i + 1 < len {
-            let next = raw[i + 1];
-            // Control word: \\([a-zA-Z]{1,32})(-?\d{1,10})?[ ]?
-            if next.is_ascii_alphabetic() {
-                let w_start = i + 1;
-                let mut p = w_start;
-                while p < len && p - w_start < 32 && raw[p].is_ascii_alphabetic() {
-                    p += 1;
+            if b == b'}' {
+                if let Some((u, ig)) = self.stack.pop() {
+                    self.ucskip = u;
+                    self.ignorable = ig;
                 }
-                let word = std::str::from_utf8(&raw[w_start..p]).unwrap_or("");
-                let lowered = word.to_ascii_lowercase();
-
-                // Optional numeric argument (-?\d{1,10})
-                let mut arg: Option<i64> = None;
-                let num_start = p;
-                if p < len && raw[p] == b'-' {
-                    if p + 1 < len && raw[p + 1].is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            if b == b'\r' || b == b'\n' {
+                while i < len && (raw[i] == b'\r' || raw[i] == b'\n') {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'\\' && i + 1 < len {
+                let next = raw[i + 1];
+                // Control word: \\([a-zA-Z]{1,32})(-?\d{1,10})?[ ]?
+                if next.is_ascii_alphabetic() {
+                    let w_start = i + 1;
+                    let mut p = w_start;
+                    while p < len
+                        && p - w_start < RTF_MAX_CONTROL_WORD_BYTES
+                        && raw[p].is_ascii_alphabetic()
+                    {
                         p += 1;
+                    }
+                    let word = std::str::from_utf8(&raw[w_start..p]).unwrap_or("");
+                    let lowered = word.to_ascii_lowercase();
+
+                    // Optional numeric argument (-?\d{1,10})
+                    let mut arg: Option<i64> = None;
+                    let num_start = p;
+                    if p < len && raw[p] == b'-' {
+                        if p + 1 < len && raw[p + 1].is_ascii_digit() {
+                            p += 1;
+                            let d_start = p;
+                            while p < len
+                                && p - d_start < RTF_MAX_CONTROL_ARG_BYTES
+                                && raw[p].is_ascii_digit()
+                            {
+                                p += 1;
+                            }
+                            arg = std::str::from_utf8(&raw[num_start..p])
+                                .ok()
+                                .and_then(|s| s.parse::<i64>().ok());
+                        }
+                    } else if p < len && raw[p].is_ascii_digit() {
                         let d_start = p;
-                        while p < len && p - d_start < 10 && raw[p].is_ascii_digit() {
+                        while p < len
+                            && p - d_start < RTF_MAX_CONTROL_ARG_BYTES
+                            && raw[p].is_ascii_digit()
+                        {
                             p += 1;
                         }
-                        arg = std::str::from_utf8(&raw[num_start..p])
+                        arg = std::str::from_utf8(&raw[d_start..p])
                             .ok()
                             .and_then(|s| s.parse::<i64>().ok());
                     }
-                } else if p < len && raw[p].is_ascii_digit() {
-                    let d_start = p;
-                    while p < len && p - d_start < 10 && raw[p].is_ascii_digit() {
+                    // Optional single space delimiter
+                    if p < len && raw[p] == b' ' {
                         p += 1;
                     }
-                    arg = std::str::from_utf8(&raw[d_start..p])
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok());
-                }
-                // Optional single space delimiter
-                if p < len && raw[p] == b' ' {
-                    p += 1;
-                }
-                i = p;
+                    i = p;
 
-                if destinations.contains(&lowered.as_str()) {
-                    ignorable = true;
-                } else if lowered == "uc" {
-                    if let Some(v) = arg {
-                        ucskip = v.max(0) as usize;
-                    }
-                } else if lowered == "u" && !ignorable {
-                    if let Some(v) = arg {
-                        let cp = if v < 0 { v + 65536 } else { v };
-                        if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
-                            out.push(ch);
+                    if Self::DESTINATIONS.contains(&lowered.as_str()) {
+                        self.ignorable = true;
+                    } else if lowered == "uc" {
+                        if let Some(v) = arg {
+                            self.ucskip = v.max(0) as usize;
                         }
-                        curskip = ucskip;
+                    } else if lowered == "u" && !self.ignorable {
+                        if let Some(v) = arg {
+                            let cp = if v < 0 { v + 65536 } else { v };
+                            if let Some(ch) = u32::try_from(cp).ok().and_then(char::from_u32) {
+                                self.push_char(ch);
+                            }
+                            self.curskip = self.ucskip;
+                        }
+                    } else if (lowered == "par" || lowered == "line") && !self.ignorable {
+                        self.push_char('\n');
+                    } else if lowered == "tab" && !self.ignorable {
+                        self.push_char('\t');
                     }
-                } else if (lowered == "par" || lowered == "line") && !ignorable {
-                    out.push('\n');
-                } else if lowered == "tab" && !ignorable {
-                    out.push('\t');
+                    continue;
+                }
+
+                // Hex escape: \\'([0-9a-fA-F]{2})
+                if next == b'\''
+                    && i + 3 < len
+                    && raw[i + 2].is_ascii_hexdigit()
+                    && raw[i + 3].is_ascii_hexdigit()
+                {
+                    let hex_str = std::str::from_utf8(&raw[i + 2..i + 4]).unwrap_or("00");
+                    let byte = u8::from_str_radix(hex_str, 16).unwrap_or(0);
+                    i += 4;
+                    if !self.ignorable {
+                        if self.curskip > 0 {
+                            self.curskip -= 1;
+                        } else {
+                            self.push_char(decode_cp1252_byte(byte));
+                        }
+                    }
+                    continue;
+                }
+
+                // Control symbol: \\([^a-zA-Z])
+                let sym = char::from(next);
+                i += 2;
+                if sym == '*' {
+                    self.ignorable = true;
+                } else if !self.ignorable && matches!(sym, '{' | '}' | '\\') {
+                    self.push_char(sym);
+                } else if !self.ignorable && sym == '~' {
+                    self.push_char(' ');
                 }
                 continue;
             }
 
-            // Hex escape: \\'([0-9a-fA-F]{2})
-            if next == b'\''
-                && i + 3 < len
-                && raw[i + 2].is_ascii_hexdigit()
-                && raw[i + 3].is_ascii_hexdigit()
-            {
-                let hex_str = std::str::from_utf8(&raw[i + 2..i + 4]).unwrap_or("00");
-                let byte = u8::from_str_radix(hex_str, 16).unwrap_or(0);
-                i += 4;
-                if !ignorable {
-                    if curskip > 0 {
-                        curskip -= 1;
-                    } else {
-                        out.push(decode_cp1252_byte(byte));
-                    }
-                }
+            // Plain Latin-1 character
+            let ch = char::from(b);
+            i += 1;
+            if self.ignorable {
                 continue;
             }
-
-            // Control symbol: \\([^a-zA-Z])
-            let sym = char::from(next);
-            i += 2;
-            if sym == '*' {
-                ignorable = true;
-            } else if !ignorable && matches!(sym, '{' | '}' | '\\') {
-                out.push(sym);
-            } else if !ignorable && sym == '~' {
-                out.push(' ');
+            if self.curskip > 0 {
+                self.curskip -= 1;
+            } else {
+                self.push_char(ch);
             }
-            continue;
         }
+        i
+    }
 
-        // Plain Latin-1 character
-        let ch = char::from(b);
-        i += 1;
-        if ignorable {
-            continue;
-        }
-        if curskip > 0 {
-            curskip -= 1;
+    fn finish(mut self) -> Value {
+        let mut warnings: Vec<String> = Vec::new();
+        if self.truncated {
+            warnings.push(format!(
+                "Text was truncated to {} characters",
+                format_commas(self.limit as u64)
+            ));
         } else {
-            out.push(ch);
+            self.out.truncate(self.last_non_ws_byte_len);
+        }
+        json!({
+            "text": self.out,
+            "kind": ".rtf",
+            "method": "rtf-local",
+            "warnings": warnings,
+            "pages": 0,
+        })
+    }
+}
+
+pub(super) fn extract_rtf_bytes(raw: &[u8], limit: usize) -> Value {
+    let mut extractor = RtfExtractor::new(limit);
+    extractor.feed(raw, true);
+    extractor.finish()
+}
+
+/// Stream RTF bytes in fixed-size chunks, stopping as soon as more than `limit`
+/// trimmed, newline-collapsed output characters are confirmed (or EOF is reached).
+fn extract_rtf_reader<R: Read>(src: &mut R, limit: usize) -> std::io::Result<Value> {
+    let mut extractor = RtfExtractor::new(limit);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; STREAM_READ_CHUNK_BYTES];
+    let mut eof = false;
+    loop {
+        while !eof && buf.len() < RTF_MAX_TOKEN_BYTES {
+            match src.read(&mut scratch) {
+                Ok(0) => eof = true,
+                Ok(n) => buf.extend_from_slice(&scratch[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let consumed = extractor.feed(&buf, eof);
+        buf.drain(..consumed);
+        if extractor.truncated || eof {
+            break;
         }
     }
-
-    let collapsed = rtf_multi_nl_re().replace_all(&out, "\n\n");
-    let mut text = py_trim(&collapsed).to_owned();
-    let mut warnings: Vec<String> = Vec::new();
-    if text.chars().count() > limit {
-        warnings.push(format!(
-            "Text was truncated to {} characters",
-            format_commas(limit as u64)
-        ));
-        text = char_prefix(&text, limit).to_owned();
-    }
-    json!({
-        "text": text,
-        "kind": ".rtf",
-        "method": "rtf-local",
-        "warnings": warnings,
-        "pages": 0,
-    })
+    Ok(extractor.finish())
 }
 
 fn parse_limit(payload: &Value) -> usize {
@@ -647,11 +770,9 @@ fn parse_limit(payload: &Value) -> usize {
 /// RPC: `knowledge_extract_rtf`
 pub fn op_extract_rtf(payload: &Value) -> StudioResult<Value> {
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let mut raw = Vec::new();
-    src.read_to_end(&mut raw)
-        .map_err(|e| StudioError::os_error(format!("failed to read RTF payload: {e}")))?;
     let limit = parse_limit(payload);
-    Ok(extract_rtf_bytes(&raw, limit))
+    extract_rtf_reader(&mut src, limit)
+        .map_err(|e| StudioError::os_error(format!("failed to read RTF payload: {e}")))
 }
 
 /// Extract the main Word story from a DOCX package using the caller's XML byte budget.
@@ -1139,6 +1260,88 @@ fn dedup_preserve_order(items: Vec<String>) -> Vec<String> {
     out
 }
 
+fn delimited_read_cap(limit: usize) -> Option<usize> {
+    if limit == usize::MAX {
+        return None;
+    }
+    // Two extra scalar slots keep at least `limit + 1` complete Unicode scalar
+    // values even after trimming a split trailing multi-byte sequence, while
+    // staying aligned to 4 bytes for UTF-32/UTF-16.
+    limit
+        .checked_add(2)
+        .and_then(|chars| chars.checked_mul(MAX_PLAINTEXT_BYTES_PER_CHAR))
+        .and_then(|body| body.checked_add(MAX_PLAINTEXT_BOM_BYTES))
+}
+
+fn trim_incomplete_trailing_sequence(raw: &mut Vec<u8>) {
+    if raw.starts_with(b"\xff\xfe\x00\x00") || raw.starts_with(b"\x00\x00\xfe\xff") {
+        let rem = (raw.len() - 4) % 4;
+        raw.truncate(raw.len() - rem);
+        return;
+    }
+    if raw.starts_with(b"\xff\xfe") || raw.starts_with(b"\xfe\xff") {
+        let little_endian = raw.starts_with(b"\xff\xfe");
+        let rem = (raw.len() - 2) % 2;
+        raw.truncate(raw.len() - rem);
+        if raw.len() >= 4 {
+            let tail = &raw[raw.len() - 2..];
+            let unit = if little_endian {
+                u16::from_le_bytes([tail[0], tail[1]])
+            } else {
+                u16::from_be_bytes([tail[0], tail[1]])
+            };
+            if (0xD800..=0xDBFF).contains(&unit) {
+                raw.truncate(raw.len() - 2);
+            }
+        }
+        return;
+    }
+    let bom = if raw.starts_with(b"\xef\xbb\xbf") {
+        3
+    } else {
+        0
+    };
+    match std::str::from_utf8(&raw[bom..]) {
+        Ok(_) => return,
+        Err(err) if err.error_len().is_none() => {
+            raw.truncate(bom + err.valid_up_to());
+            return;
+        }
+        Err(_) => {}
+    }
+    for encoding in [encoding_rs::GB18030, encoding_rs::GBK] {
+        let (_, had_errors) = encoding.decode_without_bom_handling(raw);
+        if !had_errors {
+            return;
+        }
+        for trim in 1..MAX_PLAINTEXT_BYTES_PER_CHAR.min(raw.len()) {
+            let candidate_len = raw.len() - trim;
+            let (_, candidate_errors) = encoding.decode_without_bom_handling(&raw[..candidate_len]);
+            if !candidate_errors {
+                raw.truncate(candidate_len);
+                return;
+            }
+        }
+    }
+}
+
+fn read_bounded_delimited<R: Read>(src: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
+    if let Some(cap) = delimited_read_cap(limit) {
+        let mut raw = Vec::with_capacity(cap.min(STREAM_READ_CHUNK_BYTES));
+        let probe_cap = (cap as u64).saturating_add(1);
+        src.take(probe_cap).read_to_end(&mut raw)?;
+        if raw.len() > cap {
+            raw.truncate(cap);
+            trim_incomplete_trailing_sequence(&mut raw);
+        }
+        Ok(raw)
+    } else {
+        let mut raw = Vec::new();
+        src.read_to_end(&mut raw)?;
+        Ok(raw)
+    }
+}
+
 /// RPC: `knowledge_delimited_text`
 pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
     let kind = payload
@@ -1147,8 +1350,7 @@ pub fn op_delimited_text(payload: &Value) -> StudioResult<Value> {
         .unwrap_or(".csv");
     let limit = parse_limit(payload);
     let mut src = open_payload_source(payload, "path", "bytes_b64")?;
-    let mut raw = Vec::new();
-    src.read_to_end(&mut raw)
+    let raw = read_bounded_delimited(&mut src, limit)
         .map_err(|e| StudioError::os_error(format!("failed to read delimited file: {e}")))?;
 
     Ok(delimited_text_bytes(&raw, kind, limit))
@@ -2189,6 +2391,214 @@ mod tests {
         assert_eq!(
             post_empty.message,
             "No searchable text or visuals could be extracted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_op_delimited_text_and_op_extract_rtf_read_bounded_with_limit() {
+        use std::io::Write;
+        use std::process::Command;
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let run_fifo = |name: &str, prefix: Vec<u8>, fill_byte: u8, total_fill: usize| {
+            let dir = DirGuard(
+                std::env::temp_dir().join(format!("tofu-ingest-{name}-{}", uuid::Uuid::new_v4())),
+            );
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let fifo = dir.0.join("stream");
+            let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(status.success(), "mkfifo failed");
+            let writer_path = fifo.clone();
+            let handle = std::thread::spawn(move || {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&writer_path)
+                    .unwrap();
+                let mut written = 0usize;
+                if f.write_all(&prefix).is_err() {
+                    return written;
+                }
+                written += prefix.len();
+                let chunk = vec![fill_byte; 4096];
+                let mut left = total_fill;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    match f.write(&chunk[..n]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            written += k;
+                            left -= k;
+                        }
+                    }
+                }
+                written
+            });
+            (dir, fifo, handle)
+        };
+
+        let total_fill = 4 * 1024 * 1024usize;
+
+        // 1. op_delimited_text with limit=20 must stop reading far below 4 MiB.
+        let (_csv_dir, csv_fifo, csv_writer) =
+            run_fifo("csv", b"a,b\n1,2\n3,4\n".to_vec(), b'x', total_fill);
+        let csv_res = op_delimited_text(&json!({
+            "path": csv_fifo.to_str().unwrap(),
+            "kind": ".csv",
+            "limit": 20
+        }))
+        .unwrap();
+        let csv_written = csv_writer.join().unwrap();
+        assert!(
+            csv_written < 1024 * 1024,
+            "op_delimited_text drained {csv_written} bytes despite limit=20"
+        );
+        assert!(csv_res["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Text truncated")));
+
+        // 2. op_extract_rtf with limit=11 must skip header group, extract text, and stop far below 4 MiB.
+        let (_rtf_dir, rtf_fifo, rtf_writer) = run_fifo(
+            "rtf",
+            br"{\rtf1{\fonttbl{Arial}}Hello world ".to_vec(),
+            b'a',
+            total_fill,
+        );
+        let rtf_res = op_extract_rtf(&json!({
+            "path": rtf_fifo.to_str().unwrap(),
+            "limit": 11
+        }))
+        .unwrap();
+        let rtf_written = rtf_writer.join().unwrap();
+        assert!(
+            rtf_written < 1024 * 1024,
+            "op_extract_rtf drained {rtf_written} bytes despite limit=11"
+        );
+        assert_eq!(rtf_res["text"], "Hello world");
+        assert_eq!(
+            rtf_res["warnings"],
+            json!(["Text was truncated to 11 characters"])
+        );
+    }
+
+    #[test]
+    fn test_bounded_delimited_and_rtf_reader_edge_cases() {
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            max_chunk: usize,
+            bytes_read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = buf
+                    .len()
+                    .min(self.max_chunk)
+                    .min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        // Delimited text: exact byte cap + UTF-8 multi-byte boundary split must NOT fall back to Latin-1.
+        // 2 ASCII bytes + 40 3-byte CJK chars = 122 bytes; limit=10 -> cap=52 -> 2 + 16*3 + 2 split bytes.
+        let mut utf8_csv = b"a,".to_vec();
+        for _ in 0..40 {
+            utf8_csv.extend_from_slice("七".as_bytes());
+        }
+        let mut r = CountingReader {
+            data: utf8_csv,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let raw = read_bounded_delimited(&mut r, 10).unwrap();
+        assert_eq!(r.bytes_read, 53); // 4 + 4*(10+2) + 1 probe byte
+        let (decoded, warnings) = decode_plaintext_bytes(&raw, 10);
+        assert_eq!(decoded, format!("a,{}", "七".repeat(8)));
+        assert!(
+            !warnings.iter().any(|w| w.contains("latin-1")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w.contains("Text truncated")));
+
+        // UTF-16LE surrogate pair split at cap boundary stays valid UTF-16LE.
+        let mut utf16 = vec![0xFFu8, 0xFE, b'A', 0x00, b',', 0x00];
+        for _ in 0..40 {
+            utf16.extend_from_slice(&[0x3D, 0xD8, 0x00, 0xDE]); // U+1F600
+        }
+        let mut r16 = CountingReader {
+            data: utf16,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let raw16 = read_bounded_delimited(&mut r16, 10).unwrap();
+        assert_eq!(r16.bytes_read, 53);
+        let (dec16, w16) = decode_plaintext_bytes(&raw16, 10);
+        assert_eq!(dec16, format!("A,{}", "😀".repeat(8)));
+        assert!(!w16.iter().any(|w| w.contains("latin-1")), "{w16:?}");
+
+        // RTF streaming matches slice extraction even with 1-byte chunks and trailing whitespace/newlines.
+        let rtf = br"{\rtf1  \par\par\par {\fonttbl{Arial}}a\par\par\par\par b   \u19971?  }";
+        let expected_full = extract_rtf_bytes(rtf, 100);
+        let mut rr = CountingReader {
+            data: rtf.to_vec(),
+            pos: 0,
+            max_chunk: 1,
+            bytes_read: 0,
+        };
+        assert_eq!(extract_rtf_reader(&mut rr, 100).unwrap(), expected_full);
+        assert_eq!(expected_full["text"], "a\n\nb   七");
+        assert_eq!(expected_full["warnings"], json!([]));
+
+        // RTF trailing whitespace alone must not trigger truncation warning.
+        let rtf_ws = br"{\rtf1 Hello          \par\par\par}";
+        let mut rws = CountingReader {
+            data: rtf_ws.to_vec(),
+            pos: 0,
+            max_chunk: 3,
+            bytes_read: 0,
+        };
+        let ws_res = extract_rtf_reader(&mut rws, 5).unwrap();
+        assert_eq!(ws_res["text"], "Hello");
+        assert_eq!(ws_res["warnings"], json!([]));
+
+        // RTF limit=0: whitespace-only is not truncated, non-ws is truncated.
+        assert_eq!(extract_rtf_bytes(br"{\rtf1   }", 0)["warnings"], json!([]));
+        assert_eq!(
+            extract_rtf_bytes(br"{\rtf1  x}", 0)["warnings"],
+            json!(["Text was truncated to 0 characters"])
+        );
+
+        // RTF reader stops after first chunk when limit is exceeded on a large stream.
+        let mut big_rtf = br"{\rtf1 Hello world ".to_vec();
+        big_rtf.resize(128 * 1024, b'z');
+        let mut rbig = CountingReader {
+            data: big_rtf,
+            pos: 0,
+            max_chunk: 4096,
+            bytes_read: 0,
+        };
+        let big_res = extract_rtf_reader(&mut rbig, 5).unwrap();
+        assert_eq!(rbig.bytes_read, 4096);
+        assert_eq!(big_res["text"], "Hello");
+        assert_eq!(
+            big_res["warnings"],
+            json!(["Text was truncated to 5 characters"])
         );
     }
 }

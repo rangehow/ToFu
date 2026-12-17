@@ -167,6 +167,44 @@ mod tests {
     }
 
     #[test]
+    fn worker_registration_preserves_an_unborn_peer_branch() {
+        let tmp = TempDirGuard::new("worker-unborn-").unwrap();
+        let project = tmp.path().join("project");
+        let peer = tmp.path().join("peer");
+        let root = tmp.path().join("workers");
+        let tip = create(&project, &peer, "peer");
+        let linked = tmp.path().join("linked");
+        git(
+            &project,
+            &["worktree", "add", "-b", "linked", linked.to_str().unwrap()],
+        );
+        let branch = "swarm/run/agent";
+        let reference = format!("refs/heads/{branch}");
+        git(&peer, &["symbolic-ref", "HEAD", &reference]);
+        fs::write(peer.join("keep"), "peer data").unwrap();
+        let inventory = || git(&project, &["worktree", "list", "--porcelain", "-z"]);
+        let before = inventory();
+        assert!(git(&project, &["branch", "--list", branch]).is_empty());
+        for (source, base) in [
+            (&project, None),
+            (&project, Some(tip.as_str())),
+            (&linked, None),
+        ] {
+            assert!(super::super::create_worker_lane(
+                source.to_str().unwrap(),
+                branch,
+                base,
+                root.to_str().unwrap(),
+                &HashMap::new(),
+            )
+            .is_err());
+            assert!(git(&project, &["branch", "--list", branch]).is_empty());
+            assert_eq!(inventory(), before);
+            assert_eq!(fs::read(peer.join("keep")).unwrap(), b"peer data");
+        }
+    }
+
+    #[test]
     fn worker_registration_avoids_missing_registered_path() {
         let tmp = TempDirGuard::new("worker-registration-").unwrap();
         let project = tmp.path().join("project");

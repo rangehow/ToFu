@@ -256,8 +256,8 @@ and the source branch are retained.
 ### Worker checkout discovery and admission
 
 **Problem.** Checking one writer enumerated every linked checkout and
-repeated separate Git path queries. A fresh DAG worker also paid for an
-inventory scan before attempting exclusive branch creation.
+repeated separate Git path queries. A worker could attempt branch creation for a
+name already claimed by an unborn HEAD in a different checkout.
 
 **Decision.** The integration reader asks Git for the top level, common
 directory and private Git directory together. Newline-containing paths use
@@ -272,12 +272,19 @@ still search for an existing owned lane. Branch locks retire after the final
 holder or waiter leaves. Coordinator workers pin the base before taking the
 registration lock. Swarm uses the commit returned by lane creation.
 
-Default lane creation previously read the current branch and its commit in
-separate processes. A single `rev-parse` now returns the commit and the full
-branch name before registration. Ambiguous or incomplete replies use the
-original symbolic-ref and verification checks. A detached HEAD still requires
-an explicit base. Each request reads fresh Git state because the branch can
-advance between workers.
+A single `rev-parse` reads the default base and current branch together.
+Ambiguous replies retain the separate symbolic-ref and verification checks.
+A detached HEAD still requires an explicit base.
+
+Workers check branch claims before reserving a directory. Git can otherwise
+create a ref for a different checkout's unborn HEAD before reporting the
+name conflict. For a primary checkout using loose or packed refs,
+`workspace_meta::wt_branch_claimed` reads only the primary and registered
+HEAD files, stopping at a match. Linked projects, reftable storage and
+unrecognized records use Git's NUL-delimited inventory. This read runs
+outside the admin lock. A match skips `worktree add` and its branch helper.
+Git still arbitrates competing creates under the lock. DAG replay requires
+an owned path and a nonzero commit ID.
 
 For `swarm/` and `dag/` names with nonempty components containing only ASCII
 letters, digits, underscores and hyphens, Git validates the name at branch
@@ -290,9 +297,11 @@ batch input. Writing the full input first can deadlock if Git fills its output
 pipe before consuming the remaining requests. The shared blob decoder checks
 the requested object IDs, type, size and framing before applying any file.
 
-**Alternatives considered.** Caching the repository inventory between calls
-could miss external moves or removals. Trusting a forward pointer alone would
-accept a copied `.git` file. Run `bench_integration_writer` in a linked
+**Alternatives considered.** Creating a detached checkout first and attaching
+a new branch later can attach two worktrees to the same unborn name. It
+also leaves a registered checkout on duplicate failure. Caching the inventory
+between calls could miss external moves or removals. Trusting a forward
+pointer alone would accept a copied `.git` file. Run `bench_integration_writer` in a linked
 development checkout with `cargo test --locked --offline --release -p tofu-project --lib bench_integration_writer -- --ignored --nocapture`.
 
 ### Registering worker checkouts

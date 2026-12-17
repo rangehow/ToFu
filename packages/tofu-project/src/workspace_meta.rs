@@ -421,6 +421,46 @@ pub fn wt_is_registered(common_dir: &str, path: &str) -> ProjectResult<bool> {
     Ok(false)
 }
 
+/// Check only HEADs in a primary checkout using Git's files backend.
+/// Other layouts and incomplete records need Git's native inventory.
+pub(crate) fn wt_branch_claimed(top: &Path, reference: &str) -> Option<bool> {
+    let common = top.join(".git");
+    if !fs::symlink_metadata(&common).ok()?.is_dir()
+        || common.join("commondir").try_exists().ok()?
+        || common.join("reftable").try_exists().ok()?
+    {
+        return None;
+    }
+    let claims = |admin: &Path| {
+        let text = read_regular_utf8_bounded(&admin.join("HEAD"), MAX_GIT_POINTER_BYTES)?;
+        let head = text.trim_end();
+        if let Some(name) = head.strip_prefix("ref:") {
+            return Some(name.trim_start() == reference);
+        }
+        (matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(false)
+    };
+    if claims(&common)? {
+        return Some(true);
+    }
+    let registry = common.join("worktrees");
+    match fs::symlink_metadata(&registry) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Ok(meta) if meta.is_dir() => (),
+        _ => return None,
+    }
+    for entry in fs::read_dir(registry).ok()? {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            return None;
+        }
+        if claims(&entry.path())? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn wt_symbolic_ref(head: &Path) -> Option<String> {
     let bytes = read_regular_nofollow_bounded(head, MAX_GIT_POINTER_BYTES).ok()?;
     let text = String::from_utf8_lossy(&bytes);

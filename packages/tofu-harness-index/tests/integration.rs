@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
@@ -765,29 +765,99 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
     );
 }
 
-#[test]
-fn filtered_exact_scan_releases_the_transaction_before_metadata_reads() {
-    use std::cell::RefCell;
+// Like TofuDB, the transaction lends its bytes exclusively to a streaming visitor.
+fn streaming_transaction(kv: MemKv, doc_reads: &RefCell<Vec<String>>) -> impl KvRead + '_ {
     use tofu_harness_index::KvScanVisitor;
 
-    struct Transaction(RefCell<MemKv>);
-    impl KvRead for Transaction {
+    struct Transaction<'a> {
+        kv: RefCell<MemKv>,
+        doc_reads: &'a RefCell<Vec<String>>,
+    }
+    impl KvRead for Transaction<'_> {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
-            self.0
+            if let Some(id) = key.strip_prefix(b"t/acme/docs/doc/") {
+                self.doc_reads
+                    .borrow_mut()
+                    .push(std::str::from_utf8(id).unwrap().to_owned());
+            }
+            self.kv
                 .try_borrow_mut()
                 .map_err(|_| IndexError::Storage("nested transaction read".into()))?
                 .get(key)
         }
 
         fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
-            self.0.borrow_mut().scan_prefix(prefix)
+            self.kv.borrow_mut().scan_prefix(prefix)
         }
 
         fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
-            self.0.borrow_mut().scan_prefix_each(prefix, f)
+            self.kv.borrow_mut().scan_prefix_each(prefix, f)
         }
     }
+    Transaction {
+        kv: RefCell::new(kv),
+        doc_reads,
+    }
+}
 
+#[test]
+fn legacy_bm25_postings_resolve_each_document_once_after_the_scan() {
+    let index = HybridIndex::cosine(IndexScope::for_tenant("acme", "docs").unwrap());
+    let mut kv = MemKv::new();
+    for (id, visible) in [("0", false), ("a", true), ("b", true), ("z", true)] {
+        index
+            .bm25()
+            .upsert_document(
+                &mut kv,
+                id,
+                "alpha beta beta",
+                json!({"visible": visible}),
+                10,
+            )
+            .unwrap();
+    }
+    let mut query = HybridQuery::text("alpha beta", 2);
+    query.metadata_eq.insert("visible".into(), json!(true));
+    let expected = index.search(&kv, &query).unwrap();
+    assert_eq!([&expected[0].doc_id, &expected[1].doc_id], ["a", "b"]);
+
+    // Mix legacy tf-only rows with current postings in the same scan.
+    for (key, mut value) in kv.scan_prefix(b"t/acme/docs/post/").unwrap() {
+        if !key.ends_with(b"\0z") {
+            value.truncate(4);
+            kv.put(key, value).unwrap();
+        }
+    }
+    assert_eq!(
+        index
+            .search_cached(&kv, &HybridReadCache::new(), kv.root_fingerprint(), &query)
+            .unwrap(),
+        expected
+    );
+    let reads = RefCell::default();
+    let tx = streaming_transaction(kv.fork(), &reads);
+    assert_eq!(index.search(&tx, &query).unwrap(), expected);
+    // One read per legacy ID across both terms, including rejected 0. No read for z.
+    assert_eq!(reads.take(), ["0", "a", "b"]);
+
+    // Even rejected legacy records must pass the full term-list validation.
+    let key = b"t/acme/docs/doc/0";
+    let mut truncated = kv.get(key).unwrap().unwrap();
+    truncated.pop();
+    kv.put(key.to_vec(), truncated).unwrap();
+    assert!(matches!(
+        index.search(&streaming_transaction(kv.fork(), &reads), &query),
+        Err(IndexError::Codec(_))
+    ));
+    kv.delete(key).unwrap();
+    assert!(matches!(
+        index.search(&streaming_transaction(kv, &reads), &query),
+        Err(IndexError::Codec(_))
+    ));
+}
+
+#[test]
+fn filtered_exact_scan_releases_the_transaction_before_metadata_reads() {
     let index = HybridIndex::cosine(IndexScope::for_tenant("acme", "docs").unwrap());
     let mut kv = MemKv::new();
     for (id, visible) in [("b", true), ("a", true), ("0", false)] {
@@ -811,7 +881,7 @@ fn filtered_exact_scan_releases_the_transaction_before_metadata_reads() {
         .search_cached(&kv, &HybridReadCache::new(), kv.root_fingerprint(), &query)
         .unwrap();
     let hits = index
-        .search(&Transaction(RefCell::new(kv)), &query)
+        .search(&streaming_transaction(kv, &RefCell::default()), &query)
         .unwrap();
     assert_eq!(hits, expected);
     assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ["a", "b"]);

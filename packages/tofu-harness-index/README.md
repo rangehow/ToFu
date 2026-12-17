@@ -13,6 +13,12 @@ and rejected document IDs. It checks the same filter for any ID BM25 did not
 examine, including candidates beyond the text ranking limit. These decisions
 expire with the query.
 
+Uncached BM25 scores eight-byte postings directly. When a document first
+matches a legacy four-byte posting, BM25 reads its length after the term scan
+releases the transaction and before scoring the next term. It validates the
+full document once and keeps only the search fields in a separate allocation,
+so current postings carry no inline document payload during ranking.
+
 Uncached HNSW search reads each vector at most once per query. Greedy descent
 keeps just the computed distances and missing IDs. Layer zero consumes each
 distance on its first visit, so nodes seen above remain eligible for traversal

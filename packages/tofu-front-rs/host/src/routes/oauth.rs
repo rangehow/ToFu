@@ -1098,13 +1098,10 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
 
 fn read_legacy_agent_id(routes: &NativeRoutes, owner_user_id: i64) -> String {
     let path = routes.config_dir().join("oauth_egress_agents.json");
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return String::new();
-    };
-    if meta.len() as usize > MAX_LEGACY_STORE_BYTES {
-        return String::new();
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::routes::database_panel::read_regular_nofollow_to_string_bounded(
+        &path,
+        MAX_LEGACY_STORE_BYTES,
+    ) else {
         return String::new();
     };
     let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&text) else {
@@ -1646,6 +1643,87 @@ mod tests {
             }
             drop(dir);
             assert!(!path.exists(), "probe workspace must be removed on drop");
+        }
+    }
+
+    #[test]
+    fn read_legacy_agent_id_rejects_symlink_fifo_and_oversized_and_reads_valid() {
+        let make_routes = |data_dir: &Path| {
+            let store = Arc::new(RecordingRoutingStore {
+                calls: Mutex::new(Vec::new()),
+                row: Value::Null,
+            });
+            NativeRoutes::with_store(store).with_data_dir(data_dir)
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let routes = make_routes(tmp.path());
+        assert_eq!(read_legacy_agent_id(&routes, 42), "");
+
+        let cfg = routes.config_dir();
+        std::fs::create_dir_all(&cfg).expect("mkdir config");
+        let legacy_path = cfg.join("oauth_egress_agents.json");
+
+        std::fs::write(&legacy_path, r#"{"42":"agent-alpha"}"#).expect("write valid legacy");
+        assert_eq!(read_legacy_agent_id(&routes, 42), "agent-alpha");
+        assert_eq!(read_legacy_agent_id(&routes, 99), "");
+
+        // Exact MAX_LEGACY_STORE_BYTES succeeds; +1 byte is rejected.
+        let prefix = r#"{"42":"agent-exact"}"#;
+        let mut exact = prefix.as_bytes().to_vec();
+        exact.resize(MAX_LEGACY_STORE_BYTES, b' ');
+        std::fs::write(&legacy_path, &exact).expect("write exact");
+        assert_eq!(read_legacy_agent_id(&routes, 42), "agent-exact");
+
+        exact.push(b' ');
+        std::fs::write(&legacy_path, &exact).expect("write oversized");
+        assert_eq!(read_legacy_agent_id(&routes, 42), "");
+
+        std::fs::remove_file(&legacy_path).expect("remove oversized");
+        std::fs::create_dir(&legacy_path).expect("mkdir legacy");
+        assert_eq!(read_legacy_agent_id(&routes, 42), "");
+        std::fs::remove_dir(&legacy_path).expect("rmdir legacy");
+
+        #[cfg(unix)]
+        {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let outside = tmp.path().join("outside.json");
+            std::fs::write(&outside, r#"{"42":"agent-secret"}"#).expect("write outside");
+            std::os::unix::fs::symlink(&outside, &legacy_path).expect("symlink legacy");
+            assert_eq!(
+                read_legacy_agent_id(&routes, 42),
+                "",
+                "symlink legacy store must be rejected"
+            );
+            std::fs::remove_file(&legacy_path).expect("remove symlink");
+
+            std::os::unix::fs::symlink(tmp.path().join("missing.json"), &legacy_path)
+                .expect("dangling symlink");
+            assert_eq!(read_legacy_agent_id(&routes, 42), "");
+            std::fs::remove_file(&legacy_path).expect("remove dangling symlink");
+
+            let status = std::process::Command::new("mkfifo")
+                .arg(&legacy_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let data_dir = tmp.path().to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let store = Arc::new(RecordingRoutingStore {
+                    calls: Mutex::new(Vec::new()),
+                    row: Value::Null,
+                });
+                let routes = NativeRoutes::with_store(store).with_data_dir(&data_dir);
+                let _ = tx.send(read_legacy_agent_id(&routes, 42));
+            });
+            let result = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("read_legacy_agent_id must not block on FIFO");
+            let _ = handle.join();
+            assert_eq!(result, "");
         }
     }
 }

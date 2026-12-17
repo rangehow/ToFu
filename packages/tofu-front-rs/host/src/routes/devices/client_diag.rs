@@ -7,7 +7,7 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -156,31 +156,81 @@ pub(super) async fn handle_client_diag(
 // ── Wave 4 desktop distribution & mutation handlers ────────────────────
 
 pub(super) fn append_client_diag_line(diag_path: &Path, line: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = diag_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    let parent = diag_path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
     }
-    if let Ok(meta) = fs::symlink_metadata(diag_path) {
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            diag_path,
+            OFlags::CREATE
+                | OFlags::RDWR
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::LOOP => std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "client-diag log must not be a symlink",
-            ));
+            ),
+            rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "client-diag log must be a regular file",
+            ),
+            other => other.into(),
+        })?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        if let Ok(meta) = fs::symlink_metadata(diag_path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "client-diag log must not be a symlink",
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "client-diag log must be a regular file",
+                ));
+            }
         }
-        if meta.len().saturating_add(line.len() as u64) > DIAG_ROTATE_BYTES {
-            let backup = diag_path.with_extension("log.1");
-            let _ = fs::copy(diag_path, &backup);
-            let _ = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(diag_path);
-        }
+        fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .append(true)
+            .open(diag_path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "client-diag log must be a regular file",
+        ));
     }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(diag_path)?;
-    f.write_all(line)?;
-    f.flush()?;
+    if meta.len().saturating_add(line.len() as u64) > DIAG_ROTATE_BYTES {
+        let backup = diag_path.with_extension("log.1");
+        let backup_dir = parent.unwrap_or_else(|| Path::new("."));
+        file.seek(SeekFrom::Start(0))?;
+        let mut staged = tempfile::NamedTempFile::new_in(backup_dir)?;
+        std::io::copy(&mut Read::by_ref(&mut file).take(meta.len()), &mut staged)?;
+        staged.flush()?;
+        staged.persist(&backup).map_err(|err| err.error)?;
+        file.set_len(0)?;
+        #[cfg(not(unix))]
+        file.seek(SeekFrom::End(0))?;
+    }
+    file.write_all(line)?;
+    file.flush()?;
     Ok(())
 }
 
@@ -372,5 +422,124 @@ mod tests {
         let entries = read_client_diag_entries(&log_path, "1", false).expect("read diag entries");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["preview"], "kept");
+    }
+
+    #[test]
+    fn append_client_diag_line_enforces_mode_rejects_specials_and_rotates_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fresh = dir.path().join("fresh.log");
+        append_client_diag_line(&fresh, b"{\"text\":\"one\"}\n").expect("append fresh");
+        assert_eq!(
+            fs::read(&fresh).expect("read fresh"),
+            b"{\"text\":\"one\"}\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&fresh)
+                .expect("stat fresh")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "client-diag log must be created with 0o600");
+        }
+        assert!(
+            !fresh.with_extension("log.1").exists(),
+            "small append must not create backup"
+        );
+
+        let subdir = dir.path().join("as_dir.log");
+        fs::create_dir(&subdir).expect("mkdir");
+        assert!(
+            append_client_diag_line(&subdir, b"x\n").is_err(),
+            "directory target must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            // Live symlink must be rejected without modifying its target.
+            let target = dir.path().join("target.log");
+            fs::write(&target, b"keep\n").expect("write target");
+            let live = dir.path().join("live.log");
+            std::os::unix::fs::symlink(&target, &live).expect("symlink live");
+            let err =
+                append_client_diag_line(&live, b"clobber\n").expect_err("live symlink rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(fs::read(&target).expect("read target"), b"keep\n");
+
+            // Dangling symlink must be rejected without creating its target.
+            let missing_target = dir.path().join("dangling_target.log");
+            let dangling = dir.path().join("dangling.log");
+            std::os::unix::fs::symlink(&missing_target, &dangling).expect("symlink dangling");
+            let err = append_client_diag_line(&dangling, b"clobber\n")
+                .expect_err("dangling symlink rejected");
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(
+                !missing_target.exists(),
+                "dangling symlink target must not be created"
+            );
+
+            // FIFO must be rejected without blocking.
+            let fifo = dir.path().join("pipe.log");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_path = fifo.clone();
+            let (tx, rx) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(append_client_diag_line(&fifo_path, b"pipe\n"));
+            });
+            let fifo_res = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("append_client_diag_line must not block on FIFO");
+            let _ = handle.join();
+            let fifo_err = fifo_res.expect_err("FIFO must be rejected");
+            assert_eq!(fifo_err.kind(), ErrorKind::InvalidInput);
+
+            // Rotation copies the already-open fd into an atomic 0o600 backup,
+            // replaces a pre-planted backup symlink without following it, and
+            // writes the new line to the same truncated inode.
+            let diag = dir.path().join("desktop_client_diag.log");
+            let mut initial = vec![b'a'; DIAG_ROTATE_BYTES as usize];
+            initial[..6].copy_from_slice(b"first\n");
+            let tail = b"\nlast\n";
+            let tail_start = initial.len() - tail.len();
+            initial[tail_start..].copy_from_slice(tail);
+            fs::write(&diag, &initial).expect("write initial diag");
+            let before_ino = fs::symlink_metadata(&diag).expect("stat diag").ino();
+
+            let victim = dir.path().join("victim.log");
+            fs::write(&victim, b"untouched-victim").expect("write victim");
+            let backup = diag.with_extension("log.1");
+            std::os::unix::fs::symlink(&victim, &backup).expect("symlink backup");
+
+            append_client_diag_line(&diag, b"after-rotate\n").expect("rotate diag");
+            assert_eq!(
+                fs::read(&victim).expect("read victim"),
+                b"untouched-victim",
+                "rotation must not follow pre-planted backup symlink"
+            );
+            let backup_meta = fs::symlink_metadata(&backup).expect("stat backup");
+            assert!(!backup_meta.file_type().is_symlink());
+            assert!(backup_meta.is_file());
+            assert_eq!(
+                backup_meta.permissions().mode() & 0o777,
+                0o600,
+                "rotated backup must be 0o600"
+            );
+            assert_eq!(fs::read(&backup).expect("read backup"), initial);
+            assert_eq!(fs::read(&diag).expect("read diag"), b"after-rotate\n");
+            assert_eq!(
+                fs::symlink_metadata(&diag).expect("stat diag after").ino(),
+                before_ino,
+                "rotation must reuse and truncate the open inode"
+            );
+        }
     }
 }

@@ -1036,6 +1036,28 @@ are the same for either choice. See [model routing](MODEL_REGISTRATION.md).
 If the provider rejects the model with a structured regional restriction,
 the job reports `research_document_provider_region_unavailable`. A catalog
 entry alone does not establish availability on the selected deployment.
+The progress view includes a safe availability hint. The native HTTP live
+test uses the owner's configured network policy, restricts routes to the
+requested provider and honors each deployment's output limit. Run it with
+`TOFU_LIVE_DATA_ROOT` pointing to the running installation's data directory,
+`TOFU_LIVE_MODEL=muse-ember-1.1` and `TOFU_LIVE_PROVIDER=opencode_go` using
+`cargo test --locked --offline -p tofu-core-rs --test paper_studio_live_e2e -- --ignored --exact live_paper_studio_ccfa_e2e`.
+This opt-in test sends a synthetic benchmark to the provider and uses paid
+model access. Local OpenCode sessions have separate authorization and
+availability. A document job never switches to that runtime on HTTP failure.
+
+For a separate test of the installed, signed-in OpenCode client, run
+`TOFU_LIVE_MODEL=opencode-go/muse-ember-1.1 cargo test --locked --offline -p tofu-core-rs --test paper_studio_live_e2e -- --ignored --exact live_opencode_acp_paper_opening --nocapture`.
+It sends a constructed ranking reversal through ToFu's OpenCode ACP
+adapter, asks for plain text and an opening diagram, checks the diagram
+against the counts, then compiles with Paper Studio. It requires local TeX
+and prints the scratch output location. This checks one opening only.
+
+Templates own figure numbering. The renderer removes explicit numeric
+caption labels before checking the opening's measurements and preserves
+sentence references. The nonanonymous two-column ACL fallback uses
+the installed `flushend` package when available to balance the final page.
+Pinned styles and anonymous line-numbered drafts retain their own layout.
 
 ## Running the native workflow
 

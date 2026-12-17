@@ -8,16 +8,20 @@
 //! - `POST` `/api/v4/network/proxy-test`
 
 use crate::auth::AuthContext;
+use crate::auth_mode::{is_loopback_ip, AuthMode};
 use crate::routes::capabilities::read_features_flags;
+use crate::routes::http_client::ip_is_public;
 use crate::routes::pricing::load_pricing_data;
 use crate::routes::{
     now_millis, parse_json_body, query_param, require_owner_id, update_json_file_atomic,
-    v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_json_response,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError, NativeRoutes,
+    v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
+    v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized, JsonFileError,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::net::IpAddr;
 use std::sync::OnceLock;
 use tofu_core_utils::cost_experiments::{self, CostExperimentReport};
 use tofu_core_utils::error::CoreUtilsError;
@@ -58,6 +62,29 @@ const PROXY_TEST_FIELDS: [&str; 10] = [
 fn experiments_static_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
     DOC.get_or_init(|| serde_json::from_str(EXPERIMENTS_STATIC_JSON).unwrap_or_else(|_| json!({})))
+}
+
+fn require_admin<'a>(
+    method: &Method,
+    path: &str,
+    principal: Option<&'a AuthContext>,
+    request_id: &str,
+) -> Result<&'a AuthContext, Response<BoxBody>> {
+    if require_owner_id(principal).is_none() {
+        return Err(v4_unauthorized(method, path, request_id));
+    }
+    let Some(ctx) = principal else {
+        return Err(v4_unauthorized(method, path, request_id));
+    };
+    if !ctx.has_scope("admin") {
+        return Err(v4_forbidden(
+            method,
+            "Admin scope required",
+            path,
+            request_id,
+        ));
+    }
+    Ok(ctx)
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -236,7 +263,8 @@ pub(crate) async fn handle(
                 .await
         }
         (&Method::POST, "/api/v4/network/proxy-test") => {
-            handle_network_proxy_test(method, path, headers, body, principal, request_id).await
+            handle_network_proxy_test(routes, method, path, headers, body, principal, request_id)
+                .await
         }
         _ => None,
     }
@@ -364,15 +392,18 @@ async fn handle_get_server_config(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(_owner_id) = require_owner_id(principal) else {
+    let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let is_admin = principal.is_some_and(|ctx| ctx.has_scope("admin"));
     let saved = read_saved_server_config(routes);
 
-    let cost_experiment = match cost_experiments::normalize_config(
-        saved.get("cost_experiment").unwrap_or(&Value::Null),
-        false,
-    ) {
+    let cost_experiment_raw = if is_admin {
+        saved.get("cost_experiment").unwrap_or(&Value::Null)
+    } else {
+        &Value::Null
+    };
+    let cost_experiment = match cost_experiments::normalize_config(cost_experiment_raw, false) {
         Ok(config) => config,
         Err(_) => {
             return Some(v4_internal_error(
@@ -411,32 +442,65 @@ async fn handle_get_server_config(
         .entry("fallback_provider_id".to_owned())
         .or_insert_with(|| Value::String(String::new()));
 
-    let skip_domains: Vec<Value> = saved
-        .get("search")
-        .and_then(Value::as_object)
-        .and_then(|s| s.get("skip_domains"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let search_info = json!({
-        "skip_domains": skip_domains,
-        "gateway": search_gateway_view(routes, &saved),
-        "gateway_catalog": sdoc.get("gateway_catalog").cloned().unwrap_or_else(|| json!({})),
-    });
+    let search_info = if is_admin {
+        let skip_domains: Vec<Value> = saved
+            .get("search")
+            .and_then(Value::as_object)
+            .and_then(|s| s.get("skip_domains"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        json!({
+            "skip_domains": skip_domains,
+            "gateway": search_gateway_view(routes, &saved),
+            "gateway_catalog": sdoc.get("gateway_catalog").cloned().unwrap_or_else(|| json!({})),
+        })
+    } else {
+        json!({
+            "skip_domains": [],
+            "gateway": {
+                "provider": "",
+                "enabled": false,
+                "has_key": false,
+                "key_hint": "",
+                "endpoint": "",
+                "mode": "fallback",
+            },
+            "gateway_catalog": {},
+        })
+    };
 
-    let cfg_path_str = routes
-        .config_dir()
-        .join("server_config.json")
-        .to_string_lossy()
-        .into_owned();
-    let server_info = json!({
-        "Python": "3.12",
-        "Config Path": cfg_path_str,
-        "Model Routing": "/api/v1/model-routing",
-    });
+    let server_info = if is_admin {
+        let cfg_path_str = routes
+            .config_dir()
+            .join("server_config.json")
+            .to_string_lossy()
+            .into_owned();
+        json!({
+            "Python": "3.12",
+            "Config Path": cfg_path_str,
+            "Model Routing": "/api/v1/model-routing",
+        })
+    } else {
+        json!({
+            "Python": "3.12",
+            "Model Routing": "/api/v1/model-routing",
+        })
+    };
 
-    let feishu_info = feishu_config_view(&saved);
-    let proxy_pool = proxy_pool_view(&saved);
+    let feishu_info = if is_admin {
+        feishu_config_view(&saved)
+    } else {
+        json!({
+            "enabled": false,
+            "app_id": "",
+            "app_id_masked": "",
+            "has_secret": false,
+            "allowed_users": [],
+            "connected": false,
+            "status": {"state": "disabled", "detail": ""},
+        })
+    };
 
     let pricing_data = load_pricing_data(routes).await;
     let usd_to_cny = pricing_data
@@ -469,46 +533,70 @@ async fn handle_get_server_config(
             .unwrap_or("default"),
     });
 
-    let saved_pc = saved
-        .get("proxy_config")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let http_proxy = value_as_trimmed_str(saved_pc.get("http_proxy"));
-    let https_proxy = value_as_trimmed_str(saved_pc.get("https_proxy"));
-    let env_http = std::env::var("HTTP_PROXY")
-        .or_else(|_| std::env::var("http_proxy"))
-        .unwrap_or_default();
-    let env_https = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .unwrap_or_default();
-    let proxy_configured = !http_proxy.is_empty()
-        || !https_proxy.is_empty()
-        || !env_http.is_empty()
-        || !env_https.is_empty();
-    let network_info = json!({
-        "http_proxy": http_proxy,
-        "https_proxy": https_proxy,
-        "env_http_proxy": env_http,
-        "env_https_proxy": env_https,
-        "proxy_configured": proxy_configured,
-        "proxy_bypass_domains": saved.get("proxy_bypass_domains").cloned().unwrap_or_else(|| json!([])),
-        "env_proxy_bypass": std::env::var("PROXY_BYPASS_DOMAINS").unwrap_or_default(),
-        "proxy_pool": proxy_pool,
-    });
+    let network_info = if is_admin {
+        let proxy_pool = proxy_pool_view(&saved);
+        let saved_pc = saved
+            .get("proxy_config")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let http_proxy = value_as_trimmed_str(saved_pc.get("http_proxy"));
+        let https_proxy = value_as_trimmed_str(saved_pc.get("https_proxy"));
+        let env_http = std::env::var("HTTP_PROXY")
+            .or_else(|_| std::env::var("http_proxy"))
+            .unwrap_or_default();
+        let env_https = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .unwrap_or_default();
+        let proxy_configured = !http_proxy.is_empty()
+            || !https_proxy.is_empty()
+            || !env_http.is_empty()
+            || !env_https.is_empty();
+        json!({
+            "http_proxy": http_proxy,
+            "https_proxy": https_proxy,
+            "env_http_proxy": env_http,
+            "env_https_proxy": env_https,
+            "proxy_configured": proxy_configured,
+            "proxy_bypass_domains": saved.get("proxy_bypass_domains").cloned().unwrap_or_else(|| json!([])),
+            "env_proxy_bypass": std::env::var("PROXY_BYPASS_DOMAINS").unwrap_or_default(),
+            "proxy_pool": proxy_pool,
+        })
+    } else {
+        json!({
+            "http_proxy": "",
+            "https_proxy": "",
+            "env_http_proxy": "",
+            "env_https_proxy": "",
+            "proxy_configured": false,
+            "proxy_bypass_domains": [],
+            "env_proxy_bypass": "",
+            "proxy_pool": [],
+        })
+    };
 
-    let mt_saved = saved
-        .get("mt_provider")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mt_provider_info = json!({
-        "provider": mt_saved.get("provider").and_then(Value::as_str).unwrap_or("niutrans"),
-        "api_url": mt_saved.get("api_url").and_then(Value::as_str).unwrap_or(""),
-        "api_key": mt_saved.get("api_key").and_then(Value::as_str).unwrap_or(""),
-        "app_id": mt_saved.get("app_id").and_then(Value::as_str).unwrap_or(""),
-        "enabled": mt_saved.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-    });
+    let mt_provider_info = if is_admin {
+        let mt_saved = saved
+            .get("mt_provider")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        json!({
+            "provider": mt_saved.get("provider").and_then(Value::as_str).unwrap_or("niutrans"),
+            "api_url": mt_saved.get("api_url").and_then(Value::as_str).unwrap_or(""),
+            "api_key": mt_saved.get("api_key").and_then(Value::as_str).unwrap_or(""),
+            "app_id": mt_saved.get("app_id").and_then(Value::as_str).unwrap_or(""),
+            "enabled": mt_saved.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        })
+    } else {
+        json!({
+            "provider": "",
+            "api_url": "",
+            "api_key": "",
+            "app_id": "",
+            "enabled": false,
+        })
+    };
 
     let mut context_policy = sdoc
         .get("context")
@@ -516,7 +604,7 @@ async fn handle_get_server_config(
         .cloned()
         .unwrap_or_default();
     let mut per_model_ctx = Map::new();
-    if let Some(owner_id) = require_owner_id(principal) {
+    {
         let mut mr_payload = Map::new();
         mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
         mr_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
@@ -572,12 +660,21 @@ async fn handle_get_server_config(
     // Runtime generation identity + resident capability handshake, so the
     // browser can tell "CLI missing" apart from "engine predates this build"
     // instead of rendering both as an unexplained unavailable state.
-    let runtime_info = json!({
-        "generation": std::env::var("TOFU_RUNTIME_GENERATION").ok().filter(|v| !v.is_empty()),
-        "sourceRevision": std::env::var("TOFU_RUNTIME_SOURCE_REVISION").ok().filter(|v| !v.is_empty()),
-        "antigravityReady": super::oauth::antigravity_turn_ready(routes).await,
-        "opencodeReady": super::oauth::opencode_turn_ready(routes).await,
-    });
+    let runtime_info = if is_admin {
+        json!({
+            "generation": std::env::var("TOFU_RUNTIME_GENERATION").ok().filter(|v| !v.is_empty()),
+            "sourceRevision": std::env::var("TOFU_RUNTIME_SOURCE_REVISION").ok().filter(|v| !v.is_empty()),
+            "antigravityReady": super::oauth::antigravity_turn_ready(routes).await,
+            "opencodeReady": super::oauth::opencode_turn_ready(routes).await,
+        })
+    } else {
+        json!({
+            "generation": Value::Null,
+            "sourceRevision": Value::Null,
+            "antigravityReady": false,
+            "opencodeReady": false,
+        })
+    };
 
     let payload = json!({
         "providers": [],
@@ -623,8 +720,8 @@ async fn handle_post_server_config(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
+    if let Err(resp) = require_admin(method, path, principal, request_id) {
+        return Some(resp);
     }
     let data = match parse_json_body(
         body,
@@ -993,7 +1090,129 @@ async fn handle_post_server_config(
     }
 }
 
+enum ProxyHostCheck {
+    Allowed,
+    ResolveDns { host: String, port: u16 },
+    Invalid(&'static str),
+    Blocked,
+}
+
+fn clean_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn is_loopback_hostname(host_clean: &str) -> bool {
+    host_clean == "localhost" || host_clean.ends_with(".localhost")
+}
+
+fn is_reserved_internal_hostname(host_clean: &str) -> bool {
+    host_clean.ends_with(".local")
+        || host_clean.ends_with(".internal")
+        || host_clean.ends_with(".home.arpa")
+}
+
+/// Validate a proxy URL against outbound SSRF policy:
+/// - Only `http`, `https`, `socks5`, `socks5h` with no path/query/fragment and non-zero port.
+/// - Loopback (`localhost` / `*.localhost` / `127.0.0.0/8` / `::1`) is allowed only for a
+///   host-level personal admin (`tenant_id.is_none()`) in `Open` or `Private` mode so local
+///   proxies such as `http://127.0.0.1:17890` (`mihomo`) remain testable.
+/// - All other non-public IPs (RFC1918, link-local / cloud metadata `169.254.0.0/16`,
+///   `0.0.0.0`, CGNAT, ULA, multicast, broadcast) and internal host suffixes are blocked.
+fn check_proxy_url_policy(parsed: &url::Url, allow_loopback: bool) -> ProxyHostCheck {
+    if !(parsed.path().is_empty() || parsed.path() == "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return ProxyHostCheck::Invalid(
+            "proxy-test: proxy url must not include a path, query, or fragment",
+        );
+    }
+    if parsed.port() == Some(0) {
+        return ProxyHostCheck::Invalid("proxy-test: proxy port must be between 1 and 65535");
+    }
+    let Some(host) = parsed.host_str() else {
+        return ProxyHostCheck::Invalid("proxy-test: proxy url missing host");
+    };
+    let host_clean = clean_host(host);
+    if host_clean.is_empty() {
+        return ProxyHostCheck::Invalid("proxy-test: proxy url missing host");
+    }
+    if is_loopback_hostname(&host_clean) {
+        return if allow_loopback {
+            ProxyHostCheck::Allowed
+        } else {
+            ProxyHostCheck::Blocked
+        };
+    }
+    if is_reserved_internal_hostname(&host_clean) {
+        return ProxyHostCheck::Blocked;
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if ip_is_public(ip) || (allow_loopback && is_loopback_ip(ip)) {
+            return ProxyHostCheck::Allowed;
+        }
+        return ProxyHostCheck::Blocked;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(1080);
+    ProxyHostCheck::ResolveDns {
+        host: host_clean,
+        port,
+    }
+}
+
+fn probe_target_is_public_https(target: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(target) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_clean = clean_host(host);
+    if host_clean.is_empty()
+        || is_loopback_hostname(&host_clean)
+        || is_reserved_internal_hostname(&host_clean)
+    {
+        return false;
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        return ip_is_public(ip);
+    }
+    true
+}
+
+fn redact_proxy_url(parsed: &url::Url, scheme_lower: &str) -> String {
+    let host = parsed.host_str().unwrap_or("");
+    match parsed.port() {
+        Some(port) => format!("{scheme_lower}://{host}:{port}"),
+        None => format!("{scheme_lower}://{host}"),
+    }
+}
+
+fn classify_proxy_probe_error(err: &reqwest::Error) -> (&'static str, &'static str, &'static str) {
+    if err.is_timeout() {
+        ("timeout", "timeout", "Proxy probe timed out")
+    } else if err.is_connect() {
+        ("network_error", "connect_failed", "Proxy connection failed")
+    } else if err.is_request() {
+        ("network_error", "request_failed", "Proxy request failed")
+    } else {
+        (
+            "network_error",
+            "network_error",
+            "Proxy network probe failed",
+        )
+    }
+}
+
 async fn handle_network_proxy_test(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1001,17 +1220,20 @@ async fn handle_network_proxy_test(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
+    let ctx = match require_admin(method, path, principal, request_id) {
+        Ok(ctx) => ctx,
+        Err(resp) => return Some(resp),
+    };
     let data = match parse_json_body(body, headers, false, false, Some(&PROXY_TEST_FIELDS)) {
         Ok(m) => m,
         Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
     };
     let url = value_as_trimmed_str(data.get("url"));
     if url.is_empty() {
-        return Some(v4_bad_request(
+        return Some(v4_problem_with_code(
             method,
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_url",
             "proxy-test: proxy entry requires a url",
             path,
             request_id,
@@ -1023,8 +1245,10 @@ async fn handle_network_proxy_test(
         || lower.starts_with("socks5://")
         || lower.starts_with("socks5h://"))
     {
-        return Some(v4_bad_request(
+        return Some(v4_problem_with_code(
             method,
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_scheme",
             "proxy-test: unsupported proxy scheme (use http://, https://, socks5://, or socks5h://)",
             path,
             request_id,
@@ -1037,35 +1261,155 @@ async fn handle_network_proxy_test(
         scope.as_str()
     };
     if !matches!(scope, "subscription" | "global" | "search") {
-        return Some(v4_bad_request(
+        return Some(v4_problem_with_code(
             method,
-            &format!("proxy-test: invalid scope '{scope}'"),
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_scope",
+            "proxy-test: invalid scope (use subscription, global, or search)",
             path,
             request_id,
         ));
     }
-    let parsed = match url::Url::parse(&url) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return Some(v4_bad_request(
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "invalid_proxy_url",
+            "proxy-test: invalid proxy url",
+            path,
+            request_id,
+        ));
+    };
+    let allow_loopback = ctx.tenant_id.is_none()
+        && matches!(
+            routes.auth_mode_state().mode,
+            AuthMode::Open | AuthMode::Private
+        );
+    let resolve_host = match check_proxy_url_policy(&parsed, allow_loopback) {
+        ProxyHostCheck::Allowed => None,
+        ProxyHostCheck::ResolveDns { host, port } => Some((host, port)),
+        ProxyHostCheck::Invalid(detail) => {
+            return Some(v4_problem_with_code(
                 method,
-                &format!("proxy-test: unparseable url ({error})"),
+                StatusCode::BAD_REQUEST,
+                "invalid_proxy_url",
+                detail,
+                path,
+                request_id,
+            ));
+        }
+        ProxyHostCheck::Blocked => {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::BAD_REQUEST,
+                "proxy_host_blocked",
+                "proxy-test: proxy host is blocked by outbound network policy",
                 path,
                 request_id,
             ));
         }
     };
     // Upgrade `socks5://` to `socks5h://` so DNS resolves on the proxy side.
+    let scheme_lower = if parsed.scheme().eq_ignore_ascii_case("socks5") {
+        "socks5h"
+    } else {
+        parsed.scheme()
+    };
     let probe_proxy_url = if parsed.scheme().eq_ignore_ascii_case("socks5") {
-        url.replacen("socks5://", "socks5h://", 1)
+        if let Some((_, rest)) = url.split_once("://") {
+            format!("socks5h://{rest}")
+        } else {
+            url.clone()
+        }
     } else {
         url.clone()
     };
+    let redacted_proxy = redact_proxy_url(&parsed, scheme_lower);
     let probe_target = match scope {
         "search" => "https://www.bing.com/robots.txt",
         "global" => "https://connectivitycheck.gstatic.com/generate_204",
         _ => "https://api.openai.com/",
     };
+    if !probe_target_is_public_https(probe_target) {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "invalid_probe_target",
+            "proxy-test: probe target must be a public HTTPS endpoint",
+            path,
+            request_id,
+        ));
+    }
+    let started = std::time::Instant::now();
+    let mut pinned_proxy_addrs: Option<(String, Vec<std::net::SocketAddr>)> = None;
+    if let Some((host, port)) = resolve_host {
+        let lookup = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await;
+        match lookup {
+            Ok(Ok(addrs)) => {
+                let mut resolved = Vec::new();
+                for addr in addrs {
+                    if !ip_is_public(addr.ip()) {
+                        return Some(v4_problem_with_code(
+                            method,
+                            StatusCode::BAD_REQUEST,
+                            "proxy_host_blocked",
+                            "proxy-test: proxy host resolves to a blocked address",
+                            path,
+                            request_id,
+                        ));
+                    }
+                    resolved.push(addr);
+                }
+                if resolved.is_empty() {
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "results": [{
+                                "label": scope,
+                                "target": probe_target,
+                                "proxy": redacted_proxy,
+                                "verdict": "network_error",
+                                "status": 0,
+                                "latency_ms": started.elapsed().as_millis() as i64,
+                                "error_code": "dns_resolution_failed",
+                                "error": "Proxy hostname could not be resolved",
+                            }],
+                            "any_ok": false,
+                            "scope": scope,
+                        }),
+                        request_id,
+                    ));
+                }
+                pinned_proxy_addrs = Some((host.clone(), resolved));
+            }
+            Ok(Err(_)) | Err(_) => {
+                return Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "results": [{
+                            "label": scope,
+                            "target": probe_target,
+                            "proxy": redacted_proxy,
+                            "verdict": "network_error",
+                            "status": 0,
+                            "latency_ms": started.elapsed().as_millis() as i64,
+                            "error_code": "dns_resolution_failed",
+                            "error": "Proxy hostname could not be resolved",
+                        }],
+                        "any_ok": false,
+                        "scope": scope,
+                    }),
+                    request_id,
+                ));
+            }
+        }
+    }
     let username = value_as_trimmed_str(data.get("username"));
     let password = value_as_trimmed_str(data.get("password"));
     let (auth_user, auth_pass) = if !username.is_empty() || !password.is_empty() {
@@ -1079,45 +1423,57 @@ async fn handle_network_proxy_test(
         }
     };
     crate::ensure_tls_crypto_provider();
-    let started = std::time::Instant::now();
-    let (verdict, status, error) = match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
-        let proxy = if !auth_user.is_empty() || !auth_pass.is_empty() {
-            proxy.basic_auth(&auth_user, &auth_pass)
-        } else {
-            proxy
-        };
-        reqwest::Client::builder()
-            .proxy(proxy)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-    }) {
-        Err(err) => ("invalid_proxy", 0, err.to_string()),
-        Ok(client) => match client.head(probe_target).send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16() as i64;
-                if code == 407 {
-                    (
-                        "proxy_auth_required",
-                        407,
-                        "Proxy requires authentication (HTTP 407)".to_owned(),
-                    )
-                } else if (200..500).contains(&code) {
-                    ("ok", code, String::new())
-                } else {
-                    (
-                        "upstream_error",
-                        code,
-                        format!("Proxy tunnel returned HTTP {code}"),
-                    )
-                }
+    let (verdict, status, error_code, error) =
+        match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
+            let proxy = if !auth_user.is_empty() || !auth_pass.is_empty() {
+                proxy.basic_auth(&auth_user, &auth_pass)
+            } else {
+                proxy
+            };
+            let mut builder = reqwest::Client::builder()
+                .proxy(proxy)
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never());
+            if let Some((ref host, ref addrs)) = pinned_proxy_addrs {
+                builder = builder.resolve_to_addrs(host, addrs);
             }
-            Err(err) if err.is_timeout() => ("timeout", 0, format!("Proxy probe timed out: {err}")),
-            Err(err) => ("network_error", 0, err.to_string()),
-        },
-    };
+            builder.build()
+        }) {
+            Err(_) => (
+                "invalid_proxy",
+                0,
+                Some("invalid_proxy"),
+                "Invalid proxy configuration".to_owned(),
+            ),
+            Ok(client) => match client.head(probe_target).send().await {
+                Ok(resp) => {
+                    let code = resp.status().as_u16() as i64;
+                    if code == 407 {
+                        (
+                            "proxy_auth_required",
+                            407,
+                            Some("proxy_auth_required"),
+                            "Proxy requires authentication (HTTP 407)".to_owned(),
+                        )
+                    } else if (200..500).contains(&code) {
+                        ("ok", code, None, String::new())
+                    } else {
+                        (
+                            "upstream_error",
+                            code,
+                            Some("upstream_error"),
+                            format!("Proxy tunnel returned HTTP {code}"),
+                        )
+                    }
+                }
+                Err(err) => {
+                    let (verdict, code, message) = classify_proxy_probe_error(&err);
+                    (verdict, 0, Some(code), message.to_owned())
+                }
+            },
+        };
     let latency_ms = started.elapsed().as_millis() as i64;
     let ok = verdict == "ok";
     Some(v4_json_response(
@@ -1127,10 +1483,11 @@ async fn handle_network_proxy_test(
             "results": [{
                 "label": scope,
                 "target": probe_target,
-                "proxy": probe_proxy_url,
+                "proxy": redacted_proxy,
                 "verdict": verdict,
                 "status": status,
                 "latency_ms": latency_ms,
+                "error_code": error_code,
                 "error": error,
             }],
             "any_ok": ok,
@@ -1138,4 +1495,450 @@ async fn handle_network_proxy_test(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{local_admin_context, AuthContext};
+    use crate::auth_mode::AuthModeState;
+    use crate::authz::{self, AuthDecision};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use crate::storage_auth::{AuthError, AuthGate, CredentialValidator, GateDecision};
+    use http_body_util::BodyExt;
+    use std::collections::{BTreeSet, HashMap};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    struct MapValidator(HashMap<&'static str, AuthContext>);
+    impl CredentialValidator for MapValidator {
+        fn validate(&self, token: &str) -> Result<Option<AuthContext>, AuthError> {
+            Ok(self.0.get(token).cloned())
+        }
+    }
+
+    fn principal(scopes: &[&str], tenant_id: Option<&str>) -> AuthContext {
+        AuthContext {
+            key_id: "k".into(),
+            name: "u".into(),
+            scopes: scopes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: tenant_id.map(str::to_owned),
+        }
+    }
+
+    fn routes_with_mode(dir: &std::path::Path, mode: AuthMode) -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(Arc::new(StubStore))
+            .with_data_dir(dir)
+            .with_auth_mode_provider(Arc::new(move || AuthModeState {
+                mode,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }))
+    }
+
+    async fn read_json_resp(resp: Response<BoxBody>) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn json_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn admin_authz_gate_and_server_config_redaction_work_in_private_and_open_modes() {
+        let member = principal(&["chat", "capabilities", "providers"], None);
+        let admin = principal(&["admin"], None);
+        let open = local_admin_context();
+
+        for (method, path) in [
+            ("POST", "/api/v4/server-config"),
+            ("POST", "/api/v4/network/proxy-test"),
+            ("POST", "/api/v4/site-packs"),
+            ("DELETE", "/api/v4/site-packs/demo_pack"),
+            ("POST", "/api/v4/browser/open-extensions"),
+        ] {
+            assert_eq!(
+                authz::decide(method, path, Some(&member)),
+                AuthDecision::Forbidden {
+                    missing_scope: "admin".into()
+                },
+                "{method} {path} must reject non-admin"
+            );
+            assert_eq!(
+                authz::decide(method, path, Some(&admin)),
+                AuthDecision::Allow,
+                "{method} {path} must admit admin"
+            );
+            assert_eq!(
+                authz::decide(method, path, Some(&open)),
+                AuthDecision::Allow,
+                "{method} {path} must admit open mode"
+            );
+        }
+        assert_eq!(
+            authz::decide("GET", "/api/v4/site-packs", Some(&member)),
+            AuthDecision::Allow
+        );
+        assert_eq!(
+            authz::decide("GET", "/api/v4/server-config", Some(&member)),
+            AuthDecision::Allow
+        );
+
+        let mut tokens = HashMap::new();
+        tokens.insert("tofu_live_member", member.clone());
+        tokens.insert("tofu_admin_root", admin.clone());
+        let validator = Arc::new(MapValidator(tokens));
+        let private_gate = AuthGate::with_policy(validator.clone(), AuthMode::Private, false);
+        let open_gate = AuthGate::with_policy(validator, AuthMode::Open, false);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 44444));
+        let mut member_hdr = HeaderMap::new();
+        member_hdr.insert(
+            http::header::AUTHORIZATION,
+            "Bearer tofu_live_member".parse().unwrap(),
+        );
+        assert_eq!(
+            private_gate
+                .authorize(
+                    &member_hdr,
+                    "POST",
+                    "/api/v4/server-config",
+                    None,
+                    peer,
+                    "127.0.0.1:15000"
+                )
+                .await,
+            GateDecision::Forbidden {
+                missing_scope: "admin".into()
+            }
+        );
+        assert!(matches!(
+            open_gate
+                .authorize(
+                    &HeaderMap::new(),
+                    "POST",
+                    "/api/v4/server-config",
+                    None,
+                    peer,
+                    "127.0.0.1:15000"
+                )
+                .await,
+            GateDecision::Allow(Some(ctx)) if ctx.via_open_mode
+        ));
+
+        // Defensive handler checks + GET /api/v4/server-config non-admin redaction.
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = routes_with_mode(tmp.path(), AuthMode::Private);
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        std::fs::write(
+            routes.config_dir().join("server_config.json"),
+            serde_json::to_vec(&json!({
+                "feishu": {"app_id": "cli_secret_9999", "app_secret": "fs_sec"},
+                "mt_provider": {"provider": "niutrans", "api_key": "mt_secret_key", "api_url": "https://mt.example", "enabled": true},
+                "proxy_pool": [{"id": "p1", "url": "http://127.0.0.1:17890", "scope": "global", "enabled": true}],
+                "search": {"skip_domains": ["secret.internal"], "gateway": {"id": "gw", "endpoint": "https://gw.example", "enabled": true}},
+                "presets": {"opus": "gpt-6"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (st, _) = read_json_resp(
+            handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/server-config",
+                None,
+                &json_headers(),
+                br#"{"hidden_models":["x"]}"#,
+                Some(&member),
+                "r-post-member",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, member_cfg) = read_json_resp(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&member),
+                "r-get-member",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let d = &member_cfg["data"];
+        assert!(d["server_info"].get("Config Path").is_none());
+        assert_eq!(d["mt_provider"]["api_key"], "");
+        assert_eq!(d["feishu"]["app_id"], "");
+        assert_eq!(d["network"]["proxy_pool"], json!([]));
+        assert_eq!(d["search"]["skip_domains"], json!([]));
+        assert_eq!(d["search"]["gateway"]["endpoint"], "");
+        assert_eq!(d["presets"]["opus"], "gpt-6");
+
+        let (st, admin_cfg) = read_json_resp(
+            handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/server-config",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&admin),
+                "r-get-admin",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(admin_cfg["data"]["server_info"]["Config Path"].is_string());
+        assert_eq!(admin_cfg["data"]["mt_provider"]["api_key"], "mt_secret_key");
+        assert_eq!(admin_cfg["data"]["feishu"]["app_id_masked"], "***9999");
+        assert_eq!(
+            admin_cfg["data"]["network"]["proxy_pool"][0]["url"],
+            "http://127.0.0.1:17890"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_test_blocks_ssrf_invalid_inputs_and_returns_closed_error_codes() {
+        assert!(probe_target_is_public_https("https://api.openai.com/"));
+        assert!(!probe_target_is_public_https("http://api.openai.com/"));
+        assert!(!probe_target_is_public_https("https://127.0.0.1/"));
+        assert!(!probe_target_is_public_https(
+            "https://169.254.169.254/latest/meta-data/"
+        ));
+        assert!(!probe_target_is_public_https(
+            "https://metadata.google.internal/"
+        ));
+        assert!(!probe_target_is_public_https(
+            "https://user:pass@api.openai.com/"
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let private_routes = routes_with_mode(tmp.path(), AuthMode::Private);
+        let multi_routes = routes_with_mode(tmp.path(), AuthMode::MultiUser);
+        let member = principal(&["chat"], None);
+        let admin = principal(&["admin"], None);
+        let tenant_admin = principal(&["admin"], Some("tenant-a"));
+        let hdrs = json_headers();
+
+        // Non-admin -> 403
+        let (st, _) = read_json_resp(
+            handle(
+                &private_routes,
+                &Method::POST,
+                "/api/v4/network/proxy-test",
+                None,
+                &hdrs,
+                br#"{"url":"http://127.0.0.1:17890"}"#,
+                Some(&member),
+                "r-member",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Caller-supplied `target`, invalid schemes, path/query, port 0, and blocked SSRF hosts -> 400
+        for (label, routes, actor, payload) in [
+            (
+                "unknown target field",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://127.0.0.1:17890","target":"http://169.254.169.254/"}"#,
+            ),
+            (
+                "file scheme",
+                &private_routes,
+                &admin,
+                r#"{"url":"file:///etc/passwd"}"#,
+            ),
+            (
+                "gopher scheme",
+                &private_routes,
+                &admin,
+                r#"{"url":"gopher://127.0.0.1:70"}"#,
+            ),
+            (
+                "path in proxy",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://127.0.0.1:17890/admin"}"#,
+            ),
+            (
+                "query in proxy",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://127.0.0.1:17890?a=1"}"#,
+            ),
+            (
+                "port zero",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://127.0.0.1:0"}"#,
+            ),
+            (
+                "imds ipv4",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://169.254.169.254:80"}"#,
+            ),
+            (
+                "imds mapped ipv6",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://[::ffff:169.254.169.254]:80"}"#,
+            ),
+            (
+                "rfc1918 10/8",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://10.0.0.1:8080"}"#,
+            ),
+            (
+                "rfc1918 192.168",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://192.168.1.1:8080"}"#,
+            ),
+            (
+                "unspecified",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://0.0.0.0:8080"}"#,
+            ),
+            (
+                "internal suffix",
+                &private_routes,
+                &admin,
+                r#"{"url":"http://metadata.google.internal:80"}"#,
+            ),
+            (
+                "tenant loopback",
+                &private_routes,
+                &tenant_admin,
+                r#"{"url":"http://127.0.0.1:17890"}"#,
+            ),
+            (
+                "multi-user loopback",
+                &multi_routes,
+                &admin,
+                r#"{"url":"http://127.0.0.1:17890"}"#,
+            ),
+        ] {
+            let (st, body) = read_json_resp(
+                handle(
+                    routes,
+                    &Method::POST,
+                    "/api/v4/network/proxy-test",
+                    None,
+                    &hdrs,
+                    payload.as_bytes(),
+                    Some(actor),
+                    "r-bad",
+                )
+                .await
+                .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {body}");
+        }
+
+        // Personal admin targeting a closed loopback port passes SSRF validation,
+        // redacts embedded proxy credentials, and returns closed error codes (no raw OS/reqwest text).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let body_str = format!(
+            r#"{{"url":"http://alice:super-secret-pw@127.0.0.1:{closed_port}","scope":"global"}}"#
+        );
+        let (st, resp_body) = read_json_resp(
+            handle(
+                &private_routes,
+                &Method::POST,
+                "/api/v4/network/proxy-test",
+                None,
+                &hdrs,
+                body_str.as_bytes(),
+                Some(&admin),
+                "r-closed",
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{resp_body}");
+        assert_eq!(resp_body["data"]["any_ok"], false);
+        let row = &resp_body["data"]["results"][0];
+        assert_eq!(row["proxy"], format!("http://127.0.0.1:{closed_port}"));
+        assert_eq!(row["verdict"], "network_error");
+        let err_code = row["error_code"].as_str().unwrap_or("");
+        assert!(
+            matches!(
+                err_code,
+                "connect_failed" | "request_failed" | "network_error"
+            ),
+            "unexpected error_code: {err_code}"
+        );
+        let raw_text = resp_body.to_string();
+        assert!(
+            !raw_text.contains("super-secret-pw"),
+            "proxy password leaked"
+        );
+        assert!(
+            !raw_text.contains("Connection refused"),
+            "raw OS error leaked: {raw_text}"
+        );
+        assert!(
+            !raw_text.contains("tcp connect error"),
+            "raw reqwest error leaked: {raw_text}"
+        );
+        assert!(
+            !raw_text.contains("error sending request"),
+            "raw reqwest error leaked: {raw_text}"
+        );
+    }
 }

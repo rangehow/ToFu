@@ -42,12 +42,12 @@ ToFu brings task execution and review into one workspace.
 
 ## Self-Hosted & Commercial Editions (ToC + ToB)
 
-> **Open-source guarantee:** Building and self-hosting from this MIT repository runs in **`SelfHosted` (unrestricted)** mode by default — all local capabilities unlocked, unlimited devices, zero paywalls. Commercial tier enforcement applies only to official commercial distributions carrying `TOFU_LICENSE_PUBLIC_KEYS`. See [Commercialization & China ToC/ToB GTM](docs/COMMERCIALIZATION.md).
+> **Open-source guarantee:** Building and self-hosting from this MIT repository runs in **`SelfHosted` (unrestricted)** mode by default — all local capabilities unlocked, unlimited devices, zero paywalls. Commercial builds pin verification keys at compile time with `TOFU_DISTRIBUTION_PUBLIC_KEYS`. Merchant-hosted services check subscriptions separately. See [Commercialization & China ToC/ToB GTM](docs/COMMERCIALIZATION.md).
 
 | Edition | Best for | Pricing (Global / China) | Highlights |
 |---|---|---|---|
 | **Self-Hosted (MIT Source)** | Developers, researchers & contributors building from source | **$0 / ¥0 forever** | Unrestricted local workspace, unlimited devices, native Rust runtime & TypeScript SDK |
-| **Studio Pro** | Researchers and individuals | Early bird $99 / ¥199 per year, standard $149 / ¥299, $19 / ¥39 for 30 days, verified students ¥99 per year | Commercial edition with setup assistance, offline activation, up to five devices and clean exports. Bring your own models |
+| **Studio Pro** | Individuals delivering client presentations, proposals and research briefs | Early bird $99 / ¥199 per year, standard $149 / ¥299, $19 / ¥39 for 30 days, verified students ¥99 per year | Commercial edition with setup assistance, offline activation, up to five devices and clean exports. Bring your own models |
 | **Research Lab** | Labs and departments | $2,900 / ¥19,800 annually for 25 seats or $7,200 / ¥49,800 for 100 seats | 14-day pilot for 25 seats and a [printable budget brief](site/lab-brief.html) |
 | **Private team deployment** | R&D and consulting teams | From $8,900 / ¥58,000 per year | Scope model gateways, sign-in and messaging integrations per deployment |
 

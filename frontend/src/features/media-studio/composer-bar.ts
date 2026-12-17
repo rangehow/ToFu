@@ -121,6 +121,12 @@ interface PollEntry {
   generation: number;
 }
 
+function defaultInputRoleForModality(modality: MediaModality): MediaInputRole {
+  if (modality === 'video') return 'first_frame';
+  if (modality === 'music' || modality === 'speech') return 'source_audio';
+  return 'reference_image';
+}
+
 function svgIconTemplate(paths: readonly string[], size = 14): TemplateResult {
   return html`<svg
     width=${size}
@@ -325,12 +331,15 @@ export class UnifiedMediaStudioController {
     if (filter) this.state.galleryFilter = filter;
     this.state.galleryOpen = true;
     this.ensureGlobalListeners();
+    this.ensurePushSubscription();
     this.ensureGalleryModal();
     this.renderGallery();
     if (this.galleryOverlay) {
       this.galleryOverlay.classList.add('is-open');
     }
-    void this.refreshJobs();
+    void this.refreshJobs().catch((err) => {
+      this.handleBackgroundRequestError('refreshJobs', err);
+    });
   }
 
   closeGallery(): void {
@@ -343,12 +352,13 @@ export class UnifiedMediaStudioController {
     const safeUrl = payload.assetUrl ? sanitizeMediaCardUrl(payload.assetUrl) : '';
     const hasPrompt = Boolean(payload.prompt?.trim());
     if (!safeUrl && !payload.assetId && !hasPrompt) return;
-    const targetModality: MediaModality = payload.modality === 'video' ? 'video' : 'image';
+    const targetModality: MediaModality = payload.modality && MODALITY_ORDER.includes(payload.modality)
+      ? payload.modality
+      : 'image';
     this.ports.enterCreativeMode?.();
     this.setModality(targetModality);
     if (safeUrl || payload.assetId) {
-      const role: MediaInputRole = payload.role
-        ?? (targetModality === 'video' ? 'first_frame' : 'reference_image');
+      const role: MediaInputRole = payload.role ?? defaultInputRoleForModality(targetModality);
       this.addInputRef({
         role,
         asset_id: payload.assetId,
@@ -422,7 +432,9 @@ export class UnifiedMediaStudioController {
 
   remixFromCard(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     this.ports.enterCreativeMode?.();
-    const targetModality: MediaModality = card.modality === 'video' ? 'video' : 'image';
+    const targetModality: MediaModality = MODALITY_ORDER.includes(card.modality)
+      ? card.modality
+      : 'image';
     this.setModality(targetModality);
     if (card.modelId) {
       this.selectModel(card.modelId, card.providerId || '');
@@ -430,7 +442,7 @@ export class UnifiedMediaStudioController {
     const chosenAsset = asset || card.assets[0];
     if (chosenAsset && (chosenAsset.assetId || chosenAsset.url)) {
       this.addInputRef({
-        role: targetModality === 'video' ? 'first_frame' : 'reference_image',
+        role: defaultInputRoleForModality(targetModality),
         asset_id: chosenAsset.assetId,
         url: chosenAsset.assetId ? undefined : chosenAsset.url,
         name: chosenAsset.filename || t('mediaStudio.remixRefName'),
@@ -678,6 +690,11 @@ export class UnifiedMediaStudioController {
     this.renderToolbar();
   }
 
+  private handleBackgroundRequestError(context: string, err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[media-studio] ${context} failed:`, msg);
+  }
+
   private ensurePushSubscription(): void {
     if (this.pushUnsubscribe || !this.ports.subscribePush) return;
     const unsub = this.ports.subscribePush('media_generation', '*', (frame) => {
@@ -701,12 +718,16 @@ export class UnifiedMediaStudioController {
         } else {
           void this.api.getGeneration(genId).then((job: MediaGenerationJob | null) => {
             if (job) this.upsertJob(job);
+          }).catch((err) => {
+            this.handleBackgroundRequestError('getGeneration', err);
           });
         }
       } else if (type === 'media_generation.settled') {
         this.stopJobPolling(genId);
         void this.api.getGeneration(genId).then((job: MediaGenerationJob | null) => {
           if (job) this.upsertJob(job);
+        }).catch((err) => {
+          this.handleBackgroundRequestError('getGeneration', err);
         });
       }
     });
@@ -714,7 +735,9 @@ export class UnifiedMediaStudioController {
     if (!this.reconnectUnsubscribe) {
       this.reconnectUnsubscribe = subscribeTaskPushReconnect(() => {
         if (this.state.jobs.some((job) => !isTerminalStatus(job.status))) {
-          void this.refreshJobs();
+          void this.refreshJobs().catch((err) => {
+            this.handleBackgroundRequestError('refreshJobs', err);
+          });
         }
       });
     }

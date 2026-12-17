@@ -543,7 +543,7 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_model_intelligence_v4_refresh_openrouter_pricing_3_post")
         .describe(&["models"], "Refresh OpenRouter pricing and fill uncovered Model list prices")
         .handler(MODEL_INTELLIGENCE, "refresh_openrouter_pricing"),
-    v4("POST", "/api/v4/network/proxy-test", Authenticated)
+    v4("POST", "/api/v4/network/proxy-test", Require(&["admin"]))
         .operation("api_v1_config_v4_test_network_proxy_4_post")
         .describe(&["v4"], "api_v1_config_v4.test_network_proxy_4")
         .undocumented()
@@ -786,11 +786,11 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
         .operation("api_v1_site_packs_v4_list_site_packs_0_get")
         .describe(&["capabilities"], "List registered site packs")
         .handler(SITE_PACKS, "list_site_packs"),
-    v4("POST", "/api/v4/site-packs", Authenticated)
+    v4("POST", "/api/v4/site-packs", Require(&["admin"]))
         .operation("api_v1_site_packs_v4_install_site_pack_1_post")
         .describe(&["capabilities"], "Install a user-tier site pack")
         .handler(SITE_PACKS, "install_site_pack"),
-    v4("DELETE", "/api/v4/site-packs/<pack_id>", Authenticated)
+    v4("DELETE", "/api/v4/site-packs/<pack_id>", Require(&["admin"]))
         .operation("api_v1_site_packs_v4_delete_site_pack_2_delete")
         .openapi_path("/api/v4/site-packs/{pack_id}")
         .describe(&["capabilities"], "Remove a user-tier site pack")

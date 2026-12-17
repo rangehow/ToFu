@@ -23,9 +23,12 @@ use rmcp::model::{
 };
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, NotificationContext, RequestContext, RunningService,
+    RxJsonRpcMessage, TxJsonRpcMessage,
 };
+use rmcp::transport::{TokioChildProcess, Transport};
 use rmcp::{ErrorData as McpError, RoleClient};
 use serde_json::{json, Map, Value};
+use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -934,6 +937,63 @@ fn launch_environment(
     build_stdio_environment(config, owner_user_id, &ctx)
 }
 
+/// Wraps [`TokioChildProcess`] so dropping an unfinished or cancelled transport
+/// synchronously signals its wrapped session/process group (Unix `ProcessSession`
+/// issues `killpg(SIGKILL)`) or Windows `JobObject` instead of relying solely on
+/// an unpolled `tokio::spawn` cleanup task, then reaps the leader asynchronously.
+struct KillOnDropChildTransport(Option<TokioChildProcess>);
+
+impl Transport<RoleClient> for KillOnDropChildTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let fut = self.0.as_mut().map(|inner| inner.send(item));
+        async move {
+            match fut {
+                Some(fut) => fut.await,
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "MCP child transport already closed",
+                )),
+            }
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        match self.0.as_mut() {
+            Some(inner) => inner.receive().await,
+            None => None,
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        match self.0.as_mut() {
+            Some(inner) => inner.close().await,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for KillOnDropChildTransport {
+    fn drop(&mut self) {
+        let Some(proc) = self.0.take() else {
+            return;
+        };
+        let Some(mut child) = proc.into_inner() else {
+            return;
+        };
+        let _ = child.start_kill();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
 #[async_trait]
 impl Connector for RmcpConnector {
     async fn connect(
@@ -1109,7 +1169,10 @@ impl Connector for RmcpConnector {
         }
         let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
         #[cfg(unix)]
-        wrapped.wrap(process_wrap::tokio::ProcessSession);
+        {
+            wrapped.wrap(process_wrap::tokio::ProcessSession);
+            wrapped.wrap(process_wrap::tokio::KillOnDrop);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1119,35 +1182,292 @@ impl Connector for RmcpConnector {
             wrapped.wrap(process_wrap::tokio::JobObject);
             wrapped.wrap(process_wrap::tokio::KillOnDrop);
         }
-        let (transport, stderr) = rmcp::transport::TokioChildProcess::builder(wrapped)
+        let (transport, stderr) = TokioChildProcess::builder(wrapped)
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| connect_error_message(name, &e.to_string(), ""))?;
+        let transport = KillOnDropChildTransport(Some(transport));
         let ring = Arc::new(Mutex::new(StderrRing {
             bytes: Vec::new(),
             truncated: false,
         }));
         let drain = stderr.map(|stderr| tokio::spawn(drain_stderr(stderr, ring.clone())));
-        let failure = |cause: String| {
-            let ring = ring.clone();
-            async move {
-                if let Some(drain) = drain {
-                    let _ = tokio::time::timeout(MCP_CONNECT_TIMEOUT, drain).await;
-                }
-                let ring = ring.lock().unwrap_or_else(|p| p.into_inner());
-                connect_error_message(name, &cause, &stderr_tail_text(&ring.bytes, ring.truncated))
-            }
-        };
+        let deadline = tokio::time::Instant::now() + handshake_budget;
         let (handler, events, roots) = server_messages(name, self.binding.clone());
-        match tokio::time::timeout(
-            handshake_budget,
+        // Bind `outcome` so the handshake future and `transport` are dropped
+        // (synchronously signaling the child's session/process group) before
+        // draining stderr on any failure path.
+        let outcome = tokio::time::timeout_at(
+            deadline,
             handler.serve_with_lifecycle(transport, auto_lifecycle()),
         )
-        .await
-        {
+        .await;
+        let failure = |cause: String| async move {
+            if let Some(mut drain) = drain {
+                tokio::task::yield_now().await;
+                let remaining = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(MCP_CONNECT_TIMEOUT);
+                if tokio::time::timeout(remaining, &mut drain).await.is_err() {
+                    drain.abort();
+                }
+            }
+            let ring = ring.lock().unwrap_or_else(|p| p.into_inner());
+            connect_error_message(name, &cause, &stderr_tail_text(&ring.bytes, ring.truncated))
+        };
+        match outcome {
             Ok(Ok(service)) => finish(name, service, events, roots).await,
             Ok(Err(error)) => Err(failure(describe_initialize_error(&error.to_string())).await),
             Err(_) => Err(failure("Request 'initialize' timed out".into()).await),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::Instant;
+
+    struct NoVault;
+    impl VaultResolver for NoVault {
+        fn resolve(&self, _entry: &str) -> Option<String> {
+            None
+        }
+    }
+
+    struct PidCleanupGuard {
+        pid_file: std::path::PathBuf,
+    }
+
+    impl Drop for PidCleanupGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = std::fs::read_to_string(&self.pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    if pid > 1 {
+                        // SAFETY: test cleanup kills only the helper `sleep` PID/group it spawned.
+                        unsafe {
+                            libc::killpg(pid, libc::SIGKILL);
+                            libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn test_connector(dir: &Path, timeout: Duration) -> RmcpConnector {
+        let base = dir.join("runtime");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        RmcpConnector {
+            context: Arc::new(move || OwnedEnvContext {
+                process_env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+                runtime_base: base.to_string_lossy().into_owned(),
+                repo_root: repo.to_string_lossy().into_owned(),
+                python_minor: "3.12".into(),
+                policy_path: Arc::new(|_| String::new()),
+                vault: Arc::new(NoVault),
+                pool_proxy: None,
+            }),
+            connect_timeout: timeout,
+            binding: Arc::new(crate::callback::NoBinding),
+        }
+    }
+
+    fn process_is_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes existence without delivering a signal.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn stdio_connect_timeout_kills_grandchild_and_does_not_wait_extra_connect_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let _cleanup = PidCleanupGuard {
+            pid_file: pid_file.clone(),
+        };
+        let budget = Duration::from_millis(300);
+        let connector = test_connector(dir.path(), budget);
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'stalled-stderr' >&2 && exec sleep 60",
+            pid_file.display()
+        );
+        let config = json!({
+            "command": "/bin/sh",
+            "args": ["-c", script],
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            connector.connect("slow-group", &config, None),
+        )
+        .await
+        .expect("connect must return near handshake_budget instead of waiting another 30s")
+        .err()
+        .expect("stalled stdio server must fail connect");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "connect took {elapsed:?}, expected near {budget:?}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while process_is_alive(pid) && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_is_alive(pid),
+            "grandchild pid {pid} holding stderr open survived connect timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_connect_timeout_aborts_stderr_drain_when_detached_holder_keeps_pipe_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("detached.pid");
+        let _cleanup = PidCleanupGuard {
+            pid_file: pid_file.clone(),
+        };
+        let budget = Duration::from_millis(300);
+        let connector = test_connector(dir.path(), budget);
+        // `setsid` puts the sleeper in a new session so stderr stays open even after
+        // the MCP child's session receives SIGKILL; connect must still abort `drain`
+        // at `handshake_budget` instead of stalling for another `MCP_CONNECT_TIMEOUT`.
+        let script = format!(
+            "setsid sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'detached-stderr' >&2 && exec sleep 60",
+            pid_file.display()
+        );
+        let config = json!({
+            "command": "/bin/sh",
+            "args": ["-c", script],
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            connector.connect("slow-detached", &config, None),
+        )
+        .await
+        .expect("connect must not wait another MCP_CONNECT_TIMEOUT when stderr stays open")
+        .err()
+        .expect("stalled stdio server must fail connect");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "connect took {elapsed:?}, expected near {budget:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_connect_early_error_kills_grandchild_and_preserves_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("early-gc.pid");
+        let _cleanup = PidCleanupGuard {
+            pid_file: pid_file.clone(),
+        };
+        let connector = test_connector(dir.path(), MCP_CONNECT_TIMEOUT);
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null & echo $! > '{}' && echo 'boom-from-server' >&2 && exit 1",
+            pid_file.display()
+        );
+        let config = json!({
+            "command": "/bin/sh",
+            "args": ["-c", script],
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            connector.connect("early-exit", &config, None),
+        )
+        .await
+        .expect("early-exit connect must not stall waiting on grandchild stderr")
+        .err()
+        .expect("exiting stdio server must fail connect");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(
+            err.contains("boom-from-server"),
+            "expected stderr tail in error, got: {err}"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while process_is_alive(pid) && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_is_alive(pid),
+            "grandchild pid {pid} survived early connect error"
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_on_drop_child_transport_signals_session_synchronously_without_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sync-gc.pid");
+        let _cleanup = PidCleanupGuard {
+            pid_file: pid_file.clone(),
+        };
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
+            pid_file.display()
+        );
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", &script]);
+        let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
+        wrapped.wrap(process_wrap::tokio::ProcessSession);
+        wrapped.wrap(process_wrap::tokio::KillOnDrop);
+        let (raw, _stderr) = TokioChildProcess::builder(wrapped)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn child");
+        let transport = KillOnDropChildTransport(Some(raw));
+
+        let wait_file = Instant::now() + Duration::from_secs(2);
+        let pid: i32 = loop {
+            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = raw_pid.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(Instant::now() < wait_file);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        drop(transport);
+
+        // Block with `std::thread::sleep` on the single-threaded runtime so no
+        // spawned tokio task can run; the grandchild must die from the
+        // synchronous `start_kill()` issued in `Drop`.
+        let wait_dead = Instant::now() + Duration::from_secs(2);
+        while process_is_alive(pid) && Instant::now() < wait_dead {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !process_is_alive(pid),
+            "grandchild pid {pid} was not signaled synchronously on drop"
+        );
     }
 }

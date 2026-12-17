@@ -563,6 +563,28 @@ pub fn wrap_standalone_tex_at_width(
     )
 }
 
+/// Remove a model-written float label only when its number is followed
+/// by a caption delimiter and a separate, nonempty caption.
+pub(super) fn figure_caption(text: &str) -> &str {
+    let text = text.trim();
+    let Some((prefix, rest)) = text.split_once(char::is_whitespace) else {
+        return text;
+    };
+    if !prefix.eq_ignore_ascii_case("figure") && !prefix.eq_ignore_ascii_case("fig.") {
+        return text;
+    }
+    let Some((label, body)) = rest.trim_start().split_once(char::is_whitespace) else {
+        return text;
+    };
+    let Some(number) = label.strip_suffix(['.', ':']) else {
+        return text;
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return text;
+    }
+    body.trim_start()
+}
+
 /// Wrap a standalone figure `.tex` path in a clean publication float with automatic
 /// shrink-only `adjustbox{max width=\linewidth,max totalheight=...}` so wide
 /// diagrams/charts NEVER overflow margins, NEVER upscale small charts, and NEVER
@@ -584,7 +606,7 @@ pub fn wrap_figure_float(rel_path: &str, caption: &str, label: &str, wide: bool)
          \\caption{{{}}}\n\
          \\label{{{}}}\n\
          \\end{{{env}}}\n",
-        caption.trim(),
+        figure_caption(caption),
         label.trim()
     )
 }
@@ -5089,6 +5111,26 @@ mod tests {
         // 3 total columns (method + 2 metrics) stays single-column even when `wide: true`.
         assert!(tex.contains("\\begin{table}[t]"), "{tex}");
         assert!(!tex.contains("\\begin{table*}"), "{tex}");
+    }
+
+    #[test]
+    fn float_captions_leave_numbering_to_the_template() {
+        for caption in [
+            "Figure 1. Same data.",
+            "Fig. 1: Same data.",
+            "FIGURE 1: Same data.",
+        ] {
+            let tex = wrap_figure_float("opening", caption, "fig:overview", false);
+            assert!(tex.contains(r"\caption{Same data.}"), "{tex}");
+        }
+        for caption in [
+            "Figure 1 shows the split.",
+            "Figure 1.5 is a threshold.",
+            "Figure 1.",
+        ] {
+            let tex = wrap_figure_float("opening", caption, "fig:overview", false);
+            assert!(tex.contains(caption));
+        }
     }
 
     #[test]

@@ -450,29 +450,35 @@ pub(crate) async fn handle(
                     .ok()
                     .and_then(|row| row.get("document").and_then(Value::as_object).cloned())
             };
+            let allow_host_files = super::oauth::can_use_host_oauth_files(routes, auth_ctx);
             let codex_reuse_supported =
                 super::oauth_flow::shared_codex_reuse_supported(routes, auth_ctx);
-            let local_codex = if (provider.is_empty() || provider == "codex")
-                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
-            {
-                let mut status = owned_host_codex_status(routes, owner, auth_ctx)
-                    .await
-                    .unwrap_or_else(|| unauthenticated_provider_status("codex"));
-                if let Some(flow) = is_human_ui_provenance(auth_ctx, headers, query, owner)
-                    .then(|| routes.oauth_device.projection())
-                    .flatten()
-                {
-                    for key in ["status", "device", "error"] {
-                        status[key] = flow[key].clone();
-                    }
-                }
-                Some(status)
+            let want_codex = provider.is_empty() || provider == "codex";
+            let local_codex = if want_codex && allow_host_files {
+                owned_host_codex_status(routes, owner, auth_ctx).await
             } else {
                 None
             };
-            let local_tokens = if provider != "codex"
-                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            let codex_device_flow = if want_codex
+                && allow_host_files
+                && is_human_ui_provenance(auth_ctx, headers, query, owner)
             {
+                routes.oauth_device.projection()
+            } else {
+                None
+            };
+            let codex_catalog = if want_codex {
+                let cfg = routes.config_dir();
+                crate::spawn_blocking(move || {
+                    super::oauth_flow::read_codex_catalog_status_sync(&cfg, allow_host_files)
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let local_tokens = if provider != "codex" && allow_host_files {
                 read_local_tokens(routes)
             } else {
                 Map::new()
@@ -525,6 +531,27 @@ pub(crate) async fn handle(
                             "shared_login_reuse_supported".to_owned(),
                             Value::Bool(codex_reuse_supported),
                         );
+                        if let Some(catalog) = codex_catalog.as_ref() {
+                            obj.insert(
+                                "catalog_model_count".to_owned(),
+                                json!(catalog.model_count),
+                            );
+                            obj.insert(
+                                "catalog_visible_model_count".to_owned(),
+                                json!(catalog.visible_model_count),
+                            );
+                            obj.insert(
+                                "catalog_source".to_owned(),
+                                Value::String(catalog.source.to_owned()),
+                            );
+                            obj.insert("catalog_updated_at".to_owned(), catalog.updated_at.clone());
+                            obj.insert("catalog_etag".to_owned(), catalog.etag.clone());
+                        }
+                        if let Some(flow) = codex_device_flow.as_ref() {
+                            for key in ["status", "device", "error"] {
+                                obj.insert(key.to_owned(), flow[key].clone());
+                            }
+                        }
                     }
                     if let Some(doc) = routing_doc.as_ref() {
                         let (ready, model_ids) =
@@ -1946,4 +1973,107 @@ fn ensure_plan_or_credit_provider_bundle(
         tofu_oauth::accounts::apply_bundle_to_document(document, &bundle, false)["document"]
             .clone(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth_mode::{AuthMode, AuthModeState};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    struct StubStore {
+        secrets: Vec<Value>,
+    }
+    impl ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            operation: &str,
+            _: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "model_routing.secret.list" => Ok(Value::Array(self.secrets.clone())),
+                _ => Ok(Value::Null),
+            }
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_status_reports_codex_catalog_metadata_and_preserves_stored_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(StubStore {
+            secrets: vec![json!({
+                "secret_reference": "oauth_token:codex",
+                "email": "stored@example.invalid",
+            })],
+        });
+        let routes = NativeRoutes::with_store(store)
+            .with_data_dir(tmp.path())
+            .with_auth_mode_provider(Arc::new(|| AuthModeState {
+                mode: AuthMode::Private,
+                since: 0.0,
+                set_by: "test".into(),
+                source: "test",
+            }));
+        let oauth_dir = routes.config_dir().join("oauth");
+        std::fs::create_dir_all(&oauth_dir).unwrap();
+        std::fs::write(
+            oauth_dir.join("codex_models_cache.json"),
+            serde_json::to_vec(&json!({
+                "fetched_at": "2026-12-17T02:00:00Z",
+                "etag": "\"etag-codex-1\"",
+                "models": [
+                    {"slug": "gpt-6.2-sol", "visibility": "list", "supported_in_api": true},
+                    {"slug": "codex-internal", "visibility": "hide", "supported_in_api": true}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let admin = AuthContext {
+            key_id: "k".into(),
+            name: "owner".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let resp = handle(
+            &routes,
+            &Method::GET,
+            "/api/v4/oauth/status",
+            Some("provider=codex"),
+            &HeaderMap::new(),
+            b"",
+            Some(&admin),
+            "req-codex-status",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let data = &body["data"];
+        assert_eq!(data["authenticated"], true);
+        assert_eq!(data["email"], "stored@example.invalid");
+        assert_eq!(data["catalog_model_count"], 2);
+        assert_eq!(data["catalog_visible_model_count"], 1);
+        assert_eq!(data["catalog_source"], "remote_cache");
+        assert_eq!(data["catalog_updated_at"], "2026-12-17T02:00:00Z");
+        assert_eq!(data["catalog_etag"], "\"etag-codex-1\"");
+    }
 }

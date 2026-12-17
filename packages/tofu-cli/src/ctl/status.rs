@@ -302,12 +302,22 @@ pub(super) fn poll_until_ready(
     );
     let mut last: Option<Value> = None;
     loop {
-        if let Ok(resp) = http_client::get_json(
+        let now = Instant::now();
+        if now >= deadline {
+            return last;
+        }
+        let probe_deadline =
+            deadline.min(now + Duration::from_secs_f64(DEFAULT_STATUS_TIMEOUT_SECS));
+        let response = http_client::get_json_before(
             &config.supervisor_host,
             config.supervisor_port,
             &query,
-            DEFAULT_STATUS_TIMEOUT_SECS,
-        ) {
+            probe_deadline,
+        );
+        if Instant::now() >= deadline {
+            return last;
+        }
+        if let Ok(resp) = response {
             if resp.status == 200 {
                 let observed = resp
                     .json
@@ -323,10 +333,8 @@ pub(super) fn poll_until_ready(
                 }
             }
         }
-        if Instant::now() >= deadline {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
 }
 

@@ -128,7 +128,62 @@ fn decode_chunked(
     }
 }
 
-fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, HttpError> {
+#[derive(Clone, Copy)]
+enum RequestTimeout {
+    PerOperation(Duration),
+    Deadline(Instant),
+}
+
+impl RequestTimeout {
+    fn from_seconds(seconds: f64) -> Self {
+        Self::PerOperation(Duration::from_secs_f64(seconds.clamp(0.05, 3600.0)))
+    }
+
+    fn remaining(self) -> io::Result<Duration> {
+        match self {
+            Self::PerOperation(duration) => Ok(duration),
+            Self::Deadline(deadline) => deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "HTTP request deadline expired")
+                }),
+        }
+    }
+}
+
+/// Each individual socket operation spends only the time remaining in an
+/// absolute deadline. Requests with per-operation timeouts keep those fixed.
+struct RequestStream {
+    socket: TcpStream,
+    timeout: RequestTimeout,
+}
+
+impl Read for RequestStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let RequestTimeout::Deadline(_) = self.timeout {
+            self.socket
+                .set_read_timeout(Some(self.timeout.remaining()?))?;
+        }
+        self.socket.read(buffer)
+    }
+}
+
+impl Write for RequestStream {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let RequestTimeout::Deadline(_) = self.timeout {
+            self.socket
+                .set_write_timeout(Some(self.timeout.remaining()?))?;
+        }
+        self.socket.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+fn connect_host(host: &str, port: u16, timeout: RequestTimeout) -> Result<TcpStream, HttpError> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|err| HttpError::Connect(format!("{host}:{port}: {err}")))?
@@ -140,7 +195,10 @@ fn connect_host(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, H
     }
     let mut last_err = String::new();
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let remaining = timeout
+            .remaining()
+            .map_err(|err| HttpError::Connect(err.to_string()))?;
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = format!("{addr}: {err}"),
         }
@@ -180,7 +238,7 @@ pub fn request_json_with_headers(
         path,
         body,
         headers,
-        timeout_secs,
+        RequestTimeout::from_seconds(timeout_secs),
         Some(MAX_RESPONSE_BYTES),
     )
 }
@@ -198,7 +256,16 @@ pub fn request_json_with_headers_unbounded(
     headers: &[(&str, String)],
     timeout_secs: f64,
 ) -> Result<HttpResponse, HttpError> {
-    request_json_with_headers_and_limit(host, port, method, path, body, headers, timeout_secs, None)
+    request_json_with_headers_and_limit(
+        host,
+        port,
+        method,
+        path,
+        body,
+        headers,
+        RequestTimeout::from_seconds(timeout_secs),
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,21 +276,23 @@ fn request_json_with_headers_and_limit(
     path: &str,
     body: Option<&Value>,
     headers: &[(&str, String)],
-    timeout_secs: f64,
+    timeout: RequestTimeout,
     max_response_bytes: Option<usize>,
 ) -> Result<HttpResponse, HttpError> {
-    let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
-    let mut stream = connect_host(host, port, duration)?;
-    let peer_addr = stream
+    let socket = connect_host(host, port, timeout)?;
+    let peer_addr = socket
         .peer_addr()
         .map_err(|err| HttpError::Io(err.to_string()))?;
-    let _ = stream.set_nodelay(true);
-    stream
-        .set_read_timeout(Some(duration))
-        .map_err(|err| HttpError::Io(err.to_string()))?;
-    stream
-        .set_write_timeout(Some(duration))
-        .map_err(|err| HttpError::Io(err.to_string()))?;
+    let _ = socket.set_nodelay(true);
+    if let RequestTimeout::PerOperation(duration) = timeout {
+        socket
+            .set_read_timeout(Some(duration))
+            .map_err(|err| HttpError::Io(err.to_string()))?;
+        socket
+            .set_write_timeout(Some(duration))
+            .map_err(|err| HttpError::Io(err.to_string()))?;
+    }
+    let mut stream = RequestStream { socket, timeout };
 
     let host_header = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -373,6 +442,24 @@ pub fn get_json(
     request_json(host, port, "GET", path, None, timeout_secs)
 }
 
+pub(crate) fn get_json_before(
+    host: &str,
+    port: u16,
+    path: &str,
+    deadline: Instant,
+) -> Result<HttpResponse, HttpError> {
+    request_json_with_headers_and_limit(
+        host,
+        port,
+        "GET",
+        path,
+        None,
+        &[],
+        RequestTimeout::Deadline(deadline),
+        Some(MAX_RESPONSE_BYTES),
+    )
+}
+
 pub fn post_json(
     host: &str,
     port: u16,
@@ -391,7 +478,7 @@ pub fn get_raw(
     timeout_secs: f64,
 ) -> Result<(u16, Vec<u8>), HttpError> {
     let duration = Duration::from_secs_f64(timeout_secs.clamp(0.05, 3600.0));
-    let mut stream = connect_host(host, port, duration)?;
+    let mut stream = connect_host(host, port, RequestTimeout::PerOperation(duration))?;
     let _ = stream.set_nodelay(true);
     stream
         .set_read_timeout(Some(duration))
@@ -617,7 +704,7 @@ pub fn stream_sse(
         0.1
     };
     let connect_dur = Duration::from_secs_f64(clamped_secs);
-    let mut stream = connect_host(host, port, connect_dur)?;
+    let mut stream = connect_host(host, port, RequestTimeout::PerOperation(connect_dur))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(connect_dur));
     let handshake_deadline = Instant::now() + connect_dur;
@@ -830,6 +917,31 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.json["ok"], json!(true));
         assert_eq!(resp.json["count"], json!(42));
+    }
+
+    #[test]
+    fn json_request_deadline_covers_a_response_split_across_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 512];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"")
+                .unwrap();
+            for part in [b"ok".as_slice(), b"\":", b"true}"] {
+                std::thread::sleep(Duration::from_millis(100));
+                if stream.write_all(part).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = get_json_before("127.0.0.1", port, "/status", deadline);
+        handle.join().unwrap();
+        assert!(matches!(result, Err(HttpError::Io(_))), "{result:?}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 /** SSE open, event ingestion, change application, silence timer, reconnect backoff, and health reporting. */
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
+  ConversationSyncContractError,
   assertConversationSyncSchema,
   decodeConversationSyncEvent,
   type AttemptEvent,
@@ -31,10 +32,12 @@ export interface ConversationSyncStreamHost {
   readonly conversationId: string;
   readonly closed: boolean;
   terminalStatus: number | null;
+  terminalContractError: ConversationSyncContractError | null;
   shouldConnect: boolean;
   readonly suspended: boolean;
   snapshotRequired: boolean;
   readonly snapshotPromise: Promise<ConversationSyncSnapshot> | null;
+  conversationRevision: number;
   sequence: number;
   cursorValue: string;
   readonly serverBootId: string;
@@ -71,6 +74,8 @@ export class ConversationSyncStreamController {
    * it, so a reconnect cannot present a stalled stream as a transient one. */
   private stalled = false;
   private hasPublishedHealth = false;
+  private protocolErrorRevision: number | null = null;
+  private readonly seenProtocolErrors = new Set<string>();
 
   constructor(host: ConversationSyncStreamHost) {
     this.host = host;
@@ -125,7 +130,8 @@ export class ConversationSyncStreamController {
    * Every other open resumes a retained cursor, whose missed changes the
    * server replays only while they cost less than this viewport's snapshot. */
   open(cursorSource?: 'snapshot'): void {
-    if (this.host.closed || this.host.terminalStatus !== null || this.host.suspended || !this.host.shouldConnect
+    if (this.host.closed || this.host.terminalStatus !== null
+        || this.host.terminalContractError !== null || this.host.suspended || !this.host.shouldConnect
         || this.source || this.host.snapshotPromise || this.host.snapshotRequired) return;
     this.clearReconnectTimer();
     this.generation += 1;
@@ -163,6 +169,10 @@ export class ConversationSyncStreamController {
         event = decodeConversationSyncEvent(JSON.parse(message.data) as unknown);
       } catch (error) {
         this.protocolError(error);
+        if (error instanceof ConversationSyncContractError) {
+          this.haltForContractViolation(error);
+          return;
+        }
         void this.host.recover('invalid-stream-frame').catch(() => undefined);
         return;
       }
@@ -170,6 +180,10 @@ export class ConversationSyncStreamController {
         this.ingest(event, message.lastEventId || '', receivedAt);
       } catch (error) {
         this.protocolError(error);
+        if (error instanceof ConversationSyncContractError) {
+          this.haltForContractViolation(error);
+          return;
+        }
         void this.host.recover('projection-ingestion-failed').catch(() => undefined);
       }
     };
@@ -341,6 +355,10 @@ export class ConversationSyncStreamController {
         }
       } catch (error) {
         this.protocolError(error);
+        if (error instanceof ConversationSyncContractError) {
+          this.haltForContractViolation(error);
+          return;
+        }
         applied = false;
       }
     } else if (event.type === 'turn.upsert' || event.type === 'turn.patch'
@@ -358,6 +376,10 @@ export class ConversationSyncStreamController {
         }
       } catch (error) {
         this.protocolError(error);
+        if (error instanceof ConversationSyncContractError) {
+          this.haltForContractViolation(error);
+          return;
+        }
         applied = false;
       }
       // Every Turn change, not only creation or deletion: a projection patch
@@ -384,6 +406,10 @@ export class ConversationSyncStreamController {
       return;
     }
     this.host.sequence = event.syncSeq;
+    const nextRevision = Number(payload.conversationRevision || 0);
+    if (Number.isSafeInteger(nextRevision) && nextRevision > this.host.conversationRevision) {
+      this.host.conversationRevision = nextRevision;
+    }
     this.host.cursorValue = lastEventId;
     this.host.settleHeadWaiters();
     this.publishHealth('live');
@@ -417,12 +443,21 @@ export class ConversationSyncStreamController {
     }, Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs));
   }
 
+  haltForContractViolation(error: ConversationSyncContractError): void {
+    this.host.terminalContractError = error;
+    this.host.shouldConnect = false;
+    this.closeSource();
+    this.clearReconnectTimer();
+    this.publishHealth('offline', 'contract-violation');
+  }
+
   /** A failed snapshot is the whole projection, so it must retry even when
    * the caller requested no live stream (`hydrate(false)`). The stream-oriented
    * reconnect path deliberately refuses a coordinator without demand; reusing
    * it here left a failed cold open on `connecting` with no read scheduled. */
   scheduleSnapshotRetry(reason: string): void {
-    if (this.host.closed || this.host.terminalStatus !== null || this.host.suspended || this.reconnectTimer) return;
+    if (this.host.closed || this.host.terminalStatus !== null
+        || this.host.terminalContractError !== null || this.host.suspended || this.reconnectTimer) return;
     const backoff = conversationStreamRetryDelayMs(this.retryCount);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -434,7 +469,8 @@ export class ConversationSyncStreamController {
   }
 
   scheduleReconnect(reason: string, delay?: number): void {
-    if (this.host.closed || this.host.terminalStatus !== null || this.host.suspended
+    if (this.host.closed || this.host.terminalStatus !== null
+        || this.host.terminalContractError !== null || this.host.suspended
         || !this.host.shouldConnect || this.reconnectTimer) return;
     const backoff = delay ?? conversationStreamRetryDelayMs(this.retryCount);
     this.reconnectTimer = setTimeout(() => {
@@ -492,6 +528,17 @@ export class ConversationSyncStreamController {
   protocolError(cause: unknown): void {
     if (this.host.closed) return;
     const error = cause instanceof Error ? cause : new Error(String(cause));
+    const revision = this.host.conversationRevision;
+    if (this.protocolErrorRevision !== revision) {
+      this.protocolErrorRevision = revision;
+      this.seenProtocolErrors.clear();
+    }
+    const detail = error instanceof ConversationSyncContractError
+      ? `${error.name}\u001f${error.schemaName}\u001f${error.violations.join('\u001f')}`
+      : `${error.name}\u001f${error.message}`;
+    const fingerprint = `${this.host.conversationId}\u001f${revision}\u001f${detail}`;
+    if (this.seenProtocolErrors.has(fingerprint)) return;
+    this.seenProtocolErrors.add(fingerprint);
     notifyObserver('conversation-protocol-error', this.host.onProtocolError, error);
   }
 }

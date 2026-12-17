@@ -5,6 +5,7 @@ import { ConversationSyncCoordinator, type ConversationSyncCoordinatorOptions } 
 import { conversationConnectionHealth } from './connection-health';
 import {
   CONVERSATION_SYNC_STREAM_POLICY,
+  ConversationSyncContractError,
   conversationSyncApi,
   type ConversationSyncApi, type ConversationSyncSnapshot,
 } from '../api/conversation-sync.generated';
@@ -1080,5 +1081,102 @@ describe('terminal 404/410 not-found halt', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(api.snapshot).toHaveBeenCalledTimes(1);
     expect(sources).toHaveLength(0);
+  });
+
+  it('halts retries on ConversationSyncContractError until explicit retry and dedupes protocolError per (conversationId, revision)', async () => {
+    const { coordinator, api, sources, onProtocolError } = fixture();
+    const contractError = () => new ConversationSyncContractError(
+      'ConversationSyncSnapshot',
+      ['$.turns[0].projection.origin: unexpected property sourceTurnId'],
+    );
+    api.snapshot.mockRejectedValueOnce(contractError());
+
+    await expect(coordinator.hydrate()).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(coordinator.isTerminal).toBe(true);
+    expect(sources).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'contract-violation',
+    });
+
+    // Automatic/passive paths must not storm /snapshot or re-log.
+    await coordinator.resume();
+    await coordinator.wake();
+    coordinator.invalidate();
+    await expect(coordinator.hydrate()).rejects.toBeInstanceOf(ConversationSyncContractError);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+
+    // Explicit retry at the same revision with the exact same contract error is deduped.
+    api.snapshot.mockRejectedValueOnce(contractError());
+    await expect(coordinator.recover('user-retry')).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    expect(onProtocolError).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Explicit retry succeeds and advances revision to 2.
+    api.snapshot.mockResolvedValueOnce(snapshot(2));
+    await coordinator.hydrate(true, { explicit: true });
+    expect(coordinator.isTerminal).toBe(false);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(sources).toHaveLength(1);
+
+    // A stream frame contract error at the new revision logs once and halts without recovering.
+    sources[0].dispatchEvent(new MessageEvent('turn.upsert', {
+      lastEventId: 'cursor-3',
+      data: JSON.stringify({ contract: 'wrong', conversationId: 'conv', type: 'turn.upsert' }),
+    }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(3);
+    expect(onProtocolError).toHaveBeenCalledTimes(2);
+    expect(sources[0].closed).toBe(true);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'contract-violation',
+    });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Re-emitting the original snapshot contract error at revision 2 logs again because revision changed.
+    api.snapshot.mockRejectedValueOnce(contractError());
+    await expect(coordinator.recover('user-retry')).rejects.toBeInstanceOf(ConversationSyncContractError);
+    expect(onProtocolError).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not clear an active reconnectTimer on passive hydrate calls, only on explicit retry or success', async () => {
+    const { coordinator, api } = fixture();
+    api.snapshot
+      .mockRejectedValueOnce(new Error('transient-1'))
+      .mockRejectedValueOnce(new Error('transient-1'));
+
+    await expect(coordinator.hydrate(false)).rejects.toThrow('transient-1');
+    expect(vi.getTimerCount()).toBe(1);
+
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    await expect(coordinator.hydrate(false)).rejects.toThrow('transient-1');
+    expect(clearSpy).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Explicit hydrate(false, { explicit: true }) clears the active backoff timer before scheduling a new one.
+    api.snapshot.mockRejectedValueOnce(new Error('transient-1'));
+    await expect(coordinator.hydrate(false, { explicit: true })).rejects.toThrow('transient-1');
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Explicit recover() also clears the active backoff timer before scheduling a new one.
+    clearSpy.mockClear();
+    api.snapshot.mockRejectedValueOnce(new Error('transient-1'));
+    await expect(coordinator.recover('user-retry')).rejects.toThrow('transient-1');
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Snapshot success clears the pending reconnect timer (and opens the stream since recover demanded it).
+    clearSpy.mockClear();
+    api.snapshot.mockResolvedValueOnce(snapshot(2));
+    await coordinator.hydrate(false);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
+    expect(coordinator.connected).toBe(true);
   });
 });

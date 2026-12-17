@@ -267,14 +267,52 @@ impl LifecycleManager {
         }
 
         // A recorded launcher owns the admitted settings before it publishes
-        // its lock. Stage new settings only for a new launch.
+        // its lock. Validate and stage settings only for a new launch.
+        let mut cold_launch = None;
         if !launcher_alive {
-            if let Some(args) = server_args.and_then(Value::as_array) {
+            let args = if let Some(args) = server_args.and_then(Value::as_array) {
                 let cleaned: Vec<String> = args.iter().map(value_text).collect();
                 if cleaned.len() > 32 || cleaned.iter().any(|arg| arg.len() > 4096) {
                     return obj(json!({"ok": false, "message": "serverArgs exceeds safety limit"}));
                 }
-                s.state.insert("serverArgs".into(), json!(cleaned));
+                cleaned
+            } else {
+                Self::server_args(s)
+            };
+            let settings_supplied = server_args.is_some() || server_env.is_some();
+            let port = if settings_supplied {
+                envpolicy::server_port(&args, &self.effective_env(&forwarded))
+            } else {
+                self.port(s)
+            };
+            if prepared.is_none() {
+                let (composition, selection) = if let Some(mut launch) = bound_install {
+                    if !forwarded.contains_key("PORT") {
+                        launch
+                            .composition
+                            .environment
+                            .insert("PORT".into(), port.to_string());
+                    }
+                    (launch.composition, Some(launch.selection))
+                } else {
+                    let mut environment = forwarded.clone();
+                    environment.insert(
+                        "TOFU_DATA_DIR".into(),
+                        launch_data_dir.to_string_lossy().into_owned(),
+                    );
+                    match self.composition(&environment, port) {
+                        Ok(composition) => (composition, None),
+                        Err(error) => return obj(json!({"ok": false, "message": error})),
+                    }
+                };
+                let argv = match server_binary::worker_argv(&composition.environment, port, &args) {
+                    Ok(argv) => argv,
+                    Err(error) => return obj(json!({"ok": false, "message": error})),
+                };
+                cold_launch = Some((composition, argv, selection));
+            }
+            if server_args.is_some() {
+                s.state.insert("serverArgs".into(), json!(args));
             }
             if server_env.is_some() {
                 Self::set_server_environment(
@@ -283,8 +321,8 @@ impl LifecycleManager {
                     &forwarded,
                 );
             }
-            if server_args.is_some() || server_env.is_some() {
-                self.refresh_port(s);
+            if settings_supplied {
+                s.state.insert("port".into(), json!(port));
             }
         }
         let (conflict, foreign) = self.port_conflict(s, &status);
@@ -325,27 +363,19 @@ impl LifecycleManager {
         }
         Self::remember_replacement_data_directory(s, &launch_data_dir);
         let expected = Self::storage_selection_for_recovery(s);
-        let (selection, composition) = if let Some(mut launch) = bound_install {
-            if !forwarded.contains_key("PORT") {
-                launch
-                    .composition
-                    .environment
-                    .insert("PORT".into(), self.port(s).to_string());
-            }
-            (Ok(launch.selection), Some(launch.composition))
-        } else if let Some(launch) = &mut prepared {
+        let (selection, launch) = if let Some(prepared) = &mut prepared {
             (
-                self.prepare_storage_selection(&mut launch.environment, expected),
+                self.prepare_storage_selection(&mut prepared.environment, expected),
                 None,
             )
         } else {
-            let mut composition =
-                match self.composition(&Self::server_env_for_recovery(s), self.port(s)) {
-                    Ok(composition) => composition,
-                    Err(error) => return self.refuse_recovery_storage_selection(s, source, &error),
-                };
-            let selection = self.prepare_storage_selection(&mut composition.environment, expected);
-            (selection, Some(composition))
+            let (mut composition, argv, selection) =
+                cold_launch.expect("a new start without prepared inputs has a cold launch");
+            let selection = selection.map_or_else(
+                || self.prepare_storage_selection(&mut composition.environment, expected),
+                Ok,
+            );
+            (selection, Some((composition, argv)))
         };
         let selection = match selection {
             Ok(selection) => selection,
@@ -372,7 +402,7 @@ impl LifecycleManager {
             }
         }
         let prepare_engine = explicit && prepared.is_none();
-        self.spawn_with_composition(s, source, prepared, explicit, prepare_engine, composition)
+        self.spawn_with_composition(s, source, prepared, explicit, prepare_engine, launch)
     }
 
     fn bind_install_launch(
@@ -404,12 +434,7 @@ impl LifecycleManager {
     }
 
     pub(super) fn refresh_port(&self, s: &mut Inner) {
-        let args: Vec<String> = s
-            .state
-            .get("serverArgs")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
+        let args = Self::server_args(s);
         let env = self.effective_env(&Self::server_env(s));
         s.state
             .insert("port".into(), json!(envpolicy::server_port(&args, &env)));

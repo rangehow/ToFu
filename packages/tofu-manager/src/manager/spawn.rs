@@ -81,7 +81,7 @@ impl LifecycleManager {
         prepared: Option<Prepared>,
         reset_failed_storage: bool,
         prepare_engine: bool,
-        launch: Option<Composition>,
+        launch: Option<(Composition, Vec<String>)>,
     ) -> Object {
         s.state.insert("pendingRecoverySource".into(), json!(""));
         s.state.insert("pendingWorkerExitIntent".into(), json!({}));
@@ -93,15 +93,20 @@ impl LifecycleManager {
             prepared = s.replacement_inputs.clone();
         }
         let port = self.port(s);
-        let (mut env, execution_enabled) = if let Some(prepared) = &prepared {
-            (prepared.environment.clone(), false)
+        let (mut env, execution_enabled, argv) = if let Some(prepared) = &prepared {
+            (prepared.environment.clone(), false, None)
         } else {
             let launch = launch.map_or_else(
-                || self.composition(&Self::server_env_for_recovery(s), port),
-                Ok,
+                || {
+                    self.composition(&Self::server_env_for_recovery(s), port)
+                        .map(|composition| (composition, None))
+                },
+                |(composition, argv)| Ok((composition, Some(argv))),
             );
             match launch {
-                Ok(composition) => (composition.environment, composition.execution_enabled),
+                Ok((composition, argv)) => {
+                    (composition.environment, composition.execution_enabled, argv)
+                }
                 Err(error) => {
                     return self.replacement_failed(
                         s,
@@ -153,6 +158,17 @@ impl LifecycleManager {
                 }
             }
         }
+        // Automatic recovery and prepared replacements can also reach spawn
+        // without an admitted cold-start command. Validate before resident work.
+        let argv = match argv.map_or_else(
+            || server_binary::worker_argv(&env, port, &Self::server_args(s)),
+            Ok,
+        ) {
+            Ok(argv) => argv,
+            Err(error) => {
+                return self.replacement_failed(s, source, &error, prepared, reset_failed_storage)
+            }
+        };
         let _ = std::fs::create_dir_all(&self.logs_dir);
         self.maintain_process_logs(s, true);
         let _ = std::fs::create_dir_all(&self.data_dir);
@@ -274,12 +290,6 @@ impl LifecycleManager {
         // and bytecode-cache preparation belonged to the retired interpreter
         // worker; report that truth instead of preparing a runtime nobody runs.
         s.state.insert("workerBytecodeCache".into(), json!({}));
-        let args: Vec<String> = s
-            .state
-            .get("serverArgs")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().map(value_text).collect())
-            .unwrap_or_default();
         let prepared_server = prepared.server.as_ref();
         let selected = if let Some(server) = prepared_server {
             server.verify().map(|()| server.binary.clone())
@@ -323,18 +333,6 @@ impl LifecycleManager {
             "sourceRevision": prepared_server.and_then(|server| server.source_revision.as_deref()),
             "releaseVerification": release_trust.status_projection(),
         }));
-        let argv = match server_binary::worker_argv(&env, port, &args) {
-            Ok(argv) => argv,
-            Err(error) => {
-                return self.replacement_failed(
-                    s,
-                    source,
-                    &error,
-                    retry_inputs,
-                    reset_failed_storage,
-                )
-            }
-        };
         let log = match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -496,6 +494,56 @@ mod tests {
             assert!(result
                 .str_of("message")
                 .contains("storage selection differs"));
+            assert_eq!(fx.mgr.state_snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn cold_start_refuses_bad_worker_options_before_admitting_launch_settings() {
+        let fx = ScratchManager::new("cold-worker-options");
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}\n",
+                fx.dir.join("missing-server").display()
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        drop(listener);
+        let before = fx.mgr.state_snapshot();
+        let mut installer = Env::from([(
+            "TOFU_DATA_DIR".into(),
+            fx.dir.join("data").to_string_lossy().into_owned(),
+        )]);
+        let binding = crate::manager::bind_install_storage(&fx.dir, &mut installer).unwrap();
+        for (args, env, expected) in [
+            (
+                json!(["--listen", "127.0.0.1:0"]),
+                json!({"PORT": port}),
+                "managed workers require a fixed port",
+            ),
+            (
+                json!(["--unknown-option"]),
+                json!({"PORT": port}),
+                "unsupported server argument: --unknown-option",
+            ),
+            (
+                json!([]),
+                json!({"PORT": port, "TOFU_TLS": "true"}),
+                "TOFU_TLS requests HTTPS",
+            ),
+        ] {
+            let result = fx.mgr.start(Some(&args), Some(&env), "manual-start", true);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
+            assert_eq!(fx.mgr.state_snapshot(), before);
+            let result =
+                fx.mgr
+                    .start_installation(Some(&args), Some(&env), "source-install", &binding);
+            assert_eq!(result["ok"], false);
+            assert!(result.str_of("message").contains(expected), "{result:?}");
             assert_eq!(fx.mgr.state_snapshot(), before);
         }
     }

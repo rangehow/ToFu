@@ -431,6 +431,12 @@ pub(super) async fn handle_export_conversation(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("text/markdown; charset=utf-8"),
     );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut().insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{conv_id}.md\"")) {
         resp.headers_mut()
             .insert(http::header::CONTENT_DISPOSITION, cd);
@@ -439,4 +445,87 @@ pub(super) async fn handle_export_conversation(
         resp.headers_mut().insert(http::header::CONTENT_LENGTH, cl);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::Arc;
+
+    struct ExportStore;
+
+    impl ApiStoragePort for ExportStore {
+        fn query(
+            &self,
+            operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "conversation.get" => Ok(json!({
+                    "metadata": { "id": "conv-md-1" },
+                    "messages": [
+                        { "role": "user", "content": "Private transcript line" }
+                    ],
+                    "message_page": { "start": 0, "end": 1, "total_count": 1 },
+                })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    #[tokio::test]
+    async fn export_markdown_sets_no_store_and_nosniff() {
+        let routes = NativeRoutes::with_store(Arc::new(ExportStore));
+        let auth = AuthContext {
+            key_id: "k-1".to_owned(),
+            name: "user-1".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+        let resp = handle_export_conversation(
+            &routes,
+            "conv-md-1",
+            &Method::GET,
+            "/api/v4/conversations/conv-md-1/export",
+            Some("format=markdown"),
+            &HeaderMap::new(),
+            Some(&auth),
+            "req-export-md",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/markdown; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
 }

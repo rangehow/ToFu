@@ -72,7 +72,9 @@ the original owner of a renamed source file. A clean test checkout without
 an explicit base compares HEAD to its first parent, or to the empty tree
 for a root commit. Removed scripts still select dependent gates. Direct
 shell and Node invocations use the files that remain in the checkout.
-Shipping tracks committed and dirty tracked paths.
+The planner checks directory entries so dangling links still fail their
+checks. The Node test runner takes literal filenames, including brackets.
+Shipping tracks committed and dirty tracked paths even in forced modes.
 An unknown running revision requires a full build. An unreadable Git diff
 fails planning so that it cannot authorize reuse of stale binaries.
 

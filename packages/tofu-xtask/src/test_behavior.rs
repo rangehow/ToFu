@@ -337,7 +337,9 @@ fn plan_sources(
     // Only direct invocations from Git can disappear. A dependent gate must
     // still run (and fail if missing) even when its test was also deleted.
     let present = |path: &str| {
-        !checkout.is_some_and(|root| matches!(root.join(path).try_exists(), Ok(false)))
+        !checkout.is_some_and(|root| {
+            matches!(root.join(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
     };
     // Explicit CLI paths are normalized at parsing time. Git paths are literal.
     let mut plan = BehaviorPlan {
@@ -542,7 +544,7 @@ fn plan_sources(
         {
             if present(path) {
                 plan.node_tests.insert(path.clone());
-                reasons.insert(format!("{path} -> node --test {path}"));
+                reasons.insert(format!("{path} -> node:test {path}"));
             }
             continue;
         }
@@ -965,7 +967,17 @@ pub fn run(args: &[String], root: &Path) -> Result<ExitCode, String> {
                         ));
                     }
                 }
-                let mut args = vec!["--test".to_owned()];
+                // The CLI expands globs even for existing paths. The test API
+                // accepts literal files. Do not inherit --eval in test children.
+                const RUN_FILES: &str = r#"
+                    process.execArgv.length = 0;
+                    const { run } = require('node:test');
+                    const { tap } = require('node:test/reporters');
+                    const tests = run({ files: process.argv.slice(1), concurrency: true });
+                    tests.on('test:fail', () => { process.exitCode = 1; });
+                    tests.compose(tap).pipe(process.stdout);
+                "#;
+                let mut args = vec!["--eval".to_owned(), RUN_FILES.to_owned(), "--".to_owned()];
                 args.extend(node_tests);
                 run_subprocess(root, "frontend:node-tests", "node", &args)
             }));
@@ -1460,6 +1472,23 @@ mod tests {
             parse_cli_args(&["--files".into()]).unwrap_err(),
             "test-behavior: --files requires comma-separated paths"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_script_link_is_a_broken_check_not_a_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "scripts/check.sh";
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.path().join(path)).unwrap();
+        let plan = plan_sources(
+            &sample_graph(),
+            &[path.into()],
+            false,
+            false,
+            Some(dir.path()),
+        );
+        assert!(plan.shell_syntax_checks.contains(path));
     }
 
     #[test]

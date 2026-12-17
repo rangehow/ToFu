@@ -9,6 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::Read;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::access::SshAccess;
@@ -117,9 +118,7 @@ fn run() -> Result<Value> {
         }
     }
     let raw = match input_path {
-        Some(path) => std::fs::read_to_string(&path).map_err(|error| {
-            FabricError::new(codes::INVALID, format!("cannot read {path}: {error}"))
-        })?,
+        Some(path) => read_input_file(&path)?,
         None => {
             let mut buffer = String::new();
             std::io::stdin()
@@ -131,6 +130,18 @@ fn run() -> Result<Value> {
         }
     };
     dispatch(&command, &raw)
+}
+
+fn read_input_file(path: &str) -> Result<String> {
+    let mut file = tofu_resource_fabric::workspace_file::open_regular_nofollow(Path::new(path))
+        .map_err(|error| {
+            FabricError::new(codes::INVALID, format!("cannot read {path}: {error}"))
+        })?;
+    let mut buffer = String::new();
+    file.read_to_string(&mut buffer).map_err(|error| {
+        FabricError::new(codes::INVALID, format!("cannot read {path}: {error}"))
+    })?;
+    Ok(buffer)
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
@@ -701,4 +712,70 @@ fn counts(inventory: &Inventory) -> Value {
         "services": inventory.services.len(),
         "grants": inventory.grants.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tofu_resource_fabric::workspace_file::HARD_READ_MAX_BYTES;
+
+    #[test]
+    fn read_input_file_allows_payloads_above_one_mib_and_rejects_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let large = root.path().join("large.json");
+        let mut payload = String::from("{}");
+        payload.push_str(&" ".repeat(HARD_READ_MAX_BYTES + 128));
+        fs::write(&large, &payload).expect("write large");
+        let read = read_input_file(large.to_str().expect("utf8 path")).expect("large payload");
+        assert_eq!(read.len(), payload.len());
+        assert!(dispatch("version-check", &read).is_ok());
+
+        let err = read_input_file(root.path().to_str().expect("utf8 path"))
+            .expect_err("directory rejected");
+        assert_eq!(err.code, codes::INVALID);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_input_file_rejects_symlinks_and_fifo_without_blocking() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = root.path().join("target.json");
+        fs::write(&target, "{}").expect("write target");
+
+        let link = root.path().join("link.json");
+        symlink(&target, &link).expect("symlink");
+        let link_err =
+            read_input_file(link.to_str().expect("utf8 path")).expect_err("symlink rejected");
+        assert_eq!(link_err.code, codes::INVALID);
+
+        let dangling = root.path().join("dangling.json");
+        symlink(root.path().join("missing.json"), &dangling).expect("dangling symlink");
+        let dangling_err = read_input_file(dangling.to_str().expect("utf8 path"))
+            .expect_err("dangling symlink rejected");
+        assert_eq!(dangling_err.code, codes::INVALID);
+
+        let fifo = root.path().join("input.fifo");
+        mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).expect("mkfifo");
+        let fifo_path = fifo.to_string_lossy().into_owned();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_input_file(&fifo_path));
+        });
+        let outcome = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = fs::OpenOptions::new().write(true).open(&fifo);
+                let _ = handle.join();
+                panic!("read_input_file blocked on FIFO");
+            }
+        };
+        let _ = handle.join();
+        assert_eq!(outcome.expect_err("fifo rejected").code, codes::INVALID);
+    }
 }

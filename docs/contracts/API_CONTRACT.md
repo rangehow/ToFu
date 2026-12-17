@@ -163,6 +163,14 @@ SSE, binary downloads, empty bodies and native protocols retain their wire.
 The always-on v4 surface carries `GET /api/v4/meta` and
 `GET /api/v4/openapi.json`.
 
+`GET /api/v4/bootstrap` aggregates authenticated cold-boot reads into one
+conditional-GET response. Callers on routes that defer the model-routing
+catalog (such as `#/world`) may pass the optional comma-separated query
+parameter `exclude=modelRouting`; the host skips invoking the model-routing
+route handler, returns `modelRouting: null`, keeps `ready.storageReady` green
+when identity is present, and rejects unknown section names with HTTP `400`.
+An absent or empty `exclude` parameter preserves the full payload.
+
 ### Native project-dispatch DAG operations
 
 `contracts/api_v4.yaml` declares the four owner operations of the

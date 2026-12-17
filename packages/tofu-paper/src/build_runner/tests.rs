@@ -499,6 +499,46 @@ fn compile_snapshot_rejects_invalid_owner_engine_and_records_cancelled_receipt()
 }
 
 #[test]
+#[ignore = "requires a local latexmk and pdflatex installation"]
+fn explicit_build_returns_final_page_labels_without_publishing_auxiliary_files() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join("paper")).unwrap();
+    std::fs::write(
+        project.path().join("paper/draft.tex"),
+        r"\documentclass{article}
+\begin{document}
+\section{First}\label{fig:overview}
+\newpage
+\section{Body end}\label{tofu-pipeline-body-end}
+\newpage
+Appendix
+\end{document}",
+    )
+    .unwrap();
+    let result = build_project_explicit(
+        project.path(),
+        "paper/draft.tex",
+        7,
+        &"a".repeat(64),
+        &"b".repeat(32),
+        "pdflatex",
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(result.receipt["status"], "success", "{}", result.receipt);
+    assert!(result
+        .aux_labels
+        .contains(r"\newlabel{fig:overview}{{1}{1}"));
+    assert!(result
+        .aux_labels
+        .contains(r"\newlabel{tofu-pipeline-body-end}{{2}{2}"));
+    assert!(result
+        .artifacts
+        .iter()
+        .all(|(name, _)| !name.ends_with(".aux")));
+}
+
+#[test]
 fn fault_formatting_relative_paths_and_temporary_directory_readonly_cleanup() {
     let f = Fault::build("compile_failed", &"x".repeat(1500));
     assert_eq!(f.code(), Some("compile_failed"));

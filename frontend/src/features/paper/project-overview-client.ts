@@ -52,7 +52,15 @@ export interface PaperCheckIssue {
   source: string;
 }
 
+export type ReviewAxis = 'oa' | 'soundness' | 'excitement' | 'novelty' | 'reproducibility' | 'confidence';
+
 export interface PaperCheckHealth {
+  paper_hash?: string;
+  simulated_review?: {
+    venue: string;
+    axes: Partial<Record<ReviewAxis, { score: number; reason: string }>>;
+    revision_plan: string;
+  };
   review_score: string | null;
   review_venue: string | null;
   review_summary: string | null;

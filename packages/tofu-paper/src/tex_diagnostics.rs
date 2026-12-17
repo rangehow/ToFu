@@ -500,6 +500,46 @@ fn label_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\\label\s*\{([^{}\s]+)\}").expect("static regex"))
 }
 
+/// Table fragments may inherit their label from a surrounding table or table*.
+/// Inspect only supplied sources and require every such use to be labelled.
+pub(crate) fn labelled_table_inputs<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+) -> HashSet<String> {
+    let mut inputs = HashMap::new();
+    let Some(input) = layout_input_arg_re() else {
+        return HashSet::new();
+    };
+    for source in sources {
+        let tex = strip_tex_comments(source);
+        for block in find_float_blocks(&tex) {
+            if !matches!(block.env, "table" | "table*") {
+                continue;
+            }
+            let labelled = label_re().is_match(block.body);
+            for cap in input.captures_iter(block.body) {
+                let path = cap[1].trim();
+                let path = path.strip_prefix("./").unwrap_or(path);
+                let Some(file) = path.strip_prefix("tables/") else {
+                    continue;
+                };
+                let name = file.strip_suffix(".tex").unwrap_or(file);
+                inputs
+                    .entry(format!("{name}.tex"))
+                    .and_modify(|ok| *ok &= labelled)
+                    .or_insert(labelled);
+            }
+        }
+    }
+    inputs
+        .into_iter()
+        .filter_map(|(file, ok)| ok.then_some(file))
+        .collect()
+}
+
+pub(crate) fn has_tex_label(tex: &str) -> bool {
+    label_re().is_match(&strip_tex_comments(tex))
+}
+
 fn ref_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {

@@ -39,7 +39,7 @@ const BLIND_MAX_OUTPUT: u64 = 6_144;
 const BLIND_PAIR_SYSTEM_PROMPT: &str = "You are a strict reviewer comparing two drafts of the same paper. Return JSON only: {\"winner\":\"A\"|\"B\"} deciding which draft is stronger overall (soundness, novelty clarity, evidence discipline).";
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, job_id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _heartbeat = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         job_id.to_owned(),
@@ -259,18 +259,14 @@ fn repair_latex_json_escapes(s: &str) -> String {
 }
 
 fn document_provider_error(outcome: &ProviderOutcome) -> &'static str {
-    if let ProviderOutcome::HttpError {
-        status: 403,
-        detail,
-        ..
-    } = outcome
-    {
-        if serde_json::from_str::<Value>(detail).is_ok_and(|v| v["error"]["type"] == "RegionError")
+    match outcome {
+        ProviderOutcome::HttpError { status, detail, .. }
+            if crate::engine::provider_wire::is_region_restriction(*status, detail) =>
         {
-            return "research_document_provider_region_unavailable";
+            "research_document_provider_region_unavailable"
         }
+        _ => "research_document_provider_failed",
     }
-    "research_document_provider_failed"
 }
 
 impl Session<'_> {
@@ -3930,6 +3926,14 @@ mod tests {
         };
         assert_eq!(
             document_provider_error(&refusal),
+            "research_document_provider_region_unavailable"
+        );
+        assert_eq!(
+            document_provider_error(&ProviderOutcome::HttpError {
+                status: 403,
+                detail: r#"{"error":{"message":"{\"error\":{\"type\":\"RegionError\"}}"}}"#.into(),
+                partial_text: String::new(),
+            }),
             "research_document_provider_region_unavailable"
         );
         assert_eq!(

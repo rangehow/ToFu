@@ -627,6 +627,11 @@
       "owner": "deploy/docker/start.sh",
       "status": "legacy"
     },
+    "TOFU_DB_BLOCK_CACHE_MIB": {
+      "description": "Explicit MiB override for TofuDB's evict-only raw block payload cache (retention class). When unset, `resource_probe` scales `memory_headroom_bytes / 16` between 32 MiB and 1024 MiB (`RESOURCE_GATE_REFERENCE_RETAINED_BYTES`); explicit positive values are honored up to `memory_headroom_bytes / 4`.",
+      "owner": "packages/tofu-db/src/resource_probe.rs",
+      "status": "documented"
+    },
     "TOFU_DB_DURABILITY": {
       "description": "",
       "owner": "packages/tofu-manager/src/resource_policy.rs",
@@ -640,6 +645,16 @@
     "TOFU_DB_FASTPATH_DIR": {
       "description": "Explicit persistent-local base for the native whole-authority fastpath; implies required engine admission and daemon transport. Setup, capacity governance and the planned exit are in docs/TOFUDB_FASTPATH.md.",
       "owner": "packages/tofu-front-rs/host/src/routes/database_panel.rs",
+      "status": "documented"
+    },
+    "TOFU_DB_PAGE_CACHE_MIB": {
+      "description": "Explicit MiB override for TofuDB's evict-only decoded entity page cache (retention class). When unset, `resource_probe` scales `memory_headroom_bytes / 32` between 16 MiB and 512 MiB (`RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`); explicit positive values are honored up to `memory_headroom_bytes / 4`.",
+      "owner": "packages/tofu-db/src/resource_probe.rs",
+      "status": "documented"
+    },
+    "TOFU_DB_PAYLOAD_SEGMENT_CACHE_BYTES": {
+      "description": "Explicit byte override for TofuDB's evict-only verified open payload-segment index cache (retention class; 0 disables). When unset, `resource_probe` scales `memory_headroom_bytes / 64` between 64 MiB and 512 MiB (`RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES`); explicit values are clamped to `MAX_SEGMENT_CACHE_BUDGET_BYTES` (16 GiB).",
+      "owner": "packages/tofu-db/src/resource_probe.rs",
       "status": "documented"
     },
     "TOFU_DB_REQUEST_PROFILE_EVERY": {

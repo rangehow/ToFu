@@ -10,6 +10,7 @@
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tofu_contracts::generated_media_generation::{MediaModality, MediaProviderAdapter};
 
@@ -25,11 +26,18 @@ pub struct AdapterContext {
 }
 
 /// Resolved input reference bytes/data-URI prepared for a generation call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedMediaInputs {
+    #[serde(default)]
     pub reference_image_uris: Vec<String>,
+    #[serde(default)]
     pub first_frame_uri: Option<String>,
+    #[serde(default)]
     pub last_frame_uri: Option<String>,
+    #[serde(default)]
+    pub source_audio_uris: Vec<String>,
+    #[serde(default)]
+    pub source_video_uris: Vec<String>,
 }
 
 /// Normalized input request passed into [`MediaGenerationAdapter::prepare_submit`].
@@ -135,6 +143,19 @@ pub trait MediaGenerationAdapter: Send + Sync {
         status: u16,
         body: &[u8],
     ) -> Result<AdapterSubmitOutcome, String>;
+
+    /// Build a poll request for a previously submitted asynchronous task so
+    /// crash recovery resumes polling using the exact same URL/header logic as
+    /// [`Self::parse_submit`]. Returns `None` when the adapter/modality is
+    /// synchronous-only or `provider_task_id` is empty.
+    fn prepare_poll(
+        &self,
+        _ctx: &AdapterContext,
+        _modality: MediaModality,
+        _provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        None
+    }
 
     fn parse_poll(
         &self,
@@ -482,6 +503,36 @@ impl MediaGenerationAdapter for OpenAiAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let base = base_trimmed(ctx);
+        let url = match modality {
+            MediaModality::Video => {
+                if ctx.wire_model_id.to_ascii_lowercase().contains("sora") {
+                    format!("{base}/videos/{tid}")
+                } else {
+                    format!("{base}/videos/generations/{tid}")
+                }
+            }
+            MediaModality::Music => format!("{base}/audio/generations/{tid}"),
+            MediaModality::Image | MediaModality::Speech => return None,
+        };
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url,
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -490,7 +541,6 @@ impl MediaGenerationAdapter for OpenAiAdapter {
         body: &[u8],
     ) -> Result<AdapterSubmitOutcome, String> {
         check_http_ok(status, body, "OpenAI media provider")?;
-        let base = base_trimmed(ctx);
         match req.modality {
             MediaModality::Image => parse_openai_images_response(body),
             MediaModality::Speech => {
@@ -525,20 +575,12 @@ impl MediaGenerationAdapter for OpenAiAdapter {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "video submit returned no task id".to_owned())?
                     .to_owned();
-                let is_sora = ctx.wire_model_id.to_ascii_lowercase().contains("sora");
-                let poll_url = if is_sora {
-                    format!("{base}/videos/{tid}")
-                } else {
-                    format!("{base}/videos/generations/{tid}")
-                };
+                let poll_request = self
+                    .prepare_poll(ctx, req.modality, &tid)
+                    .ok_or_else(|| "video submit returned empty task id".to_owned())?;
                 Ok(AdapterSubmitOutcome::AsyncJob {
                     provider_task_id: tid,
-                    poll_request: PreparedHttpRequest {
-                        method: "GET",
-                        url: poll_url,
-                        headers: bearer_json_headers(ctx),
-                        body: None,
-                    },
+                    poll_request,
                     stage_message: "Video rendering started".to_owned(),
                 })
             }
@@ -590,16 +632,13 @@ impl MediaGenerationAdapter for OpenAiAdapter {
                         .or_else(|| data.get("task_id"))
                         .and_then(Value::as_str)
                     {
-                        return Ok(AdapterSubmitOutcome::AsyncJob {
-                            provider_task_id: tid.to_owned(),
-                            poll_request: PreparedHttpRequest {
-                                method: "GET",
-                                url: format!("{base}/audio/generations/{tid}"),
-                                headers: bearer_json_headers(ctx),
-                                body: None,
-                            },
-                            stage_message: "Composing audio track".to_owned(),
-                        });
+                        if let Some(poll_request) = self.prepare_poll(ctx, req.modality, tid) {
+                            return Ok(AdapterSubmitOutcome::AsyncJob {
+                                provider_task_id: tid.to_owned(),
+                                poll_request,
+                                stage_message: "Composing audio track".to_owned(),
+                            });
+                        }
                     }
                 }
                 Ok(AdapterSubmitOutcome::ImmediateAssets {
@@ -907,6 +946,25 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let op_name = provider_task_id.trim();
+        if modality != MediaModality::Video || op_name.is_empty() {
+            return None;
+        }
+        let (url, headers) = gemini_auth_url_and_headers(ctx, op_name);
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -921,15 +979,12 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
                 .as_str()
                 .ok_or_else(|| "Google Veo submit returned no operation name".to_owned())?
                 .to_owned();
-            let (poll_url, headers) = gemini_auth_url_and_headers(ctx, &op_name);
+            let poll_request = self
+                .prepare_poll(ctx, req.modality, &op_name)
+                .ok_or_else(|| "Google Veo submit returned empty operation name".to_owned())?;
             return Ok(AdapterSubmitOutcome::AsyncJob {
                 provider_task_id: op_name,
-                poll_request: PreparedHttpRequest {
-                    method: "GET",
-                    url: poll_url,
-                    headers,
-                    body: None,
-                },
+                poll_request,
                 stage_message: "Veo video synthesis queued".to_owned(),
             });
         }
@@ -1283,6 +1338,30 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Video || tid.is_empty() {
+            return None;
+        }
+        let host = minimax_api_host(&ctx.base_url);
+        let url = if ctx.wire_model_id.to_ascii_lowercase().contains("hailuo") {
+            format!("{host}/v1/query/video_generation?task_id={tid}")
+        } else {
+            format!("{host}/v2/query/video_generation/{tid}")
+        };
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url,
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -1304,8 +1383,6 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
                 return Err(format!("MiniMax error {code}: {msg}"));
             }
         }
-        let host = minimax_api_host(&ctx.base_url);
-        let headers = bearer_json_headers(ctx);
         match req.modality {
             MediaModality::Image => {
                 let mut assets = Vec::new();
@@ -1359,19 +1436,12 @@ impl MediaGenerationAdapter for MiniMaxAdapter {
                     .or_else(|| data.pointer("/task/id").and_then(Value::as_str))
                     .ok_or_else(|| "MiniMax video submit returned no task_id".to_owned())?
                     .to_owned();
-                let poll_url = if ctx.wire_model_id.to_ascii_lowercase().contains("hailuo") {
-                    format!("{host}/v1/query/video_generation?task_id={tid}")
-                } else {
-                    format!("{host}/v2/query/video_generation/{tid}")
-                };
+                let poll_request = self
+                    .prepare_poll(ctx, req.modality, &tid)
+                    .ok_or_else(|| "MiniMax video submit returned empty task_id".to_owned())?;
                 Ok(AdapterSubmitOutcome::AsyncJob {
                     provider_task_id: tid,
-                    poll_request: PreparedHttpRequest {
-                        method: "GET",
-                        url: poll_url,
-                        headers,
-                        body: None,
-                    },
+                    poll_request,
                     stage_message: "MiniMax video rendering queued".to_owned(),
                 })
             }
@@ -1664,6 +1734,36 @@ impl MediaGenerationAdapter for DashScopeAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if !matches!(modality, MediaModality::Image | MediaModality::Video) || tid.is_empty() {
+            return None;
+        }
+        let host = dashscope_api_base(&ctx.base_url);
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{host}/tasks/{tid}"),
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
+    fn prepare_cancel(
+        &self,
+        ctx: &AdapterContext,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let mut req = self.prepare_poll(ctx, MediaModality::Video, provider_task_id)?;
+        req.method = "POST";
+        req.url.push_str("/cancel");
+        Some(req)
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -1713,15 +1813,12 @@ impl MediaGenerationAdapter for DashScopeAdapter {
             .and_then(Value::as_str)
             .ok_or_else(|| "DashScope submit returned no output.task_id".to_owned())?
             .to_owned();
-        let host = dashscope_api_base(&ctx.base_url);
+        let poll_request = self
+            .prepare_poll(ctx, req.modality, &tid)
+            .ok_or_else(|| "DashScope submit returned empty or non-pollable task_id".to_owned())?;
         Ok(AdapterSubmitOutcome::AsyncJob {
-            provider_task_id: tid.clone(),
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: format!("{host}/tasks/{tid}"),
-                headers: bearer_json_headers(ctx),
-                body: None,
-            },
+            provider_task_id: tid,
+            poll_request,
             stage_message: "DashScope async generation queued".to_owned(),
         })
     }
@@ -1893,6 +1990,35 @@ impl MediaGenerationAdapter for VolcengineArkAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Video || tid.is_empty() {
+            return None;
+        }
+        let base = base_trimmed(ctx);
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{base}/contents/generations/tasks/{tid}"),
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
+    fn prepare_cancel(
+        &self,
+        ctx: &AdapterContext,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let mut req = self.prepare_poll(ctx, MediaModality::Video, provider_task_id)?;
+        req.method = "DELETE";
+        Some(req)
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -1909,15 +2035,12 @@ impl MediaGenerationAdapter for VolcengineArkAdapter {
                     .as_str()
                     .ok_or_else(|| "Ark Seedance submit returned no task id".to_owned())?
                     .to_owned();
-                let base = base_trimmed(ctx);
+                let poll_request = self
+                    .prepare_poll(ctx, req.modality, &tid)
+                    .ok_or_else(|| "Ark Seedance submit returned empty task id".to_owned())?;
                 Ok(AdapterSubmitOutcome::AsyncJob {
-                    provider_task_id: tid.clone(),
-                    poll_request: PreparedHttpRequest {
-                        method: "GET",
-                        url: format!("{base}/contents/generations/tasks/{tid}"),
-                        headers: bearer_json_headers(ctx),
-                        body: None,
-                    },
+                    provider_task_id: tid,
+                    poll_request,
                     stage_message: "Ark Seedance rendering queued".to_owned(),
                 })
             }
@@ -2067,6 +2190,30 @@ impl MediaGenerationAdapter for KlingAdapter {
         }
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let base = base_trimmed(ctx);
+        let url = match modality {
+            MediaModality::Image => format!("{base}/images/generations/{tid}"),
+            MediaModality::Video => format!("{base}/tasks?task_ids={tid}"),
+            MediaModality::Music | MediaModality::Speech => return None,
+        };
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url,
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -2082,20 +2229,12 @@ impl MediaGenerationAdapter for KlingAdapter {
             .and_then(Value::as_str)
             .ok_or_else(|| "Kling submit returned no task id".to_owned())?
             .to_owned();
-        let base = base_trimmed(ctx);
-        let poll_url = if req.modality == MediaModality::Image {
-            format!("{base}/images/generations/{tid}")
-        } else {
-            format!("{base}/tasks?task_ids={tid}")
-        };
+        let poll_request = self
+            .prepare_poll(ctx, req.modality, &tid)
+            .ok_or_else(|| "Kling submit returned empty or non-pollable task id".to_owned())?;
         Ok(AdapterSubmitOutcome::AsyncJob {
             provider_task_id: tid,
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: poll_url,
-                headers: bearer_json_headers(ctx),
-                body: None,
-            },
+            poll_request,
             stage_message: "Kling generation queued".to_owned(),
         })
     }
@@ -2229,10 +2368,29 @@ impl MediaGenerationAdapter for SunoAdapter {
         })
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Music || tid.is_empty() {
+            return None;
+        }
+        let base = base_trimmed(ctx);
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{base}/feed?ids={tid}"),
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
-        _req: &GenerationSubmitInput,
+        req: &GenerationSubmitInput,
         status: u16,
         body: &[u8],
     ) -> Result<AdapterSubmitOutcome, String> {
@@ -2246,15 +2404,12 @@ impl MediaGenerationAdapter for SunoAdapter {
             .and_then(Value::as_str)
             .ok_or_else(|| "Suno submit returned no clip/task id".to_owned())?
             .to_owned();
-        let base = base_trimmed(ctx);
+        let poll_request = self
+            .prepare_poll(ctx, req.modality, &tid)
+            .ok_or_else(|| "Suno submit returned empty or non-pollable task id".to_owned())?;
         Ok(AdapterSubmitOutcome::AsyncJob {
-            provider_task_id: tid.clone(),
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: format!("{base}/feed?ids={tid}"),
-                headers: bearer_json_headers(ctx),
-                body: None,
-            },
+            provider_task_id: tid,
+            poll_request,
             stage_message: "Suno composing track".to_owned(),
         })
     }
@@ -2455,6 +2610,21 @@ impl MediaGenerationAdapter for OpenRouterAdapter {
         .parse_submit(ctx, req, status, body)
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        if modality == MediaModality::Music {
+            return None;
+        }
+        OpenAiAdapter {
+            kind: MediaProviderAdapter::Openrouter,
+        }
+        .prepare_poll(ctx, modality, provider_task_id)
+    }
+
     fn parse_poll(
         &self,
         ctx: &AdapterContext,
@@ -2474,6 +2644,12 @@ impl MediaGenerationAdapter for OpenRouterAdapter {
 
 struct RunwayAdapter;
 
+fn runway_headers(ctx: &AdapterContext) -> Vec<(String, String)> {
+    let mut headers = bearer_json_headers(ctx);
+    headers.push(("X-Runway-Version".into(), "2024-11-06".into()));
+    headers
+}
+
 impl MediaGenerationAdapter for RunwayAdapter {
     fn adapter_id(&self) -> MediaProviderAdapter {
         MediaProviderAdapter::Runway
@@ -2489,8 +2665,7 @@ impl MediaGenerationAdapter for RunwayAdapter {
         req: &GenerationSubmitInput,
     ) -> Result<PreparedHttpRequest, String> {
         let base = base_trimmed(ctx);
-        let mut headers = bearer_json_headers(ctx);
-        headers.push(("X-Runway-Version".into(), "2024-11-06".into()));
+        let headers = runway_headers(ctx);
         let ratio = match param_str(&req.params, "aspect_ratio").unwrap_or("16:9") {
             "9:16" => "720:1280",
             "1:1" => "960:960",
@@ -2532,10 +2707,38 @@ impl MediaGenerationAdapter for RunwayAdapter {
         })
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Video || tid.is_empty() {
+            return None;
+        }
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{}/tasks/{tid}", base_trimmed(ctx)),
+            headers: runway_headers(ctx),
+            body: None,
+        })
+    }
+
+    fn prepare_cancel(
+        &self,
+        ctx: &AdapterContext,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let mut req = self.prepare_poll(ctx, MediaModality::Video, provider_task_id)?;
+        req.method = "DELETE";
+        Some(req)
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
-        _req: &GenerationSubmitInput,
+        req: &GenerationSubmitInput,
         status: u16,
         body: &[u8],
     ) -> Result<AdapterSubmitOutcome, String> {
@@ -2545,16 +2748,12 @@ impl MediaGenerationAdapter for RunwayAdapter {
             .as_str()
             .ok_or_else(|| "Runway submit returned no id".to_owned())?
             .to_owned();
-        let mut headers = bearer_json_headers(ctx);
-        headers.push(("X-Runway-Version".into(), "2024-11-06".into()));
+        let poll_request = self
+            .prepare_poll(ctx, req.modality, &tid)
+            .ok_or_else(|| "Runway submit returned empty or non-pollable id".to_owned())?;
         Ok(AdapterSubmitOutcome::AsyncJob {
-            provider_task_id: tid.clone(),
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: format!("{}/tasks/{tid}", base_trimmed(ctx)),
-                headers,
-                body: None,
-            },
+            provider_task_id: tid,
+            poll_request,
             stage_message: "Runway task queued".to_owned(),
         })
     }
@@ -2651,6 +2850,24 @@ impl MediaGenerationAdapter for XaiAdapter {
         })
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Video || tid.is_empty() {
+            return None;
+        }
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{}/videos/{tid}", base_trimmed(ctx)),
+            headers: bearer_json_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
@@ -2670,14 +2887,12 @@ impl MediaGenerationAdapter for XaiAdapter {
             .as_str()
             .ok_or_else(|| "xAI video submit returned no request_id".to_owned())?
             .to_owned();
+        let poll_request = self.prepare_poll(ctx, req.modality, &tid).ok_or_else(|| {
+            "xAI video submit returned empty or non-pollable request_id".to_owned()
+        })?;
         Ok(AdapterSubmitOutcome::AsyncJob {
-            provider_task_id: tid.clone(),
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: format!("{}/videos/{tid}", base_trimmed(ctx)),
-                headers: bearer_json_headers(ctx),
-                body: None,
-            },
+            provider_task_id: tid,
+            poll_request,
             stage_message: "xAI Grok Imagine rendering".to_owned(),
         })
     }
@@ -2724,6 +2939,13 @@ impl MediaGenerationAdapter for XaiAdapter {
 
 struct PixVerseAdapter;
 
+fn pixverse_headers(ctx: &AdapterContext) -> Vec<(String, String)> {
+    vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("API-KEY".into(), ctx.api_key.clone()),
+    ]
+}
+
 impl MediaGenerationAdapter for PixVerseAdapter {
     fn adapter_id(&self) -> MediaProviderAdapter {
         MediaProviderAdapter::Pixverse
@@ -2739,10 +2961,7 @@ impl MediaGenerationAdapter for PixVerseAdapter {
         req: &GenerationSubmitInput,
     ) -> Result<PreparedHttpRequest, String> {
         let base = base_trimmed(ctx);
-        let headers = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("API-KEY".into(), ctx.api_key.clone()),
-        ];
+        let headers = pixverse_headers(ctx);
         let mut body = json!({
             "model": ctx.wire_model_id,
             "prompt": req.prompt,
@@ -2761,10 +2980,28 @@ impl MediaGenerationAdapter for PixVerseAdapter {
         })
     }
 
+    fn prepare_poll(
+        &self,
+        ctx: &AdapterContext,
+        modality: MediaModality,
+        provider_task_id: &str,
+    ) -> Option<PreparedHttpRequest> {
+        let tid = provider_task_id.trim();
+        if modality != MediaModality::Video || tid.is_empty() {
+            return None;
+        }
+        Some(PreparedHttpRequest {
+            method: "GET",
+            url: format!("{}/openapi/v2/video/result/{tid}", base_trimmed(ctx)),
+            headers: pixverse_headers(ctx),
+            body: None,
+        })
+    }
+
     fn parse_submit(
         &self,
         ctx: &AdapterContext,
-        _req: &GenerationSubmitInput,
+        req: &GenerationSubmitInput,
         status: u16,
         body: &[u8],
     ) -> Result<AdapterSubmitOutcome, String> {
@@ -2782,18 +3019,12 @@ impl MediaGenerationAdapter for PixVerseAdapter {
             Value::String(s) => s.clone(),
             _ => return Err("PixVerse submit returned no Resp.video_id".to_owned()),
         };
-        let headers = vec![
-            ("Content-Type".into(), "application/json".into()),
-            ("API-KEY".into(), ctx.api_key.clone()),
-        ];
+        let poll_request = self
+            .prepare_poll(ctx, req.modality, &tid)
+            .ok_or_else(|| "PixVerse submit returned empty or non-pollable video_id".to_owned())?;
         Ok(AdapterSubmitOutcome::AsyncJob {
-            provider_task_id: tid.clone(),
-            poll_request: PreparedHttpRequest {
-                method: "GET",
-                url: format!("{}/openapi/v2/video/result/{tid}", base_trimmed(ctx)),
-                headers,
-                body: None,
-            },
+            provider_task_id: tid,
+            poll_request,
             stage_message: "PixVerse rendering video".to_owned(),
         })
     }
@@ -2861,11 +3092,7 @@ mod tests {
             modality,
             prompt: prompt.into(),
             params: params.as_object().cloned().unwrap_or_default(),
-            inputs: ResolvedMediaInputs {
-                reference_image_uris: Vec::new(),
-                first_frame_uri: None,
-                last_frame_uri: None,
-            },
+            inputs: ResolvedMediaInputs::default(),
         }
     }
 
@@ -3060,5 +3287,255 @@ mod tests {
         assert!(audio.ends_with(b"WAVE"));
         assert_eq!(cost, Some(0.03));
         assert_eq!(req_id.as_deref(), Some("or-1"));
+    }
+
+    #[test]
+    fn prepare_poll_matches_parse_submit_across_all_async_adapters() {
+        let cases: Vec<(
+            MediaProviderAdapter,
+            &str,
+            &str,
+            MediaModality,
+            &[u8],
+            &str,
+            &str,
+        )> = vec![
+            (
+                MediaProviderAdapter::Openai,
+                "https://api.openai.example/v1",
+                "sora-2",
+                MediaModality::Video,
+                br#"{"id":"vid-1"}"#,
+                "vid-1",
+                "https://api.openai.example/v1/videos/vid-1",
+            ),
+            (
+                MediaProviderAdapter::OpenaiCompat,
+                "https://compat.example/v1",
+                "gen-vid",
+                MediaModality::Video,
+                br#"{"task_id":"vid-2"}"#,
+                "vid-2",
+                "https://compat.example/v1/videos/generations/vid-2",
+            ),
+            (
+                MediaProviderAdapter::Openai,
+                "https://api.openai.example/v1",
+                "music-1",
+                MediaModality::Music,
+                br#"{"id":"mus-1"}"#,
+                "mus-1",
+                "https://api.openai.example/v1/audio/generations/mus-1",
+            ),
+            (
+                MediaProviderAdapter::GoogleGemini,
+                "https://generativelanguage.googleapis.com/v1beta",
+                "veo-3.1-generate-preview",
+                MediaModality::Video,
+                br#"{"name":"operations/veo-9"}"#,
+                "operations/veo-9",
+                "https://generativelanguage.googleapis.com/v1beta/operations/veo-9?key=test-secret",
+            ),
+            (
+                MediaProviderAdapter::Minimax,
+                "https://api.minimax.cn/v1",
+                "MiniMax-Hailuo-2.3",
+                MediaModality::Video,
+                br#"{"task_id":"mm-h1","base_resp":{"status_code":0}}"#,
+                "mm-h1",
+                "https://api.minimax.cn/v1/query/video_generation?task_id=mm-h1",
+            ),
+            (
+                MediaProviderAdapter::Minimax,
+                "https://api.minimax.cn/v1",
+                "minimax-h3",
+                MediaModality::Video,
+                br#"{"task":{"id":"mm-h3"},"base_resp":{"status_code":0}}"#,
+                "mm-h3",
+                "https://api.minimax.cn/v2/query/video_generation/mm-h3",
+            ),
+            (
+                MediaProviderAdapter::Dashscope,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "wan2.6-t2v",
+                MediaModality::Video,
+                br#"{"output":{"task_id":"ds-1"}}"#,
+                "ds-1",
+                "https://dashscope.aliyuncs.com/api/v1/tasks/ds-1",
+            ),
+            (
+                MediaProviderAdapter::Dashscope,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen-image",
+                MediaModality::Image,
+                br#"{"output":{"task_id":"ds-img"}}"#,
+                "ds-img",
+                "https://dashscope.aliyuncs.com/api/v1/tasks/ds-img",
+            ),
+            (
+                MediaProviderAdapter::VolcengineArk,
+                "https://ark.example/api/v3",
+                "seedance-2-0",
+                MediaModality::Video,
+                br#"{"id":"ark-1"}"#,
+                "ark-1",
+                "https://ark.example/api/v3/contents/generations/tasks/ark-1",
+            ),
+            (
+                MediaProviderAdapter::Kling,
+                "https://kling.example/v1",
+                "kling-v3",
+                MediaModality::Image,
+                br#"{"data":{"id":"kl-img"}}"#,
+                "kl-img",
+                "https://kling.example/v1/images/generations/kl-img",
+            ),
+            (
+                MediaProviderAdapter::Kling,
+                "https://kling.example/v1",
+                "kling-v3",
+                MediaModality::Video,
+                br#"{"data":{"task_id":"kl-vid"}}"#,
+                "kl-vid",
+                "https://kling.example/v1/tasks?task_ids=kl-vid",
+            ),
+            (
+                MediaProviderAdapter::Suno,
+                "https://suno.example/v1",
+                "suno-v4.5",
+                MediaModality::Music,
+                br#"{"clips":[{"id":"sn-1"}]}"#,
+                "sn-1",
+                "https://suno.example/v1/feed?ids=sn-1",
+            ),
+            (
+                MediaProviderAdapter::Openrouter,
+                "https://openrouter.example/api/v1",
+                "or-video",
+                MediaModality::Video,
+                br#"{"id":"or-v1"}"#,
+                "or-v1",
+                "https://openrouter.example/api/v1/videos/generations/or-v1",
+            ),
+            (
+                MediaProviderAdapter::Runway,
+                "https://api.dev.runwayml.com/v1",
+                "gen4_turbo",
+                MediaModality::Video,
+                br#"{"id":"rw-1"}"#,
+                "rw-1",
+                "https://api.dev.runwayml.com/v1/tasks/rw-1",
+            ),
+            (
+                MediaProviderAdapter::Xai,
+                "https://api.x.ai/v1",
+                "grok-imagine-video",
+                MediaModality::Video,
+                br#"{"request_id":"xai-1"}"#,
+                "xai-1",
+                "https://api.x.ai/v1/videos/xai-1",
+            ),
+            (
+                MediaProviderAdapter::Pixverse,
+                "https://pixverse.example",
+                "v4.5",
+                MediaModality::Video,
+                br#"{"ErrCode":0,"Resp":{"video_id":7788}}"#,
+                "7788",
+                "https://pixverse.example/openapi/v2/video/result/7788",
+            ),
+        ];
+
+        for (kind, base, wire, modality, body, expected_tid, expected_url) in cases {
+            let adapter = adapter_for(kind);
+            let c = ctx(base, wire, "prov", false);
+            let req = submit_req(modality, "test prompt", json!({}));
+            let submit = adapter.parse_submit(&c, &req, 200, body).unwrap();
+            let AdapterSubmitOutcome::AsyncJob {
+                provider_task_id,
+                poll_request,
+                ..
+            } = submit
+            else {
+                panic!("expected AsyncJob for {kind:?}/{modality:?}");
+            };
+            assert_eq!(provider_task_id, expected_tid);
+            assert_eq!(poll_request.url, expected_url);
+            assert_eq!(
+                adapter.prepare_poll(&c, modality, &provider_task_id),
+                Some(poll_request),
+                "prepare_poll drifted from parse_submit for {kind:?}/{modality:?}"
+            );
+            assert_eq!(adapter.prepare_poll(&c, modality, "   "), None);
+        }
+
+        // Sync-only modalities return None from prepare_poll.
+        let gemini = adapter_for(MediaProviderAdapter::GoogleGemini);
+        let gc = ctx(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-img",
+            "google",
+            false,
+        );
+        assert_eq!(
+            gemini.prepare_poll(&gc, MediaModality::Image, "resp-1"),
+            None
+        );
+        let or = adapter_for(MediaProviderAdapter::Openrouter);
+        let oc = ctx("https://openrouter.example/api/v1", "lyria", "or", false);
+        assert_eq!(or.prepare_poll(&oc, MediaModality::Music, "or-1"), None);
+
+        // Verified upstream cancel endpoints reuse prepare_poll URL/header templates.
+        let ds_cancel = adapter_for(MediaProviderAdapter::Dashscope)
+            .prepare_cancel(
+                &ctx(
+                    "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "wan",
+                    "ds",
+                    false,
+                ),
+                "t-1",
+            )
+            .unwrap();
+        assert_eq!(ds_cancel.method, "POST");
+        assert_eq!(
+            ds_cancel.url,
+            "https://dashscope.aliyuncs.com/api/v1/tasks/t-1/cancel"
+        );
+
+        let ark_cancel = adapter_for(MediaProviderAdapter::VolcengineArk)
+            .prepare_cancel(
+                &ctx("https://ark.example/api/v3", "seedance", "ark", false),
+                "t-2",
+            )
+            .unwrap();
+        assert_eq!(ark_cancel.method, "DELETE");
+        assert_eq!(
+            ark_cancel.url,
+            "https://ark.example/api/v3/contents/generations/tasks/t-2"
+        );
+
+        let rw_cancel = adapter_for(MediaProviderAdapter::Runway)
+            .prepare_cancel(
+                &ctx("https://api.dev.runwayml.com/v1", "gen4", "rw", false),
+                "t-3",
+            )
+            .unwrap();
+        assert_eq!(rw_cancel.method, "DELETE");
+        assert_eq!(rw_cancel.url, "https://api.dev.runwayml.com/v1/tasks/t-3");
+        assert!(rw_cancel
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Runway-Version" && v == "2024-11-06"));
+    }
+
+    #[test]
+    fn resolved_media_inputs_defaults_and_deserializes_legacy_payloads() {
+        let legacy: ResolvedMediaInputs =
+            serde_json::from_value(json!({"reference_image_uris": ["data:image/png;base64,AA=="]}))
+                .unwrap();
+        assert_eq!(legacy.reference_image_uris.len(), 1);
+        assert!(legacy.source_audio_uris.is_empty());
+        assert!(legacy.source_video_uris.is_empty());
     }
 }

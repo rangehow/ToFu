@@ -13,6 +13,7 @@ use crate::routes::{
     v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized,
     JsonFileError, NativeRoutes,
 };
+use crate::storage_auth::ProtectedHosts;
 use crate::BoxBody;
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -251,6 +252,41 @@ fn browser_domain_json_response(
 }
 
 use tofu_browser::bridge::PollError;
+
+const FORWARDED_OR_TUNNEL_HEADERS: &[&str] = &[
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "true-client-ip",
+    "fly-client-ip",
+    "x-vercel-forwarded-for",
+];
+
+fn request_is_forwarded_or_tunneled(routes: &NativeRoutes, headers: &HeaderMap) -> bool {
+    if FORWARDED_OR_TUNNEL_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return true;
+    }
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if let Some(supervisor) = routes.remote_access_supervisor() {
+        if supervisor
+            .protected_hosts()
+            .request_is_tunneled(headers, host)
+        {
+            return true;
+        }
+    }
+    ProtectedHosts::default().request_is_tunneled(headers, host)
+}
 
 const POLL_PATH: &str = "/api/browser/poll";
 const ACCESS_PATH: &str = "/api/v4/browser/access";
@@ -525,7 +561,16 @@ pub(crate) async fn handle(
         if require_owner_id(principal).is_none() {
             return Some(v4_unauthorized(method, path, request_id));
         }
-        let is_local = peer_ip.is_none_or(is_loopback_ip);
+        if !principal.is_some_and(|ctx| ctx.has_scope("admin")) {
+            return Some(v4_forbidden(
+                method,
+                "Admin scope required",
+                path,
+                request_id,
+            ));
+        }
+        let is_local = peer_ip.is_none_or(is_loopback_ip)
+            && !request_is_forwarded_or_tunneled(routes, headers);
         if !is_local {
             return Some(v4_forbidden(
                 method,
@@ -1236,5 +1281,106 @@ pub(crate) async fn handle(
             path,
             request_id,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{local_admin_context, AuthContext};
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    fn principal(scopes: &[&str]) -> AuthContext {
+        AuthContext {
+            key_id: "k".into(),
+            name: "u".into(),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn open_extensions_requires_admin_and_rejects_forwarded_or_tunnel_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let loopback = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let remote = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)));
+        let member = principal(&["chat", "agents:browser"]);
+        let admin = principal(&["admin"]);
+        let open = local_admin_context();
+
+        for (label, peer, hdrs, actor) in [
+            ("non-admin loopback", loopback, HeaderMap::new(), &member),
+            ("admin remote peer", remote, HeaderMap::new(), &admin),
+            ("open remote peer", remote, HeaderMap::new(), &open),
+        ] {
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/browser/open-extensions",
+                None,
+                &hdrs,
+                b"",
+                peer,
+                Some(actor),
+                "req",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label}");
+        }
+
+        for (header_name, header_val) in [
+            ("x-forwarded-for", "203.0.113.5"),
+            ("forwarded", "for=203.0.113.5"),
+            ("x-real-ip", "203.0.113.5"),
+            ("x-forwarded-host", "example.com"),
+            ("x-forwarded-proto", "https"),
+            ("cf-connecting-ip", "203.0.113.5"),
+            ("cf-ray", "abc123-SJC"),
+            ("host", "demo-tunnel.trycloudflare.com"),
+        ] {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                HeaderName::from_bytes(header_name.as_bytes()).unwrap(),
+                HeaderValue::from_str(header_val).unwrap(),
+            );
+            let resp = handle(
+                &routes,
+                &Method::POST,
+                "/api/v4/browser/open-extensions",
+                None,
+                &hdrs,
+                b"",
+                loopback,
+                Some(&admin),
+                "req",
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{header_name}");
+        }
     }
 }

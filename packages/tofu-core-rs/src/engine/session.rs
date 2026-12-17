@@ -172,6 +172,16 @@ pub struct RuntimeOptions<'a> {
     pub healthy_providers_for_model: Option<&'a (dyn Fn(&str) -> Vec<String> + Sync)>,
     /// Composable lifecycle hooks executed around tool calls and round boundaries.
     pub hooks: Vec<Arc<dyn HarnessHook>>,
+    /// Durable committed thinking lane adopted from a recovered source attempt
+    /// (paired with the `content` argument passed to [`run_with_runtime`]).
+    pub resumed_committed_thinking: String,
+    /// Optional cooperative planned-restart quiesce probe backed by
+    /// `ActiveTurnRegistry::is_quiescing`. When it returns `true`, the loop
+    /// checkpoints and yields cleanly at the next protocol-valid boundary.
+    pub is_quiescing: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Optional callback invoked strictly after a clean boundary checkpoint
+    /// commits while quiescing (wired to `ActiveTurnRegistry::mark_resumable_boundary`).
+    pub on_resumable_boundary: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl RuntimeOptions<'_> {
@@ -369,6 +379,19 @@ struct Loop<'a> {
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
     live_text: String,
+    /// Recovered thinking lane matching `live_text` until reset.
+    live_thinking: String,
+    /// Fallback committed `(content, thinking)` lanes updated strictly when
+    /// `delta` / `delta_reset` / `retry_reset` events are acknowledged by the
+    /// store (used when `DurableStore::committed_presentation` returns `None`).
+    committed_content: String,
+    committed_thinking: String,
+    /// Set when streamed deltas are discarded uncommitted on cancel or fail to
+    /// commit; cleared only after a `delta_reset` or `retry_reset` commits.
+    stream_deltas_discarded: bool,
+    /// Suppresses checkpointing in `settle_failed` after an unverified tool
+    /// settlement failure so a prior clean checkpoint is never overwritten.
+    skip_next_checkpoint: bool,
     deadline_usage_unconfirmed: bool,
     interrupted_usage_unconfirmed: bool,
     tool_limit: Option<u64>,
@@ -376,6 +399,7 @@ struct Loop<'a> {
     next_tool_round_num: u32,
     last_request_round: u32,
     bounded_tool_receipt_error: Option<StoreError>,
+    tool_settlement_error: Option<StoreError>,
     tool_call_meta: HashMap<String, CompactToolMeta>,
     tool_outcome_order: Vec<String>,
     tool_call_fingerprints: Vec<ToolCallFingerprint>,
@@ -509,6 +533,11 @@ pub fn run_with_runtime(
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
+        live_thinking: runtime.resumed_committed_thinking.clone(),
+        committed_content: content.clone(),
+        committed_thinking: runtime.resumed_committed_thinking.clone(),
+        stream_deltas_discarded: false,
+        skip_next_checkpoint: false,
         deadline_usage_unconfirmed: false,
         interrupted_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
@@ -516,6 +545,7 @@ pub fn run_with_runtime(
         next_tool_round_num: 1,
         last_request_round: 1,
         bounded_tool_receipt_error: None,
+        tool_settlement_error: None,
         tool_call_meta: HashMap::new(),
         tool_outcome_order: Vec::new(),
         tool_call_fingerprints: Vec::new(),
@@ -563,6 +593,9 @@ impl Loop<'_> {
             round += 1;
             if self.cancel.is_cancelled() {
                 return self.settle_stopped("");
+            }
+            if self.is_quiescing() {
+                return self.yield_for_quiesce(round, false, false);
             }
             match self.inject_round_steers(round) {
                 Ok(steered) => canonical_text_retry &= !steered,
@@ -638,9 +671,18 @@ impl Loop<'_> {
             if let Err(error) = self.compile_ledger_request() {
                 return self.settle_storage_failure(&error);
             }
+            if self.cancel.is_cancelled() {
+                return self.settle_stopped("");
+            }
+            if self.is_quiescing() {
+                return self.yield_for_quiesce(round, false, false);
+            }
             self.emit("round_start", json!({"roundNum": round}));
             match self.request_round(round, canonical_text_retry, &mut applied_scheduled_request) {
                 RoundEnd::Stopped { partial } => {
+                    if !self.cancel.is_cancelled() && self.is_quiescing() {
+                        return self.yield_for_quiesce(round, false, false);
+                    }
                     self.trace.content = format!("{}{partial}", self.live_text);
                     return self.settle_stopped("");
                 }
@@ -672,6 +714,9 @@ impl Loop<'_> {
                 RoundEnd::RetryTurn { backoff_s, kind } => {
                     canonical_text_retry = false;
                     self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
+                    self.live_text.clear();
+                    self.live_thinking.clear();
+                    self.trace.content.clear();
                     self.emit(
                         "retry_reset",
                         json!({"attempt": self.turn_retries, "max": self.config.auto_turn_retry_max,
@@ -791,16 +836,18 @@ impl Loop<'_> {
                             );
                         } else {
                             let mut settle_veto: Option<String> = None;
-                            for hook in &self.runtime.hooks {
-                                match hook.before_settle(round, &text, self.cancel) {
-                                    SettleDecision::Accept => {}
-                                    SettleDecision::ContinueWithFeedback(feedback) => {
-                                        settle_veto = Some(feedback);
+                            if !self.cancel.is_cancelled() {
+                                for hook in &self.runtime.hooks {
+                                    match hook.before_settle(round, &text, self.cancel) {
+                                        SettleDecision::Accept => {}
+                                        SettleDecision::ContinueWithFeedback(feedback) => {
+                                            settle_veto = Some(feedback);
+                                            break;
+                                        }
+                                    }
+                                    if self.cancel.is_cancelled() {
                                         break;
                                     }
-                                }
-                                if self.cancel.is_cancelled() {
-                                    break;
                                 }
                             }
                             if self.cancel.is_cancelled() {
@@ -836,7 +883,11 @@ impl Loop<'_> {
                                 ) {
                                     return self.settle_storage_failure(&error);
                                 }
-                                self.checkpoint(None);
+                                self.emit(
+                                    "round_end",
+                                    json!({"roundNum": round, "reason": "before_settle_veto"}),
+                                );
+                                let checkpointed = self.checkpoint(None);
                                 let active_model =
                                     self.fallback.model_for_request(false).to_owned();
                                 for hook in &self.runtime.hooks {
@@ -847,10 +898,9 @@ impl Loop<'_> {
                                         "before_settle_veto",
                                     );
                                 }
-                                self.emit(
-                                    "round_end",
-                                    json!({"roundNum": round, "reason": "before_settle_veto"}),
-                                );
+                                if self.is_quiescing() {
+                                    return self.yield_for_quiesce(round, true, checkpointed);
+                                }
                                 self.flush_events();
                                 continue;
                             }
@@ -929,7 +979,12 @@ impl Loop<'_> {
                         pre_executed,
                         finish_reason == "length",
                     );
-                    if let Some(error) = self.bounded_tool_receipt_error.take() {
+                    if let Some(error) = self
+                        .bounded_tool_receipt_error
+                        .take()
+                        .or_else(|| self.tool_settlement_error.take())
+                    {
+                        self.skip_next_checkpoint = true;
                         return self.settle_storage_failure(&error);
                     }
                     if let Err(error) = self.append_ledger_delta(before, round) {
@@ -938,7 +993,11 @@ impl Loop<'_> {
                     if let Err(error) = self.fold_pending_subframes(round) {
                         return self.settle_storage_failure(&error);
                     }
-                    self.checkpoint(None);
+                    self.emit(
+                        "round_end",
+                        json!({"roundNum": round, "reason": "tool_calls"}),
+                    );
+                    let checkpointed = self.checkpoint(None);
                     let active_model = self.fallback.model_for_request(false).to_owned();
                     for hook in &self.runtime.hooks {
                         hook.on_round_complete(
@@ -948,10 +1007,9 @@ impl Loop<'_> {
                             &finish_reason,
                         );
                     }
-                    self.emit(
-                        "round_end",
-                        json!({"roundNum": round, "reason": "tool_calls"}),
-                    );
+                    if self.is_quiescing() {
+                        return self.yield_for_quiesce(round, true, checkpointed);
+                    }
                 }
             }
             self.flush_events();
@@ -1517,6 +1575,11 @@ impl Loop<'_> {
         let mut deprioritized_providers: HashSet<String> = HashSet::new();
         let mut failed_sources: Vec<Value> = Vec::new();
         for attempt in 0.. {
+            if attempt > 0 && !self.cancel.is_cancelled() && self.is_quiescing() {
+                return RoundEnd::Stopped {
+                    partial: String::new(),
+                };
+            }
             let in_refused_tool_loop =
                 resend_on_fallback || self.fallback.take_refused_tool_loop(&self.history);
             if let Some(event) = self.fallback.switch_back_event(python_round) {
@@ -1669,7 +1732,7 @@ impl Loop<'_> {
                 if delta_handle.is_none() {
                     // Thread creation refused by the OS (`docs/RESOURCE_CONTROL.md`):
                     // restore emitter and fall back to inline synchronous commits.
-                    let (emitter, _) = delta_shared.take_emitter_and_trace();
+                    let (emitter, _, _) = delta_shared.take_emitter_and_trace();
                     self.emitter = emitter;
                 }
                 let has_async_flusher = delta_handle.is_some();
@@ -1691,7 +1754,9 @@ impl Loop<'_> {
                             delta_shared.push_content(&text);
                         } else {
                             self.emit("delta", json!({"content": text}));
-                            self.flush_events();
+                            if !self.commit_pending_events() {
+                                self.stream_deltas_discarded = true;
+                            }
                         }
                     }
                     StreamItem::Thinking(thinking) => {
@@ -1703,7 +1768,9 @@ impl Loop<'_> {
                             delta_shared.push_thinking(&thinking);
                         } else {
                             self.emit("delta", json!({"thinking": thinking}));
-                            self.flush_events();
+                            if !self.commit_pending_events() {
+                                self.stream_deltas_discarded = true;
+                            }
                         }
                     }
                     StreamItem::ToolCall(call) => {
@@ -1717,8 +1784,9 @@ impl Loop<'_> {
                         // strictly preserved before `tool_start`.
                         let announced_meta = if attempt == 0 {
                             if has_async_flusher {
-                                delta_shared
+                                let delta_sync = delta_shared
                                     .drain_and_sync_into(&mut self.emitter, &mut self.trace.events);
+                                self.merge_delta_sync(delta_sync);
                             }
                             let is_first = announced.is_empty();
                             let meta = self.emit_tool_start(
@@ -1836,11 +1904,12 @@ impl Loop<'_> {
                 if let Some(handle) = delta_handle {
                     delta_shared.close();
                     let _ = handle.join();
-                    let (emitter, trace_events) = delta_shared.take_emitter_and_trace();
+                    let (emitter, trace_events, delta_sync) = delta_shared.take_emitter_and_trace();
                     self.emitter = emitter;
                     if !self.runtime.omit_trace_history {
                         self.trace.events.extend(trace_events);
                     }
+                    self.merge_delta_sync(delta_sync);
                 }
                 let keep_spec = matches!(
                     outcome,
@@ -2762,6 +2831,9 @@ impl Loop<'_> {
     }
 
     fn emit_reset(&mut self, round: u32, discard: bool) {
+        self.live_text.clear();
+        self.live_thinking.clear();
+        self.trace.content.clear();
         self.emit(
             "delta_reset",
             json!({"roundNum": round, "discard": discard, "contentEpoch": round}),
@@ -3425,10 +3497,11 @@ impl Loop<'_> {
         for (index, effect, run) in runs {
             settled[index] = Some((effect, run));
         }
+        let mut round_meta_notes: Vec<String> = Vec::new();
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
             let (effect, run) = slot.expect("every call is planned");
             let effect = prepared_files.remove(&index).unwrap_or(effect);
-            self.settle_tool(
+            round_meta_notes.extend(self.settle_tool(
                 round,
                 tool_round_nums[index],
                 call,
@@ -3439,7 +3512,19 @@ impl Loop<'_> {
                 t_starts[index],
                 repaired_metas[index].as_ref(),
                 rejections[index].take(),
-            );
+            ));
+        }
+        if self.tool_settlement_error.is_some() {
+            self.ports.tools.discard_pending_tool_images();
+            return;
+        }
+        if !round_meta_notes.is_empty() {
+            self.history.push(std::sync::Arc::new(Message {
+                role: Role::User,
+                content: round_meta_notes.join("\n\n"),
+                is_meta: true,
+                ..Message::default()
+            }));
         }
         let staged_images = self.ports.tools.drain_pending_tool_images();
         if !staged_images.is_empty() {
@@ -3484,7 +3569,7 @@ impl Loop<'_> {
         t_start: f64,
         repaired_meta: Option<&Value>,
         rejection_override: Option<Value>,
-    ) {
+    ) -> Vec<String> {
         let owner = self.config.owner_user_id;
         let llm_round = i64::from(round.saturating_sub(1));
         let is_refused = matches!(run, ToolRun::RefusedBeforeEntry { .. });
@@ -3650,7 +3735,7 @@ impl Loop<'_> {
             // in the same multi-tool round) before committing this call's direct
             // `tool_effect` settlement so the durable task log preserves declaration order.
             self.flush_events();
-            let settlement = json!({
+            let mut settlement = json!({
                 "type": "tool_effect",
                 "roundNum": i64::from(tool_round_num),
                 "llmRound": llm_round,
@@ -3659,18 +3744,28 @@ impl Loop<'_> {
                 "toolArgs": call.arguments,
                 "query": effective_query,
                 "executionEffect": effect.to_json(),
-                "toolContent": creation_receipt.as_ref().unwrap_or(&result),
+                "toolContent": result,
                 "isError": is_error,
             });
+            if let Some(ref receipt) = creation_receipt {
+                settlement["creationReceipt"] = json!(receipt);
+            }
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
+            // Never silently advance `self.history` past an uncommitted effect.
             if let Err(error) =
                 self.retry_transient(|store| store.commit_tool_settlement(&settlement))
             {
+                self.trace.control_errors.push(error.clone());
                 if self.tool_limit.is_some() {
-                    self.bounded_tool_receipt_error.get_or_insert(error);
+                    self.bounded_tool_receipt_error.get_or_insert(error.clone());
                 }
+                self.tool_settlement_error.get_or_insert(error);
+                return Vec::new();
             }
+        }
+        if self.tool_settlement_error.is_some() {
+            return Vec::new();
         }
         let evidence_delta = self.ports.tools.take_tool_evidence_delta(&call.id);
         let merged_results = result_display
@@ -3742,8 +3837,14 @@ impl Loop<'_> {
             complete_obj.insert("_rejected".into(), Value::Object(rej.clone()));
         }
         self.emit("tool_complete", Value::Object(complete_obj));
+        let mut meta_notes: Vec<String> = Vec::new();
         for hook in &self.runtime.hooks {
-            hook.after_tool(round, call, &result, is_error);
+            if let Some(feedback) = hook.after_tool(round, call, &result, is_error) {
+                let trimmed = feedback.trim();
+                if !trimmed.is_empty() {
+                    meta_notes.push(trimmed.to_owned());
+                }
+            }
         }
         let result_is_interrupted = is_error
             && (result.contains("interrupted")
@@ -3766,7 +3867,6 @@ impl Loop<'_> {
             self.tool_outcome_order.push(call.id.clone());
         }
         self.tool_call_meta.insert(call.id.clone(), compact);
-        let mut model_result = result.clone();
         if !is_cancelled && !result_is_interrupted {
             self.tool_call_fingerprints
                 .push(ToolCallFingerprint::with_result(
@@ -3775,22 +3875,41 @@ impl Loop<'_> {
                     is_error,
                     &result,
                 ));
+            let push_hint = |notes: &mut Vec<String>, raw: &str| {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    notes.push(trimmed.to_owned());
+                }
+            };
             if is_error {
                 if let Some(cycle) = detect_failing_cycle(&self.tool_call_fingerprints) {
-                    model_result.push_str(&format_failing_cycle_recovery_suffix(&cycle));
+                    push_hint(
+                        &mut meta_notes,
+                        &format_failing_cycle_recovery_suffix(&cycle),
+                    );
                 } else if let Some(stall) = detect_same_error_stall(&self.tool_call_fingerprints) {
-                    model_result.push_str(&format_same_error_stall_recovery_suffix(&stall));
+                    push_hint(
+                        &mut meta_notes,
+                        &format_same_error_stall_recovery_suffix(&stall),
+                    );
                 }
                 if is_command_timeout_result(&call.name, is_error, &result) {
-                    model_result.push_str(format_command_timeout_recovery_suffix());
+                    push_hint(&mut meta_notes, format_command_timeout_recovery_suffix());
                 }
             } else if let Some(cycle) = detect_redundant_cycle(&self.tool_call_fingerprints) {
-                model_result.push_str(&format_redundant_cycle_recovery_suffix(&cycle));
+                push_hint(
+                    &mut meta_notes,
+                    &format_redundant_cycle_recovery_suffix(&cycle),
+                );
             }
         }
+        // Keep `Role::Tool` strictly equal to the raw committed `result` so
+        // checkpoint recovery never fails `checkpoint_tool_prefix_mismatch`;
+        // recovery hints and PostToolUse feedback ride in a trailing `is_meta`
+        // user message emitted after the round's tool results close.
         self.history.push(std::sync::Arc::new(Message::tool_result(
             &call.id,
-            model_result,
+            result.clone(),
         )));
         self.trace.tools.push(ToolRecord {
             round,
@@ -3799,6 +3918,7 @@ impl Loop<'_> {
             is_error,
             result,
         });
+        meta_notes
     }
 
     /// `_handler_error_result` + `tool_exception_result`: the executor's
@@ -3876,8 +3996,8 @@ impl Loop<'_> {
             .collect()
     }
 
-    fn checkpoint(&mut self, abort_reason: Option<&str>) {
-        self.checkpoint_with_guidance(abort_reason, None);
+    fn checkpoint(&mut self, abort_reason: Option<&str>) -> bool {
+        self.checkpoint_with_guidance(abort_reason, None)
     }
 
     fn repeatable_cut_call_ids(&self, abort_reason: Option<&str>) -> Vec<String> {
@@ -3955,7 +4075,20 @@ impl Loop<'_> {
         &mut self,
         abort_reason: Option<&str>,
         pending_guidance: Option<tofu_contracts::pending_guidance::PendingGuidanceWitness>,
-    ) {
+    ) -> bool {
+        let Some(deferred_publish) = self.commit_pending_events_inner(true) else {
+            return false;
+        };
+        let (committed_content, committed_thinking) = self
+            .ports
+            .store
+            .committed_presentation()
+            .unwrap_or_else(|| {
+                (
+                    self.committed_content.clone(),
+                    self.committed_thinking.clone(),
+                )
+            });
         let repeatable_cut = self.repeatable_cut_call_ids(abort_reason);
         let input = CheckpointInput {
             turn_id: &self.config.turn_id,
@@ -3964,28 +4097,94 @@ impl Loop<'_> {
             includes_current_run: true,
             unverified_inbox_delivery: !self.ledger.pending().is_empty(),
             repeatable_cut_call_ids: &repeatable_cut,
-            content: &self.trace.content,
-            thinking: "",
+            content: &committed_content,
+            thinking: &committed_thinking,
         };
+        let mut saved = false;
         if let Ok(mut checkpoint) =
             build_checkpoint_cached(&input, abort_reason, &mut self.checkpoint_cache)
         {
+            let mut valid_guidance = true;
             if let Some(witness) = pending_guidance {
                 if checkpoint["resumeWitness"]["toolRoundCount"] != 0 {
-                    return;
-                }
-                checkpoint["resumeWitness"]
-                    [tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] = json!(witness);
-                if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
-                    bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
-                }) {
-                    return;
+                    valid_guidance = false;
+                } else {
+                    checkpoint["resumeWitness"]
+                        [tofu_contracts::pending_guidance::PENDING_GUIDANCE_KEY] = json!(witness);
+                    if serde_json::to_vec(&checkpoint).map_or(true, |bytes| {
+                        bytes.len() > super::checkpoint::MAX_CHECKPOINT_VIEW_BYTES
+                    }) {
+                        valid_guidance = false;
+                    }
                 }
             }
-            // A checkpoint is recovery evidence, not the Turn's result: a
-            // failed save keeps the previous one and the round continues.
-            let _ = self.retry_transient(|store| store.save_checkpoint(&checkpoint));
+            if valid_guidance {
+                // A checkpoint is recovery evidence, not the Turn's result: a
+                // failed save keeps the previous one and the round continues.
+                saved = self
+                    .retry_transient(|store| store.save_checkpoint(&checkpoint))
+                    .is_ok();
+            }
         }
+        // Publish deferred `round_end` (and any trailing events) strictly after
+        // `save_checkpoint` finishes so observers watching `round_end` always
+        // see the durable checkpoint frontier, while the durable task log still
+        // has `round_end` committed before `save_checkpoint`.
+        for event in &deferred_publish {
+            self.ports.sink.publish(event);
+        }
+        saved
+    }
+
+    fn merge_delta_sync(&mut self, sync: DeltaSync) {
+        if sync.dropped_uncommitted {
+            self.stream_deltas_discarded = true;
+        }
+        if !sync.committed_content.is_empty() {
+            self.committed_content.push_str(&sync.committed_content);
+        }
+        if !sync.committed_thinking.is_empty() {
+            self.committed_thinking.push_str(&sync.committed_thinking);
+        }
+    }
+
+    fn is_quiescing(&self) -> bool {
+        self.runtime.is_quiescing.is_some_and(|check| check())
+    }
+
+    /// Yield cooperatively at a protocol-valid boundary during planned-restart
+    /// quiesce: flush events, persist the checkpoint, mark the resumable
+    /// boundary when saved, stamp `PLANNED_RESTART` on `self.cancel` (keeping
+    /// any earlier cancel reason if one raced us), and settle `interrupted`.
+    fn yield_for_quiesce(
+        &mut self,
+        round: u32,
+        round_already_closed: bool,
+        already_checkpointed: bool,
+    ) {
+        if self.cancel.is_cancelled() {
+            return self.settle_stopped_inner("", already_checkpointed);
+        }
+        let checkpointed = if already_checkpointed {
+            self.commit_pending_events()
+        } else {
+            if !round_already_closed {
+                self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
+            }
+            if !self.stream_deltas_discarded {
+                self.checkpoint(Some(super::abort::PLANNED_RESTART))
+            } else {
+                let _ = self.commit_pending_events();
+                false
+            }
+        };
+        if checkpointed {
+            if let Some(mark) = self.runtime.on_resumable_boundary {
+                mark();
+            }
+        }
+        self.cancel.cancel(super::abort::PLANNED_RESTART);
+        self.settle_stopped_inner("", true);
     }
 
     fn emit(&mut self, event_type: &str, fields: Value) {
@@ -4013,8 +4212,12 @@ impl Loop<'_> {
     }
 
     fn commit_pending_events(&mut self) -> bool {
+        self.commit_pending_events_inner(false).is_some()
+    }
+
+    fn commit_pending_events_inner(&mut self, defer_round_end_publish: bool) -> Option<Vec<Value>> {
         if self.pending_events.is_empty() {
-            return true;
+            return Some(Vec::new());
         }
         let events = std::mem::take(&mut self.pending_events);
         let result = if events.iter().any(|event| event["type"] == "tool_complete") {
@@ -4024,18 +4227,51 @@ impl Loop<'_> {
                 .map(|_| None)
         };
         let Ok(sequences) = result else {
-            return false;
-        };
-        for (index, event) in events.iter().enumerate() {
-            if event["type"] == "tool_complete" {
-                let sequence = sequences.as_ref().and_then(|rows| rows.get(index)).copied();
-                self.ports
-                    .tools
-                    .committed_result(event, sequence, self.cancel);
+            if events.iter().any(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some("delta" | "delta_reset" | "retry_reset")
+                )
+            }) {
+                self.stream_deltas_discarded = true;
             }
-            self.ports.sink.publish(event);
+            return None;
+        };
+        let mut deferred = Vec::new();
+        let mut deferring = false;
+        for (index, event) in events.into_iter().enumerate() {
+            match event["type"].as_str() {
+                Some("delta") => {
+                    if let Some(chunk) = event.get("content").and_then(Value::as_str) {
+                        self.committed_content.push_str(chunk);
+                    }
+                    if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
+                        self.committed_thinking.push_str(chunk);
+                    }
+                }
+                Some("delta_reset" | "retry_reset") => {
+                    self.committed_content.clear();
+                    self.committed_thinking.clear();
+                    self.stream_deltas_discarded = false;
+                }
+                Some("tool_complete") => {
+                    let sequence = sequences.as_ref().and_then(|rows| rows.get(index)).copied();
+                    self.ports
+                        .tools
+                        .committed_result(&event, sequence, self.cancel);
+                }
+                Some("round_end") if defer_round_end_publish => {
+                    deferring = true;
+                }
+                _ => {}
+            }
+            if deferring {
+                deferred.push(event);
+            } else {
+                self.ports.sink.publish(&event);
+            }
         }
-        true
+        Some(deferred)
     }
 
     /// Replay-safe storage calls wait out transient errors while the
@@ -4089,7 +4325,9 @@ impl Loop<'_> {
             // `handle_task_fatal` closes the round again from the post-loop tail.
             self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
         }
-        self.checkpoint(None);
+        if !std::mem::take(&mut self.skip_next_checkpoint) {
+            self.checkpoint(None);
+        }
         let redacted_detail =
             redact_tool_content(self.ports.redactor, self.config.owner_user_id, detail);
         self.trace.error_kind = Some(kind.to_string());
@@ -4114,15 +4352,27 @@ impl Loop<'_> {
     }
 
     fn settle_stopped(&mut self, pre_abort_finish: &str) {
+        self.settle_stopped_inner(pre_abort_finish, false);
+    }
+
+    fn settle_stopped_inner(
+        &mut self,
+        pre_abort_finish: &str,
+        already_closed_and_checkpointed: bool,
+    ) {
         let reason = self.cancel.reason().unwrap_or_default();
         let round = self.last_request_round;
         if reason == super::serve::attended_deadline::EXCEEDED {
             return self.settle_failed(round, "error", "budget_exceeded", &reason);
         }
         let plan = settle_plan(Some(&reason), false);
-        self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
-        if plan.save_checkpoint_first {
-            self.checkpoint(Some(&reason));
+        if !already_closed_and_checkpointed {
+            self.emit("round_end", json!({"roundNum": round, "reason": "aborted"}));
+            if plan.save_checkpoint_first && !self.stream_deltas_discarded {
+                self.checkpoint(Some(&reason));
+            } else {
+                let _ = self.commit_pending_events();
+            }
         }
         let model = self.fallback.model_for_request(false).to_string();
         let done = stop_done_event(&reason, "user", pre_abort_finish, &model);
@@ -4838,9 +5088,19 @@ fn classify_refusal_kind(reason: &str) -> &'static str {
 /// single `delta` event bounded only by the protocol's
 /// `MAX_TURN_PROJECTION_TEXT_APPEND_BYTES`. Barriers before `tool_start` and at
 /// stream end guarantee strict sequence/revision ordering.
+#[derive(Default)]
+struct DeltaSync {
+    dropped_uncommitted: bool,
+    committed_content: String,
+    committed_thinking: String,
+}
+
 struct StreamingDeltaState {
     pending_content: String,
     pending_thinking: String,
+    committed_content: String,
+    committed_thinking: String,
+    dropped_uncommitted: bool,
     flushing: bool,
     closed: bool,
     exited: bool,
@@ -4868,6 +5128,9 @@ impl StreamingDeltaShared {
             state: Mutex::new(StreamingDeltaState {
                 pending_content: String::new(),
                 pending_thinking: String::new(),
+                committed_content: String::new(),
+                committed_thinking: String::new(),
+                dropped_uncommitted: false,
                 flushing: false,
                 closed: false,
                 exited: false,
@@ -4895,7 +5158,19 @@ impl StreamingDeltaShared {
         self.cond.notify_all();
     }
 
-    fn drain_and_sync_into(&self, target_emitter: &mut Emitter, target_trace: &mut Vec<Value>) {
+    fn take_sync_locked(state: &mut StreamingDeltaState) -> DeltaSync {
+        DeltaSync {
+            dropped_uncommitted: std::mem::take(&mut state.dropped_uncommitted),
+            committed_content: std::mem::take(&mut state.committed_content),
+            committed_thinking: std::mem::take(&mut state.committed_thinking),
+        }
+    }
+
+    fn drain_and_sync_into(
+        &self,
+        target_emitter: &mut Emitter,
+        target_trace: &mut Vec<Value>,
+    ) -> DeltaSync {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while (!state.pending_content.is_empty()
             || !state.pending_thinking.is_empty()
@@ -4908,6 +5183,7 @@ impl StreamingDeltaShared {
             *target_emitter = emitter;
         }
         target_trace.append(&mut state.trace_events);
+        Self::take_sync_locked(&mut state)
     }
 
     fn restore_emitter(&self, emitter: Emitter) {
@@ -4922,14 +5198,15 @@ impl StreamingDeltaShared {
         self.cond.notify_all();
     }
 
-    fn take_emitter_and_trace(&self) -> (Emitter, Vec<Value>) {
+    fn take_emitter_and_trace(&self) -> (Emitter, Vec<Value>, DeltaSync) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let emitter = state
             .emitter
             .take()
             .expect("streaming delta flusher emitter must remain owned");
         let trace = std::mem::take(&mut state.trace_events);
-        (emitter, trace)
+        let sync = Self::take_sync_locked(&mut state);
+        (emitter, trace, sync)
     }
 
     fn run_flusher(&self, store: &dyn DurableStore, sink: &dyn EventSink, cancel: &CancelToken) {
@@ -4945,6 +5222,9 @@ impl StreamingDeltaShared {
                     state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
                 if cancel.is_cancelled() {
+                    if !state.pending_content.is_empty() || !state.pending_thinking.is_empty() {
+                        state.dropped_uncommitted = true;
+                    }
                     state.pending_content.clear();
                     state.pending_thinking.clear();
                     state.flushing = false;
@@ -5011,10 +5291,21 @@ impl StreamingDeltaShared {
             };
             if committed {
                 sink.publish(&event);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(chunk) = event.get("content").and_then(Value::as_str) {
+                    state.committed_content.push_str(chunk);
+                }
+                if let Some(chunk) = event.get("thinking").and_then(Value::as_str) {
+                    state.committed_thinking.push_str(chunk);
+                }
+                state.flushing = false;
+                self.cond.notify_all();
+            } else {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.dropped_uncommitted = true;
+                state.flushing = false;
+                self.cond.notify_all();
             }
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.flushing = false;
-            self.cond.notify_all();
         }
     }
 }
@@ -5302,11 +5593,18 @@ mod streaming_delta_tests {
                     HookDecision::Continue
                 }
             }
-            fn after_tool(&self, round: u32, call: &ToolCall, _result: &str, is_error: bool) {
+            fn after_tool(
+                &self,
+                round: u32,
+                call: &ToolCall,
+                _result: &str,
+                is_error: bool,
+            ) -> Option<String> {
                 self.after_seen
                     .lock()
                     .unwrap()
                     .push((round, call.name.clone(), is_error));
+                None
             }
             fn on_round_complete(
                 &self,
@@ -5520,6 +5818,11 @@ mod streaming_delta_tests {
             turn_retries: 0,
             stall_nudges: 0,
             live_text: String::new(),
+            live_thinking: String::new(),
+            committed_content: String::new(),
+            committed_thinking: String::new(),
+            stream_deltas_discarded: false,
+            skip_next_checkpoint: false,
             deadline_usage_unconfirmed: false,
             interrupted_usage_unconfirmed: false,
             tool_limit: None,
@@ -5527,6 +5830,7 @@ mod streaming_delta_tests {
             next_tool_round_num: 1,
             last_request_round: 1,
             bounded_tool_receipt_error: None,
+            tool_settlement_error: None,
             tool_call_meta: HashMap::new(),
             tool_outcome_order: Vec::new(),
             tool_call_fingerprints: Vec::new(),
@@ -5792,8 +6096,15 @@ mod streaming_delta_tests {
         }
         impl HarnessHook for MutatingOnlyHook {
             // Default `intercepts_readonly_speculation() == false`.
-            fn after_tool(&self, _round: u32, _call: &ToolCall, _result: &str, _is_error: bool) {
+            fn after_tool(
+                &self,
+                _round: u32,
+                _call: &ToolCall,
+                _result: &str,
+                _is_error: bool,
+            ) -> Option<String> {
                 self.after_count.fetch_add(1, Ordering::SeqCst);
+                None
             }
             fn on_round_complete(
                 &self,
@@ -6029,13 +6340,21 @@ mod streaming_delta_tests {
                 _on_item: &mut dyn FnMut(StreamItem),
                 _cancel: &CancelToken,
             ) -> ProviderOutcome {
-                if let Some(last_tool) =
-                    request.messages.iter().rev().find(|m| m.role == Role::Tool)
+                if let Some(tool_idx) = request.messages.iter().rposition(|m| m.role == Role::Tool)
                 {
-                    self.seen_tool_results
-                        .lock()
-                        .unwrap()
-                        .push(last_tool.content.clone());
+                    let mut combined = request.messages[tool_idx].content.clone();
+                    assert!(
+                        !combined.contains("REPEATED FAILING CALL DETECTED")
+                            && !combined.contains("FAILING TOOL CYCLE DETECTED"),
+                        "raw Role::Tool result must stay free of recovery suffix: {combined}"
+                    );
+                    if let Some(meta) = request.messages.get(tool_idx + 1) {
+                        if meta.role == Role::User && meta.is_meta {
+                            combined.push('\n');
+                            combined.push_str(&meta.content);
+                        }
+                    }
+                    self.seen_tool_results.lock().unwrap().push(combined);
                 }
                 let idx = self.step.fetch_add(1, Ordering::SeqCst);
                 if let Some(calls) = self.script.get(idx) {
@@ -6598,18 +6917,30 @@ mod streaming_delta_tests {
                 "every follow-up request must preserve prior messages byte-for-byte"
             );
         }
-        let tool_msgs: Vec<&str> = reqs[4]
+        let msgs = &reqs[4];
+        let tool_indices: Vec<usize> = msgs
             .iter()
-            .filter(|(role, _)| *role == Role::Tool)
-            .map(|(_, content)| content.as_str())
+            .enumerate()
+            .filter_map(|(idx, (role, _))| (*role == Role::Tool).then_some(idx))
             .collect();
-        assert_eq!(tool_msgs.len(), 4);
-        assert!(tool_msgs[0].contains("COMMAND TIMED OUT"));
-        assert!(!tool_msgs[0].contains("REPEATED IDENTICAL ERROR DETECTED"));
-        assert!(tool_msgs[1].contains("REPEATED IDENTICAL ERROR DETECTED"));
-        assert!(tool_msgs[1].contains("COMMAND TIMED OUT"));
-        assert!(!tool_msgs[2].contains("REDUNDANT TOOL CALL DETECTED"));
-        assert!(tool_msgs[3].contains("REDUNDANT TOOL CALL DETECTED"));
+        assert_eq!(tool_indices.len(), 4);
+        let hint_after = |idx: usize| -> &str {
+            match msgs.get(idx + 1) {
+                Some((Role::User, content)) => content.as_str(),
+                _ => "",
+            }
+        };
+        for &idx in &tool_indices {
+            assert!(!msgs[idx].1.contains("COMMAND TIMED OUT"));
+            assert!(!msgs[idx].1.contains("REPEATED IDENTICAL ERROR DETECTED"));
+            assert!(!msgs[idx].1.contains("REDUNDANT TOOL CALL DETECTED"));
+        }
+        assert!(hint_after(tool_indices[0]).contains("COMMAND TIMED OUT"));
+        assert!(!hint_after(tool_indices[0]).contains("REPEATED IDENTICAL ERROR DETECTED"));
+        assert!(hint_after(tool_indices[1]).contains("REPEATED IDENTICAL ERROR DETECTED"));
+        assert!(hint_after(tool_indices[1]).contains("COMMAND TIMED OUT"));
+        assert!(!hint_after(tool_indices[2]).contains("REDUNDANT TOOL CALL DETECTED"));
+        assert!(hint_after(tool_indices[3]).contains("REDUNDANT TOOL CALL DETECTED"));
     }
 
     #[test]
@@ -7737,5 +8068,733 @@ mod smart_429_failover_tests {
         assert!(model_supports_request_capabilities(
             &rt_vid, "video-ok", false, true, false
         ));
+    }
+
+    #[test]
+    fn checkpoint_uses_committed_presentation_and_flushes_round_end_before_save() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingStore {
+            order: Mutex<Vec<String>>,
+            checkpoints: Mutex<Vec<Value>>,
+        }
+        impl DurableStore for RecordingStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn committed_presentation(&self) -> Option<(String, String)> {
+                Some(("committed-text".into(), "committed-think".into()))
+            }
+            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+                self.order.lock().unwrap().push("save_checkpoint".into());
+                self.checkpoints.lock().unwrap().push(checkpoint.clone());
+                Ok(())
+            }
+            fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
+                let mut order = self.order.lock().unwrap();
+                for ev in events {
+                    if let Some(t) = ev["type"].as_str() {
+                        order.push(t.to_owned());
+                    }
+                }
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        struct TwoRoundProvider(AtomicUsize);
+        impl ProviderPort for TwoRoundProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    on_item(StreamItem::Text("uncommitted-draft".into()));
+                    ProviderOutcome::Completed {
+                        text: "uncommitted-draft".into(),
+                        tool_calls: vec![ToolCall {
+                            id: "c1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"a.txt"}"#.into(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "done".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+        struct OkTools;
+        impl ToolPort for OkTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "file-body".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let store = RecordingStore {
+            order: Mutex::new(Vec::new()),
+            checkpoints: Mutex::new(Vec::new()),
+        };
+        let cfg = SessionConfig {
+            task_id: "t-pres".into(),
+            attempt_id: "a-pres".into(),
+            turn_id: "turn-pres".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let out = run(
+            &cfg,
+            vec![Message::text(Role::User, "go")],
+            &Ports {
+                provider: &TwoRoundProvider(AtomicUsize::new(0)),
+                tools: &OkTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        let order = store.order.lock().unwrap();
+        let ckpt_pos = order.iter().position(|s| s == "save_checkpoint").unwrap();
+        let round_end_pos = order.iter().position(|s| s == "round_end").unwrap();
+        let reset_pos = order.iter().position(|s| s == "delta_reset").unwrap();
+        assert!(
+            reset_pos < ckpt_pos,
+            "delta_reset before checkpoint: {order:?}"
+        );
+        assert!(
+            round_end_pos < ckpt_pos,
+            "round_end before checkpoint: {order:?}"
+        );
+        let ckpts = store.checkpoints.lock().unwrap();
+        assert_eq!(
+            ckpts[0]["resumeWitness"]["executionDigest"],
+            json!(super::super::checkpoint::resume_execution_digest(
+                "committed-text",
+                "committed-think"
+            ))
+        );
+    }
+
+    #[test]
+    fn delta_reset_clears_resumed_text_and_settle_stopped_preserves_checkpoint_on_flush_failure() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct FailAfterRoundStore {
+            fail_events: AtomicBool,
+            checkpoints: Mutex<Vec<Value>>,
+        }
+        impl DurableStore for FailAfterRoundStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+                self.checkpoints.lock().unwrap().push(checkpoint.clone());
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                if self.fail_events.load(Ordering::SeqCst) {
+                    Err(StoreError {
+                        code: "storage_unavailable".into(),
+                        message: "flush failed".into(),
+                        transient: false,
+                        not_dispatched: false,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        struct StopProvider<'a> {
+            step: AtomicUsize,
+            fail_events: &'a AtomicBool,
+        }
+        impl ProviderPort for StopProvider<'_> {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "c1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"a"}"#.into(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    self.fail_events.store(true, Ordering::SeqCst);
+                    on_item(StreamItem::Text("uncommitted partial".into()));
+                    cancel.cancel(super::super::abort::PLANNED_RESTART);
+                    ProviderOutcome::Cancelled {
+                        partial_text: "uncommitted partial".into(),
+                    }
+                }
+            }
+        }
+        struct OkTools;
+        impl ToolPort for OkTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "ok".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let store = FailAfterRoundStore {
+            fail_events: AtomicBool::new(false),
+            checkpoints: Mutex::new(Vec::new()),
+        };
+        let cfg = SessionConfig {
+            task_id: "t-rst".into(),
+            attempt_id: "a-rst".into(),
+            turn_id: "turn-rst".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: Some("gpt-5.4".into()),
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            resumed_committed_thinking: "stale-thinking".into(),
+            ..Default::default()
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "resume")],
+            "stale-content".into(),
+            &Ports {
+                provider: &StopProvider {
+                    step: AtomicUsize::new(0),
+                    fail_events: &store.fail_events,
+                },
+                tools: &OkTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.finish_reason.as_deref(), Some("aborted"));
+        let ckpts = store.checkpoints.lock().unwrap();
+        assert_eq!(
+            ckpts.len(),
+            1,
+            "settle_stopped must not overwrite ckpt when flushing fails/discards: {ckpts:?}"
+        );
+        assert_eq!(
+            ckpts[0]["resumeWitness"]["executionDigest"],
+            json!(super::super::checkpoint::resume_execution_digest("", ""))
+        );
+        assert!(
+            !out.content.contains("stale-content"),
+            "delta_reset must clear stale resumed live_text: {:?}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn write_file_creation_receipt_and_failed_tool_settlement_and_quiesce_yield() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. write_file stores `creationReceipt` separately from `toolContent` and
+        //    failed `commit_tool_settlement` stops without advancing history/checkpoint.
+        struct WriteAndFailStore {
+            fail_settlement_for: Option<&'static str>,
+            settlements: Mutex<Vec<Value>>,
+            checkpoints: Mutex<Vec<Value>>,
+        }
+        impl DurableStore for WriteAndFailStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, settlement: &Value) -> Result<(), StoreError> {
+                if self.fail_settlement_for == settlement["toolCallId"].as_str() {
+                    return Err(StoreError {
+                        code: "storage_unavailable".into(),
+                        message: "settlement write failed".into(),
+                        transient: false,
+                        not_dispatched: false,
+                    });
+                }
+                self.settlements.lock().unwrap().push(settlement.clone());
+                Ok(())
+            }
+            fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {
+                self.checkpoints.lock().unwrap().push(checkpoint.clone());
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        struct WriteTools;
+        impl ToolPort for WriteTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::Mutating
+            }
+            fn requires_live_events(&self, _: &str) -> bool {
+                true
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "unused".into(),
+                    is_error: false,
+                }
+            }
+            fn run_with_live_events(
+                &self,
+                call: &ToolCall,
+                _round: u32,
+                operation_id: &str,
+                publish: super::super::ports::ToolEventPublisher,
+                _cancel: &CancelToken,
+            ) -> ToolRun {
+                let reference = json!({
+                    "kind": "project_file_write",
+                    "taskId": "t-wf",
+                    "changeId": operation_id,
+                    "path": format!("{}.txt", call.id),
+                });
+                let rx = publish(FILE_WRITE_PREPARED, reference.clone()).unwrap();
+                assert!(rx.recv().unwrap());
+                let raw_receipt = tofu_project::modifications_cmd_core::created_file_receipt(
+                    &reference,
+                    &format!("created {}", call.id),
+                )
+                .to_string();
+                ToolRun::Finished {
+                    output: raw_receipt,
+                    is_error: false,
+                }
+            }
+        }
+        struct SeqProvider {
+            step: AtomicUsize,
+            calls: Vec<ToolCall>,
+        }
+        impl ProviderPort for SeqProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                let idx = self.step.fetch_add(1, Ordering::SeqCst);
+                if let Some(call) = self.calls.get(idx) {
+                    ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![call.clone()],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                } else {
+                    ProviderOutcome::Completed {
+                        text: "done".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    }
+                }
+            }
+        }
+
+        let store = WriteAndFailStore {
+            fail_settlement_for: Some("w2"),
+            settlements: Mutex::new(Vec::new()),
+            checkpoints: Mutex::new(Vec::new()),
+        };
+        let cfg = SessionConfig {
+            task_id: "t-wf".into(),
+            attempt_id: "a-wf".into(),
+            turn_id: "turn-wf".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let out = run(
+            &cfg,
+            vec![Message::text(Role::User, "write two files")],
+            &Ports {
+                provider: &SeqProvider {
+                    step: AtomicUsize::new(0),
+                    calls: vec![
+                        ToolCall {
+                            id: "w1".into(),
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"w1.txt","content":"a"}"#.into(),
+                        },
+                        ToolCall {
+                            id: "w2".into(),
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"w2.txt","content":"b"}"#.into(),
+                        },
+                    ],
+                },
+                tools: &WriteTools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.finish_reason.as_deref(), Some("error"));
+        assert_eq!(out.error_kind.as_deref(), Some("storage_unavailable"));
+        let settlements = store.settlements.lock().unwrap();
+        assert_eq!(settlements.len(), 1);
+        assert!(
+            settlements[0]
+                .get("creationReceipt")
+                .and_then(Value::as_str)
+                .is_some(),
+            "write_file creation receipt must live in dedicated creationReceipt field: {}",
+            settlements[0]
+        );
+        let w1_tool_msg = out
+            .messages
+            .iter()
+            .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("w1"))
+            .unwrap();
+        assert_eq!(
+            settlements[0]["toolContent"],
+            json!(w1_tool_msg.content),
+            "tool_effect.toolContent must match Role::Tool content byte-for-byte"
+        );
+        assert!(
+            !out.messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("w2")),
+            "failed commit_tool_settlement must not advance history past uncommitted w2"
+        );
+        assert_eq!(
+            store.checkpoints.lock().unwrap().len(),
+            1,
+            "failed settlement must not overwrite round-1 checkpoint"
+        );
+
+        // 2. Cooperative quiesce yield: flips quiescing during round-1 tool, stops before round 2.
+        let quiescing = AtomicBool::new(false);
+        let marked = AtomicBool::new(false);
+        struct QuiescingTools<'a>(&'a AtomicBool);
+        impl ToolPort for QuiescingTools<'_> {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                self.0.store(true, Ordering::SeqCst);
+                ToolRun::Finished {
+                    output: "polled".into(),
+                    is_error: false,
+                }
+            }
+        }
+        let q_store = super::super::memory_store::MemoryStore::default();
+        let q_cancel = CancelToken::new();
+        let is_q = || quiescing.load(Ordering::SeqCst);
+        let on_mark = || marked.store(true, Ordering::SeqCst);
+        let q_runtime = RuntimeOptions {
+            is_quiescing: Some(&is_q),
+            on_resumable_boundary: Some(&on_mark),
+            ..Default::default()
+        };
+        let q_out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "poll")],
+            String::new(),
+            &Ports {
+                provider: &SeqProvider {
+                    step: AtomicUsize::new(0),
+                    calls: vec![
+                        ToolCall {
+                            id: "p1".into(),
+                            name: "poll".into(),
+                            arguments: "{}".into(),
+                        },
+                        ToolCall {
+                            id: "p2".into(),
+                            name: "poll".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                },
+                tools: &QuiescingTools(&quiescing),
+                store: &q_store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &q_runtime,
+            &q_cancel,
+        );
+        assert_eq!(
+            q_out.request_count, 1,
+            "must not start round 2 while quiescing"
+        );
+        assert_eq!(q_out.kind, TerminalKind::Done);
+        assert_eq!(q_out.finish_reason.as_deref(), Some("aborted"));
+        assert!(
+            marked.load(Ordering::SeqCst),
+            "must mark resumable boundary"
+        );
+        assert_eq!(
+            q_cancel.reason().as_deref(),
+            Some(super::super::abort::PLANNED_RESTART)
+        );
+        assert_eq!(q_store.checkpoints().len(), 1);
+    }
+
+    #[test]
+    fn resident_declarative_post_tool_feedback_and_stop_deny_single_followup() {
+        use super::super::hooks_declarative::{DeclarativeHookConfig, DeclarativeHookRunner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ws = std::env::temp_dir().join(format!(
+            "tofu-session-hooks-test-{}-{}",
+            std::process::id(),
+            super::super::serve::now_unix_ms()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+        let hooks_path = ws.join("hooks.json");
+        let hooks_json = json!({
+            "hooks": {
+                "PostToolUse": [
+                    {
+                        "matcher": "read_file",
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"allow\",\"feedback\":\"post-hook-note\",\"additionalContext\":\"ctx=123\"}'"
+                    }
+                ],
+                "Stop": [
+                    {
+                        "command": "cat >/dev/null && printf '%s\\n' '{\"decision\":\"deny\",\"feedback\":\"double-check before done\"}'"
+                    }
+                ]
+            }
+        });
+        std::fs::write(&hooks_path, hooks_json.to_string()).unwrap();
+        let hook_cfg = DeclarativeHookConfig::load_file(&hooks_path).unwrap();
+        let runner = Arc::new(DeclarativeHookRunner::new(ws.clone(), hook_cfg));
+
+        struct HookProvider {
+            step: AtomicUsize,
+            seen_requests: Mutex<Vec<Vec<(Role, bool, String)>>>,
+        }
+        impl ProviderPort for HookProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen_requests.lock().unwrap().push(
+                    request
+                        .messages
+                        .iter()
+                        .map(|m| (m.role, m.is_meta, m.content.clone()))
+                        .collect(),
+                );
+                match self.step.fetch_add(1, Ordering::SeqCst) {
+                    0 => ProviderOutcome::Completed {
+                        text: String::new(),
+                        tool_calls: vec![ToolCall {
+                            id: "r1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"a.txt"}"#.into(),
+                        }],
+                        finish_reason: "tool_calls".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    1 => ProviderOutcome::Completed {
+                        text: "initial answer".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                    _ => ProviderOutcome::Completed {
+                        text: "revised answer".into(),
+                        tool_calls: Vec::new(),
+                        finish_reason: "stop".into(),
+                        usage: json!({}),
+                        reasoning_blocks: Vec::new(),
+                    },
+                }
+            }
+        }
+        struct RawReadTool;
+        impl ToolPort for RawReadTool {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "raw-body".into(),
+                    is_error: false,
+                }
+            }
+        }
+
+        let provider = HookProvider {
+            step: AtomicUsize::new(0),
+            seen_requests: Mutex::new(Vec::new()),
+        };
+        let store = super::super::memory_store::MemoryStore::default();
+        let cfg = SessionConfig {
+            task_id: "t-hook".into(),
+            attempt_id: "a-hook".into(),
+            turn_id: "turn-hook".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime =
+            RuntimeOptions::default().with_hook(Arc::clone(&runner) as Arc<dyn HarnessHook>);
+        let redactor = super::super::redaction::ExactValueRedactor::default();
+        let sink = super::super::ports::NullEventSink;
+        let cancel = CancelToken::new();
+        let out = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "read and finish")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &RawReadTool,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &cancel,
+        );
+        assert_eq!(out.kind, TerminalKind::Done);
+        assert_eq!(out.content, "revised answer");
+        assert_eq!(
+            out.request_count, 3,
+            "Stop deny must trigger exactly one follow-up round"
+        );
+        let reqs = provider.seen_requests.lock().unwrap();
+        let tool_pos = reqs[1]
+            .iter()
+            .position(|(r, _, _)| *r == Role::Tool)
+            .unwrap();
+        assert_eq!(
+            reqs[1][tool_pos].2, "raw-body",
+            "Role::Tool must stay unmutated for checkpoint tool-prefix integrity"
+        );
+        assert_eq!(reqs[1][tool_pos + 1].0, Role::User);
+        assert!(
+            reqs[1][tool_pos + 1].1,
+            "PostToolUse feedback must be is_meta"
+        );
+        assert!(reqs[1][tool_pos + 1].2.contains("post-hook-note"));
+        assert!(reqs[1][tool_pos + 1].2.contains("ctx=123"));
+        assert!(
+            reqs[2].iter().any(|(r, is_meta, c)| *r == Role::User
+                && *is_meta
+                && c.contains("double-check before done")),
+            "Stop-deny feedback must reach follow-up round as is_meta user message"
+        );
+        let stop_count = runner
+            .records()
+            .iter()
+            .filter(|r| r.event == super::super::hooks_declarative::HookEventKind::Stop)
+            .count();
+        assert_eq!(
+            stop_count, 1,
+            "Stop hook must not re-fire after single follow-up"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

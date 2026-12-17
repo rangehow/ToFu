@@ -37,16 +37,16 @@ ToFu 把任务执行和成果核验放在同一个工作区。
 
 ## 使用方式与商业版本（源码自建全功能无锁 · ToC / ToB 分层）
 
-> **开源承诺**：直接从本仓库源码自建（`git clone` / `make deploy`）默认即为 **「自建完整版（Self-Hosted）」**——全部本地能力开放、不限设备、零弹窗；仅官方商业发行包在注入 `TOFU_LICENSE_PUBLIC_KEYS` 后启用商业授权分级。完整中国市场 ToC / ToB 策略见 [商业化与产品化架构](docs/COMMERCIALIZATION.md)。
+> **开源承诺**　MIT 源码默认自建可用全部本地功能，不限设备。商业发行包在构建时用 `TOFU_DISTRIBUTION_PUBLIC_KEYS` 固定验签公钥。商家托管的[会员服务与本地功能分开授权](docs/COMMERCIALIZATION.md)。
 
 | 适用形态 | 目标人群 | 价格（国内 / 海外） | 核心价值 |
 |---|---|---|---|
 | **源码自建版（MIT）** | 开发者、极客、贡献者 | **¥0 / $0 永久完整** | GitHub 源码自建默认全功能无锁、不限设备、原生 Rust 运行时与 TypeScript SDK |
-| **个人 Pro** | 研究者与个人用户 | ¥199 早鸟年卡，¥299 标准年卡，学生认证后 ¥99，月卡 ¥39 | 商业发行版离线激活、最多 5 台设备、完整导出与首次配置协助。自备模型或订阅 |
+| **个人 Pro** | 经常交付客户汇报、项目方案或研究简报的个人 | ¥199 早鸟年卡，¥299 标准年卡，学生认证后 ¥99，月卡 ¥39 | 商业发行版离线激活、最多 5 台设备、完整导出与首次配置协助。自备模型或订阅 |
 | **Research Lab** | 课题组与院系 | 25 席 ¥19,800/年，100 席 ¥49,800/年 | 14 天 25 席试用，由实验室验收阅读、核验与汇报流程。[预算说明](site/lab-brief.html) |
 | **团队私有部署** | 研发、咨询与企业团队 | ¥58,000/年起 | 按实际环境评估模型网关、消息与登录系统接入 |
 
-[购买或申请试用](mailto:rangehow@foxmail.com) · [核款与交付手册](deploy/DEPLOY_GUIDE.md)。价格供预算参考，采购、开票和服务范围单独确认。钱包充值与软件授权分开办理。
+[爱发电主页](https://ifdian.net/a/rangehow_tofu) · [购买或申请试用](mailto:rangehow@foxmail.com) · [核款与交付手册](deploy/DEPLOY_GUIDE.md)。价格供预算参考，采购、开票和服务范围单独确认。钱包充值与软件授权分开办理。
 
 双语产品页见 [`site/index.html`](site/index.html)，1 页可打印高校采购说明书见 [`site/lab-brief.html`](site/lab-brief.html)，离线 Ed25519 授权引擎位于 [`packages/tofu-front-rs/host/src/licensing/`](packages/tofu-front-rs/host/src/licensing/)。
 

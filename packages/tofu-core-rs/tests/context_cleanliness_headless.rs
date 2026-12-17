@@ -1198,6 +1198,10 @@ fn minimal_prompt_is_under_900_bytes_with_stop_rule_and_clear_edit_file_schema()
     );
     let lower = MINIMAL_HEADLESS_CODING_PROMPT.to_ascii_lowercase();
     assert!(
+        lower.contains("call sites") && lower.contains("small") && lower.contains("boundary"),
+        "guide interface discovery and independent checks before large test runs"
+    );
+    assert!(
         lower.contains("stop immediately") && lower.contains("redundant"),
         "MINIMAL_HEADLESS_CODING_PROMPT must contain concise stop-when-verified guidance: {MINIMAL_HEADLESS_CODING_PROMPT}"
     );

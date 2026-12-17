@@ -1,6 +1,7 @@
 //! Active turn registry, command round guards, steering, and client-tool waiters.
 
 use super::*;
+use std::collections::HashSet;
 use std::sync::Condvar;
 
 /// A planned restart's drain closed attempt admission in this dying process.
@@ -137,6 +138,10 @@ pub struct ActiveTurnRegistry {
     /// A planned restart is draining: new attempt admissions are refused so the
     /// successor process owns them (`engine::restart_drain`).
     quiescing: std::sync::atomic::AtomicBool,
+    /// Attempt IDs that reported a resumable boundary while this registry was
+    /// quiescing (retained even if they finish settling and unregister before
+    /// the drain builds its final report).
+    quiesce_resumable: Mutex<HashSet<String>>,
     /// The last planned-restart drain record (`engine::restart_drain`).
     last_drain: Mutex<Option<Value>>,
     /// The stop this process is serving right now ([`super::super::stop_attribution`]).
@@ -272,6 +277,7 @@ impl ActiveTurnRegistry {
     pub fn begin_quiesce(&self) {
         self.quiescing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.turns_cv.notify_all();
         #[cfg(target_os = "linux")]
         self.background_poll_events.notify_all();
     }
@@ -372,6 +378,43 @@ impl ActiveTurnRegistry {
             }
         }
         newly_cancelled
+    }
+
+    /// Cancel only registered attempts that have NOT reported a resumable
+    /// boundary, stamping each newly cancelled attempt with `attribution`.
+    /// Attempts already marked `at_resumable_boundary` are never cancelled.
+    ///
+    /// Returns the sorted list of attempt IDs that were unmarked at the moment
+    /// of escalation (the exact set force-settled by this stop).
+    pub fn cancel_unmarked_for_stop(
+        &self,
+        attribution: &super::super::stop_attribution::StopAttribution,
+    ) -> Vec<String> {
+        let (mut unmarked_attempts, tokens): (Vec<String>, Vec<CancelToken>) = {
+            let mut guard = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unmarked = Vec::new();
+            let mut tokens = Vec::new();
+            for entry in guard.values_mut() {
+                if entry.at_resumable_boundary {
+                    continue;
+                }
+                unmarked.push(entry.attempt_id.clone());
+                if entry.cancel.is_cancelled() {
+                    continue;
+                }
+                entry.stop = Some(attribution.clone());
+                tokens.push(entry.cancel.clone());
+            }
+            (unmarked, tokens)
+        };
+        if !unmarked_attempts.is_empty() {
+            self.record_stop_attribution(attribution);
+        }
+        for token in tokens {
+            let _ = token.cancel(attribution.cause);
+        }
+        unmarked_attempts.sort();
+        unmarked_attempts
     }
 
     pub fn unregister(&self, task_id: &str) -> bool {
@@ -970,7 +1013,27 @@ impl ActiveTurnRegistry {
             }
         };
         self.turns_cv.notify_all();
+        if marked && self.is_quiescing() {
+            self.quiesce_resumable
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(attempt_id.to_owned());
+        }
         marked
+    }
+
+    /// Sorted list of attempt IDs that reported a resumable boundary while this
+    /// registry was quiescing.
+    pub fn quiesce_resumable_attempts(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .quiesce_resumable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Block until the live set is drained: empty, or every remaining attempt at a
@@ -987,6 +1050,33 @@ impl ActiveTurnRegistry {
                 return live;
             }
             turns = self.turns_cv.wait(turns).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Block until the live set is drained (empty, or every remaining attempt
+    /// at a resumable boundary) or `timeout` elapses, returning the remaining
+    /// live attempts.
+    pub fn wait_until_drained_for(&self, timeout: Duration) -> Vec<LiveAttempt> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let live = Self::project_live_attempts(&turns);
+            if live.is_empty() || live.iter().all(|attempt| attempt.at_resumable_boundary) {
+                return live;
+            }
+            let Some(deadline) = deadline else {
+                turns = self.turns_cv.wait(turns).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return live;
+            }
+            let (next_turns, _) = self
+                .turns_cv
+                .wait_timeout(turns, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            turns = next_turns;
         }
     }
 

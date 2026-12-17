@@ -263,6 +263,119 @@ without an external contract or a correctness/liveness reason.
     symmetric-diff dirty-segment invalidation skips all untouched segments
     with zero false negatives even under content-addressed deduplication.
 
+**Wave 9 Track 1: Segment packing coalescing/deduplication, persisted
+`SubtreeMarkStore`, and bounded `retention` cache ceilings.**
+- **Problem**: Live authorities accumulated >3,100 small payload segments
+  (avg ~9 MiB vs 256 MiB max) and ~2× duplicate `located_blocks` because:
+  1. `pack_once` (`packages/tofu-db/src/background_pack.rs`) passed
+     `minimum_bytes = 1 MiB` instead of the `pain_bounded_batch_bytes` steady-
+     state target (32 MiB) when no drain was requested, sealing tiny segments
+     every few seconds, and `begin_background_pack` did not treat reaching
+     `MAX_SEGMENT_BLOCKS` tiny blocks as a full batch.
+  2. Staged blocks already present in the published `CatalogLocationTable` /
+     `packed_filter` were re-packed into new segments (~2× duplication).
+  3. Under catalog pressure (`>= 75%` of 4,096), `OnlineGarbageCollector`
+     stopped consolidation after a single `MAX_DEFERRED_RETIREMENTS = 64`
+     window per epoch and excluded small segments holding unconfirmed
+     first-mark-dead blocks, while `plan_orphan_file` /
+     `Engine::plan_payload_segment_orphan` hard-failed whenever directory/
+     referenced segment count reached
+     `MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED = 4,163`.
+  4. `SubtreeMarkStore` (`packages/tofu-db/src/authority_gc_online/subtree_cache.rs`)
+     started empty with a random UUID on every boot and deleted its spill file
+     in `Drop` / `wipe_work_directories`, forcing a cold multi-million-page
+     walk on every epoch 1 while buffering all closed subtree `BlockId`s in
+     `subtree_ids` and all deferred leaves until the end of the walk.
+  5. `resource_probe.rs` derived unbounded linear shares for
+     `block_cache_bytes` (`headroom / 16`), `entity_page_cache_bytes`
+     (`headroom / 32`), and up to 16 GiB for `payload_segment_cache_bytes`
+     (~118 GiB combined retention ceiling on a 1 TiB host), duplicating data
+     already served by the OS page cache into anonymous heap; meanwhile
+     `reclaim_allocator_memory()` invoked mimalloc `mi_collect(true)` only on
+     the calling thread, never on `tofu-db-v2-disp` dispatch workers or the
+     background packer.
+- **Decision** (reusing existing structural and contract constants; zero
+  arbitrary tuning hyperparameters):
+  1. In `pack_once`, pass `minimum_bytes = pain_bounded_batch_bytes(shared)`
+     unless `background_drain_requested()` is true (still flushing on
+     `MAX_SEGMENT_BLOCKS` tiny blocks in `begin_background_pack_with_id_source`),
+     leaving staged payloads durable in staged storage / WAL until a full
+     target batch or explicit drain/checkpoint arrives.
+  2. Partition staged pack batches via
+     `BlockStore::catalogued_payload_segment_if_indexed` (using
+     `packed_filter` + `CatalogLocationTable`, falling back to segment-index
+     checks only when the filter is already built and may contain the ID, so
+     unbuilt filters never trigger an I/O storm). Already-catalogued blocks are
+     never written to a new segment (and duplicate-only batches create no
+     segment); under `&mut Engine`, `confirm_deduplicated_staged_blocks`
+     verifies the backing segment is still in `self.payload_manifest` and calls
+     `BlockStore::note_relink(id)` (blocking any subsequent online-GC reclaim
+     or consolidation from dropping it), then retires the staged copy only once
+     both CONTROL slots agree on the manifest. `pack_staged_payloads` applies
+     the same indexed skip on the foreground checkpoint path.
+  3. In `authority_gc_online.rs`, allow small segments
+     (`<= maximum_temporary_bytes / 4`) with unconfirmed first-mark-dead blocks
+     into catalog-pressure consolidation (retained safely per rule S1), retain
+     unconsumed `pressure_candidates` across waves, and loop
+     `reclaim_planned_segments` across multiple `MAX_DEFERRED_RETIREMENTS = 64`
+     waves per epoch (sweeping expired deferred retirements between waves and
+     sharing one `SingleFileHolds` pacer) until catalog pressure clears or no
+     further pair can consolidate. In `Engine::plan_payload_segment_orphan`,
+     sweep expired deferred retirements before collecting protected IDs, and in
+     `PayloadSegmentStore::plan_orphan_file`, keep the fast bounded
+     `4,163`-entry scan and stream past referenced entries when all `4,163`
+     entries were referenced/skipped temporaries while keeping
+     `contracts/tofudb_ir_v1.json` (`4,163` / `1` removed per round) unchanged
+     for ABI compatibility.
+  4. Persist `SubtreeMarkStore` under deterministic filenames
+     `authority-gc/online/subtree-cache/gc-runs/{subtree.mark,subtree.idx}`
+     (preserving them across clean exit and `wipe_work_directories`, while
+     sweeping legacy `run-*` / `.run-new-*` files). On open, validate
+     `TDBSUBIX` header, `FORMAT_VERSION`, schema version `1`, `TDBSUB01` footer
+     + BLAKE3 digest, exact byte accounting, tree levels/child links,
+     non-overlapping spans, and every live `TDBSUB01` record's BLAKE3 digest
+     and sorted IDs; discard fail-closed and rebuild cold on any mismatch.
+     Stream-flush closed Level-0/1 subtrees in `mark_entity_graphs_incremental`
+     via `OnSubtreeClosed` in `IDS_PER_RUN` (65,536-ID) batches, and flush
+     `deferred` leaves in `visit_entity_page_graphs_incremental` once
+     `deferred.len() >= IDS_PER_RUN`.
+  5. Clamp probed evict-only `retention` caches in `resource_probe.rs` to
+     hardware-independent ceilings derived from existing contract constants
+     (`block_cache_bytes <= RESOURCE_GATE_REFERENCE_RETAINED_BYTES` = 1 GiB,
+     `entity_page_cache_bytes <= RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES` =
+     512 MiB, `payload_segment_cache_bytes <=
+     RESOURCE_GATE_REFERENCE_PEAK_RSS_BYTES` = 512 MiB, reducing combined
+     retention on a 1 TiB host from ~118 GiB to 2.5 GiB across the five
+     budgeted caches). Register the existing `TOFU_DB_BLOCK_CACHE_MIB`,
+     `TOFU_DB_PAGE_CACHE_MIB`, and `TOFU_DB_PAYLOAD_SEGMENT_CACHE_BYTES`
+     overrides in `contracts/config_knobs_v1.json`; overrides still win up to
+     `headroom / 4` (or `MAX_SEGMENT_CACHE_BUDGET_BYTES` = 16 GiB). This
+     supersedes the earlier "Hard-capping `block_cache_bytes` /
+     `entity_page_cache_bytes`" alternative above: because `VolumeClass::Local`
+     already relies on the OS page cache, bounding probed anonymous-heap
+     retention avoids 100+ GiB duplication without limiting user work or
+     admission (Principle 3) and uses existing `resource_policy_v1.json` /
+     `tofudb_ir_v1.json` bounds without altering `contracts/resource_policy_v1.json`.
+     Update `reclaim_allocator_memory()` in `packages/tofu-db/src/lib.rs` to
+     document calling-thread-only `mi_collect` semantics, bump a process-wide
+     `ALLOCATOR_RECLAIM_GENERATION`, and call
+     `reclaim_thread_allocator_on_park()` (`mi_collect(true)` when a reclaim
+     generation advanced, `mi_collect(false)` otherwise) when
+     `DispatchWorkerPool`, `BackgroundPacker`, and online-GC threads park.
+- **Alternatives considered**:
+  - *Retiring duplicate staged blocks directly inside `background_pack.rs`
+    off-lock*: rejected — races with online-GC reclaim/consolidation dropping
+    the catalogued segment before `Engine` records `note_relink(id)` and before
+    both CONTROL slots stabilize on the manifest.
+  - *Removing `MAX_AUTHORITY_GC_PAYLOAD_SEGMENT_FILES_SCANNED` or changing
+    `contracts/tofudb_ir_v1.json`*: rejected — breaks ABI/contract tests
+    pinning `4,163` and `1` removed per round when streaming past referenced
+    entries in `plan_orphan_file` removes the hard-failure wall cleanly.
+  - *Adding new keys to `contracts/resource_policy_v1.json`*: rejected —
+    `tofu-manager/src/resource_policy.rs` enforces exact key parity and
+    requires an explicit owner decision; reusing `RESOURCE_GATE_REFERENCE_*`
+    and existing `TOFU_DB_*` env knobs keeps `resource_policy_v1.json` intact.
+
 ## Failure contract
 
 Storage errors expose a stable code, retryability, retry delay and operation id

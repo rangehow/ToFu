@@ -426,16 +426,18 @@ impl JsonLineProcess {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|_| RuntimeError::unavailable("agent_cli_spawn_failed"))?;
+        let mut child = ChildGroupGuard::new(
+            command
+                .spawn()
+                .map_err(|_| RuntimeError::unavailable("agent_cli_spawn_failed"))?,
+        );
         let stdin = child
-            .stdin
-            .take()
+            .child_mut()
+            .and_then(|c| c.stdin.take())
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_stdin_missing"))?;
         let stdout = child
-            .stdout
-            .take()
+            .child_mut()
+            .and_then(|c| c.stdout.take())
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_stdout_missing"))?;
         let (message_tx, messages) = mpsc::sync_channel(DEFAULT_NOTIFICATION_BUFFER);
         let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
@@ -462,7 +464,7 @@ impl JsonLineProcess {
             .spawn(move || read_loop(stdout, shared))
             .map_err(|_| RuntimeError::unavailable("agent_cli_reader_failed"))?;
         Ok(Self {
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(child.into_inner()),
             stdin,
             messages: Mutex::new(messages),
             cancel_tx: message_tx.clone(),
@@ -1172,9 +1174,52 @@ fn read_bounded_line(
     Ok(Some(line))
 }
 
+/// RAII owner for a freshly spawned process-group leader. Terminates the
+/// entire process group and reaps the leader on drop unless disarmed via
+/// [`Self::into_inner`] once setup completes.
+pub(crate) struct ChildGroupGuard {
+    child: Option<Child>,
+}
+
+impl ChildGroupGuard {
+    pub(crate) fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    pub(crate) fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    pub(crate) fn into_inner(mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            terminate_group(&mut child);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn safe_process_group_id(pid: u32) -> Option<libc::pid_t> {
+    libc::pid_t::try_from(pid).ok().filter(|&pgid| pgid > 1)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn terminate_group(child: &mut Child) {
+pub(crate) fn terminate_group(child: &mut Child) {
     let pid = child.id();
+    let Some(pgid) = safe_process_group_id(pid) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
     // Keep the leader unreaped until the last group signal so the OS cannot
     // recycle the process group identity while descendants still own the pipes.
     if child_exited_without_reaping(pid)
@@ -1182,8 +1227,8 @@ fn terminate_group(child: &mut Child) {
     {
         return;
     }
-    // SAFETY: the caller exclusively owns the child and its unreaped PID.
-    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    // SAFETY: the caller exclusively owns the child and its unreaped PGID (> 1).
+    unsafe { libc::kill(-pgid, libc::SIGTERM) };
     for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
         match child_exited_without_reaping(pid) {
             Ok(true) => break,
@@ -1192,7 +1237,7 @@ fn terminate_group(child: &mut Child) {
         }
     }
     // SAFETY: the leader's PID is still reserved by the owned Child.
-    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
     let _ = child.wait();
 }
 
@@ -1215,8 +1260,12 @@ fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn terminate_group(child: &mut Child) {
-    let pid = child.id() as i32;
+pub(crate) fn terminate_group(child: &mut Child) {
+    let Some(pid) = safe_process_group_id(child.id()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
     unsafe {
         libc::kill(-pid, libc::SIGTERM);
     }
@@ -1233,7 +1282,7 @@ fn terminate_group(child: &mut Child) {
 }
 
 #[cfg(not(unix))]
-fn terminate_group(child: &mut Child) {
+pub(crate) fn terminate_group(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1630,5 +1679,90 @@ done
         std::fs::write(&non_exec, b"not executable").unwrap();
         std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(resolve_cli_executable("", "codex", &env), Some(codex));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_group_guard_terminates_group_and_reaps_leader_on_drop() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && exec sleep 60",
+            grandchild_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let guard = ChildGroupGuard::new(command.spawn().expect("spawn test child"));
+        let leader_pid = guard.id().expect("leader pid") as libc::pid_t;
+
+        let wait_for_file = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(raw) = std::fs::read_to_string(&grandchild_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    break pid;
+                }
+            }
+            assert!(
+                Instant::now() < wait_for_file,
+                "timed out waiting for grandchild pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        drop(guard);
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: waitpid with WNOHANG checks whether the leader was already reaped.
+        let waited = unsafe { libc::waitpid(leader_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(waited, -1, "leader must be reaped (no zombie)");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        let wait_dead = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_dead {
+            // SAFETY: signal 0 only probes existence.
+            let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: signal 0 only probes existence.
+        assert_ne!(
+            unsafe { libc::kill(grandchild_pid, 0) },
+            0,
+            "grandchild must be terminated when ChildGroupGuard drops"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_group_guard_into_inner_disarms_drop() {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let guard = ChildGroupGuard::new(command.spawn().expect("spawn test child"));
+        let mut child = guard.into_inner().expect("disarmed child");
+        assert!(
+            matches!(child.try_wait(), Ok(None)),
+            "disarmed child must remain running"
+        );
+        terminate_group(&mut child);
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
     }
 }

@@ -1871,7 +1871,7 @@ mod conversation_abort_tests {
         let status = host.status(7, task_id).unwrap();
         assert_eq!(status.attempt_id, "attempt-1");
         assert_eq!(status.terminal, Some(terminal));
-        assert!(host.start(original).unwrap().duplicate);
+        assert!(host.start(original.clone()).unwrap().duplicate);
 
         assert!(!host.start(replacement.clone()).unwrap().duplicate);
         let status = host.status(7, task_id).unwrap();

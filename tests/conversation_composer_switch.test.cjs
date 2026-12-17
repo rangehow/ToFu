@@ -440,3 +440,236 @@ test('rejected old hydration cannot supersede the current enrichment', async () 
   await settle();
   assert.deepEqual(applied, ['chosen-current']);
 });
+
+function railMirrorHarness({
+  dockOpen = false, hidden = false, clientWidth = 1400, msgMeasure = '820',
+  withResizeObserver = true, withRaf = true, withLifecycle = true,
+  hasContainer = true, throwOnObserve = false,
+} = {}) {
+  const state = {dockOpen, hidden, clientWidth, clientWidthReads: 0, reflows: 0};
+  const ops = [];
+  const makeStyle = (target) => {
+    const props = new Map();
+    return {
+      getPropertyValue: name => props.get(name) ?? '',
+      setProperty(name, value) {
+        props.set(name, String(value));
+        ops.push({target, op: 'set', name, value: String(value)});
+      },
+      removeProperty(name) {
+        props.delete(name);
+        ops.push({target, op: 'remove', name});
+      },
+    };
+  };
+  const chatInner = {style: makeStyle('chat')};
+  const inputInner = {style: makeStyle('input')};
+  const cont = {
+    get clientWidth() { state.clientWidthReads += 1; return state.clientWidth; },
+  };
+  const frames = new Map();
+  const allFrames = [];
+  const cancelled = [];
+  let nextFrameId = 0;
+  const observers = [];
+  const warnings = [];
+  const cleanups = [];
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      this.disconnected = false;
+      observers.push(this);
+    }
+    observe(target) {
+      if (throwOnObserve) throw new Error('observe failed');
+      this.observed.push(target);
+    }
+    disconnect() { this.disconnected = true; }
+  }
+  const ctx = {
+    console: {...console, warn: (...args) => warnings.push(args)},
+    document: {
+      body: {classList: {contains: name => name === 'conv-dock-open' && state.dockOpen}},
+      querySelector: selector => {
+        if (selector === '.chat-inner') return chatInner;
+        if (selector === '.input-inner') return inputInner;
+        if (selector === '.chat-container') return hasContainer ? cont : null;
+        return null;
+      },
+    },
+    getComputedStyle: () => ({getPropertyValue: name => name === '--msg-measure' ? msgMeasure : ''}),
+    _isComposerHidden: () => state.hidden,
+    _reflowDeferredWhileHidden: false,
+    _scheduleReflow: () => { state.reflows += 1; },
+  };
+  if (withResizeObserver) ctx.ResizeObserver = FakeResizeObserver;
+  if (withRaf) {
+    ctx.requestAnimationFrame = cb => {
+      const id = ++nextFrameId;
+      frames.set(id, cb);
+      allFrames.push({id, cb});
+      return id;
+    };
+    ctx.cancelAnimationFrame = id => {
+      cancelled.push(id);
+      frames.delete(id);
+    };
+  }
+  if (withLifecycle) {
+    ctx.retainedCompositionLifecycle = {add: fn => cleanups.push(fn)};
+  }
+  vm.createContext(ctx);
+  vm.runInContext(declarations('main.js', [
+    '_RAIL_MIN_PANE', '_RAIL_GAP', '_RAIL_CAP', '_RAIL_FURNITURE',
+    '_MEASURE_FLOOR', '_MEASURE_INSET', '_adaptiveRailWidth',
+    '_lastRailPaneWidth', '_railMirrorRaf', '_railMirrorToken',
+    '_cancelRailMirrorFrame', '_mirrorRailGeometry', '_installRailGeometryMirror',
+  ]), ctx);
+  return {
+    ctx, state, chatInner, inputInner, cont, ops, frames, cancelled, observers, warnings,
+    flushFrames() {
+      for (const [id, cb] of [...frames.entries()]) {
+        frames.delete(id);
+        cb();
+      }
+    },
+    flushAllFramesAdversarially() {
+      frames.clear();
+      for (const {cb} of allFrames.splice(0)) cb();
+    },
+    disposeLifecycle() {
+      for (const fn of cleanups.splice(0).reverse()) fn();
+    },
+  };
+}
+
+test('rail mirror skips clientWidth when dockOpen is true, clears vars synchronously, and cancels pending rAF', () => {
+  const h = railMirrorHarness({dockOpen: false, clientWidth: 1400});
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1400}}]);
+  h.flushFrames();
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '480px');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-w'), '480px');
+
+  // Queue a newer RO write, then open the conversation dock synchronously before it runs.
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1100}}]);
+  assert.equal(h.frames.size, 1);
+  const [pendingId] = h.frames.keys();
+  h.state.dockOpen = true;
+  h.state.clientWidthReads = 0;
+  h.ops.length = 0;
+
+  h.ctx._mirrorRailGeometry();
+  assert.equal(h.state.clientWidthReads, 0);
+  assert.deepEqual(h.cancelled, [pendingId]);
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '');
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-gap'), '');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-w'), '');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-gap'), '');
+
+  // Even an adversarially delivered stale frame cannot overwrite the cleared vars.
+  h.flushAllFramesAdversarially();
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-gap'), '');
+});
+
+test('rail mirror defers ResizeObserver writes to coalesced rAF, drops superseded updates, and stays quiet when unchanged', () => {
+  const h = railMirrorHarness({clientWidth: 1400});
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1400}}]);
+  assert.equal(h.state.clientWidthReads, 0);
+  assert.deepEqual(h.ops, []);
+  assert.equal(h.frames.size, 1);
+  const [firstId] = h.frames.keys();
+
+  // A newer RO update cancels the pending frame and leaves only one scheduled write.
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1100}}]);
+  assert.deepEqual(h.ops, []);
+  assert.deepEqual(h.cancelled, [firstId]);
+  assert.equal(h.frames.size, 1);
+
+  h.flushAllFramesAdversarially();
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '239px');
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-gap'), '24px');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-w'), '239px');
+  assert.equal(h.inputInner.style.getPropertyValue('--rail-gap'), '24px');
+  assert.equal(h.ops.length, 4);
+
+  // Unchanged delivery schedules no rAF and performs no style write.
+  h.ops.length = 0;
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1100}}]);
+  assert.equal(h.frames.size, 0);
+  assert.deepEqual(h.ops, []);
+
+  // Returning to the current DOM value before flush cancels the queued write without rescheduling.
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1400}}]);
+  assert.equal(h.frames.size, 1);
+  const [revertedId] = h.frames.keys();
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1100}}]);
+  assert.equal(h.frames.size, 0);
+  assert.ok(h.cancelled.includes(revertedId));
+  h.flushAllFramesAdversarially();
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '239px');
+
+  // A synchronous call without entries cancels any pending rAF and wins immediately.
+  h.ctx._mirrorRailGeometry([{contentRect: {width: 1150}}]);
+  assert.equal(h.frames.size, 1);
+  const [supersededBySyncId] = h.frames.keys();
+  h.state.clientWidth = 1400;
+  h.ctx._mirrorRailGeometry();
+  assert.ok(h.cancelled.includes(supersededBySyncId));
+  assert.equal(h.frames.size, 0);
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '480px');
+  h.flushAllFramesAdversarially();
+  assert.equal(h.chatInner.style.getPropertyValue('--rail-w'), '480px');
+
+  // Without requestAnimationFrame, RO updates fall back synchronously.
+  const noRaf = railMirrorHarness({withRaf: false});
+  noRaf.ctx._mirrorRailGeometry([{contentRect: {width: 1400}}]);
+  assert.equal(noRaf.chatInner.style.getPropertyValue('--rail-w'), '480px');
+  assert.equal(noRaf.inputInner.style.getPropertyValue('--rail-gap'), '24px');
+});
+
+test('rail mirror install relies on initial ResizeObserver delivery and cleans up observer and rAF on dispose', () => {
+  const h = railMirrorHarness({clientWidth: 1400});
+  h.ctx._installRailGeometryMirror();
+  assert.equal(h.state.clientWidthReads, 0);
+  assert.deepEqual(h.ops, []);
+  assert.equal(h.observers.length, 1);
+  assert.deepEqual(h.observers[0].observed, [h.cont]);
+
+  h.observers[0].callback([{contentRect: {width: 1400}}]);
+  assert.equal(h.frames.size, 1);
+  assert.deepEqual(h.ops, []);
+  const [pendingId] = h.frames.keys();
+
+  h.disposeLifecycle();
+  assert.equal(h.observers[0].disconnected, true);
+  assert.equal(h.frames.size, 0);
+  assert.deepEqual(h.cancelled, [pendingId]);
+  h.flushAllFramesAdversarially();
+  assert.deepEqual(h.ops, []);
+
+  // Without ResizeObserver, visible boot mirrors synchronously; hidden boot defers reflow.
+  const noRo = railMirrorHarness({withResizeObserver: false, clientWidth: 1400});
+  noRo.ctx._installRailGeometryMirror();
+  assert.equal(noRo.state.clientWidthReads, 1);
+  assert.equal(noRo.chatInner.style.getPropertyValue('--rail-w'), '480px');
+
+  const noRoHidden = railMirrorHarness({withResizeObserver: false, hidden: true});
+  noRoHidden.ctx._installRailGeometryMirror();
+  assert.equal(noRoHidden.state.clientWidthReads, 0);
+  assert.equal(noRoHidden.ctx._reflowDeferredWhileHidden, true);
+
+  // If observe() throws, disconnect, warn, and fall back synchronously when visible.
+  const failedRo = railMirrorHarness({throwOnObserve: true, clientWidth: 1400});
+  failedRo.ctx._installRailGeometryMirror();
+  assert.equal(failedRo.observers[0].disconnected, true);
+  assert.equal(failedRo.warnings.length, 1);
+  assert.equal(failedRo.chatInner.style.getPropertyValue('--rail-w'), '480px');
+
+  // Absence of retainedCompositionLifecycle is tolerated without throwing.
+  const noLifecycle = railMirrorHarness({withLifecycle: false});
+  noLifecycle.ctx._installRailGeometryMirror();
+  assert.equal(noLifecycle.observers.length, 1);
+});

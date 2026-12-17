@@ -68,6 +68,7 @@ export function createConversationViewportPort(
   let lastClientHeight = initiallyHidden ? 0 : viewport.clientHeight;
   let touchY: number | null = null;
   let cancelScheduled: (() => void) | null = null;
+  let scheduledKind: 'follow' | 'turn' | null = null;
   let disposed = false;
   let layoutEpoch = 0;
   let needsResizePin = false;
@@ -79,6 +80,7 @@ export function createConversationViewportPort(
     layoutEpoch += 1;
     const cancel = cancelScheduled;
     cancelScheduled = null;
+    scheduledKind = null;
     try { cancel?.(); }
     catch (error) { console.warn('[ConversationViewport] layout cancellation failed', error); }
   };
@@ -163,6 +165,11 @@ export function createConversationViewportPort(
    * re-pinned in the frame that first shows the new geometry; the next-frame
    * correction painted one frame with the tail clipped. Pinning here also
    * records the offset a growing pane clamps, which is not reader intent. */
+  const pinOnResize = (height: number): void => {
+    if (!following || !(options.canFollowLatest?.() ?? true)) return;
+    writeBottom(height);
+    if (cancelScheduled && scheduledKind === 'follow') cancelLayout();
+  };
   const Resize = viewport.ownerDocument.defaultView?.ResizeObserver;
   const paneResize = Resize ? new Resize((entries) => {
     if (disposed) return;
@@ -178,13 +185,13 @@ export function createConversationViewportPort(
         lastClientHeight = rawHeight;
         if (rawHeight === prevHeight && !needsResizePin) return;
         needsResizePin = false;
-        if (following && (options.canFollowLatest?.() ?? true)) writeBottom(rawHeight);
+        pinOnResize(rawHeight);
         return;
       }
     }
     const measured = viewport.clientHeight;
     lastClientHeight = measured;
-    if (following && (options.canFollowLatest?.() ?? true)) writeBottom(measured);
+    pinOnResize(measured);
   }) : null;
   paneResize?.observe(viewport);
   const followLatest = (force = true, defer = false): void => {
@@ -202,10 +209,14 @@ export function createConversationViewportPort(
     const cancel = scheduleAfterLayout(() => {
       if (disposed || epoch !== layoutEpoch) return;
       cancelScheduled = null;
+      scheduledKind = null;
       layoutEpoch += 1;
       writeBottom();
     });
-    if (epoch === layoutEpoch) cancelScheduled = cancel;
+    if (epoch === layoutEpoch) {
+      cancelScheduled = cancel;
+      scheduledKind = 'follow';
+    }
   };
 
   return {
@@ -269,10 +280,14 @@ export function createConversationViewportPort(
       const cancel = scheduleAfterLayout(() => {
         if (disposed || epoch !== layoutEpoch) return;
         cancelScheduled = null;
+        scheduledKind = null;
         layoutEpoch += 1;
         align();
       });
-      if (epoch === layoutEpoch) cancelScheduled = cancel;
+      if (epoch === layoutEpoch) {
+        cancelScheduled = cancel;
+        scheduledKind = 'turn';
+      }
       return true;
     },
     capture(root) {

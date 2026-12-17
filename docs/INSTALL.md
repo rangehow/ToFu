@@ -140,6 +140,11 @@ or an explicit start or restart admits the new one. Older records acquire a
 selection when their next launch is prepared. Refreshing a connection document
 at its configured path is supported. If engine preparation fails, a retained
 storage host must match the selected directory, backend and scope.
+Manager-driven artifact preparation uses the environment composed for that
+launch. A later explicit start or restart reads the updated project `.env`.
+A successful engine deployment can refresh its managed pin during the current
+launch. A standalone preparation command reads the current project `.env`
+and shell environment.
 
 Foreground `tofu bootstrap`, its recovery page, and the bootstrap provider
 commands use the same data layout. They load the selected project's `.env`

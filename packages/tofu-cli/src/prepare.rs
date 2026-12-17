@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::preparation::MANAGED_PREFLIGHT_OWNER;
 use tofu_manager::resource_policy::{configured_storage_connection, deployment_storage_backend};
 
 use crate::ctl::CtlConfig;
@@ -360,11 +361,13 @@ fn relay_output(path: &Path, offset: &mut u64, partial: &mut String) {
     let _ = std::io::stderr().write_all(chunk.as_bytes());
 }
 
-fn merged_environment(project: &Path) -> Env {
-    let mut environment = envpolicy::read_dotenv(&project.join(".env")).unwrap_or_default();
-    for (key, value) in envpolicy::process_environment() {
-        environment.insert(key, value);
+fn preparation_environment(project: &Path) -> Env {
+    let inherited = envpolicy::process_environment();
+    if inherited.get("TOFU_MANAGED_BY").map(String::as_str) == Some(MANAGED_PREFLIGHT_OWNER) {
+        return inherited;
     }
+    let mut environment = envpolicy::read_dotenv(&project.join(".env")).unwrap_or_default();
+    environment.extend(inherited);
     environment
 }
 
@@ -812,7 +815,7 @@ pub fn cmd_prepare_frontend(config: &CtlConfig, args: &[String]) -> i32 {
     }
 
     let project = config.canonical_project();
-    let environment = merged_environment(&project);
+    let environment = preparation_environment(&project);
 
     #[cfg(unix)]
     unsafe {

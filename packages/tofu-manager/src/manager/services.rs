@@ -176,13 +176,15 @@ impl LifecycleManager {
                 );
                 Self::note_unclean_close(s, "native storage", &retired);
             }
-            let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
-            let lease = self.wait_for_stopped_sidecar_release_at(&data_dir);
-            if self.storage_lease_blocks_worker(&lease) {
-                return Err(SpawnError::StorageLeaseStillHeld(lease));
-            }
         }
         if let Some(plan) = &prepared.storage_plan {
+            if storage_changes {
+                let data_dir = crate::resource_policy::persistent_data_path(&self.project, &env);
+                let lease = self.wait_for_stopped_sidecar_release_at(&data_dir);
+                if self.storage_lease_blocks_worker(&lease) {
+                    return Err(SpawnError::StorageLeaseStillHeld(lease));
+                }
+            }
             let connection = self.storage.ensure(plan, &env).map_err(failed)?;
             env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), connection);
         }
@@ -310,14 +312,25 @@ mod tests {
             "TOFU_STORAGE_CONNECTION_FILE".into(),
             "connection.json".into(),
         )]);
-        let admitted = json!(fx.mgr.prepare_storage_selection(&mut env, None).unwrap());
+        let selection = fx.mgr.prepare_storage_selection(&mut env, None).unwrap();
+        assert!(!selection.local_lease);
+        let admitted = json!(selection.fingerprint);
         std::fs::write(&file, r#"{"token":"next-fixture-token"}"#).unwrap();
         env.insert("TOFU_PERSONAL_STORAGE_BACKEND".into(), "sqlite".into());
         let refreshed = fx
             .mgr
             .prepare_storage_selection(&mut env, Some(&admitted))
             .unwrap();
-        assert_eq!(admitted, json!(refreshed));
+        assert!(!refreshed.local_lease);
+        assert_eq!(admitted, json!(refreshed.fingerprint));
+        env.insert(
+            "TOFU_STORAGE_CONNECTION_FILE".into(),
+            "replacement.json".into(),
+        );
+        assert!(fx
+            .mgr
+            .prepare_storage_selection(&mut env, Some(&admitted))
+            .is_err());
     }
 
     #[test]

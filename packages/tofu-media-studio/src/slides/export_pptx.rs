@@ -2628,6 +2628,98 @@ mod tests {
     }
 
     #[test]
+    fn text_box_layout_survives_import_and_page_preview() {
+        use super::super::{
+            import_pptx::{import_pptx, import_pptx_preview},
+            ooxml::{clark, parse_xml_strict, parse_zip_directory, read_zip_entry, NS_A, NS_P},
+            patch::apply_ops,
+            pptx_qa::inspect_pptx_package,
+            render_html::render_page_html,
+        };
+
+        let dir = temp_dir("text-layout");
+        let source = dir.join("source.pptx");
+        write_pptx_package(&json!({
+            "out_path": source,
+            "deck": {"pages": [{"elements": [
+                {"elementId": "label", "elementType": "text", "bounds": [40,40,240,120],
+                 "content": {"text": "Quarterly results", "align": ["right", "middle"],
+                             "wrap": false, "fit": "shrink"}},
+                {"elementId": "footer", "elementType": "text", "bounds": [40,480,600,120],
+                 "content": {"text": "<p style=\"text-align:center\">Source</p><p>Annual report</p>",
+                             "align": ["left", "bottom"], "fit": "resize"}}
+            ]}]}
+        }))
+        .unwrap();
+        let path = source.to_str().unwrap();
+        let root = dir.to_str().unwrap();
+        let imported = import_pptx(path, root, "", None).unwrap();
+        let preview = import_pptx_preview(path, root, 1).unwrap();
+        let page = &imported["pages"][0]["data"];
+        assert_eq!(page, &preview["pages"][0]["data"]);
+        let label = &page["elements"][0]["content"];
+        assert_eq!(label["align"], json!(["right", "middle"]));
+        assert_eq!(label["wrap"], false);
+        assert_eq!(label["fit"], "shrink");
+
+        let rendered = render_page_html(
+            1280,
+            720,
+            root,
+            &preview["theme"],
+            page,
+            &HashMap::new(),
+            "MiSans",
+            "",
+        );
+        let html = rendered["html"].as_str().unwrap();
+        assert!(html.contains("align-items:center"));
+        assert!(html.contains("white-space:nowrap"));
+        assert!(html.contains("align-items:flex-end"));
+
+        // An alignment edit must reach the paragraph without moving the label vertically.
+        let edited = apply_ops(
+            root,
+            page,
+            &[json!({
+                "op": "set_style", "target": "label", "props": {"align": "center"}
+            })],
+        );
+        assert_eq!(edited["errors"], json!([]));
+        let out = dir.join("edited.pptx");
+        write_pptx_package(&json!({"out_path": out, "deck": {"pages": [edited["raw"]]}})).unwrap();
+        let qa = inspect_pptx_package(out.to_str().unwrap(), Some(1));
+        let bytes = std::fs::read(out).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(qa["ok"], true, "{qa}");
+        let entry = parse_zip_directory(&bytes)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "ppt/slides/slide1.xml")
+            .unwrap();
+        let raw = read_zip_entry(&bytes, &entry, entry.uncompressed_size).unwrap();
+        let slide = parse_xml_strict(&raw).unwrap();
+        let mut bodies = Vec::new();
+        slide.iter_tag(&clark(NS_P, "txBody"), &mut bodies);
+        assert_eq!(bodies.len(), 2);
+        let label_pr = bodies[0].find_direct(&clark(NS_A, "bodyPr")).unwrap();
+        assert_eq!(label_pr.get_attr("anchor"), Some("ctr"));
+        assert_eq!(label_pr.get_attr("wrap"), Some("none"));
+        assert!(label_pr.find_direct(&clark(NS_A, "normAutofit")).is_some());
+        let footer_pr = bodies[1].find_direct(&clark(NS_A, "bodyPr")).unwrap();
+        assert_eq!(footer_pr.get_attr("anchor"), Some("b"));
+        assert_eq!(footer_pr.get_attr("wrap"), Some("square"));
+        assert!(footer_pr.find_direct(&clark(NS_A, "spAutoFit")).is_some());
+        let mut paragraphs = Vec::new();
+        slide.iter_tag(&clark(NS_A, "pPr"), &mut paragraphs);
+        let alignments: Vec<_> = paragraphs
+            .iter()
+            .map(|p| p.get_attr("algn").unwrap())
+            .collect();
+        assert_eq!(alignments, ["ctr", "ctr", "l"]);
+    }
+
+    #[test]
     fn multiline_text_roundtrips_in_text_boxes_and_table_cells() {
         use super::super::import_pptx::import_pptx;
         use super::super::ooxml::{

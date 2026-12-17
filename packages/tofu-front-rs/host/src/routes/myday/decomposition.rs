@@ -174,7 +174,7 @@ async fn run(
         *owner,
         tenant,
         execution.is_some(),
-        Some(&route_health),
+        &route_health,
     )
     .await?;
     let content = match selection {
@@ -241,26 +241,13 @@ enum TextTarget {
     Codex(codex::Route),
 }
 
-// Retained for `codex_tests.rs`, whose mock `ApiStoragePort` does not serve
-// `record.get` and calls the 5-argument helper directly without `NativeRoutes`.
-#[cfg(test)]
-async fn authorized_text_target(
-    store: &RouteStore,
-    config: &std::path::Path,
-    owner: i64,
-    tenant: &str,
-    resolver_present: bool,
-) -> Result<TextTarget, Failure> {
-    authorized_text_target_with_health(store, config, owner, tenant, resolver_present, None).await
-}
-
 async fn authorized_text_target_with_health(
     store: &RouteStore,
     config: &std::path::Path,
     owner: i64,
     tenant: &str,
     resolver_present: bool,
-    route_health: Option<&crate::routes::SharedOwnerRouteHealth>,
+    route_health: &crate::routes::SharedOwnerRouteHealth,
 ) -> Result<TextTarget, Failure> {
     use tofu_model_routing::domain::{NativeModelSelection, ProviderOfferingRef};
     use tofu_model_routing::native_route::{
@@ -306,10 +293,8 @@ async fn authorized_text_target_with_health(
     let snapshot = read_key_health(config).await?;
     let mut health = if supported.is_empty() {
         crate::routes::new_route_health_table()
-    } else if let Some(shared) = route_health {
-        crate::routes::route_health_for_owner_from_store(store, shared, owner, tenant).await
     } else {
-        crate::routes::new_route_health_table()
+        crate::routes::route_health_for_owner_from_store(store, route_health, owner, tenant).await
     };
     for choice in supported {
         let Some(provider_id) = choice["provider_id"].as_str() else {
@@ -571,7 +556,7 @@ pub(crate) async fn resolve_authorized_text_target(
         owner,
         tenant,
         routes.task_execution().is_some(),
-        Some(&routes.route_health),
+        &routes.route_health,
     )
     .await
     .map_err(|failure| match failure {

@@ -9,7 +9,7 @@ use crate::routes::http_client::{
 use crate::routes::oauth_live_quota::{resolve_claude_bearer, resolve_codex_bearer};
 use crate::routes::{
     hydrate_health_table_from_ledger, load_owner_supply_health, new_route_health_table, now_millis,
-    now_seconds, tenant_id_str, update_json_file_atomic, NativeRoutes,
+    persist_owner_supply_quota_exhausted, tenant_id_str, update_json_file_atomic, NativeRoutes,
 };
 use chrono::Utc;
 use serde_json::{json, Map, Value};
@@ -616,16 +616,36 @@ pub(super) fn record_candidate_failure(
     status_code: Option<i64>,
     kind: &str,
 ) {
+    let now_ms = now_millis();
+    let now_s = (now_ms as f64) / 1000.0;
     let target = cand.health_target(status_code, kind);
     let reason = classify_failure(status_code, kind);
-    routes.record_route_failure(
-        &cand.tenant_id,
-        cand.owner_id,
-        target,
-        reason,
-        None,
-        now_seconds(),
-    );
+    routes.record_route_failure(&cand.tenant_id, cand.owner_id, target, reason, None, now_s);
+    if kind == "insufficient_quota"
+        && cand.owner_id > 0
+        && !cand.provider_id.trim().is_empty()
+        && (!cand.credential_id.trim().is_empty()
+            || !cand.subscription_account_id.trim().is_empty())
+    {
+        let supply_id = tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+            &cand.provider_id,
+            &cand.credential_id,
+            &cand.subscription_account_id,
+        );
+        let store = routes.store_arc();
+        let owner_id = cand.owner_id;
+        crate::spawn_task(async move {
+            persist_owner_supply_quota_exhausted(
+                &store,
+                owner_id,
+                &supply_id,
+                "insufficient_quota",
+                None,
+                now_ms,
+            )
+            .await;
+        });
+    }
 }
 
 pub(super) fn record_candidate_success(routes: &NativeRoutes, cand: &CompatCandidate) {

@@ -1,8 +1,8 @@
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, parse_json_body, parse_query_pairs, random_hex, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_json_response, v4_storage_problem, NativeRoutes,
-    RouteStorageError,
+    load_owner_supply_health, now_millis, parse_json_body, parse_query_pairs, random_hex,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_json_response,
+    v4_storage_problem, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -95,28 +95,6 @@ pub(super) async fn load_charter(
         }
     }
     (ResourceCharter::global_default(now), project_path.is_some())
-}
-
-pub(super) async fn load_supply_health_ledger(
-    routes: &NativeRoutes,
-    owner: i64,
-) -> SupplyHealthLedger {
-    let owner_u64 = u64::try_from(owner).unwrap_or(0);
-    let key = SupplyHealthLedger::storage_key(owner_u64);
-    routes
-        .query(
-            "record.get",
-            json_map(json!({
-                "namespace": SUPPLY_HEALTH_NAMESPACE,
-                "key": key,
-                "user_id": owner,
-            })),
-        )
-        .await
-        .ok()
-        .filter(|row| !row.is_null())
-        .and_then(|row| serde_json::from_value::<SupplyHealthLedger>(row["value"].clone()).ok())
-        .unwrap_or_default()
 }
 
 type OpencodeCatalogStamp = Option<(std::time::SystemTime, u64)>;
@@ -344,7 +322,7 @@ pub(super) async fn handle_reset_supply_health(
         }
     };
     let now_ms = now_millis();
-    let mut ledger = load_supply_health_ledger(routes, owner).await;
+    let mut ledger = load_owner_supply_health(routes, owner).await;
     let cleared = ledger.reset(supply_id.as_deref(), now_ms);
     let owner_u64 = u64::try_from(owner).unwrap_or(0);
     let key = SupplyHealthLedger::storage_key(owner_u64);

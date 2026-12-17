@@ -235,15 +235,49 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     return heading;
   }
 
-  function layout() {
+  // Capture at settlement: the reader may have scrolled while pages were in flight.
+  // Prefer the focused task, then the first visible task still in its original group.
+  function readingPosition() {
+    const top = viewport.scrollTop, active = document.activeElement;
+    if (top <= 0 && !content.contains(active)) return;
+    const height = viewport.clientHeight;
+    const [first, end] = visibleRange(offsets, top, height);
+    const visible = new Map<string, { group: CoordinatorProgressHistoryGroup; y: number; focused: boolean }>();
+    for (let index = first; index < end; index++) {
+      const row = rows[index];
+      if (row.kind !== 'task') continue;
+      const focused = mounted.get(row.id)?.el.contains(active) ?? false;
+      if (top > 0 || focused) visible.set(row.id, { group: row.group, y: offsets[index] - top, focused });
+    }
+    return { top, height, visible };
+  }
+
+  function layout(refresh = false) {
+    const reading = refresh ? readingPosition() : undefined;
     rows = historyRows(state.tasks, state.filter, state.counts);
     setSize = String(historyTotal(state.counts, state.filter));
     offsets = rowOffsets(rows, ROW_HEIGHTS);
     taskPositions = [];
     let position = 0;
-    for (const row of rows) taskPositions.push(row.kind === 'task' ? ++position : 0);
+    let anchor: { id: string; y: number; top: number; focused: boolean } | undefined;
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      taskPositions.push(row.kind === 'task' ? ++position : 0);
+      if (!reading || anchor?.focused) continue;
+      const previous = reading.visible.get(row.id);
+      if (!previous || previous.group !== row.group) continue;
+      if (!anchor || previous.focused || previous.y < anchor.y) {
+        anchor = { id: row.id, y: previous.y, top: offsets[index] - previous.y, focused: previous.focused };
+      }
+    }
     content.style.height = `${offsets[rows.length]}px`;
+    if (reading && anchor && anchor.top !== reading.top) {
+      viewport.scrollTop = Math.max(0, Math.min(anchor.top, offsets[rows.length] - reading.height));
+    }
     paintWindow(true);
+    if (anchor?.focused && !content.contains(document.activeElement)) {
+      mounted.get(anchor.id)?.el.querySelector('button')?.focus({ preventScroll: true });
+    }
   }
 
   function paint() {
@@ -393,7 +427,7 @@ export function createCoordinatorTaskHistory(ports: CoordinatorTaskHistoryPorts)
     } finally {
       if (own === generation) {
         reading = null; loading = false;
-        showStatus(); layout();
+        showStatus(); layout(!failed && wanted > 0);
         if (refreshQueued && alive) { refreshQueued = false; void load(); }
       }
     }

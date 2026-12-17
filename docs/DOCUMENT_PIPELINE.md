@@ -107,7 +107,8 @@ were collected under the declared protocol.
 
 A review rollback used to replace only the section list, leaving the later PDF
 and reports in place. Each draft now renders under its section digest within
-the same task. The retained review snapshot groups the draft, render, blind
+the same task. Each successful compilation has its own directory under that
+revision. The retained review snapshot groups the draft, render, blind
 result and PC decision. Delivery rechecks the source links, selected revision,
 TeX and PDF hashes and bibliography bytes before writing the selected edition
 and its manifest. A resumed run without matching evidence or build identity
@@ -124,6 +125,21 @@ receipt binds each generated TeX figure to its SHA-256 digest. Delivery reads
 only the named sources, checks their bytes and derives the manifest inventory
 from the files being published. Older renders with figures need a fresh render
 to supply these digests. An explicitly empty figure list needs no new proof.
+
+Copying the intake directory on resume allowed extra dependencies and
+changed style files into a build. A missing official kit could also switch
+the document to the fallback template. Rendering now selects only the
+edition's pinned dependencies from the task's own kit, checks every digest
+and refuses aliases. It never uses a saved directory string as authority.
+Missing pins or framing errors stop an official build. The fallback remains
+available for documents that have no pinned kit.
+
+The compiler and the delivery gate use the same ordered source manifest
+over relative paths, SHA-256 digests and byte lengths. The expected digest
+must match the compiler's frozen snapshot. The exported source set includes
+the verified template dependencies alongside TeX, bibliography and figures.
+Recovery recomputes the digest from the exact bytes selected for export.
+Older snapshots containing unrelated example files need to be rebuilt.
 
 The engine stages the manuscript, figures, bibliography, simulated review and
 manifest in a temporary directory under the same task. One directory rename

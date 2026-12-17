@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tofu_contracts::research_document as doc_contract;
 use tofu_paper::bib_citations;
+use tofu_paper::build_runner::sources::{manifest_digest, read_snapshot_member, SourceRow};
 use tofu_paper::document_engine;
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::document as gates;
@@ -1001,14 +1002,22 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                 // Closed-loop compile + page-limit auto-repair (up to 3 total passes).
                 for attempt in 0..3usize {
                     let revision = revision_id(&sections);
-                    let render_dir = workdir.join("renders").join(&revision);
+                    let revision_dir = workdir.join("renders").join(&revision);
+                    std::fs::create_dir_all(&revision_dir)
+                        .map_err(|_| fail(&record, "research_document_write_failed"))?;
+                    // Never compile into a previous attempt's sources.
+                    let attempt_dir = tempfile::Builder::new()
+                        .prefix("build-")
+                        .tempdir_in(&revision_dir)
+                        .map_err(|_| fail(&record, "research_document_write_failed"))?;
+                    let render_dir = attempt_dir.path();
                     let src_dir = render_dir.join("src");
                     let written = match write_sources(
                         &src_dir,
                         &brief,
                         &outline,
                         &visuals,
-                        &intake_venue,
+                        (&workdir, &intake_venue),
                         &sections,
                         &references_bib,
                     ) {
@@ -1037,6 +1046,12 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                     );
                     match build {
                         Ok(result) => {
+                            if result.receipt["source_digest"] != written["source_digest"] {
+                                return Err(fail(
+                                    &record,
+                                    "research_document_source_snapshot_mismatch",
+                                ));
+                            }
                             let pdf = result
                                 .artifacts
                                 .iter()
@@ -1254,6 +1269,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                     "body_pages": body_pages,
                                     "page_limit": page_limit,
                                     "pdf": "main.pdf", "revision":revision,
+                                    "generation":render_dir.file_name().and_then(|s|s.to_str()),
                                     "tex_sha256":sha256_bytes(main_tex_written.as_bytes()),
                                     "pdf_sha256":pdf.map(|(_,bytes)|sha256_bytes(bytes)),
                                     "official_venue_kit_used": written["official_venue_kit_used"],
@@ -1270,6 +1286,7 @@ Include abstract, introduction, related_work, method, experiments, limitations a
                                     "contact_sheet": contact_sheet,
                                     "receipt": result.receipt
                                 }));
+                                let _ = attempt_dir.keep();
                                 break;
                             }
 
@@ -1767,14 +1784,26 @@ fn deliver_revision(
     if render["revision"] != id {
         return Err(mismatch());
     }
-    let root = workdir.join("renders").join(id);
+    let mut root = workdir.join("renders").join(id);
+    if let Some(generation) = render.get("generation") {
+        let name = generation
+            .as_str()
+            .filter(|s| {
+                s.starts_with("build-") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+            .ok_or_else(mismatch)?;
+        root.push(name);
+    }
     let source = root.join("src");
     let dest = workdir.join("delivered");
-    let tex = fs::read(source.join("main.tex"))?;
-    let pdf = fs::read(root.join("main.pdf"))?;
+    let read = |name: &str| {
+        read_snapshot_member(&root, &Path::new("src").join(name)).map_err(|_| mismatch())
+    };
+    let tex = read("main.tex")?;
+    let pdf = read_snapshot_member(&root, Path::new("main.pdf")).map_err(|_| mismatch())?;
     if render["tex_sha256"] != sha256_bytes(&tex)
         || render["pdf_sha256"] != sha256_bytes(&pdf)
-        || fs::read(source.join("refs.bib"))? != bib.as_bytes()
+        || read("refs.bib")? != bib.as_bytes()
     {
         return Err(mismatch());
     }
@@ -1818,7 +1847,7 @@ fn deliver_revision(
             return Err(mismatch());
         }
         let relative = format!("figures/{name}");
-        let bytes = fs::read(source.join(&relative))?;
+        let bytes = read(&relative)?;
         if hashes
             .get(name)
             .and_then(Value::as_str)
@@ -1831,6 +1860,29 @@ fn deliver_revision(
     }
     if seen.len() != hashes.len() {
         return Err(mismatch());
+    }
+    let kit = verified_kit(&artifacts["intake"]["venue"], &source, Path::new(""))?;
+    if kit.is_empty() == (render["official_venue_kit_used"] == true) {
+        return Err(mismatch());
+    }
+    files.extend(kit);
+    if render.get("receipt").is_some()
+        || render.get("generation").is_some()
+        || render["official_venue_kit_used"] == true
+    {
+        let rows: Vec<_> = files
+            .iter()
+            .filter(|(path, _)| {
+                !matches!(
+                    path.as_str(),
+                    "main.pdf" | "simulated_pc_review.json" | "simulated_pc_review.md"
+                )
+            })
+            .map(|(path, bytes)| source_row(path, bytes))
+            .collect();
+        if render["receipt"]["source_digest"] != manifest_digest(&rows) {
+            return Err(mismatch());
+        }
     }
     manifest["artifacts"] = json!(files.iter().map(|(name, _)| name).collect::<Vec<_>>());
     files.push((
@@ -2925,7 +2977,7 @@ fn write_sources(
     brief: &Value,
     outline: &Value,
     visuals: &Value,
-    intake_venue: &Value,
+    (workdir, intake_venue): (&Path, &Value),
     sections: &[Value],
     references_bib: &str,
 ) -> Result<Value, String> {
@@ -3147,49 +3199,24 @@ fn write_sources(
     let authors = "Anonymous Authors";
     let extra_preamble = figures::figure_preamble_packages(palette);
 
-    // Use verified official venue kit if extracted at intake; else publication-grade CCF-A fallback.
-    let mut official_venue_kit_used = false;
-    let main_tex = if let (Some(family), Some(kit_dir_str)) = (
-        intake_venue["family"].as_str(),
-        intake_venue["kit_dir"].as_str(),
-    ) {
-        let kit_dir = Path::new(kit_dir_str);
-        if kit_dir.is_dir() && copy_dir_recursive(kit_dir, src_dir).is_ok() {
-            match venue::frame_main_tex(
-                family,
-                intake_venue,
-                &title,
-                authors,
-                &abstract_text,
-                &body,
-                "refs",
-                &extra_preamble,
-            ) {
-                Ok(framed) => {
-                    official_venue_kit_used = true;
-                    framed
-                }
-                Err(_) => fallback_framed_tex(
-                    brief,
-                    &title,
-                    authors,
-                    &abstract_text,
-                    &body,
-                    references_bib,
-                    &extra_preamble,
-                ),
-            }
-        } else {
-            fallback_framed_tex(
-                brief,
-                &title,
-                authors,
-                &abstract_text,
-                &body,
-                references_bib,
-                &extra_preamble,
-            )
-        }
+    let kit = verified_kit(intake_venue, workdir, Path::new("venue_kit"))
+        .map_err(|_| "research_document_venue_archive_changed".to_owned())?;
+    let official_venue_kit_used = !kit.is_empty();
+    let main_tex = if official_venue_kit_used {
+        let family = intake_venue["family"]
+            .as_str()
+            .ok_or("research_document_venue_refused")?;
+        venue::frame_main_tex(
+            family,
+            intake_venue,
+            &title,
+            authors,
+            &abstract_text,
+            &body,
+            "refs",
+            &extra_preamble,
+        )
+        .map_err(|_| "research_document_venue_refused".to_owned())?
     } else {
         fallback_framed_tex(
             brief,
@@ -3201,17 +3228,28 @@ fn write_sources(
             &extra_preamble,
         )
     };
+    let mut rows = vec![
+        source_row("main.tex", main_tex.as_bytes()),
+        source_row("refs.bib", references_bib.as_bytes()),
+    ];
+    for (name, bytes) in kit {
+        rows.push(source_row(&name, &bytes));
+        std::fs::write(src_dir.join(name), bytes)
+            .map_err(|_| "research_document_write_failed".to_owned())?;
+    }
 
     // Write after the venue kit, once per unique output. Never let two
     // different floats silently refer to whichever file was written last.
     let mut figure_sha256 = serde_json::Map::new();
     for (name, tex) in &generated_figures {
+        let row = source_row(&format!("figures/{name}"), tex.as_bytes());
         if figure_sha256
-            .insert(name.clone(), json!(sha256_bytes(tex.as_bytes())))
+            .insert(name.clone(), json!(row.sha256))
             .is_some()
         {
             return Err("research_document_duplicate_figure_filename".into());
         }
+        rows.push(row);
     }
     for (name, tex) in &generated_figures {
         std::fs::write(figures_dir.join(name), tex)
@@ -3224,6 +3262,7 @@ fn write_sources(
 
     Ok(json!({
         "official_venue_kit_used": official_venue_kit_used,
+        "source_digest":manifest_digest(&rows),
         "generated_figures": generated_figures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
         "figure_sha256": figure_sha256,
         "results_chart": results_receipt,
@@ -3282,19 +3321,54 @@ fn fallback_framed_tex(
     )
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else if path.is_file() {
-            std::fs::copy(&path, &target)?;
-        }
+fn source_row(name: &str, bytes: &[u8]) -> SourceRow {
+    SourceRow {
+        path: name.into(),
+        size_bytes: bytes.len() as u64,
+        sha256: sha256_bytes(bytes),
     }
-    Ok(())
+}
+
+// The stored kit_dir is descriptive. Never use a persisted absolute path as
+// authority. Only catalogue-pinned files may travel into a build or export.
+fn verified_kit(
+    intake: &Value,
+    root: &Path,
+    prefix: &Path,
+) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mismatch = || std::io::Error::new(std::io::ErrorKind::InvalidData, "venue kit changed");
+    if intake.is_null() {
+        return Ok(Vec::new());
+    }
+    let id = intake["edition"].as_str().ok_or_else(mismatch)?;
+    let edition = venue::edition(id, &venue::shipped_catalogue()).map_err(|_| mismatch())?;
+    if edition["files"] != intake["files"] {
+        return Err(mismatch());
+    }
+    if edition["archive"]["url"].as_str().is_none_or(str::is_empty) {
+        return if intake.get("kit_dir").is_none() {
+            Ok(Vec::new())
+        } else {
+            Err(mismatch())
+        };
+    }
+    let files = edition["files"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(mismatch)?;
+    let extracted = intake["extracted_files"].as_array().ok_or_else(mismatch)?;
+    let mut verified = Vec::new();
+    for (name, hash) in files {
+        if !name.chars().all(figure_name_char) || !extracted.iter().any(|n| n == name) {
+            return Err(mismatch());
+        }
+        let bytes = read_snapshot_member(root, &prefix.join(name)).map_err(|_| mismatch())?;
+        if hash != &sha256_bytes(&bytes) {
+            return Err(mismatch());
+        }
+        verified.push((name.clone(), bytes));
+    }
+    Ok(verified)
 }
 
 fn read_artifact_text(artifacts: &[(String, Vec<u8>)], ext: &str) -> Option<String> {
@@ -3799,6 +3873,50 @@ fn render_pc_review_markdown(title: &str, venue_label: &str, report: &Value) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(unix)]
+    fn venue_sources_refuse_aliases_even_when_the_target_is_inside_the_task() {
+        let task = tempfile::tempdir().unwrap();
+        let root = task.path();
+        std::fs::create_dir(root.join("venue_kit")).unwrap();
+        std::fs::write(root.join("venue_kit/style.sty"), "known style").unwrap();
+        assert_eq!(
+            read_snapshot_member(root, Path::new("venue_kit/style.sty")).unwrap(),
+            b"known style"
+        );
+        std::os::unix::fs::symlink("style.sty", root.join("venue_kit/alias.sty")).unwrap();
+        std::os::unix::fs::symlink("venue_kit", root.join("alias")).unwrap();
+        assert!(read_snapshot_member(root, Path::new("venue_kit/alias.sty")).is_err());
+        assert!(read_snapshot_member(root, Path::new("alias/style.sty")).is_err());
+    }
+
+    #[test]
+    fn render_refuses_a_changed_official_kit_instead_of_copying_or_falling_back() {
+        let task = tempfile::tempdir().unwrap();
+        let kit = task.path().join("venue_kit");
+        let edition = venue::edition("neurips-2026", &venue::shipped_catalogue()).unwrap();
+        let intake = json!({"edition":"neurips-2026","family":"neurips","kit_dir":kit,
+            "files":edition["files"],"extracted_files":["neurips_2026.sty"]});
+        let out = task.path().join("src");
+        let write = || {
+            write_sources(
+                &out,
+                &json!({}),
+                &json!({"figure1_spec":null,"opening_rationale":"No overview."}),
+                &Value::Null,
+                (task.path(), &intake),
+                &[],
+                "bib",
+            )
+        };
+        assert!(write().is_err(), "missing official kit must stop rendering");
+        std::fs::create_dir(&kit).unwrap();
+        std::fs::write(kit.join("neurips_2026.sty"), "modified").unwrap();
+        std::fs::write(kit.join("unexpected.sty"), "unverified").unwrap();
+        assert!(write().is_err(), "changed official kit must stop rendering");
+        assert!(!out.join("unexpected.sty").exists());
+    }
+
+    #[test]
     fn generated_figure_receipts_bind_the_written_tex_and_reject_name_collisions() {
         let task = tempfile::tempdir().unwrap();
         let write = |brief: &Value| {
@@ -3807,7 +3925,7 @@ mod tests {
                 brief,
                 &json!({"figure1_spec":null,"opening_rationale":"Only results are plotted."}),
                 &Value::Null,
-                &Value::Null,
+                (task.path(), &Value::Null),
                 &[json!({"id":"experiments","latex":"Results."})],
                 "bib",
             )
@@ -3900,6 +4018,13 @@ mod tests {
         );
         assert!(!root.join("delivered").exists());
         std::fs::write(figures.join("fig.tex"), "chart A").unwrap();
+        let mut stale = artifacts.clone();
+        stale["render"]["receipt"] = json!({"source_digest":sha256_bytes(b"different sources")});
+        assert!(
+            deliver(&stale).is_err(),
+            "refuse a different compiler snapshot"
+        );
+        assert!(!root.join("delivered").exists());
         let mut missing = artifacts.clone();
         missing["render"]["figure_sha256"] = json!({});
         assert!(deliver(&missing).is_err());
@@ -4031,7 +4156,7 @@ mod tests {
             &brief,
             &outline,
             &Value::Null,
-            &Value::Null,
+            (&root, &Value::Null),
             &[intro],
             "",
         )
@@ -4073,12 +4198,12 @@ mod tests {
             "ours_title":"Count","ours_steps":["Repeated key","Keep multiplicity"],
             "invariant_callout":"Mass is preserved"},
             "figure1_caption":"A count restores the mass of equal logits."});
-        write_sources(
+        let written = write_sources(
             &root,
             &json!({"title":"When keys repeat","venue_label":"ACL","results_csv":"series,calls,accuracy (%)\nBaseline,10,70\nVariant,10,86"}),
             &plan,
             &Value::Null,
-            &Value::Null,
+            (&root,&Value::Null),
             &[json!({"id":"abstract","latex":"We compare two treatments of repeated keys."}),
               json!({"id":"introduction","title":"Introduction","latex":r"Figure~\ref{fig:overview} shows how dropping one copy changes the mass."}),
               json!({"id":"experiments","title":"Experiments","latex":r"Figure~\ref{fig:results} compares the same budget."})],
@@ -4096,6 +4221,7 @@ mod tests {
         .unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(result.receipt["status"], "success", "{}", result.receipt);
+        assert_eq!(result.receipt["source_digest"], written["source_digest"]);
         let log = read_artifact_text(&result.artifacts, ".log").unwrap();
         let qa = gates::parse_compile_logs(&log, Some(&result.aux_labels), None);
         assert_eq!(qa["overview_page"], 1, "{qa}");

@@ -421,10 +421,7 @@ pub fn valid_change_id(id: &str) -> bool {
 
 fn id_for(prefix: &str, identity: &str) -> String {
     let bytes = Sha256::digest(identity.as_bytes());
-    let suffix: String = bytes[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let suffix: String = hex::encode(&bytes[..16]);
     format!("{prefix}-{suffix}")
 }
 

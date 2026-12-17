@@ -3196,6 +3196,7 @@ name = "tofu-conversation-sync"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hex",
  "regex",
  "serde_json",
  "sha2 0.10.9",
@@ -3221,7 +3222,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha1_smol",
  "sha2 0.10.9",
  "tempfile",
  "tofu-agent-runtime",
@@ -3279,6 +3279,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "subtle",
  "tar",
@@ -3303,6 +3304,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fs2",
+ "hex",
  "hmac",
  "libc",
  "mimalloc",
@@ -3457,11 +3459,13 @@ dependencies = [
 name = "tofu-manager"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "libc",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tofu-process-identity",
+ "tokio",
 ]
 
 [[package]]
@@ -3472,6 +3476,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "getrandom 0.4.3",
+ "hex",
  "http",
  "libc",
  "process-wrap",
@@ -3530,6 +3535,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha1",
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-harness-index",
@@ -3652,6 +3658,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "tofu-bytes-util",
@@ -3682,10 +3689,12 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tofu-bytes-util",
  "tofu-contracts",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -3710,10 +3719,12 @@ name = "tofu-resource-fabric"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hex",
  "regex",
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "tofu-bytes-util",
@@ -3725,6 +3736,7 @@ name = "tofu-runtime"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3875,6 +3887,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "uuid",
 ]
 
 [[package]]
@@ -3882,6 +3895,7 @@ name = "tofu-trading"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",

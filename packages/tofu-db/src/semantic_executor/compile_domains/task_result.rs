@@ -171,7 +171,7 @@ pub(in super::super) fn compile_task_result(
                 "operation": admitted.operation.name,
                 "key": task_id,
                 "expectedVersion": expected_version,
-                "valueSha256": value_digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "valueSha256": hex::encode(value_digest),
             }))?);
             (
                 vec![TransactionIrStep::TaskResultCheckpoint {

@@ -7,6 +7,8 @@ scalar truncation, `normalize_project_path` / `normalize_project_path_str`
 trailing-separator stripping, `constant_time_eq`, `python_float_repr`, and the
 ZIP record signatures plus little-endian readers used by the deterministic ZIP
 writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).
+`legacy_md5` provides `md5_digest` and `md5_hex` for existing wire protocols
+and persisted path identifiers.
 
 Rules: keep this crate dependency-free beyond workspace `sha2`/`hex`; helpers
 must stay byte-identical to the semantics they replaced (digest vectors and

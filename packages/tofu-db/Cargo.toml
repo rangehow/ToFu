@@ -41,6 +41,7 @@ allocator-diagnostics = ["embedded-mimalloc"]
 recovery-profile = []
 
 [dependencies]
+hex.workspace = true
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-compaction = { path = "../tofu-compaction" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }

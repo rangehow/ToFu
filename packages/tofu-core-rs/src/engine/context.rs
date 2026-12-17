@@ -1434,7 +1434,7 @@ fn serialize_messages(messages: &[Message]) -> Value {
 
 fn compaction_archive_id(conv_id: &str, round_num: u32, tokens_before: u64) -> String {
     let digest = Sha256::digest(format!("{conv_id}:{round_num}:{tokens_before}").as_bytes());
-    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hex::encode(&digest[..8]);
     format!("cmp-{hex}")
 }
 

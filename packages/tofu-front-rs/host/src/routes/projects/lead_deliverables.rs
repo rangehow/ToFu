@@ -3,10 +3,10 @@
 use super::{
     load_committed_history_entries, normalize_project_path, report_links_prefix, ProjectRouteError,
 };
-use crate::routes::{NativeRoutes, RouteStorageError};
+use crate::routes::{sorted_json_sha256_hex, NativeRoutes, RouteStorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use tofu_channels_router::router::relay_forwarding::notice_references;
 use tofu_contracts::coordinator_report;
@@ -14,6 +14,9 @@ use tofu_turn_lifecycle::deliverables;
 
 const TURN_FACTS_CACHE_NAMESPACE: &str = "lead_deliverables_turn_facts_v1";
 const TURN_FACTS_CACHE_VERSION: u32 = 1;
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
 
 struct Contract {
     page_size: usize,
@@ -67,7 +70,7 @@ fn inaccessible(error: &RouteStorageError) -> bool {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct TurnFacts {
     items: Vec<Value>,
-    seen: HashSet<String>,
+    seen: BTreeSet<String>,
     receipts: Map<String, Value>,
     references: Vec<Value>,
     turn_of_artifact: Map<String, Value>,
@@ -172,6 +175,42 @@ async fn load_cached_turn_facts(
     (Some(cached), version)
 }
 
+fn turn_facts_put_command_id(
+    owner: i64,
+    conversation_id: &str,
+    watermark_ordinal: i64,
+    watermark_turn_id: &str,
+    expected_version: u64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!(
+        "lead-deliverables-facts:{owner}:{conversation_id}:{watermark_ordinal}:{watermark_turn_id}:{expected_version}:{}",
+        &digest[..16],
+    );
+    let cmd_id =
+        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
+            candidate
+        } else {
+            format!("lead-deliverables-facts:{owner}:{digest}")
+        };
+    (payload_out, cmd_id)
+}
+
 async fn store_cached_turn_facts(
     routes: &NativeRoutes,
     owner: i64,
@@ -191,13 +230,13 @@ async fn store_cached_turn_facts(
         ("value".into(), value),
         ("expected_version".into(), json!(expected_version)),
     ]);
-    let cmd_id = format!(
-        "lead-deliverables-facts:{}:{}:{}:{}:{}",
+    let (payload, cmd_id) = turn_facts_put_command_id(
         owner,
-        cached.conversation_id,
+        &cached.conversation_id,
         cached.watermark_ordinal,
-        cached.watermark_turn_id,
+        &cached.watermark_turn_id,
         expected_version,
+        payload,
     );
     // Best-effort materialized cache write: CAS races or read-only/mock stores
     // never fail the read path.
@@ -763,6 +802,170 @@ mod tests {
             *store.page_queries.lock().unwrap(),
             2,
             "mismatched watermark must rebuild across all pages"
+        );
+    }
+
+    struct CapturePutStore {
+        command_ids: Mutex<Vec<Option<String>>>,
+    }
+
+    impl ApiStoragePort for CapturePutStore {
+        fn query(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            self.command_ids
+                .lock()
+                .unwrap()
+                .push(command_id.map(str::to_owned));
+            Ok(json!({"version": 1}))
+        }
+    }
+
+    fn is_lower_hex_of_len(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    #[tokio::test]
+    async fn turn_facts_put_command_id_is_content_addressed_and_bounded() {
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!(TURN_FACTS_CACHE_NAMESPACE));
+        p1.insert("key".into(), json!("7:conv-1"));
+        p1.insert("user_id".into(), json!(7));
+        p1.insert("value".into(), json!({"a": 1, "b": {"y": 2, "x": 3}}));
+        p1.insert("expected_version".into(), json!(2));
+
+        let mut p2 = Map::new();
+        p2.insert("expected_version".into(), json!(2));
+        p2.insert("value".into(), json!({"b": {"x": 3, "y": 2}, "a": 1}));
+        p2.insert("user_id".into(), json!(7));
+        p2.insert("key".into(), json!("7:conv-1"));
+        p2.insert("namespace".into(), json!(TURN_FACTS_CACHE_NAMESPACE));
+
+        let (ret1, id1) = turn_facts_put_command_id(7, "conv-1", 4, "t4", 2, p1.clone());
+        let (_, id2) = turn_facts_put_command_id(7, "conv-1", 4, "t4", 2, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("lead-deliverables-facts:7:conv-1:4:t4:2:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(is_lower_hex_of_len(suffix, 16));
+
+        for (label, mutate) in [
+            (
+                "value",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("value".into(), json!({"a": 2, "b": {"y": 2, "x": 3}}));
+                }) as Box<dyn Fn(&mut Map<String, Value>)>,
+            ),
+            (
+                "namespace",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("namespace".into(), json!("other.ns"));
+                }),
+            ),
+            (
+                "key",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("key".into(), json!("7:conv-2"));
+                }),
+            ),
+            (
+                "expected_version",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("expected_version".into(), json!(3));
+                }),
+            ),
+            (
+                "user_id",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("user_id".into(), json!(8));
+                }),
+            ),
+            (
+                "tenant_id",
+                Box::new(|m: &mut Map<String, Value>| {
+                    m.insert("tenant_id".into(), json!(9));
+                }),
+            ),
+        ] {
+            let mut changed = p1.clone();
+            mutate(&mut changed);
+            let (_, id_changed) = turn_facts_put_command_id(7, "conv-1", 4, "t4", 2, changed);
+            assert_ne!(
+                id1, id_changed,
+                "differing {label} must yield distinct cmd_id"
+            );
+        }
+
+        let (_, id_other_owner) = turn_facts_put_command_id(8, "conv-1", 4, "t4", 2, p1.clone());
+        assert_ne!(
+            id1, id_other_owner,
+            "differing owner must yield distinct cmd_id"
+        );
+
+        let long_conv = "c".repeat(260);
+        let long_turn = "中".repeat(100);
+        let (_, long_id1) = turn_facts_put_command_id(7, &long_conv, 4, &long_turn, 2, p1.clone());
+        let (_, long_id2) = turn_facts_put_command_id(7, &long_conv, 4, &long_turn, 2, p1.clone());
+        let mut p_diff = p1.clone();
+        p_diff.insert("value".into(), json!({"a": 99}));
+        let (_, long_id_diff) = turn_facts_put_command_id(7, &long_conv, 4, &long_turn, 2, p_diff);
+        assert_eq!(long_id1, long_id2);
+        assert_ne!(long_id1, long_id_diff);
+        assert!(long_id1.len() <= 200);
+        assert!(long_id1.chars().count() <= 200);
+        assert!(!long_id1.as_bytes().contains(&0));
+
+        let (_, nul_id) = turn_facts_put_command_id(7, "conv\0bad", 4, "t4", 2, p1);
+        assert!(nul_id.len() <= 200);
+        assert!(!nul_id.as_bytes().contains(&0));
+
+        let capture = Arc::new(CapturePutStore {
+            command_ids: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(Arc::clone(&capture) as Arc<dyn ApiStoragePort>);
+        let mut facts_a = TurnFacts::default();
+        facts_a.seen.insert("t1".into());
+        facts_a.seen.insert("t2".into());
+        facts_a.items.push(json!({"id": "t1", "title": "alpha"}));
+        let mut facts_a_same = TurnFacts::default();
+        facts_a_same.seen.insert("t2".into());
+        facts_a_same.seen.insert("t1".into());
+        facts_a_same
+            .items
+            .push(json!({"title": "alpha", "id": "t1"}));
+        let mut facts_b = facts_a.clone();
+        facts_b.items.push(json!({"id": "t2", "title": "beta"}));
+
+        let mk = |facts| CachedTurnFacts {
+            version: TURN_FACTS_CACHE_VERSION,
+            owner: 7,
+            conversation_id: "conv-1".into(),
+            project_path: "/repo".into(),
+            watermark_ordinal: 2,
+            watermark_turn_id: "t2".into(),
+            facts,
+        };
+        store_cached_turn_facts(&routes, 7, &mk(facts_a), 0).await;
+        store_cached_turn_facts(&routes, 7, &mk(facts_a_same), 0).await;
+        store_cached_turn_facts(&routes, 7, &mk(facts_b), 0).await;
+        let ids = capture.command_ids.lock().unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], ids[1], "identical retry must reuse cmd_id");
+        assert_ne!(
+            ids[0], ids[2],
+            "updated facts at same watermark/version must use distinct cmd_id"
         );
     }
 }

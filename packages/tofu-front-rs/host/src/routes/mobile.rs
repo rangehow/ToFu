@@ -2100,62 +2100,83 @@ mod qr_tests {
         }
     }
 
+    use tofu_contracts::account_patch::{OperatorKeyMutation, OPERATOR_KEY_FIELD};
+
+    type RecordedCommand = (String, Map<String, Value>, Option<String>);
+
+    #[derive(Default)]
+    struct RecordingStore {
+        sqlite_owner: Option<u64>,
+        commands: Mutex<Vec<RecordedCommand>>,
+    }
+
+    impl RecordingStore {
+        fn take_credential(&self) -> (Map<String, Value>, Option<String>) {
+            let mut commands = self.commands.lock().unwrap();
+            assert_eq!(commands.len(), 1);
+            let (op, payload, cid) = commands.pop().unwrap();
+            assert_eq!(op, "credential.create");
+            (payload, cid)
+        }
+    }
+
+    impl crate::routes::ApiStoragePort for RecordingStore {
+        fn bound_sqlite_owner(&self) -> Option<u64> {
+            self.sqlite_owner
+        }
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            op: &str,
+            payload: &Map<String, Value>,
+            cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            self.commands.lock().unwrap().push((
+                op.to_owned(),
+                payload.clone(),
+                cid.map(str::to_owned),
+            ));
+            let id = payload
+                .get(OPERATOR_KEY_FIELD)
+                .and_then(|inner| inner.get("credential_id"))
+                .or_else(|| payload.get("credential_id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(json!({ "id": id }))
+        }
+    }
+
     #[tokio::test]
     async fn mint_apk_download_token_preserves_empty_account_user_id_and_command_id() {
-        type RecordedCommand = (String, Map<String, Value>, Option<String>);
-        struct RecordingStore {
-            commands: std::sync::Arc<Mutex<Vec<RecordedCommand>>>,
-        }
-        impl crate::routes::ApiStoragePort for RecordingStore {
-            fn query(
-                &self,
-                _op: &str,
-                _payload: &Map<String, Value>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                Ok(Value::Null)
-            }
-            fn command(
-                &self,
-                op: &str,
-                payload: &Map<String, Value>,
-                cid: Option<&str>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                self.commands.lock().unwrap().push((
-                    op.to_owned(),
-                    payload.clone(),
-                    cid.map(str::to_owned),
-                ));
-                Ok(json!({ "id": payload.get("credential_id").cloned().unwrap_or(Value::Null) }))
-            }
-        }
-
-        let commands = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let routes = NativeRoutes::with_store(std::sync::Arc::new(RecordingStore {
-            commands: std::sync::Arc::clone(&commands),
-        }));
+        let store = std::sync::Arc::new(RecordingStore::default());
+        let routes = NativeRoutes::with_store(store.clone());
         let open_admin = crate::auth::open_mode_admin_context(1, None).unwrap();
         let token = mint_apk_download_token(&routes, 1, Some(&open_admin)).await;
         assert!(token
             .as_deref()
             .is_some_and(|t| t.starts_with("tofu_live_")));
 
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        let (op, payload, cid) = &recorded[0];
-        assert_eq!(op, "credential.create");
-        assert_eq!(payload.get("account_user_id"), Some(&json!("")));
-        assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
-        assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
-        let key_id = payload
-            .get("credential_id")
-            .and_then(Value::as_str)
-            .expect("credential_id");
-        assert!(key_id.starts_with("k_"));
-        assert_eq!(
-            cid.as_deref(),
-            Some(format!("credential.create:{key_id}").as_str())
-        );
-        drop(recorded);
+        {
+            let (payload, cid) = store.take_credential();
+            assert_eq!(payload.get("account_user_id"), Some(&json!("")));
+            assert_eq!(payload.get("owner_user_id"), Some(&json!(1)));
+            assert_eq!(payload.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
+            let key_id = payload
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .expect("credential_id");
+            assert!(key_id.starts_with("k_"));
+            assert_eq!(
+                cid.as_deref(),
+                Some(format!("credential.create:{key_id}").as_str())
+            );
+        }
 
         let named_admin = AuthContext {
             account_user_id: "  acct_42  ".to_owned(),
@@ -2164,60 +2185,17 @@ mod qr_tests {
         assert!(mint_apk_download_token(&routes, 1, Some(&named_admin))
             .await
             .is_some());
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert_eq!(
-            recorded[1].1.get("account_user_id"),
-            Some(&json!("acct_42"))
-        );
+        let (payload, _) = store.take_credential();
+        assert_eq!(payload.get("account_user_id"), Some(&json!("acct_42")));
     }
 
     #[tokio::test]
     async fn mint_apk_download_token_wraps_operator_key_in_sqlite_password_mode() {
-        use tofu_contracts::account_patch::{OperatorKeyMutation, OPERATOR_KEY_FIELD};
-
-        type RecordedCommand = (String, Map<String, Value>, Option<String>);
-        struct SqliteRecordingStore {
-            owner: u64,
-            commands: std::sync::Arc<Mutex<Vec<RecordedCommand>>>,
-        }
-        impl crate::routes::ApiStoragePort for SqliteRecordingStore {
-            fn bound_sqlite_owner(&self) -> Option<u64> {
-                Some(self.owner)
-            }
-            fn query(
-                &self,
-                _op: &str,
-                _payload: &Map<String, Value>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                Ok(Value::Null)
-            }
-            fn command(
-                &self,
-                op: &str,
-                payload: &Map<String, Value>,
-                cid: Option<&str>,
-            ) -> Result<Value, crate::routes::RouteStorageError> {
-                self.commands.lock().unwrap().push((
-                    op.to_owned(),
-                    payload.clone(),
-                    cid.map(str::to_owned),
-                ));
-                let id = payload
-                    .get(OPERATOR_KEY_FIELD)
-                    .and_then(|inner| inner.get("credential_id"))
-                    .or_else(|| payload.get("credential_id"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                Ok(json!({ "id": id }))
-            }
-        }
-
-        let commands = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let routes = NativeRoutes::with_store(std::sync::Arc::new(SqliteRecordingStore {
-            owner: 1,
-            commands: std::sync::Arc::clone(&commands),
-        }));
+        let store = std::sync::Arc::new(RecordingStore {
+            sqlite_owner: Some(1),
+            ..Default::default()
+        });
+        let routes = NativeRoutes::with_store(store.clone());
 
         // SQLite password-mode admin wraps `credential.create` via `operator_key_payload`.
         let password_admin = AuthContext {
@@ -2236,16 +2214,13 @@ mod qr_tests {
             .expect("password-mode admin mints APK token");
         assert!(token.starts_with("tofu_live_"));
 
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        let (op, payload, cid) = &recorded[0];
-        assert_eq!(op, "credential.create");
+        let (payload, cid) = store.take_credential();
         assert!(
             payload.contains_key(OPERATOR_KEY_FIELD),
             "SQLite password mode must wrap payload under {OPERATOR_KEY_FIELD}"
         );
         assert!(
-            !serde_json::to_string(payload)
+            !serde_json::to_string(&payload)
                 .unwrap()
                 .contains(token.as_str()),
             "recorded storage payload must not contain plaintext token"
@@ -2288,7 +2263,6 @@ mod qr_tests {
             cid.as_deref(),
             Some(format!("credential.create:{key_id}").as_str())
         );
-        drop(recorded);
 
         // SQLite open-mode admin keeps raw payload (no `OPERATOR_KEY_FIELD`).
         let open_admin = crate::auth::open_mode_admin_context(1, None).unwrap();
@@ -2296,18 +2270,13 @@ mod qr_tests {
             .await
             .expect("open-mode admin mints APK token");
         assert!(open_token.starts_with("tofu_live_"));
-        let recorded = commands.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert!(!recorded[1].1.contains_key(OPERATOR_KEY_FIELD));
+        let (raw, _) = store.take_credential();
+        assert!(!raw.contains_key(OPERATOR_KEY_FIELD));
+        assert_eq!(raw.get("scopes"), Some(&json!([MOBILE_APK_SCOPE])));
         assert_eq!(
-            recorded[1].1.get("scopes"),
-            Some(&json!([MOBILE_APK_SCOPE]))
-        );
-        assert_eq!(
-            recorded[1].1.get("metadata"),
+            raw.get("metadata"),
             Some(&json!({ "kind": "mobile_apk_download" }))
         );
-        drop(recorded);
 
         // SQLite password-mode admin without `key_id`, wrong owner, or named tenant is refused
         // without issuing `credential.create`.
@@ -2329,6 +2298,6 @@ mod qr_tests {
                 .await
                 .is_none());
         }
-        assert_eq!(commands.lock().unwrap().len(), 2);
+        assert!(store.commands.lock().unwrap().is_empty());
     }
 }

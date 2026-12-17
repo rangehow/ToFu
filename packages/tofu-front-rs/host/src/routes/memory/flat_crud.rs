@@ -1,8 +1,12 @@
 //! Flat memory list, get, create, update, delete, toggle, merge, preview-clear, and clear handlers.
 
 use super::*;
+use crate::routes::sorted_json_sha256_hex;
 
 const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
 const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
 const MEMORY_TEMPORAL_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MEMORY_TEMPORAL_BOOST_WEIGHT: f64 = 0.25;
@@ -334,6 +338,37 @@ async fn fetch_storage_owner_memory_by_id(
     None
 }
 
+fn flat_memory_sync_command_id(
+    owner_u64: u64,
+    id: &str,
+    now_ms: u64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_u64));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!("front-mem-sync:{owner_u64}:{id}:{now_ms}:{}", &digest[..16]);
+    let cmd_id =
+        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
+            candidate
+        } else {
+            format!("front-mem-sync:{owner_u64}:{now_ms}:{digest}")
+        };
+    (payload_out, cmd_id)
+}
+
 async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: &Value) {
     let Ok(owner_u64) = u64::try_from(owner_id) else {
         return;
@@ -398,7 +433,7 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
     if existing_version > 0 {
         put_p.insert("expected_version".to_owned(), json!(existing_version));
     }
-    let cmd_id = format!("front-mem-sync:{owner_u64}:{id}:{now_ms}");
+    let (put_p, cmd_id) = flat_memory_sync_command_id(owner_u64, id, now_ms, put_p);
     let _ = routes.command("record.put", put_p, Some(cmd_id)).await;
 }
 
@@ -2702,5 +2737,77 @@ mod search_query_tests {
         let forwarded = calls[0].1["query"].as_str().unwrap();
         assert_eq!(forwarded.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS);
         assert_eq!(forwarded, "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+    }
+
+    #[test]
+    fn flat_memory_sync_command_id_is_content_addressed_and_bounded() {
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!(OWNER_MEMORY_NAMESPACE));
+        p1.insert("key".into(), json!("7:mem-1"));
+        p1.insert(
+            "value".into(),
+            json!({"id": "mem-1", "body": "first", "meta": {"b": 2, "a": 1}}),
+        );
+
+        let mut p2 = Map::new();
+        p2.insert(
+            "value".into(),
+            json!({"meta": {"a": 1, "b": 2}, "body": "first", "id": "mem-1"}),
+        );
+        p2.insert("key".into(), json!("7:mem-1"));
+        p2.insert("namespace".into(), json!(OWNER_MEMORY_NAMESPACE));
+
+        let ts = 1_765_967_755_118u64;
+        let (ret1, id1) = flat_memory_sync_command_id(7, "mem-1", ts, p1.clone());
+        let (_, id2) = flat_memory_sync_command_id(7, "mem-1", ts, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("front-mem-sync:7:mem-1:1765967755118:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        let mut p_changed = p1.clone();
+        p_changed.insert("value".into(), json!({"id": "mem-1", "body": "second"}));
+        let (_, id_changed) = flat_memory_sync_command_id(7, "mem-1", ts, p_changed);
+        assert_ne!(id1, id_changed, "same-ms changed payload must differ");
+
+        let mut p_ver = p1.clone();
+        p_ver.insert("expected_version".into(), json!(1));
+        let (_, id_ver) = flat_memory_sync_command_id(7, "mem-1", ts, p_ver);
+        assert_ne!(id1, id_ver, "expected_version must affect cmd_id");
+
+        let (_, id_owner) = flat_memory_sync_command_id(8, "mem-1", ts, p1.clone());
+        assert_ne!(
+            id1, id_owner,
+            "owner_user_id must affect cmd_id even without user_id field"
+        );
+
+        let mut p_tenant = p1.clone();
+        p_tenant.insert("tenant_id".into(), json!(3));
+        let (_, id_tenant) = flat_memory_sync_command_id(7, "mem-1", ts, p_tenant);
+        assert_ne!(id1, id_tenant, "tenant_id must affect cmd_id");
+
+        let (_, id_other_ts) = flat_memory_sync_command_id(7, "mem-1", ts + 1, p1.clone());
+        assert_ne!(id1, id_other_ts, "differing timestamp must differ");
+
+        let long_id = "记".repeat(100);
+        let (_, long_cmd1) = flat_memory_sync_command_id(7, &long_id, ts, p1.clone());
+        let (_, long_cmd2) = flat_memory_sync_command_id(7, &long_id, ts, p1.clone());
+        let (_, long_cmd_owner) = flat_memory_sync_command_id(8, &long_id, ts, p1.clone());
+        assert_eq!(long_cmd1, long_cmd2);
+        assert_ne!(long_cmd1, long_cmd_owner);
+        assert!(long_cmd1.len() <= 200);
+        assert!(long_cmd1.chars().count() <= 200);
+        assert!(!long_cmd1.as_bytes().contains(&0));
+
+        let (_, nul_cmd) = flat_memory_sync_command_id(7, "mem\0bad", ts, p1);
+        assert!(nul_cmd.len() <= 200);
+        assert!(!nul_cmd.as_bytes().contains(&0));
     }
 }

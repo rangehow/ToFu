@@ -719,9 +719,9 @@ mod tests {
         local_cfg.safety.block_private_addresses = false;
         let local_rt = SearchRuntime::new(local_cfg).unwrap();
 
-        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
+        let offline = tokio::net::TcpSocket::new_v4().unwrap();
+        offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed_port = offline.local_addr().unwrap().port();
 
         let closed_url = format!(
             "http://user:PASS@127.0.0.1:{closed_port}/search?api_key=TOPSECRET_123#FRAGSECRET"

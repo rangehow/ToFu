@@ -702,18 +702,62 @@ impl Default for StaticOptions {
 
 /// Serve one disk file with `ETag`, `Last-Modified`, conditional `304`, and
 /// single byte-range `206` / `416` parity.
+///
+/// Refuses to follow symlinks and avoids blocking on FIFOs/special files by
+/// opening with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix and delegating
+/// to `serve_open_file_result`, which verifies `fstat` reports a regular file.
 pub async fn serve_file_result(
     method: &Method,
     request_headers: &HeaderMap,
     file: &Path,
     options: StaticOptions,
 ) -> Result<Response<BoxBody>, StatusCode> {
-    let handle = match tokio::fs::File::open(file).await {
-        Ok(file) => file,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+    #[cfg(unix)]
+    let handle = {
+        use rustix::fs::{open, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let path = file.to_path_buf();
+        let opened = crate::spawn_blocking(move || {
+            open(
+                &path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match opened {
+            Ok(fd) => tokio::fs::File::from_std(std::fs::File::from(fd)),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::ISDIR | Errno::NXIO) => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+    #[cfg(not(unix))]
+    let handle = {
+        let meta = match tokio::fs::symlink_metadata(file).await {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        if !meta.file_type().is_file() {
             return Err(StatusCode::NOT_FOUND);
         }
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        match tokio::fs::File::open(file).await {
+            Ok(file) => file,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
     };
     serve_open_file_result(method, request_headers, handle, options).await
 }
@@ -1448,5 +1492,30 @@ mod tests {
             validator_cache().lock().unwrap().remove(&k.inode);
             gzip_cache().lock().unwrap().remove(&k.inode);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_file_result_rejects_symlink_and_serves_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("note.txt");
+        std::fs::write(&regular, b"hello").unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+
+        let headers = HeaderMap::new();
+        let ok = serve_file_result(&Method::GET, &headers, &regular, StaticOptions::default())
+            .await
+            .expect("regular file should serve");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            b"hello"
+        );
+
+        let err = serve_file_result(&Method::GET, &headers, &link, StaticOptions::default())
+            .await
+            .expect_err("symlink must be rejected");
+        assert_eq!(err, StatusCode::NOT_FOUND);
     }
 }

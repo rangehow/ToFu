@@ -5,7 +5,7 @@
 
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,6 +15,9 @@ use super::flow::compute_dense_flow;
 use super::image_ops::{
     compose_grid, draw_label, draw_line, load_rgb_f32, median_f64, percentile, resize_rgb,
     save_rgb_f32, RgbF32,
+};
+use super::{
+    run_command_bounded, MEDIA_PROBE_TIMEOUT, PIPE_CAPTURE_MAX_BYTES, RAW_VIDEO_CAPTURE_MAX_BYTES,
 };
 
 const CADENCE_W: usize = 480;
@@ -68,17 +71,32 @@ pub fn decode_video_frames(
     if dst_size.is_some() {
         cmd.args(["-vf", &format!("scale={w}:{h}:flags=area")]);
     }
-    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = cmd.output()?;
+    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]);
+    let output = run_command_bounded(
+        &mut cmd,
+        MEDIA_PROBE_TIMEOUT,
+        RAW_VIDEO_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::decode_video_frames",
+    )?;
     if !output.status.success() {
+        let suffix = if output.stderr_truncated {
+            " [truncated]"
+        } else {
+            ""
+        };
         return Err(io::Error::other(format!(
-            "ffmpeg decode failed: {}",
+            "ffmpeg decode failed: {}{suffix}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let frame_bytes = w * h * 3;
+    if output.stdout_truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ffmpeg decoded video exceeded {RAW_VIDEO_CAPTURE_MAX_BYTES} byte limit"),
+        ));
+    }
+    let frame_bytes = w.checked_mul(h).and_then(|n| n.checked_mul(3)).unwrap_or(0);
     if frame_bytes == 0 || output.stdout.len() < frame_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -122,21 +140,33 @@ fn probe_video_dimensions(ffmpeg: &Path, video_path: &Path) -> io::Result<(usize
         .map(|d| d.join("ffprobe"))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| Path::new("ffprobe").to_path_buf());
-    let out = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height",
-            "-of",
-            "csv=p=0:s=x",
-        ])
-        .arg(video_path)
-        .output()?;
+    let mut cmd = Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0:s=x",
+    ])
+    .arg(video_path);
+    let out = run_command_bounded(
+        &mut cmd,
+        MEDIA_PROBE_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::probe_video_dimensions",
+    )?;
     if !out.status.success() {
         return Err(io::Error::other("ffprobe failed to read video dimensions"));
+    }
+    if out.stdout_truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ffprobe output exceeded capture limit",
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let trimmed = text.trim();

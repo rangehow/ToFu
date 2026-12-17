@@ -6,6 +6,14 @@ runtimes; anchors point at the Tofu module that already applies it. Apply the
 rules in new code and cite them in review; do not refactor existing compliant
 code only to mention them.
 
+## Refused loopback connections in tests
+
+Dropping a temporary listener releases its port to other tests. A probe can
+then reach an unrelated service and report a protocol error. Bind a
+`tokio::net::TcpSocket` to `127.0.0.1:0` without listening and keep it alive
+through the last probe. See `packages/tofu-mcp/tests/network.rs` for separate
+offline destinations and proxies.
+
 ## Failure diagnostics cannot replace the original failure
 
 Problem: an exception's broken `__str__`, or an unprintable argument preview,

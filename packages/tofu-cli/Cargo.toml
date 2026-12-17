@@ -36,6 +36,9 @@ rustix = { version = "1", features = ["fs"] }
 rustls.workspace = true
 webpki-roots.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.
 [lints.clippy]

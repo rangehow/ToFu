@@ -196,10 +196,7 @@ pub fn instance_heartbeat_path(data_directory: &Path, heartbeat_directory: &str)
         return PathBuf::from(heartbeat_directory).join(HEARTBEAT_FILE_NAME);
     }
     let real = crate::win32::canonical_path(data_directory);
-    let identity: String = Sha256::digest(real.to_string_lossy().as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let identity: String = hex::encode(Sha256::digest(real.to_string_lossy().as_bytes()));
     default_heartbeat_root()
         .join(identity)
         .join(HEARTBEAT_FILE_NAME)

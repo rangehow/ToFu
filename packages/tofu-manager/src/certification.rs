@@ -119,11 +119,7 @@ pub fn sha256_descriptor(file: &fs::File) -> std::io::Result<String> {
         digest.update(&buffer[..read]);
         offset += read as u64;
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// `native_engine.build_identity`: the engine's own `--build-info` source identity.

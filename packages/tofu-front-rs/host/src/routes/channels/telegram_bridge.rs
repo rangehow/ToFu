@@ -526,7 +526,6 @@ mod tests {
     use super::*;
     use crate::routes::channels::egress::tests::{setup_test_routes, TestChannelStore};
     use crate::routes::fernet::vault_set_entry;
-    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn failing_telegram_requests_never_persist_or_return_bot_token() {
@@ -547,9 +546,9 @@ mod tests {
         store.seed("u1/account/telegram", account.clone());
         let account_map = account.as_object().cloned().unwrap();
 
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_port = closed.local_addr().unwrap().port();
-        drop(closed);
         let endpoints = TelegramEndpoints {
             api_base: format!("http://127.0.0.1:{closed_port}"),
         };

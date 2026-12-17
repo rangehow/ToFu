@@ -1001,11 +1001,7 @@ pub fn launch_fingerprint(ctx: &LauncherContext, command: &str) -> Result<String
             }
         }
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// `vendored_needs_cold_budget`: no warm recorded for this exact launch.

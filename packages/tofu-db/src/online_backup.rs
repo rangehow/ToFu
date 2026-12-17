@@ -685,6 +685,7 @@ impl OnlineBackupDriver {
                     let mut cadence = first_due;
                     let mut replicated_sequence = initial_sequence;
                     let mut served_count = 0_u64;
+                    let mut ran_work = false;
                     loop {
                         if stop.load(Ordering::Acquire) {
                             break;
@@ -711,12 +712,16 @@ impl OnlineBackupDriver {
                                 let sequence = database.try_lock().ok()
                                     .and_then(|guard| guard.writer_engine().ok().map(|engine| engine.state().durable_sequence));
                                 if sequence.is_none() {
-                                    std::thread::park_timeout(DRIVER_POLL_INTERVAL);
+                                    if !reclaim_before_park(&mut ran_work) {
+                                        std::thread::park_timeout(DRIVER_POLL_INTERVAL);
+                                    }
                                     continue;
                                 }
                                 if sequence == replicated_sequence {
                                     last_attempt = Instant::now();
-                                    std::thread::park_timeout(DRIVER_POLL_INTERVAL);
+                                    if !reclaim_before_park(&mut ran_work) {
+                                        std::thread::park_timeout(DRIVER_POLL_INTERVAL);
+                                    }
                                     continue;
                                 }
                             }
@@ -806,6 +811,10 @@ impl OnlineBackupDriver {
                             last_attempt = Instant::now();
                             shared.note_next_fallback(cadence);
                             served_count = served_count.max(requested);
+                            ran_work = true;
+                            continue;
+                        }
+                        if reclaim_before_park(&mut ran_work) {
                             continue;
                         }
                         std::thread::park_timeout(DRIVER_POLL_INTERVAL);
@@ -870,6 +879,16 @@ impl OnlineBackupDriver {
                 .map_err(|_| io::Error::other("online backup driver panicked"))?;
         }
         Ok(())
+    }
+}
+
+fn reclaim_before_park(ran_work: &mut bool) -> bool {
+    if *ran_work || crate::has_pending_allocator_reclaim() {
+        *ran_work = false;
+        crate::reclaim_thread_allocator_on_park();
+        true
+    } else {
+        false
     }
 }
 
@@ -1265,3 +1284,39 @@ mod tests;
 
 #[cfg(test)]
 mod automatic_epoch_tests;
+
+#[cfg(test)]
+mod allocator_reclaim_tests {
+    use super::*;
+    use crate::allocator_reclaim_test_support as reclaim;
+
+    #[test]
+    fn reclaim_thread_online_backup_advances_generation_on_park() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let backup_dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(data_dir.path()).unwrap(),
+        ));
+        let before = reclaim::stats("tofu-db-online-backup");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let driver =
+            OnlineBackupDriver::start(&database, backup_dir.path().to_path_buf(), None, None)
+                .unwrap();
+        let _ = driver
+            .observer()
+            .run_and_wait(now_unix_ms().saturating_add(10_000))
+            .unwrap();
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-online-backup",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        driver.stop_and_join().unwrap();
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-online-backup to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
+    }
+}

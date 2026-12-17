@@ -92,10 +92,7 @@ impl StorageToolContext<'_> {
         hasher.update(self.task_id.as_bytes());
         hasher.update(b":");
         hasher.update(self.call_id.as_bytes());
-        let hex: String = hasher.finalize()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hex: String = hex::encode(&hasher.finalize()[..16]);
         format!("{tag}:{hex}")
     }
 }
@@ -117,10 +114,7 @@ fn now_utc_iso() -> String {
 fn short_hash_id(prefix: &str, seed: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(seed.as_bytes());
-    let hex: String = hasher.finalize()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex: String = hex::encode(&hasher.finalize()[..8]);
     format!("{prefix}-{hex}")
 }
 

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{json, Map, Value};
 
-use crate::pyjson::{dumps_spaced, dumps_spaced_sorted, py_blank, py_prefix, truthy};
+use crate::pyjson::{py_blank, truthy};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported(pub String);
@@ -347,173 +347,11 @@ fn strip_empty_text_blocks(messages: &mut [Msg]) {
     }
 }
 
-fn valid_tool_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().count() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-fn mint_tool_call_id(msg_index: usize, call_index: usize, call: &Msg) -> String {
-    let without_id: Map<String, Value> = call
-        .iter()
-        .filter(|(key, _)| key.as_str() != "id")
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let payload = dumps_spaced_sorted(&Value::Object(without_id));
-    let digest = sha1_smol::Sha1::from(format!("{msg_index}:{call_index}:{payload}"))
-        .digest()
-        .to_string();
-    format!("call_{}", &digest[..12])
-}
-
 fn py_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => crate::pyjson::compact_string(other),
     }
-}
-
-/// `_fix_tool_call_wire_shape` (mutates `tool_calls` in-place without cloning).
-fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
-    let mut out = Vec::with_capacity(messages.len());
-    let mut unclaimed: Vec<(String, String)> = Vec::new();
-    let mut claimed: HashSet<String> = HashSet::new();
-    for (index, mut message) in messages.into_iter().enumerate() {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "assistant" && message.contains_key("tool_calls") {
-            let calls = match message.get_mut("tool_calls") {
-                Some(Value::Array(calls)) if !calls.is_empty() => std::mem::take(calls),
-                _ => {
-                    message.shift_remove("tool_calls");
-                    unclaimed.clear();
-                    out.push(message);
-                    continue;
-                }
-            };
-            let mut kept = Vec::with_capacity(calls.len());
-            let mut kept_claims = Vec::with_capacity(calls.len());
-            for (call_index, call) in calls.into_iter().enumerate() {
-                let Value::Object(mut call) = call else {
-                    continue;
-                };
-                if let Some(id) = call.get("id") {
-                    if !id.is_null() && !id.is_string() {
-                        let text = py_str(id);
-                        call.insert("id".to_owned(), Value::String(text));
-                    }
-                }
-                let original = match call.get("id") {
-                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
-                    Some(value) if truthy(Some(value)) => py_str(value),
-                    _ => String::new(),
-                };
-                let effective = if original.is_empty() || claimed.contains(&original) {
-                    let base = mint_tool_call_id(index, call_index, &call);
-                    let mut candidate = base.clone();
-                    let mut occurrence = 1;
-                    while claimed.contains(&candidate) {
-                        occurrence += 1;
-                        candidate = format!("{base}_{occurrence}");
-                    }
-                    call.insert("id".to_owned(), Value::String(candidate.clone()));
-                    candidate
-                } else {
-                    original.clone()
-                };
-                claimed.insert(effective.clone());
-                if call.get("type").and_then(Value::as_str) != Some("function") {
-                    call.insert("type".to_owned(), json!("function"));
-                }
-                if !call.get("function").is_some_and(Value::is_object) {
-                    call.insert("function".to_owned(), json!({}));
-                }
-                let function = call["function"].as_object_mut().expect("function object");
-                match function.get("name") {
-                    Some(Value::String(name)) if !py_blank(name) => {
-                        if !valid_tool_name(name) {
-                            let fixed: String = name
-                                .chars()
-                                .map(|c| {
-                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                        c
-                                    } else {
-                                        '_'
-                                    }
-                                })
-                                .collect();
-                            let fixed = py_prefix(&fixed, 64).to_owned();
-                            function.insert("name".to_owned(), Value::String(fixed));
-                        }
-                    }
-                    _ => {
-                        function.insert("name".to_owned(), json!("unnamed_tool_call"));
-                    }
-                }
-                match function.get("arguments") {
-                    Some(Value::String(_)) => {}
-                    Some(value @ (Value::Object(_) | Value::Array(_))) => {
-                        let text = dumps_spaced(value);
-                        function.insert("arguments".to_owned(), Value::String(text));
-                    }
-                    _ => {
-                        function.insert("arguments".to_owned(), json!("{}"));
-                    }
-                }
-                kept.push(Value::Object(call));
-                kept_claims.push((original, effective));
-            }
-            if kept.is_empty() {
-                message.shift_remove("tool_calls");
-                unclaimed.clear();
-            } else {
-                *message
-                    .get_mut("tool_calls")
-                    .expect("tool_calls slot retained") = Value::Array(kept);
-                unclaimed = kept_claims;
-            }
-            out.push(message);
-            continue;
-        }
-        if role == "tool" {
-            let needs_stringify = message
-                .get("tool_call_id")
-                .is_some_and(|v| !v.is_null() && !v.is_string());
-            if needs_stringify {
-                let text = py_str(&message["tool_call_id"]);
-                message.insert("tool_call_id".to_owned(), Value::String(text));
-            }
-            let id_empty = message
-                .get("tool_call_id")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty);
-            if id_empty {
-                if unclaimed.is_empty() {
-                    continue;
-                }
-                let (_, effective) = unclaimed.remove(0);
-                message.insert("tool_call_id".to_owned(), Value::String(effective));
-            } else {
-                let id = message["tool_call_id"].as_str().expect("string id");
-                let Some(position) = unclaimed
-                    .iter()
-                    .position(|(original, effective)| original == id || effective == id)
-                else {
-                    continue;
-                };
-                let (_, effective) = unclaimed.remove(position);
-                if id != effective {
-                    message.insert("tool_call_id".to_owned(), Value::String(effective));
-                }
-            }
-            out.push(message);
-            continue;
-        }
-        unclaimed.clear();
-        out.push(message);
-    }
-    Ok(out)
 }
 
 fn survives_tool_call_strip(message: &Msg) -> bool {
@@ -1131,7 +969,7 @@ fn build_body_inner(
     let mut clean = strip_non_api_fields(messages, verified_media, allow_engine_reasoning)?;
     fold_assistant_rich_ui_for_replay(&mut clean);
     strip_empty_text_blocks(&mut clean);
-    let clean = fix_tool_call_wire_shape(clean)?;
+    let clean = tofu_core_utils::llm_sanitize::repair_tool_call_maps(clean, py_str);
     let clean = fix_orphaned_tool_calls(clean);
     let clean = drop_empty_assistant_messages(clean);
     let mut clean = merge_consecutive_same_role(clean);
@@ -1191,6 +1029,23 @@ mod tests {
             body["messages"],
             json!([{"role": "user", "content": "a\n\nb"}])
         );
+    }
+
+    #[test]
+    fn live_call_ids_keep_compact_json_spelling() {
+        let messages = vec![
+            json!({"role":"user","content":"start"}),
+            json!({"role":"assistant","tool_calls":[{"id":true,"function":{"name":"t","arguments":{"x":"测"}}}]}),
+            json!({"role":"tool","tool_call_id":true,"content":"ok"}),
+        ];
+        let body = build_body(&messages, &spec()).unwrap();
+        let wire = &body["messages"];
+        assert_eq!(wire[1]["tool_calls"][0]["id"], "true");
+        assert_eq!(
+            wire[1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"x": "测"}"#
+        );
+        assert_eq!(wire[2]["tool_call_id"], "true");
     }
 
     #[test]

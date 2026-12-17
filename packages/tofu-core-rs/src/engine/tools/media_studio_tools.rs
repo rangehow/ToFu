@@ -12,8 +12,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -32,6 +32,7 @@ use tofu_media_studio::motion::{
         narrated_deck::{render_narrated_deck, NarratedDeckRequest, SynthesizedClip},
         resolve_binary,
         typography::rasterize_html_batch_default,
+        MEDIA_PROBE_TIMEOUT, MEDIA_RENDER_TIMEOUT,
     },
     concat::{normalise_transitions, transition_args, uniform_spec},
     gates::{
@@ -46,6 +47,10 @@ use tofu_media_studio::motion::{
 };
 use tofu_media_studio::slides::deck_composer;
 
+use super::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+use super::command_background::{
+    read_pipe_bounded_and_drain, wait_child_for_reap_grace, JoinableTask, PIPE_CAPTURE_MAX_BYTES,
+};
 use super::fs_ops::resolve_confined_path;
 use super::media_inspect::load_sheet_as_verified_image;
 use super::media_provider_exec::{ensure_regular_file_nofollow, open_regular_file_nofollow};
@@ -565,6 +570,78 @@ pub fn run_slides_to_video_with_context(
     Ok((slim_tool_receipt(receipt).to_string(), staged))
 }
 
+fn run_media_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+    context: &str,
+) -> io::Result<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| JoinableTask::spawn(move || read_pipe_bounded_and_drain(out, max_output_bytes)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| JoinableTask::spawn(move || read_pipe_bounded_and_drain(err, max_output_bytes)));
+    let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(COMMAND_POLL_MS);
+    let reap_grace = Duration::from_millis(REAP_GRACE_MS);
+    let status_res = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = wait_child_for_reap_grace(&mut child, context);
+                    break Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{context} timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                std::thread::sleep(remaining.min(poll));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = wait_child_for_reap_grace(&mut child, context);
+                break Err(err);
+            }
+        }
+    };
+    match status_res {
+        Ok(status) => {
+            let join_deadline = deadline.max(Instant::now() + reap_grace);
+            let stdout = stdout_task
+                .and_then(|t| t.join_until(join_deadline, context, "stdout"))
+                .unwrap_or_default();
+            let stderr = stderr_task
+                .and_then(|t| t.join_until(join_deadline, context, "stderr"))
+                .unwrap_or_default();
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(err) => {
+            let join_deadline = Instant::now() + reap_grace;
+            if let Some(t) = stdout_task {
+                let _ = t.join_until(join_deadline, context, "stdout");
+            }
+            if let Some(t) = stderr_task {
+                let _ = t.join_until(join_deadline, context, "stderr");
+            }
+            Err(err)
+        }
+    }
+}
+
 fn probe_media_file(path: &Path) -> Result<Value, String> {
     if !path.is_file() {
         return Err(format!("media file not found: {}", path.display()));
@@ -572,18 +649,23 @@ fn probe_media_file(path: &Path) -> Result<Value, String> {
     if let Some(ffprobe) = resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
         .or_else(|| resolve_binary(None, "TOFU_FFPROBE", "ffprobe"))
     {
-        let out = Command::new(&ffprobe)
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(path)
-            .output()
-            .map_err(|e| format!("failed to execute ffprobe: {e}"))?;
+        let mut cmd = Command::new(&ffprobe);
+        cmd.args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path);
+        let out = run_media_command_bounded(
+            &mut cmd,
+            MEDIA_PROBE_TIMEOUT,
+            PIPE_CAPTURE_MAX_BYTES,
+            "media_studio_tools::ffprobe",
+        )
+        .map_err(|e| format!("failed to execute ffprobe: {e}"))?;
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             if let Some(spec) = parse_ffprobe_json(&stdout, true) {
@@ -594,11 +676,15 @@ fn probe_media_file(path: &Path) -> Result<Value, String> {
     if let Some(ffmpeg) = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
         .or_else(|| resolve_binary(None, "TOFU_FFMPEG", "ffmpeg"))
     {
-        let out = Command::new(&ffmpeg)
-            .args(["-hide_banner", "-i"])
-            .arg(path)
-            .output()
-            .map_err(|e| format!("failed to execute ffmpeg probe: {e}"))?;
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-i"]).arg(path);
+        let out = run_media_command_bounded(
+            &mut cmd,
+            MEDIA_PROBE_TIMEOUT,
+            PIPE_CAPTURE_MAX_BYTES,
+            "media_studio_tools::ffmpeg_probe",
+        )
+        .map_err(|e| format!("failed to execute ffmpeg probe: {e}"))?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if let Some(spec) = parse_ffmpeg_probe_output(&stderr, true) {
             return Ok(spec);
@@ -985,17 +1071,25 @@ pub fn run_motion_video_tool_with_media(
                     .map_err(|e| format!("failed to create output directory: {e}"))?;
             }
             let tmp_out = atomic_tmp_path(&output_path, "render");
-            let out = Command::new(&hyperframes)
-                .arg("render")
+            let mut cmd = Command::new(&hyperframes);
+            cmd.arg("render")
                 .arg(&project_dir)
                 .arg("--output")
                 .arg(&tmp_out)
                 .arg("--quality")
                 .arg(quality)
                 .arg("--fps")
-                .arg(fps.to_string())
-                .output()
-                .map_err(|e| format!("failed to invoke hyperframes: {e}"))?;
+                .arg(fps.to_string());
+            let out = run_media_command_bounded(
+                &mut cmd,
+                MEDIA_RENDER_TIMEOUT,
+                PIPE_CAPTURE_MAX_BYTES,
+                "media_studio_tools::hyperframes_render",
+            )
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_out);
+                format!("failed to invoke hyperframes: {e}")
+            })?;
             let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
             if !out.status.success() {
@@ -1080,12 +1174,24 @@ pub fn run_motion_video_tool_with_media(
                 .collect();
 
             let (method, expected_duration_s) = if resolved_inputs.len() == 1 {
-                let status = Command::new(&ffmpeg)
-                    .args(["-y", "-i"])
-                    .arg(&input_strs[0])
-                    .args(["-c", "copy", "-movflags", "+faststart", &tmp_out_str])
-                    .output()
-                    .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+                let mut cmd = Command::new(&ffmpeg);
+                cmd.args(["-y", "-i"]).arg(&input_strs[0]).args([
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    &tmp_out_str,
+                ]);
+                let status = run_media_command_bounded(
+                    &mut cmd,
+                    MEDIA_RENDER_TIMEOUT,
+                    PIPE_CAPTURE_MAX_BYTES,
+                    "media_studio_tools::ffmpeg_copy",
+                )
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    format!("failed to run ffmpeg: {e}")
+                })?;
                 if !status.status.success() {
                     let _ = std::fs::remove_file(&tmp_out);
                     return Err(format!(
@@ -1106,13 +1212,21 @@ pub fn run_motion_video_tool_with_media(
                 }
                 std::fs::write(&list_path, &list_body)
                     .map_err(|e| format!("failed to write concat list: {e}"))?;
-                let out = Command::new(&ffmpeg)
-                    .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+                let mut cmd = Command::new(&ffmpeg);
+                cmd.args(["-y", "-f", "concat", "-safe", "0", "-i"])
                     .arg(&list_path)
-                    .args(["-c", "copy", "-movflags", "+faststart", &tmp_out_str])
-                    .output()
-                    .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
+                    .args(["-c", "copy", "-movflags", "+faststart", &tmp_out_str]);
+                let out_res = run_media_command_bounded(
+                    &mut cmd,
+                    MEDIA_RENDER_TIMEOUT,
+                    PIPE_CAPTURE_MAX_BYTES,
+                    "media_studio_tools::ffmpeg_concat",
+                );
                 let _ = std::fs::remove_file(&list_path);
+                let out = out_res.map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    format!("failed to run ffmpeg concat: {e}")
+                })?;
                 if !out.status.success() {
                     let _ = std::fs::remove_file(&tmp_out);
                     return Err(format!(
@@ -1135,10 +1249,18 @@ pub fn run_motion_video_tool_with_media(
                     &tmp_out_str,
                 )
                 .map_err(|e| e.to_string())?;
-                let out = Command::new(&argv[0])
-                    .args(&argv[1..])
-                    .output()
-                    .map_err(|e| format!("failed to run ffmpeg transition concat: {e}"))?;
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                let out = run_media_command_bounded(
+                    &mut cmd,
+                    MEDIA_RENDER_TIMEOUT,
+                    PIPE_CAPTURE_MAX_BYTES,
+                    "media_studio_tools::ffmpeg_xfade",
+                )
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    format!("failed to run ffmpeg transition concat: {e}")
+                })?;
                 if !out.status.success() {
                     let _ = std::fs::remove_file(&tmp_out);
                     return Err(format!(
@@ -1499,10 +1621,18 @@ pub fn run_motion_video_tool_with_media(
                     &tmp_out_str,
                 )
                 .map_err(|e| e.to_string())?;
-                let out = Command::new(&argv[0])
-                    .args(&argv[1..])
-                    .output()
-                    .map_err(|e| format!("failed to run ffmpeg audio mix: {e}"))?;
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]);
+                let out = run_media_command_bounded(
+                    &mut cmd,
+                    MEDIA_RENDER_TIMEOUT,
+                    PIPE_CAPTURE_MAX_BYTES,
+                    "media_studio_tools::ffmpeg_audio_mix",
+                )
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    format!("failed to run ffmpeg audio mix: {e}")
+                })?;
                 if !out.status.success() {
                     let _ = std::fs::remove_file(&tmp_out);
                     return Err(format!(
@@ -1541,9 +1671,16 @@ pub fn run_motion_video_tool_with_media(
                     "+faststart",
                     &tmp_out_str,
                 ]);
-                let out = cmd
-                    .output()
-                    .map_err(|e| format!("failed to run ffmpeg mux: {e}"))?;
+                let out = run_media_command_bounded(
+                    &mut cmd,
+                    MEDIA_RENDER_TIMEOUT,
+                    PIPE_CAPTURE_MAX_BYTES,
+                    "media_studio_tools::ffmpeg_mux",
+                )
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    format!("failed to run ffmpeg mux: {e}")
+                })?;
                 if !out.status.success() {
                     let _ = std::fs::remove_file(&tmp_out);
                     return Err(format!(
@@ -2643,6 +2780,104 @@ mod tests {
         let ok = super::confined_segment_wav_path(&dir, "seg-01").expect("valid seg_id");
         let canon_dir = std::fs::canonicalize(&dir).expect("canonicalize dir");
         assert_eq!(ok, canon_dir.join("seg-01.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_command_bounded_kills_hung_child_on_timeout() {
+        let dir = temp_ws("bounded-timeout");
+        let script = dir.join("hang.sh");
+        let pidfile = dir.join("child.pid");
+        write_exec_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
+                pidfile.display()
+            ),
+        );
+        let script_clone = script.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(&script_clone);
+            let res = super::run_media_command_bounded(
+                &mut cmd,
+                std::time::Duration::from_millis(80),
+                1024,
+                "test_hang",
+            );
+            let _ = tx.send(res);
+        });
+        let received = rx.recv_timeout(std::time::Duration::from_millis(1500));
+        let recorded_pid = std::fs::read_to_string(&pidfile).ok();
+        let res = match received {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                if let Some(pid) = recorded_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", pid])
+                        .status();
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("run_media_command_bounded did not time out hung child promptly");
+            }
+        };
+        let err = res.expect_err("hung child must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "err={err}");
+        if let Some(pid) = recorded_pid
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            assert!(!pid_is_alive(pid), "hung child pid {pid} survived timeout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn media_command_bounded_caps_oversized_stdout_and_stderr_without_deadlocking() {
+        let dir = temp_ws("bounded-output");
+        let script = dir.join("chatty.sh");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) &\n(dd if=/dev/zero bs=4096 count=32 2>/dev/null) >&2 &\nwait\n",
+        );
+        let mut cmd = std::process::Command::new(&script);
+        let out = super::run_media_command_bounded(
+            &mut cmd,
+            std::time::Duration::from_secs(5),
+            64,
+            "test_chatty",
+        )
+        .expect("chatty child should finish without deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 64);
+        assert_eq!(out.stderr.len(), 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

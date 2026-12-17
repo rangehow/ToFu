@@ -68,12 +68,7 @@ fn hash_reader(mut source: impl BufRead) -> std::io::Result<String> {
         let consumed = bytes.len();
         source.consume(consumed);
     }
-    Ok(digest
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(digest.finish().as_ref()))
 }
 
 #[cfg(test)]

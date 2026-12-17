@@ -805,6 +805,7 @@ fn run_archive_seal_worker(
     // The foreground-pressure sampler must not treat it as a user request.
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_MAINTENANCE);
     let mut cursor = Vec::new();
+    let mut ran_work = false;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -837,7 +838,18 @@ fn run_archive_seal_worker(
                 }
             }
         }
-        if !did_work {
+        if did_work {
+            ran_work = true;
+        } else {
+            if ran_work || crate::has_pending_allocator_reclaim() {
+                // No lock is held and the round's replica/conversation buffers
+                // have already been dropped; re-check stop before parking.
+                ran_work = false;
+                crate::reclaim_thread_allocator_on_park();
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+            }
             std::thread::park_timeout(SEAL_POLL_INTERVAL * 4);
         }
         // Catch-up mode: a round that sealed anything starts the next pass
@@ -946,4 +958,33 @@ fn prepare_one_conversation(
         transaction,
         messages,
     }))
+}
+
+#[cfg(test)]
+mod allocator_reclaim_tests {
+    use super::*;
+    use crate::allocator_reclaim_test_support as reclaim;
+
+    #[test]
+    fn reclaim_thread_archive_seal_advances_generation_on_park() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(data_dir.path()).unwrap(),
+        ));
+        let before = reclaim::stats("tofu-db-archive-seal");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        let driver = ArchiveSealDriver::start(&database, 7, 11).unwrap();
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-archive-seal",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        driver.stop_and_join().unwrap();
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-archive-seal to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
+    }
 }

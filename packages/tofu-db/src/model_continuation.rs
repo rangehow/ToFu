@@ -544,27 +544,8 @@ fn messages_chain_digest(seed: &[u8; 32], messages: &[Value]) -> io::Result<[u8;
     Ok(state)
 }
 
-fn hex_encode_32(bytes: &[u8; 32]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut out, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    out
-}
-
 fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = hex.as_bytes();
-    for i in 0..32 {
-        let hi = (bytes[i * 2] as char).to_digit(16)?;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Some(out)
+    hex::FromHex::from_hex(hex).ok()
 }
 
 enum StoredHead {
@@ -860,7 +841,7 @@ fn write_segmented_head(
         ("messageCount".to_owned(), Value::from(message_count as u64)),
         (
             "messagesDigest".to_owned(),
-            Value::String(hex_encode_32(messages_digest)),
+            Value::String(hex::encode(messages_digest)),
         ),
         ("deltaSeq".to_owned(), Value::from(delta_seq)),
         ("meta".to_owned(), Value::Object(meta.clone())),

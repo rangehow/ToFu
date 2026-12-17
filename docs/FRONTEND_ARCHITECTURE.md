@@ -162,6 +162,13 @@ absent, not stale.
 **Alternatives considered:** Patching only the `1056 px` container breakpoint kept telemetry, deliverables, artifacts, and Inspector fragmented and offered no discoverable toggle; importing the dock statically in `main.ts` would have pulled `lit-html` into the startup entry and breached the 628 KiB gzip budget; adding independent `/api` polls inside the dock would have duplicated traffic and violated Principle 4.
 
 ### Background agent dock (retained inline fallback)
+
+In `swarm-agent-presentation.ts`, updates to the same tool call reuse its
+position when overlapping windows merge. Replacing a position along with its
+contents lost the first shared occurrence and inflated the omitted count.
+The newest contiguous suffix is measured from the end, including array
+punctuation and escaped UTF-16 units, so each candidate is encoded once.
+
 **Decision:** `agent-sidebar-dock.ts` renders conversation-level background activity inside
 the current main round input's existing information column, below model/tools/workspace.
 Round inputs are the user-role Turns the round directory counts (human, critic and
@@ -3986,7 +3993,7 @@ Forensic static analysis, production `logs/frontend.log` (`11,323ms` / `7,010ms`
   answering the asset request separately from delayed project overviews and
   awaiting the preview before teardown.
 - **Bidirectional Project ↔ Paper Mode Bridge (`frontend/src/features/paper/project-bridge.ts`, `frontend/src/features/paper/project-overview-client.ts`, `frontend/src/features/paper/session.ts`, `frontend/src/features/paper/library.ts`):** Supports 1-click deep-link handoffs from any Project Showcase step/figure directly to the exact PDF page, Fast-Read Guide sub-tab, or LaTeX source line in Paper Mode, plus a "Project Papers" quick-switcher at the top of `#paperLibraryList`.
-- **Built-in Fast-Read Guide & PDF Reader Polish (`frontend/src/features/paper/fast-read-guide.ts`, `frontend/src/features/paper/workbench.ts`, `frontend/src/features/paper/pdf-viewer.ts`, `frontend/src/styles/application/03-paper-workbench.css`):** Adds a 4-view Fast-Read Guide rail (Reading Path with completion tracking, Section Outline, Figures & Tables Gallery with filter, Checks & Review issues) plus an inline LaTeX Source Inspector (`GET /api/v4/paper/project-asset`), native PDF outline/destination jumping for standalone library PDFs, dynamic `< [page] / total >` toolbar navigation with NaN/clamp zoom guards, and complete 7-locale i18n coverage.
+- **Built-in Fast-Read Guide & PDF Reader Polish (`frontend/src/features/paper/fast-read-guide.ts`, `frontend/src/features/paper/workbench.ts`, `frontend/src/features/paper/pdf-viewer.ts`, `frontend/src/styles/application/03-paper-workbench.css`):** Adds a 4-view Fast-Read Guide rail (Reading Path with completion tracking, Section Outline, Figures & Tables Gallery with filter, Checks & Review issues) plus an inline LaTeX Source Inspector (`GET /api/v4/paper/project-asset`), native PDF outline/destination jumping for standalone library PDFs, dynamic `< [page] / total >` toolbar navigation with NaN/clamp zoom guards, and complete 7-locale i18n coverage. The score rationale uses `createDisclosureSummary` so the native details control shares the application chevron.
 
 **Alternatives rejected:** Rendering showcase cards inside the Coordinator progress card would bloat non-paper coordination DOM and break `.coordinator-progress` ordering invariants; introducing a separate Paper Project viewer route would duplicate PDF/Q&A/Report/Review machinery instead of converging on Paper Mode (`AGENTS.md` Principle 4).
 

@@ -189,7 +189,7 @@ fn terminal_error_for(shared: &Shared) -> ErrorSnapshot {
         })
 }
 
-fn first_request(shared: &Shared) -> io::Result<Option<Request>> {
+fn first_request(shared: &Shared, ran_work: &mut bool) -> io::Result<Option<Request>> {
     let mut guard = state(shared)?;
     loop {
         if let Some(request) = pop_front(&mut guard) {
@@ -197,6 +197,16 @@ fn first_request(shared: &Shared) -> io::Result<Option<Request>> {
         }
         if guard.closed {
             return Ok(None);
+        }
+        if *ran_work || crate::has_pending_allocator_reclaim() {
+            // Release the queue lock before running thread-local `mi_collect`,
+            // then re-check the queue and closed flag so no concurrent wakeup
+            // is ever missed.
+            drop(guard);
+            *ran_work = false;
+            crate::reclaim_thread_allocator_on_park();
+            guard = state(shared)?;
+            continue;
         }
         guard = shared
             .ready
@@ -299,7 +309,9 @@ fn record_group_metrics(shared: &Shared, group: &CommitGroup, committed: bool) {
 }
 
 fn run_worker(mut engine: Engine, shared: &Shared) -> io::Result<()> {
-    while let Some(first) = first_request(shared)? {
+    let mut ran_work = false;
+    while let Some(first) = first_request(shared, &mut ran_work)? {
+        ran_work = true;
         let deadline = Instant::now() + shared.config.batch_delay;
         let mut group = fill_group(shared, first, deadline)?;
         let result = engine.commit_prepared_batch(std::mem::take(&mut group.transactions));
@@ -807,5 +819,27 @@ mod tests {
         assert!(state.closed);
         assert!(state.requests.is_empty());
         assert_eq!(state.metrics.failed_transactions, 1);
+    }
+
+    #[test]
+    fn reclaim_thread_sequencer_worker_advances_generation_on_park() {
+        use crate::allocator_reclaim_test_support as reclaim;
+
+        let (_vfs, engine) = engine();
+        let sequencer = CommitSequencer::start(engine, SequencerConfig::default()).unwrap();
+        let before = reclaim::stats("tofu-db-sequencer");
+        let target = crate::allocator_reclaim_generation_for_test() + 1;
+        crate::reclaim_allocator_memory();
+        sequencer.submit(transaction(1)).unwrap();
+        let after = reclaim::wait_for_forced_reclaim(
+            "tofu-db-sequencer",
+            before,
+            target,
+            Duration::from_secs(3),
+        );
+        assert!(
+            after.forced > before.forced && after.last_generation >= target,
+            "expected tofu-db-sequencer to reclaim on park (before={before:?}, after={after:?}, target={target})"
+        );
     }
 }

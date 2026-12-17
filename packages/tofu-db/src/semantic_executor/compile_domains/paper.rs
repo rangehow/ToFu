@@ -78,7 +78,7 @@ pub(in super::super) fn compile_paper_build_artifact(
                         .map_err(map_storage_error)?;
                 replay_payload.insert(
                     format!("{field}_sha256"),
-                    Value::String(digest.iter().map(|byte| format!("{byte:02x}")).collect()),
+                    Value::String(hex::encode(digest)),
                 );
                 replay_payload.insert(format!("{field}_bytes"), Value::from(bytes));
             }

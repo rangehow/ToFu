@@ -581,9 +581,11 @@ impl Drop for MockHttpServer {
     }
 }
 
-fn free_closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+fn offline_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 fn init_fake_project(dir: &Path) {
@@ -865,7 +867,8 @@ fn ctl_status_handles_offline_supervisor_and_403_allowlist_refusal() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let closed_port = free_closed_port();
+    let (_supervisor, closed_port) = offline_port();
+    let (_server, server_port) = offline_port();
 
     let out = Command::new(tofu_bin())
         .args([
@@ -878,7 +881,7 @@ fn ctl_status_handles_offline_supervisor_and_403_allowlist_refusal() {
             "--json",
         ])
         .env("TOFU_DATA_LAYOUT", "intree")
-        .env("PORT", free_closed_port().to_string())
+        .env("PORT", server_port.to_string())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -1086,7 +1089,7 @@ fn doctor_and_ctl_health_probe_live_endpoints_locks_and_binary_inventory() {
             }),
         )
     });
-    let closed = free_closed_port();
+    let (_socket, closed) = offline_port();
     let out = Command::new(tofu_bin())
         .args([
             "ctl",
@@ -1224,7 +1227,7 @@ fn ctl_logs_reads_bounded_tail_and_fails_closed_when_missing() {
     }
     fs::write(project_dir.path().join("logs/server-console.log"), text).unwrap();
 
-    let closed_port = free_closed_port();
+    let (_socket, closed_port) = offline_port();
     let out = Command::new(tofu_bin())
         .args([
             "ctl",
@@ -1956,7 +1959,7 @@ fn ctl_support_bundle_redacts_secrets_and_enforces_exclusive_write() {
     init_fake_project(project_dir.path());
     let canonical = fs::canonicalize(project_dir.path()).unwrap();
     let project_str = canonical.to_string_lossy().into_owned();
-    let closed_port = free_closed_port();
+    let (_socket, closed_port) = offline_port();
 
     fs::write(
         canonical.join(".env"),
@@ -2276,7 +2279,7 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let _ = handle.join();
 
     // 3. Checkout healthcheck mode -> exit 0 on clean tree, exit 1 on CDN leak
-    let closed = free_closed_port();
+    let (_socket, closed) = offline_port();
     let checkout_ok = Command::new(tofu_bin())
         .args([
             "healthcheck",

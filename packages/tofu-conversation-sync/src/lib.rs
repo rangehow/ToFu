@@ -54,14 +54,8 @@ pub fn is_lineage_value(value: &str) -> bool {
 
 /// Stable `sha256(f"{user_id}:{conversation_id}")[:16]` scope fingerprint.
 pub fn scope_fingerprint(conversation_id: &str, user_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{user_id}:{conversation_id}").as_bytes());
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex[..16].to_owned()
+    let digest = Sha256::digest(format!("{user_id}:{conversation_id}"));
+    hex::encode(&digest[..8])
 }
 
 /// Base-36 encoding; negative sequences are refused.
@@ -208,6 +202,7 @@ mod tests {
     #[test]
     fn scope_is_the_stable_sha256_prefix() {
         let scope = scope_fingerprint("conv", "7");
+        assert_eq!(scope, "3914b2ce76ef9d90");
         assert_eq!(scope.len(), 16);
         assert!(is_hex(&scope, 16));
         assert_eq!(scope, scope_fingerprint("conv", "7"));

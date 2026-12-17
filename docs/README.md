@@ -8,7 +8,7 @@ is [`catalog.json`](catalog.json); the generated crate inventory is
 
 ## Runtime status
 
-The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: 39 crates under `packages/` plus `plugins/tofu-trading`). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `packages/tofu-server/src/execution_host/` is the resident task owner and `tofu-engine` runs the resident engine, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
+The application is **Rust-only** (one unified root Cargo workspace in `Cargo.toml` + `Cargo.lock`: see the [generated package map](PACKAGE_MAP.md) for all members). `tofu-server` is the serving process, `tofu-front-host` is the HTTP/SSE/WS front door, `packages/tofu-server/src/execution_host/` is the resident task owner and `tofu-engine` runs the resident engine, `tofu-core-rs` executes agent rounds and in-process domain tools, `tofu-db` is the personal default storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu` (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
 
 ```text
 tofu (CLI) ──> tofu-manager ──> tofu-server

@@ -32,15 +32,12 @@ pub struct Ledger {
 }
 impl Ledger {
     pub fn snapshot(&self) -> Value {
-        let hex = |value: Option<[u8; 32]>| {
-            value.map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        };
         json!({
             "codec": "sha256-token-sequence/v1",
-            "last_calls": hex(self.last_calls),
+            "last_calls": self.last_calls.map(hex::encode),
             "last_world": self.last_world,
-            "last_evidence": hex(self.last_evidence),
-            "last_failure": hex(self.last_failure),
+            "last_evidence": self.last_evidence.map(hex::encode),
+            "last_failure": self.last_failure.map(hex::encode),
             "no_progress_streak": self.no_progress_streak,
             "failure_streak": self.nonretryable_failure_streak
         })
@@ -498,6 +495,20 @@ fn refused() -> Value {
 #[cfg(test)]
 mod deadline_schema_tests {
     use super::*;
+
+    #[test]
+    fn ledger_snapshot_keeps_leading_zeroes_and_absent_digests() {
+        let snapshot = Ledger {
+            last_calls: Some([0x0a; 32]),
+            last_failure: Some([0xff; 32]),
+            ..Default::default()
+        }
+        .snapshot();
+        assert_eq!(snapshot["last_calls"], "0a".repeat(32));
+        assert_eq!(snapshot["last_failure"], "ff".repeat(32));
+        assert_eq!(snapshot["last_evidence"], Value::Null);
+    }
+
     #[test]
     fn shared_deadline_accepts_fractional_seconds_and_rejects_invalid_bounds() {
         let schema = json!({"type":["number","null"],"minimum":0,"maximum":2000000001});

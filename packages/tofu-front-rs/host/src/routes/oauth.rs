@@ -464,25 +464,42 @@ fn run_opencode_cli_at(
     status
 }
 
+const OPENCODE_MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
+const OPENCODE_MODELS_TIMEOUT_SECS: u64 = 10;
+
 /// Vendor cost evidence for free labeling: models whose input price is 0.
 /// Any failure yields an empty set (nothing is labeled free).
 async fn fetch_opencode_free_ids() -> std::collections::BTreeSet<String> {
-    crate::ensure_tls_crypto_provider();
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return std::collections::BTreeSet::new(),
-    };
-    let Ok(response) = client
-        .get("https://opencode.ai/inference/v1/models")
-        .send()
-        .await
+    fetch_opencode_free_ids_from(
+        OPENCODE_MODELS_URL,
+        OPENCODE_MODELS_TIMEOUT_SECS,
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .await
+}
+
+async fn fetch_opencode_free_ids_from(
+    url: &str,
+    timeout_secs: u64,
+    max_response_bytes: usize,
+) -> std::collections::BTreeSet<String> {
+    let Ok(response) = super::http_client::request_bytes(
+        "GET",
+        url,
+        &[],
+        None,
+        timeout_secs,
+        false,
+        max_response_bytes,
+    )
+    .await
     else {
         return std::collections::BTreeSet::new();
     };
-    let Ok(doc) = response.json::<Value>().await else {
+    if !(200..300).contains(&response.status) {
+        return std::collections::BTreeSet::new();
+    }
+    let Ok(doc) = serde_json::from_slice::<Value>(&response.body) else {
         return std::collections::BTreeSet::new();
     };
     let zero = |value: &Value| value.as_f64().is_some_and(|price| price == 0.0);
@@ -1525,5 +1542,71 @@ mod tests {
         assert_eq!(snapshot["document"]["offerings"][0]["wire_model_id"], "m1");
         assert!(snapshot["document"]["subscription_accounts"].is_array());
         assert!(snapshot["document"].get("credentials").is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_opencode_free_ids_rejects_oversized_and_redirect_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_body =
+            r#"{"data":[{"id":"free-m","cost":{"input":0}},{"id":"paid-m","cost":{"input":1.5}}]}"#
+                .to_owned();
+        let oversized_body = format!(
+            r#"{{"data":[{{"id":"free-big","cost":{{"input":0}}}}]}}{}"#,
+            " ".repeat(4096)
+        );
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ok_body = ok_body.clone();
+                let oversized_body = oversized_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let reply = match path {
+                        "/ok" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ok_body.len(),
+                            ok_body
+                        ),
+                        "/oversized" => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            oversized_body.len(),
+                            oversized_body
+                        ),
+                        "/redirect" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+                    };
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let valid = fetch_opencode_free_ids_from(&format!("{base}/ok"), 5, 256).await;
+        assert_eq!(valid, ["free-m".to_owned()].into_iter().collect());
+
+        let oversized = fetch_opencode_free_ids_from(&format!("{base}/oversized"), 5, 256).await;
+        assert!(
+            oversized.is_empty(),
+            "oversized JSON body must be rejected, got {oversized:?}"
+        );
+
+        let redirected = fetch_opencode_free_ids_from(&format!("{base}/redirect"), 5, 256).await;
+        assert!(
+            redirected.is_empty(),
+            "redirects must not be followed, got {redirected:?}"
+        );
+
+        server.abort();
     }
 }

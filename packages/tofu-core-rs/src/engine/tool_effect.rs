@@ -1231,10 +1231,7 @@ fn recovery_refusal(
 /// The SHA-256 of the sorted unknown facts as compact JSON (`FileRecoveryCheck.fingerprint`).
 pub fn unknown_facts_fingerprint(unknown: &[InspectionFact]) -> String {
     let text = serde_json::to_string(unknown).expect("string arrays serialize");
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 fn unresolved_write(row: &OccurrenceRow) -> Option<&ExecutionEffect> {

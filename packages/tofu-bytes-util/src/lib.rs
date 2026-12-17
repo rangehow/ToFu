@@ -7,6 +7,9 @@
 //! streaming ZIP64 reader. It depends only on `sha2`/`hex` from the
 //! workspace — never on another `tofu-*` crate.
 
+mod legacy_md5;
+pub use legacy_md5::{md5_digest, md5_hex};
+
 use sha2::{Digest, Sha256};
 
 /// Lowercase hex SHA-256 digest of `bytes`.
@@ -319,5 +322,26 @@ mod tests {
         assert_eq!(normalize_project_path_str("/a/b/c///"), "/a/b/c");
         assert_eq!(normalize_project_path(r"C:\repo\proj\\\"), r"C:\repo\proj");
         assert_eq!(normalize_project_path("/a/b/\\"), "/a/b");
+    }
+}
+
+#[cfg(test)]
+mod legacy_digest_tests {
+    #[test]
+    fn md5_padding_boundaries_and_binary_data_match_existing_identifiers() {
+        let bytes: Vec<_> = (0..=255u8).cycle().take(4097).collect();
+        for (n, expected) in [
+            (0, "d41d8cd98f00b204e9800998ecf8427e"),
+            (55, "6912ee65fff2d9f9ce2508cddf8bcda0"),
+            (56, "51fdd1acda72405dfdfa03fcb85896d7"),
+            (63, "48a6295221902e8e0938f773a7185e72"),
+            (64, "b2d3f56bc197fd985d5965079b5e7148"),
+            (65, "8bd7053801c768420faf816fadba971c"),
+            (119, "1c772251899a7ff007400b888d6b2042"),
+            (120, "b7ba1efc6022e9ed272f00b8831e26e6"),
+            (4097, "70410aad262cd11e63ae854804c8024b"),
+        ] {
+            assert_eq!(super::md5_hex(&bytes[..n]), expected, "length {n}");
+        }
     }
 }

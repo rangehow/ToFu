@@ -10857,7 +10857,7 @@ mod connect_tcp_tests {
                 move |_, _, _, _| {
                     let _ = release_rx.recv();
                     let _ = done_tx.send(());
-                    Err(io::Error::new(io::ErrorKind::Other, "late"))
+                    Err(io::Error::other("late"))
                 },
             );
             let elapsed = started.elapsed();

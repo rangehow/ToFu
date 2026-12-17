@@ -596,3 +596,64 @@ Interleave sources as in Section 10. Index sources, samples and models from zero
 Scripted responses exercise the same read, command, edit and verification sequence without a model. Across three sets of 12 paired runs both versions produced identical pre/post trees and captured two checkpoints. Each of five serialized requests shrank by 278 bytes. A separate syscall trace counted 15 versus 11 checkpoint Git calls and 10 file or directory syncs each. One unrelated Git discovery call per version was excluded.
 
 Single-file alternating runs took 28.4 versus 25.0 seconds in total. With 228 additional engine files the same order took 71.4 versus 88.3 seconds. Synchronized starts on the larger fixture took 64.9 versus 56.9 seconds, with 10.2 versus 9.9 CPU seconds. Storage contention and run order limit wall-time claims. This comparison establishes a reduction in deterministic work, without isolating the effect of each change on live model behavior.
+
+## 12. Mixed JavaScript and Rust comparison on OpenCode Go (2026-12-17)
+
+This run compares two frozen ToFu CLI builds with pi 1.10.0 and [OpenCode 2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). The baseline is cd5908515 and the candidate is e36090376 plus the archived patch. The intervening changes were outside the CLI runtime. Subsequent integrations and the LSP mock test fix are outside the measured binaries. Keep the two Go models separate. The DeepSeek request specifies deepseek-v4.1-flash-1017 at low effort and the response confirms the family only. Muse Ember 1.1 uses max effort. Each verified response must carry a go-plus allowance receipt.
+
+### Sample and decision rule
+
+Take positions eight through eleven in the SHA-256 order for each JS source in Section 10. Add four [Aider Polyglot Rust](https://github.com/Aider-AI/polyglot-benchmark/tree/7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f/rust/exercises/practice) library exercises with instructions, reference code, a single integration test target, no dependency section and no corresponding JS exercise. The first four Rust IDs in digest order are luhn-from, xorcism, macros and dot-dsl. Restore the original manifest, test target and nested test fixtures when grading only src/lib.rs. Include ignored cases and enable all features. Rust exposes the integration tests to every arm. JS uses hidden tests. These are local task subsets.
+
+Use the rotation in Section 11 with four sources, balancing positions and all ordered adjacent pairs per source and model. Give each arm the same prompt, initial files, sandbox, upstream sampling defaults, reasoning setting, 32,768 output tokens per request and 240-second cold-start deadline including OpenCode service startup. Preserve native system instructions and tool surfaces. Forward completions without streaming upstream and adapt the response to each client. Count a solve only for a normal exit in budget, complete receipts and a passing independent grade. Include failures in the cost numerator. A sweep requires more solves, lower allowance per solve and lower total and median time against both competitors on both models. Ties do not qualify.
+
+### First pass and outages
+
+Two shared gateway restarts interrupted the original 128 attempts. Only 683 of 735 requests had receipts. The table keeps those scores alongside the subset unaffected by transport failure or controller suspension. Incomplete receipts make full first-pass cost comparisons unreliable. The last three columns describe only the unaffected subset.
+
+| Model | Arm | First pass /16 | Attempts missing receipts | Unaffected solves | Allowance / solve | Total s | Median s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DeepSeek | ToFu baseline | 12 | 2 | 9/11 | 0.0039226 | 321.1 | 31.9 |
+| DeepSeek | ToFu candidate | 9 | 4 | 8/11 | 0.0039337 | 318.1 | 24.9 |
+| DeepSeek | pi | 10 | 3 | 8/11 | 0.0038772 | 228.2 | 18.1 |
+| DeepSeek | OpenCode | 10 | 3 | 8/11 | 0.0064265 | 383.5 | 32.5 |
+| Muse | ToFu baseline | 9 | 4 | 5/8 | 0.0087843 | 618.4 | 29.4 |
+| Muse | ToFu candidate | 8 | 5 | 6/8 | 0.0040296 | 327.2 | 27.9 |
+| Muse | pi | 8 | 5 | 6/8 | 0.0060523 | 422.4 | 18.5 |
+| Muse | OpenCode | 7 | 4 | 5/8 | 0.0062707 | 436.3 | 30.6 |
+
+### What the fixed replay establishes
+
+Run 12 rotations of both CLI builds and two fixed read, edit and check sequences. All 48 runs have identical tool definition hashes, identical before and after tree pairs and separate receipts for all tools. Deserializing only the required file tools and sharing one repair map in the standalone minimal profile keep the tool definitions intact. Shortening the static guidance removes 90 bytes per request. Both versions already support sending a check after an edit in one reply.
+
+| Call order | Build | Median first request ms | Median peak MiB | Request bytes | Median elapsed s |
+|---|---|---:|---:|---:|---:|
+| Separate | Baseline | 32.0 | 28.50 | 12,684 | 2.218 |
+| Separate | Candidate | 22.8 | 24.00 | 12,324 | 2.750 |
+| Together | Baseline | 30.2 | 29.25 | 9,315 | 2.713 |
+| Together | Candidate | 20.9 | 23.63 | 9,045 | 1.759 |
+
+With fixed replies, combining edit and check removes one round trip and 26.6% of the candidate's serialized request bytes. The separate sequence has a higher wall-time median on the candidate. Startup savings alone cannot explain live model performance.
+
+### Supplemental whole-group reruns
+
+The original plan allowed no reruns. After the first interruption, freeze a separate recovery rule. Repeat every arm once in the same order for each model and task with a fetch failure or an in-progress pause. Replace all four entries together even if the first attempt passed. The 13 affected groups added 52 attempts. Keep subsequent transport errors as failures. Of 1046 total requests across the 180 attempts, 985 returned usage. The recorded allowance of 0.63968438 is a lower bound.
+
+The full column includes those replacements. The remaining measurements use only tasks where every arm has complete receipts. This is a sensitivity analysis. It does not change the full score.
+
+| Model | Arm | Full /16 | Missing receipts (attempts) | Complete-group solves | Allowance / solve | Total s | Median s |
+|---|---|---:|---:|---:|---:|---:|---:|
+| DeepSeek | ToFu baseline | 14 | 0 | 13/15 | 0.0034927 | 422.4 | 29.9 |
+| DeepSeek | ToFu candidate | 12 | 1 | 12/15 | 0.0032417 | 392.3 | 21.3 |
+| DeepSeek | pi | 13 | 0 | 12/15 | 0.0031235 | 274.3 | 14.2 |
+| DeepSeek | OpenCode | 13 | 0 | 12/15 | 0.0052843 | 452.4 | 26.8 |
+| Muse | ToFu baseline | 10 | 2 | 9/13 | 0.0066201 | 863.4 | 26.5 |
+| Muse | ToFu candidate | 12 | 1 | 10/13 | 0.0038000 | 493.9 | 27.2 |
+| Muse | pi | 12 | 1 | 10/13 | 0.0048982 | 574.6 | 22.9 |
+| Muse | OpenCode | 10 | 1 | 9/13 | 0.0052243 | 647.3 | 31.7 |
+
+There is no sweep. Five replacement attempts had HTTP 502 errors. A third restart interrupted pi on the final Rust exercise. Do not credit any harness for an opponent's transport failure. On complete groups, ToFu and pi tie for solves on each model. ToFu uses 22.4% less allowance per solve than pi on Muse and 3.8% more on DeepSeek. Pi has a lower median on both. Compared with its own baseline, the candidate loses one complete-group solve on DeepSeek and gains one on Muse.
+
+In the supplemental sample only 2 of 21 DeepSeek candidate edit replies contain a subsequent command, compared with 0 of 24 for the baseline. Muse uses this order in 0 of 20 candidate and 0 of 50 baseline edit replies. Excluding any group with a timeout or missing receipt, median elapsed time outside the union of gateway intervals is 6.4 versus 2.3 seconds on DeepSeek and 7.9 versus 1.9 on Muse for ToFu versus pi. It includes startup, tool execution, checkpointing, scheduling and teardown.
+
+The original JS assertions remain binding. Of 81 observed failing Jest cases for the candidate, 57 report an expected and received error message with the expected text absent verbatim from the instructions and starter. This diagnostic counts cases, which can share one root cause. It awards no partial credit. Avoid optimizing for private assertions.

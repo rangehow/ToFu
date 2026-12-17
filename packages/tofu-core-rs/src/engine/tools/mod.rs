@@ -229,6 +229,7 @@ pub struct ProductionToolPort {
     pub executable_catalog: Vec<Value>,
     pub wire_visible_names: std::collections::HashSet<String>,
     pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
+    discovery_signatures: crate::tools_catalog::gateway_search::SignatureReceipts,
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
     read_files_seen: Arc<Mutex<fs_ops::ReadFileTracker>>,
@@ -347,6 +348,7 @@ impl ProductionToolPort {
             executable_catalog: Vec::new(),
             wire_visible_names: std::collections::HashSet::new(),
             disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            discovery_signatures: Default::default(),
             ptc_enabled: true,
             enforce_read_before_edit: false,
             read_files_seen: Arc::new(Mutex::new(fs_ops::ReadFileTracker::default())),
@@ -492,6 +494,7 @@ impl ProductionToolPort {
         self.disabled_tools = projection.disabled_rules.iter().cloned().collect();
         self.plan_mode_soft_revoked = projection.plan_mode_soft_revoked.clone();
         self.executable_catalog = projection.executable_catalog.clone();
+        self.discovery_signatures = Default::default();
         self.wire_visible_names = projection.wire_visible_names.clone();
         self.ptc_enabled = projection.ptc_enabled;
         if let Ok(mut guard) = self.disclosed_tools.lock() {
@@ -3915,45 +3918,14 @@ impl ProductionToolPort {
         let mut disclosed_cinema = false;
         let mut disclosed_slides = false;
         let mut disclosed_paper = false;
-        let mut res = if record_disclosed {
-            let mut disclosed_guard = self
-                .disclosed_tools
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
-                catalog,
-                query,
-                namespace,
-                limit,
-                cursor,
-                detail,
-                include_schema,
-                describe,
-                namespace_by_name: &namespace_by_name,
-                search_text_by_name: &empty_map,
-                contract_documents_by_name: &empty_map,
-                visible_names: &self.wire_visible_names,
-                disclosed_names: &disclosed_guard,
-                execution_gateway: gateway_schema::EXECUTE_NAME,
-                pre_resolved_alias: None,
+        let mut res = {
+            let mut disclosed = record_disclosed.then(|| {
+                self.disclosed_tools
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
             });
-            if let Some(items) = res.get("items").and_then(Value::as_array) {
-                for item in items {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        disclosed_guard.insert(name.to_owned());
-                        match surface::tool_namespace_for_name(name).as_str() {
-                            "cinema" => disclosed_cinema = true,
-                            "slides" => disclosed_slides = true,
-                            "paper" => disclosed_paper = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            res
-        } else {
             let empty_disclosed = std::collections::HashSet::new();
-            let res = gateway_search::search_executable_catalog(&gateway_search::SearchRequest {
+            let request = gateway_search::SearchRequest {
                 catalog,
                 query,
                 namespace,
@@ -3966,13 +3938,17 @@ impl ProductionToolPort {
                 search_text_by_name: &empty_map,
                 contract_documents_by_name: &empty_map,
                 visible_names: &self.wire_visible_names,
-                disclosed_names: &empty_disclosed,
+                disclosed_names: disclosed.as_deref().unwrap_or(&empty_disclosed),
                 execution_gateway: gateway_schema::EXECUTE_NAME,
                 pre_resolved_alias: None,
-            });
+            };
+            let res = self.discovery_signatures.search(&request);
             if let Some(items) = res.get("items").and_then(Value::as_array) {
                 for item in items {
                     if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        if let Some(names) = disclosed.as_deref_mut() {
+                            names.insert(name.to_owned());
+                        }
                         match surface::tool_namespace_for_name(name).as_str() {
                             "cinema" => disclosed_cinema = true,
                             "slides" => disclosed_slides = true,

@@ -3385,6 +3385,76 @@ fn production_tool_port_drains_and_discards_read_file_and_pending_images() {
 }
 
 #[test]
+fn overlapping_discovery_reuses_only_current_signatures() {
+    use crate::tools_catalog::gateway_search::SIGNATURE_RENDERS;
+    let dir = tempfile::tempdir().unwrap();
+    let mut port = ProductionToolPort::new(dir.path().into(), 3, "overlap", None, None);
+    port.executable_catalog = ["read_row", "edit_row", "list_rows"].map(|name| json!({
+        "type":"function","function":{"name":format!("mcp__records__{name}"),
+        "description":"Read the record.",
+        "parameters":{"type":"object","properties":{"id":{"type":"integer"},"note":{"type":"string"}}}}
+    })).to_vec();
+    let first = json!({"describe":"read_row,edit_row"});
+    let overlap = json!({"names":["edit_row","list_rows"]});
+    let full = json!({"describe":"edit_row","include_schema":true});
+    SIGNATURE_RENDERS.set(0);
+    let earlier = port.search_tools_value(&first);
+    let later = port.search_tools_value_ptc(&overlap);
+    assert_eq!(earlier["items"][1], later["items"][0]);
+    assert_eq!(later["items"][1]["name"], "mcp__records__list_rows");
+    assert!(!port
+        .disclosed_tool_names()
+        .contains(&"mcp__records__list_rows".to_owned()));
+    let schema = port.search_tools_value(&full);
+    assert_eq!(
+        schema["items"][0]["arguments_schema"],
+        port.executable_catalog[1]["function"]["parameters"]
+    );
+    assert_eq!(
+        schema["items"][0]["signature"],
+        earlier["items"][1]["signature"]
+    );
+    assert_eq!(SIGNATURE_RENDERS.get(), 3);
+
+    // A new server can make a previously unique short name ambiguous.
+    let mut conflicting = port.executable_catalog.clone();
+    let mut other = conflicting[1].clone();
+    other["function"]["name"] = json!("mcp__other__edit_row");
+    conflicting.push(other);
+    let ambiguous = port.search_tools_value_with_catalog(&overlap, &conflicting);
+    assert_eq!(ambiguous["items"], json!([later["items"][1]]));
+    assert_eq!(ambiguous["ambiguous_names"][0]["requested"], "edit_row");
+
+    // Parameter order affects signatures even when JSON object equality holds.
+    let mut live = port.executable_catalog.clone();
+    live[1]["function"]["parameters"]["properties"] =
+        json!({"note":{"type":"string"},"id":{"type":"integer"}});
+    let changed = port.search_tools_value_with_catalog(&overlap, &live);
+    assert_ne!(
+        later["items"][0]["signature"],
+        changed["items"][0]["signature"]
+    );
+    live[1]["function"]["description"] = json!("Edit a different record.");
+    let changed_again = port.search_tools_value_with_catalog(&overlap, &live);
+    assert_ne!(
+        changed["items"][0]["signature"],
+        changed_again["items"][0]["signature"]
+    );
+    live.remove(1);
+    let removed = port.search_tools_value_with_catalog(&overlap, &live);
+    assert_eq!(removed["missing_names"], json!(["edit_row"]));
+    assert_eq!(removed["items"], json!([later["items"][1]]));
+    assert_eq!(port.search_tools_value_ptc(&overlap), later);
+
+    // No cross-task reuse, even with byte-identical tools.
+    let mut isolated = ProductionToolPort::new(dir.path().into(), 3, "separate", None, None);
+    isolated.executable_catalog = port.executable_catalog.clone();
+    SIGNATURE_RENDERS.set(0);
+    assert_eq!(isolated.search_tools_value_ptc(&overlap), later);
+    assert_eq!(SIGNATURE_RENDERS.get(), 2);
+}
+
+#[test]
 fn installed_catalog_is_borrowed_and_inventory_guidance_tracks_the_execution_surface() {
     let dir = tempfile::tempdir().unwrap();
     let mut port = ProductionToolPort::new(dir.path().into(), 3, "inventory", None, None);

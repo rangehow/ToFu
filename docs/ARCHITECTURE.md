@@ -135,6 +135,12 @@ production HTTP/API entrypoint launched by `tofu-manager`, `tofu ctl start`,
   (`ResilientStreamingProvider` over `rustls`), tool admission and parallel/ordered
   scheduling, tool-effect intents, checkpoints, compaction admission, and durable
   settlement over `StorageV2DurableStore` + `LiveProjection`.
+- **Replacement admission (`packages/tofu-server/src/execution_host/host.rs`)**:
+  A settled attempt remains visible and a repeat Start for that attempt
+  returns a duplicate receipt while a replacement is being prepared. The
+  host replaces the receipt only after the new worker is created. Request
+  refusal, launcher preparation failure, and thread creation failure
+  therefore leave the preceding receipt available within its retention window.
 - **In-process domain tools (`packages/tofu-core-rs/src/engine/tools/domain_cli.rs` & `packages/tofu-core-rs/src/tools_catalog/`)**:
   Pure-Rust domain crates (`project`, `browser`, `channels-router`,
   `knowledge-studio`, `media-studio`, `paper`, `research`, `orchestration`,

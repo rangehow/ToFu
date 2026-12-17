@@ -12,6 +12,7 @@
 //! Python's live `_slides_runtime` serves in-flight tasks authoritatively.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
     parse_json_body, percent_decode_segment, require_owner_id, serve_conditional_file,
@@ -141,7 +142,9 @@ fn resolve_finished_workdir(routes: &NativeRoutes, task_id: &str, owner_id: i64)
         return WorkdirCheck::NotFound;
     }
     let manifest_path = workdir.join("job.json");
-    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+    let Ok(text) =
+        read_regular_nofollow_to_string_bounded(&manifest_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return WorkdirCheck::NotFound;
     };
     let Ok(Value::Object(manifest)) = serde_json::from_str::<Value>(&text) else {
@@ -527,6 +530,110 @@ pub(crate) async fn handle(
                 )
                 .await,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use serde_json::Map;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    #[test]
+    fn resolve_finished_workdir_rejects_symlink_oversized_and_wrong_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let jobs = tmp.path().join("slides/jobs");
+
+        let ok_dir = jobs.join("task_ok");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let ok_manifest = ok_dir.join("job.json");
+        std::fs::write(&ok_manifest, r#"{"user_id":7,"state":"done"}"#).unwrap();
+        assert!(matches!(
+            resolve_finished_workdir(&routes, "task_ok", 7),
+            WorkdirCheck::Owned(_)
+        ));
+        assert!(matches!(
+            resolve_finished_workdir(&routes, "task_ok", 8),
+            WorkdirCheck::NotFound
+        ));
+
+        let big_dir = jobs.join("task_big");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        let prefix = r#"{"user_id":7,"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(big_dir.join("job.json"), format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(matches!(
+            resolve_finished_workdir(&routes, "task_big", 7),
+            WorkdirCheck::NotFound
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = jobs.join("task_link");
+            std::fs::create_dir_all(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&ok_manifest, link_dir.join("job.json")).unwrap();
+            assert!(matches!(
+                resolve_finished_workdir(&routes, "task_link", 7),
+                WorkdirCheck::NotFound
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_finished_workdir_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        let fifo_dir = tmp.path().join("slides/jobs/task_fifo");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo = fifo_dir.join("job.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let routes_bg = Arc::clone(&routes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let not_found = matches!(
+                resolve_finished_workdir(&routes_bg, "task_fifo", 7),
+                WorkdirCheck::NotFound
+            );
+            let _ = tx.send(not_found);
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(not_found) => assert!(not_found, "FIFO job.json must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("resolve_finished_workdir blocked on FIFO");
+            }
         }
     }
 }

@@ -7,16 +7,20 @@ use super::{
     MANIFEST_MAX_SCANNED_ENTRIES, PERSONAL_USER_ID, SCRIPT_EXTS, SKILL_MD_MAX_BYTES,
     SKILL_ROOT_MAX_PACKAGES, SKILL_ROOT_MAX_SCANNED_ENTRIES,
 };
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 use crate::routes::memory::{
     coerce_str_list, parse_frontmatter, py_title_case, run_storage_migrations, value_as_py_str,
-    which_binary,
+    which_binary, write_text_file_atomic,
 };
 use crate::routes::{sha256_hex, sort_json_value};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const PACKAGE_SIDECAR_MAX_BYTES: usize = 4_096;
 
 pub(super) enum SkillReadOutcome {
     Ok(Map<String, Value>),
@@ -26,23 +30,19 @@ pub(super) enum SkillReadOutcome {
 fn read_package_sidecars(package_dir: &Path) -> (String, Option<Map<String, Value>>) {
     let mut catalog_id = String::new();
     let marker = package_dir.join(".catalog_id");
-    if marker.is_file() {
-        if let Ok(raw) = fs::read_to_string(&marker) {
-            let trimmed = raw.trim();
-            if trimmed.chars().count() <= 128 {
-                catalog_id = trimmed.to_owned();
-            }
+    if let Ok(raw) = read_regular_nofollow_to_string_bounded(&marker, PACKAGE_SIDECAR_MAX_BYTES) {
+        let trimmed = raw.trim();
+        if trimmed.chars().count() <= 128 {
+            catalog_id = trimmed.to_owned();
         }
     }
     let mut origin = None;
     let origin_path = package_dir.join(".skill-origin.json");
-    if let Ok(meta) = fs::symlink_metadata(&origin_path) {
-        if meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= 4_096 {
-            if let Ok(raw) = fs::read_to_string(&origin_path) {
-                if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) {
-                    origin = Some(parsed);
-                }
-            }
+    if let Ok(raw) =
+        read_regular_nofollow_to_string_bounded(&origin_path, PACKAGE_SIDECAR_MAX_BYTES)
+    {
+        if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) {
+            origin = Some(parsed);
         }
     }
     (catalog_id, origin)
@@ -82,13 +82,8 @@ pub(super) fn read_skill_package_record_with_metadata(
     owner_user_id: i64,
     metadata: SkillMetadataRead,
 ) -> SkillReadOutcome {
-    let Ok(link_meta) = fs::symlink_metadata(skill_md) else {
-        return SkillReadOutcome::Skip;
-    };
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return SkillReadOutcome::Skip;
-    }
-    let Ok(text) = fs::read_to_string(skill_md) else {
+    let Ok(text) = read_regular_nofollow_to_string_bounded(skill_md, SKILL_MD_MAX_BYTES as usize)
+    else {
         return SkillReadOutcome::Skip;
     };
     let parse_native = || {
@@ -104,23 +99,21 @@ pub(super) fn read_skill_package_record_with_metadata(
     if !matches!(meta.get("allow_implicit_invocation"), Some(Value::Bool(_))) {
         let agents = package_dir.join("agents");
         let sidecar = agents.join("openai.yaml");
-        if fs::symlink_metadata(&agents).is_ok_and(|entry| entry.is_dir())
-            && fs::symlink_metadata(&sidecar).is_ok_and(|entry| entry.is_file())
+        if fs::symlink_metadata(&agents)
+            .is_ok_and(|entry| !entry.file_type().is_symlink() && entry.is_dir())
         {
-            let Ok(file) = fs::File::open(&sidecar) else {
-                return SkillReadOutcome::Skip;
-            };
-            let mut raw = String::new();
-            if file
-                .take(SKILL_MD_MAX_BYTES + 1)
-                .read_to_string(&mut raw)
-                .is_err()
-                || raw.len() as u64 > SKILL_MD_MAX_BYTES
-            {
-                return SkillReadOutcome::Skip;
-            }
-            if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
-                meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
+            match read_regular_nofollow_to_string_bounded(&sidecar, SKILL_MD_MAX_BYTES as usize) {
+                Ok(raw) => {
+                    if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
+                        meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
+                    }
+                }
+                Err(
+                    BoundedReadError::NotFound
+                    | BoundedReadError::Symlink
+                    | BoundedReadError::NotRegularFile,
+                ) => {}
+                Err(_) => return SkillReadOutcome::Skip,
             }
         }
     }
@@ -573,18 +566,7 @@ pub(super) fn list_skill_files(package_dir: &Path) -> Vec<Value> {
 pub(super) use tofu_contracts::py_compat::py_truthy;
 
 fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let suffix = crate::routes::random_hex(8).unwrap_or_else(|_| "0".to_owned());
-    let tmp = parent.join(format!(
-        ".{}.tmp.{suffix}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("skill"),
-    ));
-    fs::write(&tmp, content.as_bytes())?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_text_file_atomic(path, content, true)
 }
 
 pub(crate) enum SkillToggleError {
@@ -679,8 +661,14 @@ pub(super) fn toggle_skill_record(
         .and_then(Value::as_str)
         .unwrap_or("project");
     let filepath = Path::new(filepath_str);
-    check_skill_instruction_file(filepath)?;
-    let text = fs::read_to_string(filepath).map_err(SkillToggleError::Io)?;
+    let text = read_regular_nofollow_to_string_bounded(filepath, SKILL_MD_MAX_BYTES as usize)
+        .map_err(|error| match error {
+            BoundedReadError::NotFound
+            | BoundedReadError::Symlink
+            | BoundedReadError::NotRegularFile => SkillToggleError::NotFound,
+            BoundedReadError::TooLarge { .. } => SkillToggleError::Unavailable,
+            BoundedReadError::Io(err) => SkillToggleError::Io(err),
+        })?;
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
     if lines.is_empty() && !text.is_empty() {
         lines.push(text.clone());
@@ -751,17 +739,465 @@ pub(super) fn toggle_skill_record(
     Ok(sort_json_value(&Value::Object(updated)))
 }
 
+fn copy_regular_file_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
+    let mut reader = open_regular_nofollow(source).map_err(|err| match err {
+        BoundedReadError::NotFound => {
+            std::io::Error::new(std::io::ErrorKind::NotFound, err.to_string())
+        }
+        BoundedReadError::Symlink | BoundedReadError::NotRegularFile => {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
+        }
+        BoundedReadError::TooLarge { .. } => {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+        }
+        BoundedReadError::Io(io_err) => io_err,
+    })?;
+    #[cfg(unix)]
+    let mut writer = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let fd = open(
+            target,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    if let Err(err) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(target);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
+    let src_type = fs::symlink_metadata(src)?.file_type();
+    if src_type.is_symlink() || !src_type.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to copy symlink or non-directory skill package root",
+        ));
+    }
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let source = entry.path();
         let target = dst.join(entry.file_name());
-        let meta = fs::symlink_metadata(entry.path())?;
-        if meta.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
+        let file_type = fs::symlink_metadata(&source)?.file_type();
+        if file_type.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to copy symlink in skill package",
+            ));
+        }
+        if file_type.is_dir() {
+            copy_dir_recursive(&source, &target)?;
+        } else if !file_type.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to copy non-regular file in skill package",
+            ));
         } else {
-            fs::copy(entry.path(), &target)?;
+            copy_regular_file_exclusive(&source, &target)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn assert_nonblocking_fifo<F>(fifo: &Path, label: &str, f: F)
+    where
+        F: FnOnce() -> bool + Send + 'static,
+    {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed for {label}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(passed) => assert!(passed, "{label} did not reject FIFO as expected"),
+            Err(_) => {
+                let _ = open(
+                    fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn sidecars_reject_symlink_oversized_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&pkg).unwrap();
+        let real_cat = tmp.path().join("real_cat");
+        fs::write(&real_cat, "cat-42\n").unwrap();
+        let real_origin = tmp.path().join("real_origin.json");
+        fs::write(&real_origin, r#"{"source_registry":"hub"}"#).unwrap();
+
+        fs::copy(&real_cat, pkg.join(".catalog_id")).unwrap();
+        fs::copy(&real_origin, pkg.join(".skill-origin.json")).unwrap();
+        let (cid, origin) = read_package_sidecars(&pkg);
+        assert_eq!(cid, "cat-42");
+        assert_eq!(
+            origin
+                .as_ref()
+                .and_then(|o| o.get("source_registry"))
+                .and_then(Value::as_str),
+            Some("hub")
+        );
+
+        let big_pkg = tmp.path().join("big_pkg");
+        fs::create_dir_all(&big_pkg).unwrap();
+        fs::write(
+            big_pkg.join(".catalog_id"),
+            format!("{}cat-42", " ".repeat(4_097)),
+        )
+        .unwrap();
+        let o_prefix = r#"{"source_registry":"hub","pad":""#;
+        let o_suffix = r#""}"#;
+        fs::write(
+            big_pkg.join(".skill-origin.json"),
+            format!(
+                "{o_prefix}{}{o_suffix}",
+                "a".repeat(4_097 - o_prefix.len() - o_suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_package_sidecars(&big_pkg), (String::new(), None));
+
+        #[cfg(unix)]
+        {
+            let link_pkg = tmp.path().join("link_pkg");
+            fs::create_dir_all(&link_pkg).unwrap();
+            std::os::unix::fs::symlink(&real_cat, link_pkg.join(".catalog_id")).unwrap();
+            std::os::unix::fs::symlink(&real_origin, link_pkg.join(".skill-origin.json")).unwrap();
+            assert_eq!(read_package_sidecars(&link_pkg), (String::new(), None));
+
+            let fifo_pkg = tmp.path().join("fifo_pkg");
+            fs::create_dir_all(&fifo_pkg).unwrap();
+            let fifo_cat = fifo_pkg.join(".catalog_id");
+            let pkg_bg = fifo_pkg.clone();
+            assert_nonblocking_fifo(&fifo_cat, "sidecar .catalog_id", move || {
+                read_package_sidecars(&pkg_bg).0.is_empty()
+            });
+            fs::remove_file(&fifo_cat).unwrap();
+            let fifo_origin = fifo_pkg.join(".skill-origin.json");
+            let pkg_bg = fifo_pkg.clone();
+            assert_nonblocking_fifo(&fifo_origin, "sidecar .skill-origin.json", move || {
+                read_package_sidecars(&pkg_bg).1.is_none()
+            });
+        }
+    }
+
+    #[test]
+    fn skill_record_and_openai_yaml_reject_symlink_oversized_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let valid_md = "---\nname: Demo\nenabled: true\n---\n\nbody\n";
+        let valid_yaml = "policy:\n  allow_implicit_invocation: false\n";
+
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(pkg.join("agents")).unwrap();
+        let md = pkg.join("SKILL.md");
+        fs::write(&md, valid_md).unwrap();
+        let yaml = pkg.join("agents/openai.yaml");
+        fs::write(&yaml, valid_yaml).unwrap();
+        let SkillReadOutcome::Ok(rec) =
+            read_skill_package_record(&data, &md, "project", &pkg, "demo", 1)
+        else {
+            panic!("valid skill package should load");
+        };
+        assert_eq!(
+            rec.get("allow_implicit_invocation"),
+            Some(&Value::Bool(false))
+        );
+
+        let big_pkg = tmp.path().join("big_md");
+        fs::create_dir_all(&big_pkg).unwrap();
+        let big_md = big_pkg.join("SKILL.md");
+        fs::write(
+            &big_md,
+            format!("{valid_md}{}", "x".repeat(SKILL_MD_MAX_BYTES as usize + 1)),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_skill_package_record(&data, &big_md, "project", &big_pkg, "demo", 1),
+            SkillReadOutcome::Skip
+        ));
+
+        let big_yaml_pkg = tmp.path().join("big_yaml");
+        fs::create_dir_all(big_yaml_pkg.join("agents")).unwrap();
+        let by_md = big_yaml_pkg.join("SKILL.md");
+        fs::write(&by_md, valid_md).unwrap();
+        fs::write(
+            big_yaml_pkg.join("agents/openai.yaml"),
+            format!(
+                "{valid_yaml}{}",
+                " ".repeat(SKILL_MD_MAX_BYTES as usize + 1)
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_skill_package_record(&data, &by_md, "project", &big_yaml_pkg, "demo", 1),
+            SkillReadOutcome::Skip
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_md = tmp.path().join("SKILL-link.md");
+            std::os::unix::fs::symlink(&md, &link_md).unwrap();
+            assert!(matches!(
+                read_skill_package_record(&data, &link_md, "project", &pkg, "demo", 1),
+                SkillReadOutcome::Skip
+            ));
+
+            let link_yaml_pkg = tmp.path().join("link_yaml");
+            fs::create_dir_all(link_yaml_pkg.join("agents")).unwrap();
+            let ly_md = link_yaml_pkg.join("SKILL.md");
+            fs::write(&ly_md, valid_md).unwrap();
+            std::os::unix::fs::symlink(&yaml, link_yaml_pkg.join("agents/openai.yaml")).unwrap();
+            let SkillReadOutcome::Ok(rec) =
+                read_skill_package_record(&data, &ly_md, "project", &link_yaml_pkg, "demo", 1)
+            else {
+                panic!("symlinked openai.yaml must be ignored rather than followed");
+            };
+            assert_eq!(
+                rec.get("allow_implicit_invocation"),
+                Some(&Value::Bool(true))
+            );
+
+            let fifo_md = tmp.path().join("SKILL.fifo");
+            let data_bg = data.clone();
+            let pkg_bg = pkg.clone();
+            let fifo_bg = fifo_md.clone();
+            assert_nonblocking_fifo(&fifo_md, "SKILL.md", move || {
+                matches!(
+                    read_skill_package_record(&data_bg, &fifo_bg, "project", &pkg_bg, "demo", 1),
+                    SkillReadOutcome::Skip
+                )
+            });
+
+            let fifo_yaml_pkg = tmp.path().join("fifo_yaml");
+            fs::create_dir_all(fifo_yaml_pkg.join("agents")).unwrap();
+            let fy_md = fifo_yaml_pkg.join("SKILL.md");
+            fs::write(&fy_md, valid_md).unwrap();
+            let fifo_yaml = fifo_yaml_pkg.join("agents/openai.yaml");
+            let data_bg = data.clone();
+            let pkg_bg = fifo_yaml_pkg.clone();
+            assert_nonblocking_fifo(&fifo_yaml, "agents/openai.yaml", move || {
+                matches!(
+                    read_skill_package_record(&data_bg, &fy_md, "project", &pkg_bg, "demo", 1),
+                    SkillReadOutcome::Ok(rec)
+                        if rec.get("allow_implicit_invocation") == Some(&Value::Bool(true))
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn write_text_atomic_and_toggle_enforce_mode_cleanup_and_nofollow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("SKILL.md");
+        write_text_atomic(&target, "hello\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "write_text_atomic must use mode 0600");
+        }
+
+        let fail_dir = tmp.path().join("fail");
+        let occupied = fail_dir.join("occupied");
+        fs::create_dir_all(&occupied).unwrap();
+        assert!(write_text_atomic(&occupied, "nope").is_err());
+        let entries: Vec<String> = fs::read_dir(&fail_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["occupied".to_owned()]);
+
+        let data = tmp.path().join("data");
+        let pkg = tmp.path().join("pkg");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        let md = pkg.join("SKILL.md");
+        fs::write(&md, "---\nname: Toggle\nenabled: true\n---\n\nbody\n").unwrap();
+        let mut skill = Map::new();
+        skill.insert("id".to_owned(), Value::String("toggle".to_owned()));
+        skill.insert("enabled".to_owned(), Value::Bool(true));
+        skill.insert("scope".to_owned(), Value::String("project".to_owned()));
+        skill.insert(
+            "filepath".to_owned(),
+            Value::String(md.to_string_lossy().into_owned()),
+        );
+        skill.insert(
+            "package_dir".to_owned(),
+            Value::String(pkg.to_string_lossy().into_owned()),
+        );
+        let toggled =
+            toggle_skill_record(&data, &skill, 1, Some(false), SkillMetadataRead::Standard)
+                .ok()
+                .expect("toggle succeeds");
+        assert_eq!(toggled["enabled"], Value::Bool(false));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&md).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "toggled SKILL.md must stay 0600");
+        }
+
+        let big_md = pkg.join("BIG.md");
+        fs::write(
+            &big_md,
+            format!(
+                "---\nname: Big\n---\n{}",
+                "x".repeat(SKILL_MD_MAX_BYTES as usize + 1)
+            ),
+        )
+        .unwrap();
+        skill.insert(
+            "filepath".to_owned(),
+            Value::String(big_md.to_string_lossy().into_owned()),
+        );
+        assert!(matches!(
+            toggle_skill_record(&data, &skill, 1, None, SkillMetadataRead::Standard),
+            Err(SkillToggleError::Unavailable)
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_md = pkg.join("LINK.md");
+            std::os::unix::fs::symlink(&md, &link_md).unwrap();
+            skill.insert(
+                "filepath".to_owned(),
+                Value::String(link_md.to_string_lossy().into_owned()),
+            );
+            assert!(matches!(
+                toggle_skill_record(&data, &skill, 1, None, SkillMetadataRead::Standard),
+                Err(SkillToggleError::NotFound)
+            ));
+
+            let fifo_md = pkg.join("FIFO.md");
+            let mut fifo_skill = skill.clone();
+            fifo_skill.insert(
+                "filepath".to_owned(),
+                Value::String(fifo_md.to_string_lossy().into_owned()),
+            );
+            let data_bg = data.clone();
+            assert_nonblocking_fifo(&fifo_md, "toggle_skill_record", move || {
+                matches!(
+                    toggle_skill_record(
+                        &data_bg,
+                        &fifo_skill,
+                        1,
+                        None,
+                        SkillMetadataRead::Standard
+                    ),
+                    Err(SkillToggleError::NotFound)
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn copy_dir_recursive_copies_regular_tree_and_rejects_symlinks_fifos_and_existing_dst() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("SKILL.md"), "root").unwrap();
+        fs::write(src.join("nested/note.txt"), "leaf").unwrap();
+
+        let dst = tmp.path().join("dst");
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("SKILL.md")).unwrap(), "root");
+        assert_eq!(
+            fs::read_to_string(dst.join("nested/note.txt")).unwrap(),
+            "leaf"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(dst.join("SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "copied file must be created 0600");
+        }
+
+        let err = copy_dir_recursive(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let err =
+            copy_regular_file_exclusive(&src.join("SKILL.md"), &dst.join("SKILL.md")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        #[cfg(unix)]
+        {
+            let secret = tmp.path().join("secret.txt");
+            fs::write(&secret, "top-secret").unwrap();
+
+            let file_link_src = tmp.path().join("file_link_src");
+            fs::create_dir_all(&file_link_src).unwrap();
+            std::os::unix::fs::symlink(&secret, file_link_src.join("leak.txt")).unwrap();
+            let err = copy_dir_recursive(&file_link_src, &tmp.path().join("out_fl")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!tmp.path().join("out_fl/leak.txt").exists());
+
+            let ext_dir = tmp.path().join("ext_dir");
+            fs::create_dir_all(&ext_dir).unwrap();
+            fs::write(ext_dir.join("x.txt"), "x").unwrap();
+            let dir_link_src = tmp.path().join("dir_link_src");
+            fs::create_dir_all(&dir_link_src).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, dir_link_src.join("sub")).unwrap();
+            let err = copy_dir_recursive(&dir_link_src, &tmp.path().join("out_dl")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let root_link = tmp.path().join("root_link");
+            std::os::unix::fs::symlink(&src, &root_link).unwrap();
+            let err = copy_dir_recursive(&root_link, &tmp.path().join("out_rl")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let dst_link = tmp.path().join("dst_link");
+            std::os::unix::fs::symlink(&ext_dir, &dst_link).unwrap();
+            let err = copy_dir_recursive(&src, &dst_link).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+            let fifo_src = tmp.path().join("fifo_src");
+            fs::create_dir_all(&fifo_src).unwrap();
+            let fifo = fifo_src.join("pipe");
+            let fifo_dst = tmp.path().join("out_fifo");
+            assert_nonblocking_fifo(&fifo, "copy_dir_recursive", move || {
+                copy_dir_recursive(&fifo_src, &fifo_dst)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::InvalidInput)
+            });
+        }
+    }
 }

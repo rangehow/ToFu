@@ -3,6 +3,7 @@
 use super::discovery::find_skill;
 use super::{decode_proxy_path_arg, PERSONAL_USER_ID};
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::memory::coerce_str_list;
 use crate::routes::{
     parse_json_body, query_param, require_owner_id, update_json_file_atomic, v4_bad_request,
@@ -13,7 +14,6 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) fn norm_skill_id_for_vault(skill_id: &str) -> String {
@@ -60,7 +60,8 @@ pub(super) struct VaultMeta {
 
 fn read_vault_entries(data_dir: &Path) -> Vec<VaultMeta> {
     let path = vault_store_path(data_dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    else {
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
@@ -196,7 +197,7 @@ fn delete_vault_entries_for_names(data_dir: &Path, target_names: &[String]) -> R
     #[cfg(unix)]
     if removed > 0 {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600));
     }
     Ok(removed)
 }
@@ -561,5 +562,90 @@ pub(super) async fn handle_env_delete(
             path,
             request_id,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_vault_entries_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        assert!(read_vault_entries(&data).is_empty());
+
+        let normal = vault_store_path(&data);
+        std::fs::write(
+            &normal,
+            r#"{"version":1,"entries":{"skill.u1.demo.api_key":{"hint":"****1234","ct":"enc"}}}"#,
+        )
+        .unwrap();
+        let entries = read_vault_entries(&data);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "skill.u1.demo.api_key");
+        assert_eq!(entries[0].hint, "****1234");
+        assert!(entries[0].has_ct);
+
+        let big_data = tmp.path().join("big");
+        std::fs::create_dir_all(big_data.join("config")).unwrap();
+        let prefix = r#"{"version":1,"entries":{"skill.u1.demo.api_key":{"hint":"****","ct":"enc"}},"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(
+            vault_store_path(&big_data),
+            format!("{prefix}{pad}{suffix}"),
+        )
+        .unwrap();
+        assert!(
+            read_vault_entries(&big_data).is_empty(),
+            "oversized vault must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            std::fs::create_dir_all(link_data.join("config")).unwrap();
+            std::os::unix::fs::symlink(&normal, vault_store_path(&link_data)).unwrap();
+            assert!(
+                read_vault_entries(&link_data).is_empty(),
+                "symlinked vault must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_vault_entries_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("fifo");
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        let fifo = vault_store_path(&data);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let data_bg = data.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_vault_entries(&data_bg).is_empty());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(empty) => assert!(empty, "FIFO vault must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("read_vault_entries blocked on FIFO");
+            }
+        }
     }
 }

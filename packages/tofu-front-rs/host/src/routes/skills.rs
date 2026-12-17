@@ -27,6 +27,7 @@ use self::discovery::{
 pub(super) use self::discovery::{toggle_memory_skill_package, SkillToggleError};
 use self::vault::{clear_skill_vault_env, handle_env_delete, handle_env_list, handle_env_put};
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::memory::memory_fs_mutex;
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
@@ -349,7 +350,10 @@ fn skill_scan_dirs(
                 let plugin_dir = entry.path();
                 let manifest_file =
                     plugin_dir.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME);
-                let Ok(text) = fs::read_to_string(&manifest_file) else {
+                let Ok(text) = read_regular_nofollow_to_string_bounded(
+                    &manifest_file,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                ) else {
                     continue;
                 };
                 let Ok(manifest) =
@@ -1114,4 +1118,107 @@ async fn handle_install(
             Ok(Err(install_zip::Error::Unavailable)) | Err(_) => unavailable(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID_MANIFEST: &str = r#"[plugin]
+id = "demo-plugin"
+name = "Demo Plugin"
+version = "0.1.0"
+api_version = 1
+
+[skills]
+paths = ["skills"]
+"#;
+
+    #[test]
+    fn skill_scan_dirs_rejects_symlink_and_oversized_plugin_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        let normal_proj = tmp.path().join("normal");
+        let normal_plugin = normal_proj.join("plugins/demo");
+        fs::create_dir_all(normal_plugin.join("skills")).unwrap();
+        let normal_manifest =
+            normal_plugin.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME);
+        fs::write(&normal_manifest, VALID_MANIFEST).unwrap();
+        let dirs = skill_scan_dirs(&data, normal_proj.to_str(), 1);
+        assert!(dirs.iter().any(|(p, _)| p == &normal_plugin.join("skills")));
+
+        let big_proj = tmp.path().join("big");
+        let big_plugin = big_proj.join("plugins/demo");
+        fs::create_dir_all(big_plugin.join("skills")).unwrap();
+        fs::write(
+            big_plugin.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME),
+            format!(
+                "{VALID_MANIFEST}\n# {}\n",
+                "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1)
+            ),
+        )
+        .unwrap();
+        let big_dirs = skill_scan_dirs(&data, big_proj.to_str(), 1);
+        assert!(!big_dirs
+            .iter()
+            .any(|(p, _)| p == &big_plugin.join("skills")));
+
+        #[cfg(unix)]
+        {
+            let link_proj = tmp.path().join("link");
+            let link_plugin = link_proj.join("plugins/demo");
+            fs::create_dir_all(link_plugin.join("skills")).unwrap();
+            std::os::unix::fs::symlink(
+                &normal_manifest,
+                link_plugin.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME),
+            )
+            .unwrap();
+            let link_dirs = skill_scan_dirs(&data, link_proj.to_str(), 1);
+            assert!(!link_dirs
+                .iter()
+                .any(|(p, _)| p == &link_plugin.join("skills")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_scan_dirs_rejects_fifo_plugin_manifest_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let proj = tmp.path().join("fifo");
+        let plugin = proj.join("plugins/demo");
+        fs::create_dir_all(plugin.join("skills")).unwrap();
+        let fifo = plugin.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let data_bg = data.clone();
+        let proj_bg = proj.clone();
+        let expected_skills = plugin.join("skills");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dirs = skill_scan_dirs(&data_bg, proj_bg.to_str(), 1);
+            let _ = tx.send(!dirs.iter().any(|(p, _)| p == &expected_skills));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(skipped) => assert!(skipped, "FIFO plugin manifest must be rejected"),
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+                panic!("skill_scan_dirs blocked on FIFO plugin manifest");
+            }
+        }
+    }
 }

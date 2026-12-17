@@ -9,6 +9,7 @@
 //! columns using model routing.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::fernet::{
     mark_model_routing_secrets_changed, open_bound_secret, seal_bound_secret,
 };
@@ -530,10 +531,13 @@ async fn handle_provider_probe_cells_status(
     }
 
     let cache_path = probe_cache_path(&routes.config_dir(), &cache_key);
-    let read_result = crate::spawn_blocking(move || std::fs::read_to_string(&cache_path)).await;
+    let read_result = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&cache_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await;
     let raw_cached = match read_result {
         Ok(Ok(text)) => serde_json::from_str::<Value>(&text).ok(),
-        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(Err(BoundedReadError::NotFound)) => None,
         _ => {
             return Some(v4_conditional_read_response(
                 method,
@@ -1086,4 +1090,121 @@ async fn handle_replace_credential_secret(
         }),
         request_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::local_admin_context;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    struct StubStore;
+    impl ApiStoragePort for StubStore {
+        fn query(&self, _: &str, _: &Map<String, Value>) -> Result<Value, RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _: &str,
+            _: &Map<String, Value>,
+            _: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({}))
+        }
+    }
+
+    async fn read_probe_status(routes: &NativeRoutes, provider_id: &str) -> Value {
+        let principal = local_admin_context();
+        let path = format!("/api/v4/providers/{provider_id}/probe-cells/status");
+        let resp = handle_provider_probe_cells_status(
+            routes,
+            &Method::GET,
+            &path,
+            provider_id,
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-probe-test",
+        )
+        .await
+        .expect("probe status response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn probe_cache_read_rejects_symlink_and_oversized_and_preserves_normal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir().join("probe_cache")).unwrap();
+
+        let missing = read_probe_status(&routes, "prov-test-missing").await;
+        assert_eq!(missing["data"]["status"], "none");
+
+        let ok_id = "prov-test-normal";
+        let ok_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, ok_id));
+        std::fs::write(
+            &ok_path,
+            r#"{"status":"done","probe_schema_version":2,"cells":{}}"#,
+        )
+        .unwrap();
+        let ok_body = read_probe_status(&routes, ok_id).await;
+        assert_eq!(ok_body["data"]["status"], "done");
+
+        let big_id = "prov-test-big";
+        let big_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, big_id));
+        let prefix = r#"{"status":"done","probe_schema_version":2,"cells":{},"pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&big_path, format!("{prefix}{pad}{suffix}")).unwrap();
+        let big_body = read_probe_status(&routes, big_id).await;
+        assert_eq!(big_body["data"]["status"], "none");
+
+        #[cfg(unix)]
+        {
+            let link_id = "prov-test-link";
+            let link_path = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, link_id));
+            std::os::unix::fs::symlink(&ok_path, &link_path).unwrap();
+            let link_body = read_probe_status(&routes, link_id).await;
+            assert_eq!(link_body["data"]["status"], "none");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_cache_read_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(StubStore)).with_data_dir(tmp.path());
+        std::fs::create_dir_all(routes.config_dir().join("probe_cache")).unwrap();
+        let fifo_id = "prov-test-fifo";
+        let fifo = probe_cache_path(&routes.config_dir(), &probe_cache_key(1, fifo_id));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let routes_bg = Arc::clone(&routes);
+        let task = tokio::spawn(async move { read_probe_status(&routes_bg, fifo_id).await });
+        match tokio::time::timeout(Duration::from_secs(2), task).await {
+            Ok(joined) => {
+                let body = joined.unwrap();
+                assert_eq!(body["data"]["status"], "none");
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                panic!("handle_provider_probe_cells_status blocked on FIFO");
+            }
+        }
+    }
 }

@@ -165,13 +165,11 @@ impl LifecycleManager {
         };
         let previous = Self::worker(s);
         let spawned = previous.f64_of("spawnedAt");
-        let data_dir = previous.get("dataDirectory").filter(|_| {
-            previous.i64_of("pid") == Some(pid)
-                && previous
-                    .i64_of("processStartTime")
-                    .zip(status.i64_of("processStartTime"))
-                    .is_none_or(|(before, after)| before == after)
-        });
+        let same_worker = previous.i64_of("pid") == Some(pid)
+            && previous
+                .i64_of("processStartTime")
+                .zip(status.i64_of("processStartTime"))
+                .is_none_or(|(before, after)| before == after);
         let host = if status.str_of("host").is_empty() {
             hostname()
         } else {
@@ -183,7 +181,8 @@ impl LifecycleManager {
                 "pid": pid, "host": host,
                 "processStartTime": status.get("processStartTime"), "processCwd": status.get("processCwd"),
                 "spawnedAt": if spawned > 0.0 { spawned } else { now() },
-                "dataDirectory": data_dir,
+                "dataDirectory": previous.get("dataDirectory").filter(|_| same_worker),
+                "storageSelectionSha256": previous.get("storageSelectionSha256").filter(|_| same_worker),
             }),
         );
         if !source.is_empty() {

@@ -4072,6 +4072,93 @@
     }
 
     #[test]
+    fn unsealed_checkpoint_holds_the_old_unlink_until_the_successor_barrier() {
+        let (vfs, mut engine) = initialized_simulated_engine();
+        engine.commit(b"first").unwrap();
+        engine.checkpoint_indexed().unwrap();
+        drop(engine);
+        let mut engine = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+        engine.commit(b"second").unwrap();
+        vfs.arm_fault(None).unwrap();
+        let snapshot = generation_snapshot(&mut engine);
+        // ENOENT does not prove the deletion survived a crash. The empty
+        // successor will publish that same directory before CONTROL advances.
+        assert_eq!(vfs.trace().unwrap(), vec![Operation::RemoveFile]);
+        assert!(!engine.wal_retirement.ready_for_rotation().unwrap());
+        let outcome = encode_rotation_segments(&snapshot);
+        assert_eq!(engine.finish_rotation_checkpoint(snapshot, outcome).unwrap(), 2);
+        assert!(engine.wal_retirement.ready_for_rotation().unwrap());
+        let durable = Arc::new(vfs.fork_durable().unwrap());
+        let reopened = Engine::open_with_vfs(Path::new("/data"), durable).unwrap();
+        assert_eq!(reopened.state.checkpoint_sequence, 2);
+        assert_eq!(reopened.transaction_at(1).unwrap().unwrap().envelope.inline_payload, b"first");
+        assert_eq!(reopened.transaction_at(2).unwrap().unwrap().envelope.inline_payload, b"second");
+    }
+
+    #[test]
+    fn successor_barrier_covers_visible_and_unsynced_retirements_across_faults() {
+        let home = Path::new("/data");
+        let old = crate::wal::active_log_path(home, 1).unwrap();
+        let (seed, mut db) = initialized_simulated_engine();
+        // Leave generation one for the next open to retire.
+        let registration = db.wal_retirement.register_worker().unwrap();
+        db.commit(b"first").unwrap();
+        db.checkpoint_indexed().unwrap();
+        db.commit(b"second").unwrap();
+        drop(db);
+        drop(registration);
+        let setup = |already_unlinked| {
+            let vfs = Arc::new(seed.fork_durable().unwrap());
+            if already_unlinked {
+                vfs.remove_file(&old).unwrap(); // Simulate process death before directory sync.
+            }
+            let db = Engine::open_with_vfs(home, vfs.clone()).unwrap();
+            assert!(vfs.durable_file(&old).unwrap().is_some());
+            vfs.arm_fault(None).unwrap();
+            (vfs, db)
+        };
+        for missing in [false, true] {
+            let (vfs, mut db) = setup(missing);
+            assert_eq!(db.checkpoint_indexed().unwrap(), 2);
+            let trace = vfs.trace().unwrap();
+            // Serial VFS publishes the successor last, immediately before CONTROL.
+            let control = trace.iter().rposition(|op| *op == Operation::Write).unwrap();
+            let create = trace[..control].iter().rposition(|op| *op == Operation::Open).unwrap();
+            assert!(trace[create..control].contains(&Operation::SyncAll));
+            assert!(trace[create..control].contains(&Operation::SyncDirectory));
+            for (index, op) in trace[..=control].iter().enumerate() {
+                let mut actions = vec![FaultAction::ErrorBefore(io::ErrorKind::PermissionDenied)];
+                match op {
+                    Operation::SyncDirectory | Operation::SyncAll => actions.push(FaultAction::DropSync),
+                    Operation::Write => actions.push(FaultAction::ShortWrite(1)),
+                    _ => {}
+                }
+                for action in actions {
+                    let (vfs, mut db) = setup(missing);
+                    vfs.arm_fault(Some(FaultRule { operation_number: index as u64 + 1, action })).unwrap();
+                    let result = db.checkpoint_indexed();
+                    assert_eq!(vfs.trace().unwrap().get(index), Some(op));
+                    if (create..control).contains(&index) && matches!(action, FaultAction::ErrorBefore(_)) {
+                        assert!(result.is_err());
+                        assert!(!db.wal_retirement.ready_for_rotation().unwrap());
+                    }
+                    let durable = Arc::new(vfs.fork_durable().unwrap());
+                    let mut recovered = Engine::open_with_vfs(home, durable.clone()).unwrap();
+                    assert_eq!(recovered.state.durable_sequence, 2);
+                    assert_eq!(recovered.transaction_at(1).unwrap().unwrap().envelope.inline_payload, b"first");
+                    assert_eq!(recovered.transaction_at(2).unwrap().unwrap().envelope.inline_payload, b"second");
+                    if result.is_ok() {
+                        assert_eq!(recovered.state.checkpoint_sequence, 2);
+                    } else {
+                        assert_eq!(recovered.checkpoint_indexed().unwrap(), 2);
+                    }
+                    assert!(durable.durable_file(&old).unwrap().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wal_retirement_is_one_slot_and_failure_blocks_the_next_checkpoint() {
         let (vfs, mut engine) = initialized_simulated_engine();
         let registration = engine.wal_retirement.register_worker().unwrap();

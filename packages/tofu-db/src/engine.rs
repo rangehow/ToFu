@@ -4454,11 +4454,17 @@ impl Engine {
                     io::Error::new(io::ErrorKind::InvalidData, "WAL generation overflow")
                 })?
         };
-        // The next publication may retire one more WAL only after its
-        // predecessor has been reclaimed. Failed cleanup defers checkpointing.
-        if !self.rotation_driver_attached || !self.blocks.background_packer_running() {
-            self.wal_retirement.reclaim()?;
-        }
+        // An unsealed manual install always publishes an empty successor.
+        // Leave the slot occupied until its directory barrier covers this
+        // unlink. A sealed install keeps its successor and has no such barrier.
+        let pending_unlink = if !self.rotation_driver_attached && self.state.sealed_log.is_none() {
+            self.wal_retirement.unlink_before_successor()?
+        } else {
+            if !self.rotation_driver_attached || !self.blocks.background_packer_running() {
+                self.wal_retirement.reclaim()?;
+            }
+            None
+        };
         // A partial encoder is only a cache of WAL-owned bytes. Complete its
         // bounded segment before the covered prefix moves out.
         if self.history_preparation.is_some() {
@@ -4503,6 +4509,7 @@ impl Engine {
                 vfs: Arc::clone(&self.vfs),
                 sealed_log: self.state.sealed_log.clone(),
                 next_active_log_generation,
+                pending_unlink,
                 sealed_predecessor_wal,
                 checkpoint_batch_bytes: self.checkpoint_materialize_batch_bytes,
                 // Only the sealed path builds the manifest off-authority.
@@ -4610,6 +4617,7 @@ impl Engine {
             unstaged_history_bytes: _,
             parent_hash: _,
             history_manifest_segments,
+            pending_unlink,
             ..
         } = *snapshot;
         debug_assert!(staged_history_transactions <= covered.len());
@@ -4669,6 +4677,9 @@ impl Engine {
             &self.present_history_pages(),
             writes,
         )?;
+        if let Some(unlink) = pending_unlink {
+            self.wal_retirement.confirm_unlink(unlink, &next_wal)?;
+        }
         let previous_wal_generation = self.state.active_log_generation;
         let next =
             ControlState {
@@ -5467,6 +5478,7 @@ pub(crate) struct PreparedRotationCheckpoint {
     data_dir: std::path::PathBuf,
     vfs: Arc<dyn crate::vfs::Vfs>,
     next_active_log_generation: u64,
+    pending_unlink: Option<crate::wal_retirement::UnlinkedWal>,
     sealed_log: Option<crate::control::SealedLog>,
     /// Sealed predecessor WAL detached under `rotation.prepare` so its
     /// preallocated zero-tail is trimmed off-mutex before segment encoding.

@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::authority::json_truthy;
 use crate::contract::RpcError;
+use crate::manager::content_addressed_command_id;
 
 #[derive(Clone, Debug, Default)]
 pub struct Predicate {
@@ -559,11 +560,17 @@ pub fn poll_append_request(
         "predicate_matched": predicate_matched,
         "llm_agreed": llm_agreed,
     });
-    (
-        "scheduler.poll.append".to_owned(),
+    let candidate_prefix = format!("scheduler.poll:{task_id}:{now_text}");
+    let (payload, command_id) = content_addressed_command_id(
+        "scheduler.poll.append",
+        user_id,
+        &candidate_prefix,
+        "scheduler.poll",
+        &[task_id, now_text],
         payload,
-        format!("scheduler.poll:{task_id}:{now_text}"),
-    )
+        None,
+    );
+    ("scheduler.poll.append".to_owned(), payload, command_id)
 }
 
 pub fn proactive_turn_request(task: &Value, now_text: &str) -> Result<Option<Value>, RpcError> {
@@ -605,7 +612,7 @@ pub fn proactive_turn_request(task: &Value, now_text: &str) -> Result<Option<Val
         .get("tools_config")
         .cloned()
         .unwrap_or_else(|| Value::String("{}".to_owned()));
-    Ok(Some(json!({
+    let payload = json!({
         "target_conv_id": target,
         "user_message": {
             "role": "user",
@@ -616,8 +623,22 @@ pub fn proactive_turn_request(task: &Value, now_text: &str) -> Result<Option<Val
         },
         "tools_config": tools,
         "user_id": user_id,
-        "command_id": format!("proactive:{task_id}:{next_poll}"),
-    })))
+    });
+    let next_poll_str = next_poll.to_string();
+    let candidate_prefix = format!("proactive:{task_id}:{next_poll_str}");
+    let (mut request, command_id) = content_addressed_command_id(
+        "proactive.turn",
+        user_id,
+        &candidate_prefix,
+        "proactive",
+        &[&task_id, &next_poll_str],
+        payload,
+        None,
+    );
+    if let Some(obj) = request.as_object_mut() {
+        obj.insert("command_id".to_owned(), Value::String(command_id));
+    }
+    Ok(Some(request))
 }
 
 pub fn count_trailing_ambiguous_code_polls(rows: &[Value]) -> i64 {
@@ -837,7 +858,39 @@ pub fn reconcile_poll(
         &outcome,
         expected_status,
     );
-    let command_id = format!("{cmd_prefix}:{id_val}:{cmd_suffix}");
+    let candidate_prefix = format!("{cmd_prefix}:{id_val}:{cmd_suffix}");
+    let (update_fields, command_id) = match update_fields {
+        Some(fields) => {
+            let (fields, command_id) = content_addressed_command_id(
+                cmd_prefix,
+                user_id,
+                &candidate_prefix,
+                "scheduler.reconcile",
+                &[cmd_prefix, id_val, cmd_suffix],
+                fields,
+                None,
+            );
+            (Some(fields), command_id)
+        }
+        None => {
+            let (_, command_id) = content_addressed_command_id(
+                cmd_prefix,
+                user_id,
+                &candidate_prefix,
+                "scheduler.reconcile",
+                &[cmd_prefix, id_val, cmd_suffix],
+                json!({
+                    "id_key": id_key,
+                    "id_val": id_val,
+                    "user_id": user_id,
+                    "now": now_iso,
+                    "update_fields": Value::Null,
+                }),
+                None,
+            );
+            (None, command_id)
+        }
+    };
     json!({
         "outcome": outcome.to_json(),
         "update_fields": update_fields,
@@ -1275,7 +1328,20 @@ mod tests {
         assert_eq!(res["update_fields"]["promotion_streak"], 0);
         assert_eq!(res["update_fields"]["promoted_at"], "");
         assert_eq!(res["update_fields"]["expected_status"], "active");
-        assert_eq!(res["command_id"], "scheduler.reconcile:t-42:s1");
+        let expected_reconcile_digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.reconcile",
+            "owner_user_id": 7,
+            "payload": res["update_fields"],
+        }));
+        let reconcile_cmd = res["command_id"].as_str().unwrap();
+        assert_eq!(
+            reconcile_cmd,
+            format!(
+                "scheduler.reconcile:t-42:s1:{}",
+                &expected_reconcile_digest[..16]
+            )
+        );
+        assert_command_id_hygiene(reconcile_cmd);
 
         // No-op transition in llm tier emits null update_fields.
         let noop = reconcile_poll(
@@ -1570,7 +1636,22 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(turn["command_id"], "proactive:t1:5");
+        let expected_turn_digest = expected_envelope_digest(&json!({
+            "operation": "proactive.turn",
+            "owner_user_id": 9,
+            "payload": {
+                "target_conv_id": turn["target_conv_id"],
+                "user_message": turn["user_message"],
+                "tools_config": turn["tools_config"],
+                "user_id": turn["user_id"],
+            },
+        }));
+        let turn_cmd = turn["command_id"].as_str().unwrap();
+        assert_eq!(
+            turn_cmd,
+            format!("proactive:t1:5:{}", &expected_turn_digest[..16])
+        );
+        assert_command_id_hygiene(turn_cmd);
         assert_eq!(turn["user_message"]["_proactive"], true);
         assert!(turn["user_message"]["content"]
             .as_str()
@@ -1647,5 +1728,348 @@ mod tests {
         );
         assert_eq!(failed["started"], false);
         assert_eq!(failed["record"][1]["decision"], "act_failed");
+    }
+
+    fn expected_envelope_digest(envelope: &Value) -> String {
+        use sha2::{Digest, Sha256};
+
+        let canonical = crate::manager::format_python_sorted_json(envelope, true);
+        format!("{:x}", Sha256::digest(canonical.as_bytes()))
+    }
+
+    fn assert_command_id_hygiene(cmd_id: &str) {
+        assert!(
+            cmd_id.len() <= crate::manager::MAX_RECEIPT_COMMAND_ID_BYTES,
+            "command_id exceeded 200 bytes ({}): {cmd_id:?}",
+            cmd_id.len()
+        );
+        assert!(
+            !cmd_id.bytes().any(|b| b.is_ascii_control()),
+            "command_id contained ASCII control byte: {cmd_id:?}"
+        );
+    }
+
+    #[test]
+    fn command_id_hygiene_poll_append_request() {
+        let now = "2026-11-30T09:00:00";
+        let (op, p1, id1) = poll_append_request(
+            "t1", "skip", "quiet", "cheap", 10, "snap", "", "llm", -1, -1, 9, now,
+        );
+        let (_, _, id2) = poll_append_request(
+            "t1", "skip", "quiet", "cheap", 10, "snap", "", "llm", -1, -1, 9, now,
+        );
+        assert_eq!(op, "scheduler.poll.append");
+        assert_eq!(id1, id2);
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.poll.append",
+            "owner_user_id": 9,
+            "payload": p1,
+        }));
+        assert_eq!(id1, format!("scheduler.poll:t1:{now}:{}", &digest[..16]));
+        assert_command_id_hygiene(&id1);
+
+        let (_, _, id_diff) = poll_append_request(
+            "t1", "act", "ready", "cheap", 10, "snap", "e1", "llm", -1, -1, 9, now,
+        );
+        assert_ne!(id1, id_diff);
+
+        let (_, p_long, id_long) = poll_append_request(
+            &"p".repeat(300),
+            "skip",
+            "quiet",
+            "cheap",
+            10,
+            "snap",
+            "",
+            "llm",
+            -1,
+            -1,
+            9,
+            &"n".repeat(250),
+        );
+        assert_command_id_hygiene(&id_long);
+        assert!(id_long.starts_with("scheduler.poll:9:"));
+        assert_eq!(
+            id_long.rsplit(':').next().unwrap(),
+            expected_envelope_digest(&json!({
+                "operation": "scheduler.poll.append",
+                "owner_user_id": 9,
+                "payload": p_long,
+            }))
+        );
+
+        let (_, _, id_ctrl) = poll_append_request(
+            "t\x001", "skip", "quiet", "cheap", 10, "snap", "", "llm", -1, -1, 9, "now\n",
+        );
+        assert_command_id_hygiene(&id_ctrl);
+        assert!(id_ctrl.starts_with("scheduler.poll:9:"));
+    }
+
+    #[test]
+    fn command_id_hygiene_proactive_turn_request() {
+        let mut tools1 = Map::new();
+        tools1.insert("b".into(), json!(true));
+        tools1.insert("a".into(), json!({"y": 2, "x": 1}));
+        let mut tools2 = Map::new();
+        tools2.insert("a".into(), json!({"x": 1, "y": 2}));
+        tools2.insert("b".into(), json!(true));
+
+        let mut task1 = Map::new();
+        task1.insert("id".into(), json!("t1"));
+        task1.insert("user_id".into(), json!(9));
+        task1.insert("name".into(), json!("Watcher"));
+        task1.insert("target_conv_id".into(), json!("c1"));
+        task1.insert("command".into(), json!("Deploy"));
+        task1.insert("poll_count".into(), json!(4));
+        task1.insert("tools_config".into(), Value::Object(tools1));
+
+        let mut task2 = Map::new();
+        task2.insert("tools_config".into(), Value::Object(tools2));
+        task2.insert("poll_count".into(), json!(4));
+        task2.insert("command".into(), json!("Deploy"));
+        task2.insert("target_conv_id".into(), json!("c1"));
+        task2.insert("name".into(), json!("Watcher"));
+        task2.insert("user_id".into(), json!(9));
+        task2.insert("id".into(), json!("t1"));
+
+        let now = "2026-11-30T09:00:00";
+        let r1 = proactive_turn_request(&Value::Object(task1.clone()), now)
+            .unwrap()
+            .unwrap();
+        let r2 = proactive_turn_request(&Value::Object(task2), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1["command_id"], r2["command_id"]);
+
+        let digest = expected_envelope_digest(&json!({
+            "operation": "proactive.turn",
+            "owner_user_id": 9,
+            "payload": {
+                "target_conv_id": r1["target_conv_id"],
+                "user_message": r1["user_message"],
+                "tools_config": r1["tools_config"],
+                "user_id": r1["user_id"],
+            },
+        }));
+        assert_eq!(
+            r1["command_id"],
+            format!("proactive:t1:5:{}", &digest[..16])
+        );
+        assert_command_id_hygiene(r1["command_id"].as_str().unwrap());
+
+        task1.insert("command".into(), json!("Rollback"));
+        let r_diff = proactive_turn_request(&Value::Object(task1.clone()), now)
+            .unwrap()
+            .unwrap();
+        assert_ne!(r1["command_id"], r_diff["command_id"]);
+
+        task1.insert("id".into(), json!("x".repeat(300)));
+        let r_long = proactive_turn_request(&Value::Object(task1.clone()), now)
+            .unwrap()
+            .unwrap();
+        let long_id = r_long["command_id"].as_str().unwrap();
+        assert_command_id_hygiene(long_id);
+        assert!(long_id.starts_with("proactive:9:"));
+
+        task1.insert("id".into(), json!("t\0\r\n\x7f"));
+        let r_ctrl = proactive_turn_request(&Value::Object(task1), now)
+            .unwrap()
+            .unwrap();
+        let ctrl_id = r_ctrl["command_id"].as_str().unwrap();
+        assert_command_id_hygiene(ctrl_id);
+        assert!(ctrl_id.starts_with("proactive:9:"));
+    }
+
+    #[test]
+    fn command_id_hygiene_reconcile_poll() {
+        let pred = Predicate {
+            matched: Some(true),
+            exit_code: 0,
+            error_note: String::new(),
+        };
+        let now = "2026-11-30T09:00:00";
+        let r1 = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            Some("active"),
+            "scheduler.reconcile",
+            "s1",
+        );
+        let r2 = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            Some("active"),
+            "scheduler.reconcile",
+            "s1",
+        );
+        assert_eq!(r1["command_id"], r2["command_id"]);
+        let digest = expected_envelope_digest(&json!({
+            "operation": "scheduler.reconcile",
+            "owner_user_id": 7,
+            "payload": r1["update_fields"],
+        }));
+        assert_eq!(
+            r1["command_id"],
+            format!("scheduler.reconcile:t-42:s1:{}", &digest[..16])
+        );
+        assert_command_id_hygiene(r1["command_id"].as_str().unwrap());
+
+        let r_diff = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            Some("paused"),
+            "scheduler.reconcile",
+            "s1",
+        );
+        assert_ne!(r1["command_id"], r_diff["command_id"]);
+
+        // No-op transition (update_fields == null) still hashes envelope and stays sensitive to now.
+        let n1 = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "llm",
+            0,
+            &[],
+            None,
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            None,
+            "scheduler.reconcile",
+            "s1",
+        );
+        let n2 = reconcile_poll(
+            "task_id",
+            "t-42",
+            7,
+            "llm",
+            0,
+            &[],
+            None,
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            "2026-11-30T09:01:00",
+            None,
+            "scheduler.reconcile",
+            "s1",
+        );
+        assert_ne!(n1["command_id"], n2["command_id"]);
+
+        // Huge caller-supplied cmd_prefix, id_val, and cmd_suffix stay <= 200 and distinct.
+        let long_p1 = "a".repeat(300);
+        let long_p2 = "b".repeat(300);
+        let rl1 = reconcile_poll(
+            "task_id",
+            &"i".repeat(300),
+            i64::MIN,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            None,
+            &long_p1,
+            &"s".repeat(300),
+        );
+        let rl2 = reconcile_poll(
+            "task_id",
+            &"i".repeat(300),
+            i64::MIN,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            None,
+            &long_p2,
+            &"s".repeat(300),
+        );
+        let id_rl1 = rl1["command_id"].as_str().unwrap();
+        let id_rl2 = rl2["command_id"].as_str().unwrap();
+        assert_command_id_hygiene(id_rl1);
+        assert_command_id_hygiene(id_rl2);
+        assert!(id_rl1.starts_with(&format!("scheduler.reconcile:{}:", i64::MIN)));
+        assert_ne!(id_rl1, id_rl2);
+
+        // Control bytes in cmd_prefix, id_val, or cmd_suffix trigger safe fallback.
+        let r_ctrl = reconcile_poll(
+            "task_id",
+            "id\0val",
+            7,
+            "hybrid",
+            2,
+            &[],
+            Some(&pred),
+            Some(true),
+            true,
+            3,
+            3,
+            true,
+            true,
+            now,
+            None,
+            "pref\nix",
+            "suf\x7ffix",
+        );
+        let id_ctrl = r_ctrl["command_id"].as_str().unwrap();
+        assert_command_id_hygiene(id_ctrl);
+        assert!(id_ctrl.starts_with("scheduler.reconcile:7:"));
     }
 }

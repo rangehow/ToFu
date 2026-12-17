@@ -21,6 +21,10 @@ use tofu_core_utils::self_update::{
 use tokio::io::AsyncWriteExt;
 
 use crate::push::hub::PushHub;
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded,
+    BoundedReadError,
+};
 use crate::routes::http_client::{request_bytes, shared_reqwest_client_for_url_async};
 
 const MANIFEST_TIMEOUT_SECS: u64 = 15;
@@ -110,15 +114,16 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 
 async fn fetch_small_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     if let Some(path) = file_url_to_path(url) {
-        let meta = tokio::fs::metadata(&path)
+        let display = path.display().to_string();
+        return crate::spawn_blocking(move || read_regular_nofollow_bounded(&path, max_bytes))
             .await
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() > max_bytes as u64 {
-            return Err(format!("{} exceeds {max_bytes}-byte bound", path.display()));
-        }
-        return tokio::fs::read(&path)
-            .await
-            .map_err(|e| format!("{}: {e}", path.display()));
+            .map_err(|e| format!("{display}: {e}"))?
+            .map_err(|e| match e {
+                BoundedReadError::TooLarge { limit } => {
+                    format!("{display} exceeds {limit}-byte bound")
+                }
+                other => format!("{display}: {other}"),
+            });
     }
     let response = request_bytes(
         "GET",
@@ -361,6 +366,75 @@ fn open_download_part_file(part_path: &Path, append: bool) -> std::io::Result<fs
     Ok(file)
 }
 
+fn copy_local_release_artifact(
+    src: &Path,
+    part_path: &Path,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    use std::io::{Read as _, Write as _};
+
+    let reject_dest_symlink = || -> Result<(), String> {
+        match fs::symlink_metadata(dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(format!("refusing to replace symlink at {}", dest.display()))
+            }
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("inspect {}: {err}", dest.display())),
+        }
+    };
+    reject_dest_symlink()?;
+    let mut reader = open_regular_nofollow(src).map_err(|e| e.to_string())?;
+    if max_bytes > 0 {
+        let src_meta = reader.metadata().map_err(|e| e.to_string())?;
+        if src_meta.len() > max_bytes {
+            return Err(format!("{} exceeds {max_bytes}-byte bound", src.display()));
+        }
+    }
+    let mut writer = open_download_part_file(part_path, false)
+        .map_err(|e| format!("open {}: {e}", part_path.display()))?;
+    let copy_res = (|| -> Result<u64, String> {
+        let copied = if max_bytes > 0 {
+            let copied = std::io::copy(
+                &mut std::io::Read::by_ref(&mut reader).take(max_bytes),
+                &mut writer,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut extra = Vec::with_capacity(1);
+            reader
+                .take(1)
+                .read_to_end(&mut extra)
+                .map_err(|e| e.to_string())?;
+            if !extra.is_empty() {
+                return Err(format!("{} exceeds {max_bytes}-byte bound", src.display()));
+            }
+            copied
+        } else {
+            std::io::copy(&mut reader, &mut writer).map_err(|e| e.to_string())?
+        };
+        writer.flush().map_err(|e| format!("flush: {e}"))?;
+        Ok(copied)
+    })();
+    drop(writer);
+    let copied = match copy_res {
+        Ok(copied) => copied,
+        Err(err) => {
+            let _ = fs::remove_file(part_path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = reject_dest_symlink() {
+        let _ = fs::remove_file(part_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(part_path, dest) {
+        let _ = fs::remove_file(part_path);
+        return Err(format!("finalize {}: {err}", dest.display()));
+    }
+    Ok(copied)
+}
+
 async fn download_streaming_resumable(
     urls: &[String],
     choice: &DownloadChoice,
@@ -374,7 +448,16 @@ async fn download_streaming_resumable(
 
     for url in urls {
         if let Some(src) = file_url_to_path(url) {
-            match tokio::fs::copy(&src, dest).await {
+            let part = part_path.clone();
+            let dest_owned = dest.to_path_buf();
+            let max_bytes = choice.size;
+            let res = crate::spawn_blocking(move || {
+                copy_local_release_artifact(&src, &part, &dest_owned, max_bytes)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner);
+            match res {
                 Ok(copied) => {
                     emit_stage(
                         push_hub,
@@ -940,6 +1023,16 @@ pub(crate) async fn apply_signed_release(
     }
 }
 
+fn read_project_version_file(project_root: &Path) -> String {
+    read_regular_nofollow_to_string_bounded(
+        &project_root.join("VERSION"),
+        crate::MAX_NATIVE_JSON_BODY_BYTES,
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_owned()
+}
+
 pub(crate) fn rollback_signed_release(
     project_root: &Path,
 ) -> Result<AppliedReleaseOutcome, (String, String)> {
@@ -950,12 +1043,9 @@ pub(crate) fn rollback_signed_release(
     let rolled = store
         .rollback_to_previous("operator rollback via /api/v4/update/apply")
         .map_err(|e| ("Rollback failed".to_owned(), e.to_string()))?;
-    let target = rolled.active_version.unwrap_or_else(|| {
-        fs::read_to_string(project_root.join("VERSION"))
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    });
+    let target = rolled
+        .active_version
+        .unwrap_or_else(|| read_project_version_file(project_root));
     Ok(AppliedReleaseOutcome {
         changed: true,
         needs_restart: true,
@@ -1346,6 +1436,202 @@ mod tests {
                     "FIFO with reader must be rejected"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_release_file_urls_and_version_reject_symlink_fifo_and_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. fetch_small_bytes
+        let small = tmp.path().join("small.txt");
+        fs::write(&small, b"hello").unwrap();
+        assert_eq!(
+            fetch_small_bytes(&format!("file://{}", small.display()), 5)
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert!(fetch_small_bytes(&format!("file://{}", small.display()), 4)
+            .await
+            .is_err());
+
+        // 2. download_streaming_resumable file:// size bound and uncapped choice.size == 0
+        let payload = b"0123456789";
+        let src = tmp.path().join("artifact.tar.zst");
+        fs::write(&src, payload).unwrap();
+        let dest_ok = tmp.path().join("out_ok.tar.zst");
+        let choice_exact = DownloadChoice {
+            file: "artifact.tar.zst".to_owned(),
+            sha256: String::new(),
+            size: payload.len() as u64,
+            compression: ArchiveCompression::Zstd,
+        };
+        download_streaming_resumable(
+            &[format!("file://{}", src.display())],
+            &choice_exact,
+            &dest_ok,
+            None,
+            "t1",
+            "1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&dest_ok).unwrap(), payload);
+
+        let dest_over = tmp.path().join("out_over.tar.zst");
+        let choice_small = DownloadChoice {
+            file: "artifact.tar.zst".to_owned(),
+            sha256: String::new(),
+            size: (payload.len() - 1) as u64,
+            compression: ArchiveCompression::Zstd,
+        };
+        assert!(download_streaming_resumable(
+            &[format!("file://{}", src.display())],
+            &choice_small,
+            &dest_over,
+            None,
+            "t2",
+            "1",
+        )
+        .await
+        .is_err());
+        assert!(!dest_over.exists());
+        assert!(!dest_over.with_extension("part").exists());
+
+        // choice.size == 0 must NOT impose an invented cap.
+        let dest_uncapped = tmp.path().join("out_uncapped.tar.zst");
+        let choice_zero = DownloadChoice {
+            file: "artifact.tar.zst".to_owned(),
+            sha256: String::new(),
+            size: 0,
+            compression: ArchiveCompression::Zstd,
+        };
+        download_streaming_resumable(
+            &[format!("file://{}", src.display())],
+            &choice_zero,
+            &dest_uncapped,
+            None,
+            "t3",
+            "1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&dest_uncapped).unwrap(), payload);
+
+        // 3. read_project_version_file
+        let v_root = tmp.path().join("v_ok");
+        fs::create_dir_all(&v_root).unwrap();
+        assert_eq!(read_project_version_file(&v_root), "");
+        fs::write(v_root.join("VERSION"), "2.3.4\n").unwrap();
+        assert_eq!(read_project_version_file(&v_root), "2.3.4");
+        fs::write(
+            v_root.join("VERSION"),
+            "1".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1),
+        )
+        .unwrap();
+        assert_eq!(read_project_version_file(&v_root), "");
+
+        #[cfg(unix)]
+        {
+            let secret = outside.join("secret.bin");
+            fs::write(&secret, b"secret").unwrap();
+
+            // fetch_small_bytes symlink & FIFO
+            let link_small = tmp.path().join("link_small.txt");
+            std::os::unix::fs::symlink(&secret, &link_small).unwrap();
+            assert!(
+                fetch_small_bytes(&format!("file://{}", link_small.display()), 1024)
+                    .await
+                    .is_err()
+            );
+            let fifo_small = tmp.path().join("fifo_small.txt");
+            crate::test_fs_helpers::make_fifo(&fifo_small);
+            let res = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_small,
+                false,
+                "fetch_small_bytes FIFO",
+                fetch_small_bytes(&format!("file://{}", fifo_small.display()), 1024),
+            )
+            .await;
+            assert!(res.is_err());
+
+            // download_streaming_resumable file:// symlink src, symlink dest, FIFO src
+            let link_src = tmp.path().join("link_src.tar.zst");
+            std::os::unix::fs::symlink(&src, &link_src).unwrap();
+            let dest_sym_src = tmp.path().join("out_sym_src.tar.zst");
+            assert!(download_streaming_resumable(
+                &[format!("file://{}", link_src.display())],
+                &choice_exact,
+                &dest_sym_src,
+                None,
+                "t4",
+                "1",
+            )
+            .await
+            .is_err());
+            assert!(!dest_sym_src.exists());
+            assert!(!dest_sym_src.with_extension("part").exists());
+
+            let victim = outside.join("victim.tar.zst");
+            fs::write(&victim, b"keep").unwrap();
+            let dest_sym = tmp.path().join("out_sym_dest.tar.zst");
+            std::os::unix::fs::symlink(&victim, &dest_sym).unwrap();
+            assert!(download_streaming_resumable(
+                &[format!("file://{}", src.display())],
+                &choice_exact,
+                &dest_sym,
+                None,
+                "t5",
+                "1",
+            )
+            .await
+            .is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep");
+            assert!(!dest_sym.with_extension("part").exists());
+
+            let fifo_src = tmp.path().join("fifo_src.tar.zst");
+            crate::test_fs_helpers::make_fifo(&fifo_src);
+            let dest_fifo = tmp.path().join("out_fifo.tar.zst");
+            let res = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_src,
+                false,
+                "download_streaming_resumable file:// FIFO",
+                download_streaming_resumable(
+                    &[format!("file://{}", fifo_src.display())],
+                    &choice_exact,
+                    &dest_fifo,
+                    None,
+                    "t6",
+                    "1",
+                ),
+            )
+            .await;
+            assert!(res.is_err());
+            assert!(!dest_fifo.with_extension("part").exists());
+
+            // VERSION symlink & FIFO
+            let v_link = tmp.path().join("v_link");
+            fs::create_dir_all(&v_link).unwrap();
+            let outside_v = outside.join("VERSION");
+            fs::write(&outside_v, "9.9.9\n").unwrap();
+            std::os::unix::fs::symlink(&outside_v, v_link.join("VERSION")).unwrap();
+            assert_eq!(read_project_version_file(&v_link), "");
+
+            let v_fifo = tmp.path().join("v_fifo");
+            fs::create_dir_all(&v_fifo).unwrap();
+            let fifo_v = v_fifo.join("VERSION");
+            crate::test_fs_helpers::make_fifo(&fifo_v);
+            let vf = v_fifo.clone();
+            let got = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_v,
+                false,
+                "read_project_version_file FIFO",
+                move || read_project_version_file(&vf),
+            );
+            assert_eq!(got, "");
         }
     }
 }

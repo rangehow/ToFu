@@ -7,6 +7,7 @@ pub(super) use extension_package::download_extension;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::is_loopback_ip;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     now_seconds, parse_json_body, query_param, raw_json_response_with_headers, require_owner_id,
     site_packs, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
@@ -214,8 +215,9 @@ type ExtVersionCache = Mutex<HashMap<PathBuf, (ExtVersionStamp, String)>>;
 fn served_ext_version_cached(repo_root: &Path) -> String {
     static CACHE: OnceLock<ExtVersionCache> = OnceLock::new();
     let manifest_path = repo_root.join("browser_extension").join("manifest.json");
-    let stamp = std::fs::metadata(&manifest_path)
+    let stamp = std::fs::symlink_metadata(&manifest_path)
         .ok()
+        .filter(|meta| meta.file_type().is_file())
         .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
     let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = lock.lock() {
@@ -225,11 +227,12 @@ fn served_ext_version_cached(repo_root: &Path) -> String {
             }
         }
     }
-    let ver = std::fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
+    let ver =
+        read_regular_nofollow_to_string_bounded(&manifest_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
     if let Ok(mut guard) = lock.lock() {
         guard.insert(manifest_path, (stamp, ver.clone()));
     }
@@ -422,11 +425,15 @@ fn read_policy_from_doc(doc: &Value, owner_id: i64, tenant_id: Option<&str>) -> 
 }
 
 async fn load_doc_async(path: &Path) -> Value {
-    tokio::fs::read_to_string(path)
-        .await
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| json!({}))
+    let path = path.to_path_buf();
+    crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|text| serde_json::from_str(&text).ok())
+    .unwrap_or_else(|| json!({}))
 }
 
 pub(crate) async fn bridge_status(routes: &NativeRoutes, owner: i64) -> Result<Value, PollError> {
@@ -1402,5 +1409,87 @@ mod tests {
         assert!(!status_peer_is_loopback(Some(
             "::ffff:10.0.0.1".parse().unwrap()
         )));
+    }
+
+    #[tokio::test]
+    async fn browser_manifest_and_load_doc_reject_symlink_fifo_and_oversize() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limit = crate::MAX_NATIVE_JSON_BODY_BYTES;
+
+        // 1. served_ext_version_cached
+        let ok_root = tmp.path().join("ok");
+        std::fs::create_dir_all(ok_root.join("browser_extension")).unwrap();
+        let ok_manifest = ok_root.join("browser_extension/manifest.json");
+        std::fs::write(&ok_manifest, r#"{"version":"1.2.3"}"#).unwrap();
+        assert_eq!(served_ext_version_cached(&ok_root), "1.2.3");
+
+        let big_root = tmp.path().join("big");
+        std::fs::create_dir_all(big_root.join("browser_extension")).unwrap();
+        let prefix = r#"{"version":"9.9.9","pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            big_root.join("browser_extension/manifest.json"),
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(limit + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(served_ext_version_cached(&big_root), "");
+
+        // 2. load_doc_async
+        let ok_doc = tmp.path().join("doc.json");
+        std::fs::write(&ok_doc, r#"{"k":"v"}"#).unwrap();
+        assert_eq!(load_doc_async(&ok_doc).await, json!({"k": "v"}));
+        let big_doc = tmp.path().join("big_doc.json");
+        std::fs::write(
+            &big_doc,
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(limit + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(load_doc_async(&big_doc).await, json!({}));
+
+        #[cfg(unix)]
+        {
+            let link_root = tmp.path().join("link");
+            std::fs::create_dir_all(link_root.join("browser_extension")).unwrap();
+            std::os::unix::fs::symlink(
+                &ok_manifest,
+                link_root.join("browser_extension/manifest.json"),
+            )
+            .unwrap();
+            assert_eq!(served_ext_version_cached(&link_root), "");
+
+            let fifo_root = tmp.path().join("fifo");
+            std::fs::create_dir_all(fifo_root.join("browser_extension")).unwrap();
+            let fifo_m = fifo_root.join("browser_extension/manifest.json");
+            crate::test_fs_helpers::make_fifo(&fifo_m);
+            let fr = fifo_root.clone();
+            let ver = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_m,
+                false,
+                "served_ext_version_cached FIFO",
+                move || served_ext_version_cached(&fr),
+            );
+            assert_eq!(ver, "");
+
+            let link_doc = tmp.path().join("link_doc.json");
+            std::os::unix::fs::symlink(&ok_doc, &link_doc).unwrap();
+            assert_eq!(load_doc_async(&link_doc).await, json!({}));
+
+            let fifo_doc = tmp.path().join("fifo_doc.json");
+            crate::test_fs_helpers::make_fifo(&fifo_doc);
+            let val = crate::test_fs_helpers::run_async_no_fifo_block(
+                &fifo_doc,
+                false,
+                "load_doc_async FIFO",
+                load_doc_async(&fifo_doc),
+            )
+            .await;
+            assert_eq!(val, json!({}));
+        }
     }
 }

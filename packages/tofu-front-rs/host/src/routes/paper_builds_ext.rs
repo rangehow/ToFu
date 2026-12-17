@@ -733,57 +733,108 @@ fn read_paper_source_bytes(
     let canon_root = std::fs::canonicalize(root).map_err(|_| {
         PaperExtErr::new("source_path", "Source must exist inside the project root")
     })?;
-    let canon_target = std::fs::canonicalize(target).map_err(|_| {
-        PaperExtErr::new("source_path", "Source must exist inside the project root")
-    })?;
-    if !canon_target.starts_with(&canon_root) {
+    let rel = target
+        .strip_prefix(&canon_root)
+        .or_else(|_| target.strip_prefix(root))
+        .map_err(|_| {
+            PaperExtErr::new("source_path", "Source must exist inside the project root")
+        })?;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PaperExtErr::new(
+                    "source_path",
+                    "Source must exist inside the project root",
+                ));
+            }
+        }
+    }
+    let Some((leaf, parents)) = segments.split_last() else {
         return Err(PaperExtErr::new(
             "source_path",
-            "Source must exist inside the project root",
+            "Paper inputs must be regular files",
         ));
-    }
-    let rel = canon_target.strip_prefix(&canon_root).map_err(|_| {
-        PaperExtErr::new("source_path", "Source must exist inside the project root")
-    })?;
-    let mut cur = canon_root.clone();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
+    };
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{open, openat, Mode, OFlags};
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut dir = open(&canon_root, dir_flags, Mode::empty()).map_err(|_| {
+            PaperExtErr::new("source_path", "Source must exist inside the project root")
+        })?;
+        for seg in parents {
+            dir = openat(&dir, *seg, dir_flags, Mode::empty())
+                .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
+        }
+        let fd = openat(&dir, *leaf, file_flags, Mode::empty())
+            .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let mut cur = canon_root;
+        for seg in parents {
             cur.push(seg);
             let meta = std::fs::symlink_metadata(&cur)
                 .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
-            if meta.file_type().is_symlink() {
+            if !meta.file_type().is_dir() {
                 return Err(PaperExtErr::new(
                     "source_path",
                     "Cannot read paper source safely",
                 ));
             }
         }
-    }
-    let meta = std::fs::symlink_metadata(&canon_target)
+        cur.push(leaf);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
+        if !meta.file_type().is_file() {
+            return Err(PaperExtErr::new(
+                "source_path",
+                if meta.file_type().is_symlink() {
+                    "Cannot read paper source safely"
+                } else {
+                    "Paper inputs must be regular files"
+                },
+            ));
+        }
+        std::fs::File::open(&cur)
+            .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?
+    };
+    let meta = file
+        .metadata()
         .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
-    if !meta.file_type().is_file() {
+    if !meta.is_file() {
         return Err(PaperExtErr::new(
             "source_path",
             "Paper inputs must be regular files",
         ));
     }
+    let mut data = Vec::new();
     if let Some(lim) = byte_limit {
-        if meta.len() > lim as u64 {
+        let lim_u64 = u64::try_from(lim).unwrap_or(u64::MAX);
+        if meta.len() > lim_u64 {
             return Err(PaperExtErr::new(
                 "source_limit",
                 "Paper input exceeds the file byte limit",
             ));
         }
-    }
-    let data = std::fs::read(&canon_target)
-        .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
-    if let Some(lim) = byte_limit {
+        file.take(lim_u64.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
         if data.len() > lim {
             return Err(PaperExtErr::new(
                 "source_limit",
                 "Paper input exceeds the file byte limit",
             ));
         }
+    } else {
+        file.read_to_end(&mut data)
+            .map_err(|_| PaperExtErr::new("source_path", "Cannot read paper source safely"))?;
     }
     Ok(data)
 }
@@ -4035,5 +4086,108 @@ mod tests {
         )
         .is_err());
         assert!(!outside.join("from_tar.tex").exists());
+    }
+
+    #[test]
+    fn read_paper_source_bytes_and_archive_writer_reject_symlinks_fifo_and_limit_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("root");
+        let sub = root.join("sub");
+        let outside = std::fs::canonicalize(dir.path()).unwrap().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let real = root.join("main.tex");
+        std::fs::write(&real, b"0123456789").unwrap();
+        assert_eq!(
+            read_paper_source_bytes(&root, &real, Some(10)).unwrap(),
+            b"0123456789"
+        );
+        let over = read_paper_source_bytes(&root, &real, Some(9)).unwrap_err();
+        assert_eq!(over.code, "source_limit");
+
+        let sparse = root.join("sparse.tex");
+        std::fs::File::create(&sparse)
+            .unwrap()
+            .set_len(1024 * 1024)
+            .unwrap();
+        let sparse_err = read_paper_source_bytes(&root, &sparse, Some(1024)).unwrap_err();
+        assert_eq!(sparse_err.code, "source_limit");
+
+        // None byte_limit must NOT clamp.
+        let large = vec![b'x'; 300 * 1024];
+        let large_path = root.join("large.tex");
+        std::fs::write(&large_path, &large).unwrap();
+        assert_eq!(
+            read_paper_source_bytes(&root, &large_path, None)
+                .unwrap()
+                .len(),
+            large.len()
+        );
+
+        let dir_err = read_paper_source_bytes(&root, &sub, Some(1024)).unwrap_err();
+        assert_eq!(dir_err.code, "source_path");
+
+        #[cfg(unix)]
+        {
+            let ext = outside.join("ext.tex");
+            std::fs::write(&ext, b"secret").unwrap();
+            let intra = root.join("intra.tex");
+            std::os::unix::fs::symlink(&real, &intra).unwrap();
+            assert_eq!(
+                read_paper_source_bytes(&root, &intra, Some(1024))
+                    .unwrap_err()
+                    .code,
+                "source_path"
+            );
+            let outer = root.join("outer.tex");
+            std::os::unix::fs::symlink(&ext, &outer).unwrap();
+            assert_eq!(
+                read_paper_source_bytes(&root, &outer, Some(1024))
+                    .unwrap_err()
+                    .code,
+                "source_path"
+            );
+            let linked_dir = root.join("linked_dir");
+            std::os::unix::fs::symlink(&sub, &linked_dir).unwrap();
+            let nested = sub.join("nested.tex");
+            std::fs::write(&nested, b"hi").unwrap();
+            assert_eq!(
+                read_paper_source_bytes(&root, &linked_dir.join("nested.tex"), Some(1024))
+                    .unwrap_err()
+                    .code,
+                "source_path"
+            );
+
+            let fifo = root.join("pipe.tex");
+            crate::test_fs_helpers::make_fifo(&fifo);
+            let r_clone = root.clone();
+            let f_clone = fifo.clone();
+            let code = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo,
+                false,
+                "read_paper_source_bytes FIFO",
+                move || {
+                    read_paper_source_bytes(&r_clone, &f_clone, Some(1024))
+                        .unwrap_err()
+                        .code
+                },
+            );
+            assert_eq!(code, "source_path");
+
+            // Archive writer also rejects a pre-existing FIFO without blocking.
+            let dest = root.join("dest");
+            std::fs::create_dir_all(&dest).unwrap();
+            let fifo_leaf = dest.join("pipe_out.tex");
+            crate::test_fs_helpers::make_fifo(&fifo_leaf);
+            let d_clone = dest.clone();
+            let rejected = crate::test_fs_helpers::run_sync_no_fifo_block(
+                &fifo_leaf,
+                true,
+                "write_archive_member FIFO",
+                move || write_archive_member(&d_clone, &["pipe_out.tex".to_owned()], b"x").is_err(),
+            );
+            assert!(rejected);
+        }
     }
 }

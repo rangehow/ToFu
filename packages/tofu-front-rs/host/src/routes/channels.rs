@@ -22,6 +22,7 @@
 //! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::router::global_router_conversation_id;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_path, percent_decode_segment, query_param,
@@ -841,7 +842,11 @@ async fn store_scan_with(
 
 async fn read_vault_hint(routes: &NativeRoutes, name: &str) -> String {
     let vault_path = routes.config_dir().join("credentials_vault.json");
-    let Ok(text) = tokio::fs::read_to_string(vault_path).await else {
+    let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&vault_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    else {
         return String::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -3992,6 +3997,74 @@ mod tests {
                 read_workspace_attachment(&escape_dir.join("secret.png"), &[root]),
                 None
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_vault_hint_rejects_symlink_fifo_and_oversize() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use std::sync::Arc;
+
+        struct NoopStore;
+        impl ApiStoragePort for NoopStore {
+            fn query(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cfg_dir = data_dir.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let routes = NativeRoutes::with_store(Arc::new(NoopStore)).with_data_dir(&data_dir);
+        let vault = cfg_dir.join("credentials_vault.json");
+
+        assert_eq!(read_vault_hint(&routes, "tok").await, "");
+        std::fs::write(&vault, r#"{"entries":{"tok":{"hint":"sk-***9"}}}"#).unwrap();
+        assert_eq!(read_vault_hint(&routes, "tok").await, "sk-***9");
+
+        let prefix = r#"{"entries":{"tok":{"hint":"sk-***9"}},"pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            &vault,
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_vault_hint(&routes, "tok").await, "");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_vault.json");
+            std::fs::write(&outside, r#"{"entries":{"tok":{"hint":"leak"}}}"#).unwrap();
+            std::fs::remove_file(&vault).unwrap();
+            std::os::unix::fs::symlink(&outside, &vault).unwrap();
+            assert_eq!(read_vault_hint(&routes, "tok").await, "");
+
+            std::fs::remove_file(&vault).unwrap();
+            crate::test_fs_helpers::make_fifo(&vault);
+            let got = crate::test_fs_helpers::run_async_no_fifo_block(
+                &vault,
+                false,
+                "read_vault_hint FIFO",
+                read_vault_hint(&routes, "tok"),
+            )
+            .await;
+            assert_eq!(got, "");
         }
     }
 }

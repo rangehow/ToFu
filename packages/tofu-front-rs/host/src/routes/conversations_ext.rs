@@ -15,6 +15,7 @@
 
 use super::conversations::{native_turn_command_error, raw_v3_ok};
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     now_millis, parse_json_body, percent_decode_segment, require_owner_id, update_json_file_atomic,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_internal_error,
@@ -212,10 +213,17 @@ pub(crate) async fn handle(
                     Err(r) => return Some(r),
                 };
             let hint_path = routes.data_dir().join("pending_resume.json");
-            let record = std::fs::read_to_string(&hint_path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v.as_object().cloned());
+            let record = crate::spawn_blocking(move || {
+                read_regular_nofollow_to_string_bounded(
+                    &hint_path,
+                    crate::MAX_NATIVE_JSON_BODY_BYTES,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned());
             let Some(rec) = record else {
                 return Some(v4_conditional_read_response(
                     method,
@@ -1457,5 +1465,106 @@ mod tests {
         assert!(cmds[0].1.len() <= MAX_RECEIPT_COMMAND_ID_BYTES);
         assert!(!cmds[0].1.bytes().any(|b| b.is_ascii_control()));
         assert!(cmds[0].1.starts_with("server-boot-turn-recover:7:"));
+    }
+
+    #[tokio::test]
+    async fn pending_resume_get_rejects_symlink_fifo_and_oversize() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            list_calls: AtomicUsize,
+        }
+        impl ApiStoragePort for CountingStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if operation == "conversation.list" {
+                    assert_eq!(payload["user_id"], 7);
+                    self.list_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!([]))
+            }
+            fn command(
+                &self,
+                _op: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let store = Arc::new(CountingStore {
+            list_calls: AtomicUsize::new(0),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let principal = crate::auth::open_mode_admin_context(7, None).unwrap();
+        let hint = data_dir.join("pending_resume.json");
+
+        let call = || async {
+            let resp = handle(
+                &routes,
+                &Method::GET,
+                "/api/v4/conversations/pending-resume",
+                None,
+                &HeaderMap::new(),
+                b"",
+                Some(&principal),
+                "req-pr",
+                1_700_000_000_000,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        };
+
+        // Missing -> no list call.
+        call().await;
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 0);
+
+        // Valid -> triggers owner-scoped conversation.list.
+        std::fs::write(&hint, r#"{"conversationIds":["c1"]}"#).unwrap();
+        call().await;
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+
+        // Oversized -> ignored (no new list call).
+        let prefix = r#"{"conversationIds":["c1"],"pad":""#;
+        let suffix = r#""}"#;
+        std::fs::write(
+            &hint,
+            format!(
+                "{prefix}{}{suffix}",
+                "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len())
+            ),
+        )
+        .unwrap();
+        call().await;
+        assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_hint.json");
+            std::fs::write(&outside, r#"{"conversationIds":["c1"]}"#).unwrap();
+            std::fs::remove_file(&hint).unwrap();
+            std::os::unix::fs::symlink(&outside, &hint).unwrap();
+            call().await;
+            assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+
+            std::fs::remove_file(&hint).unwrap();
+            crate::test_fs_helpers::make_fifo(&hint);
+            crate::test_fs_helpers::run_async_no_fifo_block(
+                &hint,
+                false,
+                "pending_resume FIFO",
+                call(),
+            )
+            .await;
+            assert_eq!(store.list_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

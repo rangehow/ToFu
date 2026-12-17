@@ -228,6 +228,35 @@ fn jitter_is_quarter_of_the_delay_capped_at_one_second() {
 }
 
 #[test]
+fn nearest_rank_and_wrapped_windows_match_full_sort() {
+    let values: Vec<_> = (1..=267).map(|n| ((n * 31) % 109 + 1) as f64).collect();
+    for len in 1..=values.len() {
+        let mut sorted = values[..len].to_vec();
+        sorted.sort_by(f64::total_cmp);
+        for q in [0.0, 0.25, 0.5, QUANTILE, 1.0, 1.1] {
+            let rank = (q * len as f64).ceil() as usize;
+            assert_eq!(
+                nearest_rank(&values[..len], q),
+                Some(sorted[rank.clamp(1, len) - 1])
+            );
+        }
+    }
+    // At 100 samples p99 excludes the maximum. Cover partial and wrapped
+    // windows on both sides of that boundary, including the kind fallback.
+    for size in [OBSERVATION_WINDOW, 99, 100, 101, 201] {
+        let window = StorageServiceObservations::with_limits(size, 1);
+        for (i, &value) in values.iter().enumerate() {
+            window.observe("query", "a", value);
+            let sample = &values[(i + 1).saturating_sub(size)..=i];
+            let expected = (sample.len() >= OPERATION_MINIMUM_SAMPLES)
+                .then(|| nearest_rank(sample, QUANTILE).unwrap());
+            assert_eq!(window.estimate("query", "a"), expected);
+            assert_eq!(window.estimate("query", "b"), expected);
+        }
+    }
+}
+
+#[test]
 fn nearest_rank_matches_the_python_quantile() {
     assert_eq!(nearest_rank(&[], 0.99), None);
     assert_eq!(nearest_rank(&[3.0], 0.99), Some(3.0));

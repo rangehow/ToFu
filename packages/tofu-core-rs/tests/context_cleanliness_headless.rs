@@ -1016,6 +1016,10 @@ fn lean_edit_and_check_share_a_reply_without_losing_either_receipt() {
     assert_eq!(receipts[2]["content"], "fresh\n");
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();
     assert!(
+        system.contains("read_file before edit_file") && system.contains("Shell reads don't count"),
+        "explain the read prerequisite before the first edit, including shell-only inspection"
+    );
+    assert!(
         system.contains("same response") && system.contains("both results"),
         "guide ordered verification and require evidence from the edit as well as the check"
     );

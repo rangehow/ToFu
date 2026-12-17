@@ -6,8 +6,7 @@
 //!   serving, `/healthz`, LLM credentials, optional browser availability).
 //! - Default (no `--runtime`):
 //!   Native Rust checkout & installation diagnostics: storage authority probe
-//!   (`tofu-sql-authority status` + TofuDB/SQLite data roots — zero Python
-//!   `lib.storage_authority_sql` import), compiled Rust binary inventory,
+//!   (live health and TofuDB/SQLite files), compiled Rust binary inventory,
 //!   static HTML asset reference checks, CDN leak detection, frontend ESM
 //!   owner checks, lock/lease inspection, and disk/memory snapshots.
 
@@ -22,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tofu_contracts::generated_storage_v2::MAX_FRAME_BODY_BYTES;
-use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 use tofu_manager::lockstatus;
@@ -263,7 +261,7 @@ fn serves_html(body: &[u8]) -> bool {
         .contains("<html")
 }
 
-fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dotenv: &Env) -> bool {
+fn has_llm_credential(worker_data_dir: &Path, ambient: &Env, dotenv: &Env) -> bool {
     for key in ["LLM_API_KEY", "LLM_API_KEYS"] {
         if ambient.get(key).is_some_and(|v| !v.trim().is_empty())
             || dotenv.get(key).is_some_and(|v| !v.trim().is_empty())
@@ -271,45 +269,25 @@ fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dot
             return true;
         }
     }
-    let candidates = [
-        worker_data_dir.join("config/server_config.json"),
-        project.join("data/config/server_config.json"),
-    ];
-    for cfg_path in candidates {
-        let Ok(text) = fs::read_to_string(&cfg_path) else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(providers) = doc.get("providers").and_then(Value::as_array) {
-            for provider in providers {
-                if provider
-                    .get("oauth")
-                    .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
-                {
-                    return true;
-                }
-                if let Some(keys) = provider.get("api_keys").and_then(Value::as_array) {
-                    for k in keys {
-                        match k {
-                            Value::String(s) if !s.trim().is_empty() => return true,
-                            Value::Object(obj)
-                                if obj
-                                    .get("key")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.trim().is_empty()) =>
-                            {
-                                return true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    let doc = tofu_core_utils::server_config::read_saved(&worker_data_dir.join("config"));
+    let Some(providers) = doc.get("providers").and_then(Value::as_array) else {
+        return false;
+    };
+    providers.iter().any(|provider| {
+        provider
+            .get("oauth")
+            .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+            || provider
+                .get("api_keys")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|key| {
+                    key.as_str()
+                        .or_else(|| key.get("key").and_then(Value::as_str))
+                        .is_some_and(|value| !value.trim().is_empty())
+                })
+    })
 }
 
 const BROWSER_PROBE_HTML: &str = r#"<!doctype html>
@@ -522,11 +500,20 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             Env::new()
         }
     };
-    let empty = Env::new();
-    let worker_data_dir = datapaths::worker_data_directory(&project, &dotenv, &empty);
-    let storage_data_dir = datapaths::storage_data_directory(&project, &empty);
-
-    let port = if let Some(p) = args.port {
+    let probe_timeout = args.timeout_override.unwrap_or(4.0).clamp(0.2, 30.0);
+    let status_response = doctor::supervisor_project_status(
+        &project,
+        &args.supervisor_host,
+        args.supervisor_port,
+        false,
+        probe_timeout,
+    )
+    .ok();
+    let local_status = status_response
+        .as_ref()
+        .and_then(|resp| doctor::local_project_status(&project, resp));
+    let managed_port = local_status.and_then(doctor::reported_worker_port);
+    let port = if let Some(p) = args.port.or(managed_port) {
         p
     } else {
         let raw_port = ambient
@@ -543,8 +530,9 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
             }
         }
     };
+    let selected_status = local_status.filter(|_| managed_port == Some(port));
+    let worker_data_dir = doctor::diagnostic_data_dir(&project, &dotenv, selected_status);
     let wait_secs = args.wait_secs.unwrap_or(0.0);
-    let probe_timeout = args.timeout_override.unwrap_or(4.0).clamp(0.2, 30.0);
 
     let prefer_tls = ambient
         .get("TOFU_TLS")
@@ -689,7 +677,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
         doctor::probe_healthz_endpoint("127.0.0.1", hz_port, "runtime-probe", probe_timeout);
 
     // 5. LLM credential presence
-    let has_key = has_llm_credential(&project, &worker_data_dir, &ambient, &dotenv);
+    let has_key = has_llm_credential(&worker_data_dir, &ambient, &dotenv);
     let key_msg = if has_key {
         "at least one LLM credential is configured".to_owned()
     } else {
@@ -709,7 +697,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     }
 
     let lock = lockstatus::read_lock_status(&project, &worker_data_dir);
-    let lease = lockstatus::read_storage_lease_status(&storage_data_dir);
+    let lease = lockstatus::read_storage_lease_status(&worker_data_dir);
     let healthy = errors.is_empty();
 
     if args.json {
@@ -985,14 +973,8 @@ fn run_checkout_healthcheck(args: &HealthcheckArgs) -> i32 {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. Storage authority (via tofu-sql-authority status & TofuDB/SQLite files, NO Python import)
+    // 1. Storage authority from live health and the selected data directory
     let storage_auth = &doc_report["storageAuthority"];
-    if let Some(err) = storage_auth["sqlAuthorityError"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
-        warnings.push(format!("tofu-sql-authority status warning: {err}"));
-    }
 
     // 2. HTML references
     let (html_ok, html_ref_count, html_broken) = check_index_html_refs(&project);

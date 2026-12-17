@@ -46,7 +46,7 @@ use tofu_storage_client::StorageV2Client;
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::provider_wire::{
-    build_engine_route_service, HttpStreamingTransport, StreamingTransportPort,
+    model_transport_for_data_root, HttpStreamingTransport, StreamingTransportPort,
 };
 use crate::engine::tools::MEMORY_NAMESPACE;
 use crate::wire::SealedRequest;
@@ -1178,66 +1178,42 @@ pub fn load_embedding_config(data_root: Option<&Path>) -> Option<EmbeddingEndpoi
     parsed
 }
 
-fn shared_embedding_transport(data_root: Option<&Path>) -> Option<HttpStreamingTransport> {
-    static TRANSPORTS: OnceLock<Mutex<HashMap<Option<PathBuf>, HttpStreamingTransport>>> =
-        OnceLock::new();
-    let key = data_root.map(Path::to_path_buf);
-    let cache = TRANSPORTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(existing) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return Some(existing);
-    }
-    let mut transport = HttpStreamingTransport::new().ok()?;
-    if let Some(root) = data_root {
-        let config_dir = {
-            let sub = root.join("config");
-            if sub.is_dir() {
-                sub
-            } else {
-                root.to_path_buf()
-            }
-        };
-        if let Ok(route_service) = build_engine_route_service(0, config_dir) {
-            transport = transport.with_route_service(0, route_service);
-        }
-    }
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, transport.clone());
-    Some(transport)
-}
-
 /// Fetches a dense embedding vector from an OpenAI-compatible `/embeddings` endpoint
 /// via the shared `HttpStreamingTransport` + `OutboundRouteService` (`docs/NETWORK.md`).
 /// Fails open to `None` when unconfigured or unreachable so BM25+TemporalBoost never stalls.
-pub fn fetch_embedding_if_configured(data_root: Option<&Path>, text: &str) -> Option<Vec<f32>> {
+pub fn fetch_embedding_if_configured(
+    owner_user_id: u64,
+    data_root: Option<&Path>,
+    text: &str,
+) -> Option<Vec<f32>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
     let cfg = load_embedding_config(data_root)?;
-    fetch_embedding_from_endpoint_with_data_root(&cfg, data_root, trimmed, Duration::from_secs(4))
+    let transport = model_transport_for_data_root(owner_user_id, data_root?).ok()?;
+    fetch_embedding_with_transport(&cfg, &transport, trimmed, Duration::from_secs(4))
 }
 
 /// Calls `<cfg.base_url>/embeddings` using the shared pooled `HttpStreamingTransport`
 /// (`docs/NETWORK.md`), honoring enterprise CAs, HTTP/1.1 keep-alive & HTTP/2 pooling,
-/// and admitted proxy routes when `data_root` is provided.
+/// and the process proxy policy for this endpoint without a Settings binding.
 pub fn fetch_embedding_from_endpoint(
     cfg: &EmbeddingEndpointConfig,
     text: &str,
     timeout: Duration,
 ) -> Option<Vec<f32>> {
-    fetch_embedding_from_endpoint_with_data_root(cfg, None, text, timeout)
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+    static TRANSPORT: OnceLock<Option<HttpStreamingTransport>> = OnceLock::new();
+    let transport = TRANSPORT
+        .get_or_init(|| HttpStreamingTransport::with_environment(ProxyEnvironment::capture()).ok())
+        .as_ref()?;
+    fetch_embedding_with_transport(cfg, transport, text, timeout)
 }
 
-fn fetch_embedding_from_endpoint_with_data_root(
+fn fetch_embedding_with_transport(
     cfg: &EmbeddingEndpointConfig,
-    data_root: Option<&Path>,
+    transport: &HttpStreamingTransport,
     text: &str,
     _timeout: Duration,
 ) -> Option<Vec<f32>> {
@@ -1265,7 +1241,6 @@ fn fetch_embedding_from_endpoint_with_data_root(
         headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
     }
 
-    let transport = shared_embedding_transport(data_root)?;
     let sealed = SealedRequest {
         url: full_url,
         headers,
@@ -3163,7 +3138,7 @@ pub fn build_turn_tail_injection_with_memories(
 
     // 2. Hybrid-retrieved active memories for the current turn.
     if memory_enabled && !user_text.trim().is_empty() {
-        let query_emb = fetch_embedding_if_configured(data_root, user_text);
+        let query_emb = fetch_embedding_if_configured(owner_user_id, data_root, user_text);
         let hits: Vec<HybridMemoryHit> = match (preloaded_memories, client) {
             (None, Some(c)) => match search_owner_memories_via_authority(
                 c,
@@ -3879,6 +3854,34 @@ mod tests {
             request
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn configured_embedding_uses_the_request_owner_for_route_admission() {
+        let payload = r#"{"data":[{"embedding":[0.5]}]}"#;
+        let (base_url, server) = serve_once(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .into_bytes(),
+        );
+        let root = temp_dir("embedding-owner");
+        std::fs::write(
+            root.join("server_config.json"),
+            json!({
+                "embedding_model": "fixture", "embedding_base_url": base_url
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fetch_embedding_if_configured(0, Some(&root), "query"), None);
+        assert_eq!(
+            fetch_embedding_if_configured(7, Some(&root), "query"),
+            Some(vec![0.5])
+        );
+        assert!(server.join().unwrap().starts_with(b"POST /embeddings "));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A chunked `/embeddings` reply whose chunk boundaries split a multi-byte

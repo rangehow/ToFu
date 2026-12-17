@@ -28,6 +28,9 @@ use crate::licensing::model::{
     AccessDecision, CommercialFeature, EntitlementReport, LicenseStatus, LicenseSubject,
 };
 use crate::licensing::policy::{community_report, self_hosted_report};
+use crate::routes::database_panel::{
+    read_regular_nofollow_bounded, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -48,35 +51,60 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
 }
 
+pub(super) fn map_bounded_read_error(err: BoundedReadError, label: &str) -> StoreError {
+    match err {
+        BoundedReadError::NotFound => StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{label}: {err}"),
+        )),
+        BoundedReadError::Symlink | BoundedReadError::NotRegularFile => StoreError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{label}: {err}")),
+        ),
+        BoundedReadError::TooLarge { .. } => StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{label}: {err}"),
+        )),
+        BoundedReadError::Io(io_err) => StoreError::Io(io_err),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    pub(crate) exists: bool,
-    pub(crate) modified_nanos: u128,
-    pub(crate) len: u64,
+pub(crate) enum FileStamp {
+    Missing,
+    Regular { modified_nanos: u128, len: u64 },
+    Invalid,
 }
 
 impl FileStamp {
     pub(crate) fn read(path: &Path) -> Self {
-        match fs::metadata(path) {
+        match fs::symlink_metadata(path) {
             Ok(meta) => {
+                let file_type = meta.file_type();
+                if file_type.is_symlink() || !file_type.is_file() {
+                    return Self::Invalid;
+                }
                 let modified_nanos = meta
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                Self {
-                    exists: true,
+                Self::Regular {
                     modified_nanos,
                     len: meta.len(),
                 }
             }
-            Err(_) => Self {
-                exists: false,
-                modified_nanos: 0,
-                len: 0,
-            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Invalid,
         }
+    }
+
+    pub(crate) fn is_missing(self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    pub(crate) fn is_regular(self) -> bool {
+        matches!(self, Self::Regular { .. })
     }
 }
 
@@ -93,6 +121,7 @@ struct ConfigSnapshot {
     keys_stamp: FileStamp,
     revoked_stamp: FileStamp,
     public_keys: Vec<String>,
+    public_keys_valid: bool,
     revoked: HashSet<String>,
     revocations_valid: bool,
 }
@@ -273,7 +302,10 @@ impl LicenseStore {
     }
 
     pub(super) fn read_revocations(&self) -> Result<HashSet<String>, StoreError> {
-        let ids: Vec<String> = serde_json::from_slice(&fs::read(self.revoked_file())?)?;
+        let raw =
+            read_regular_nofollow_bounded(&self.revoked_file(), crate::MAX_NATIVE_JSON_BODY_BYTES)
+                .map_err(|err| map_bounded_read_error(err, "revocation list"))?;
+        let ids: Vec<String> = serde_json::from_slice(&raw)?;
         Ok(ids
             .into_iter()
             .map(|id| id.trim().to_owned())
@@ -281,8 +313,19 @@ impl LicenseStore {
             .collect())
     }
 
+    pub(super) fn checked_trusted_public_keys(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.checked_config()?.public_keys)
+    }
+
     fn checked_config(&self) -> Result<ConfigSnapshot, StoreError> {
         let config = self.load_config();
+        if !self.is_commercial_enforced() && !config.public_keys_valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Cannot read trusted license public keys",
+            )
+            .into());
+        }
         if self.is_commercial_enforced() && !config.revocations_valid {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -308,38 +351,64 @@ impl LicenseStore {
         }
 
         let mut public_keys = self.static_public_keys.clone();
+        let mut public_keys_valid = true;
+        let mut cacheable = true;
         // Commercial distributions only trust the configured issuer set.
-        if public_keys.is_empty() && keys_stamp.exists {
-            if let Ok(raw) = fs::read_to_string(&keys_path) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                    for key in parsed {
-                        let k = key.trim();
-                        if !k.is_empty() && !public_keys.iter().any(|existing| existing == k) {
-                            public_keys.push(k.to_owned());
+        if public_keys.is_empty() {
+            match read_regular_nofollow_to_string_bounded(
+                &keys_path,
+                crate::MAX_NATIVE_JSON_BODY_BYTES,
+            ) {
+                Ok(raw) => {
+                    if !keys_stamp.is_regular() {
+                        cacheable = false;
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for key in parsed {
+                            let k = key.trim();
+                            if !k.is_empty() && !public_keys.iter().any(|existing| existing == k) {
+                                public_keys.push(k.to_owned());
+                            }
                         }
                     }
+                }
+                Err(BoundedReadError::NotFound) if keys_stamp.is_missing() => {}
+                Err(_) => {
+                    public_keys_valid = false;
+                    cacheable = false;
                 }
             }
         }
 
         let (revoked, revocations_valid) = match self.read_revocations() {
-            Ok(ids) => (ids, true),
+            Ok(ids) => {
+                if !revoked_stamp.is_regular() {
+                    cacheable = false;
+                }
+                (ids, true)
+            }
             Err(StoreError::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound && !revoked_stamp.exists =>
+                if e.kind() == std::io::ErrorKind::NotFound && revoked_stamp.is_missing() =>
             {
                 (HashSet::new(), true)
             }
-            Err(_) => (HashSet::new(), false),
+            Err(_) => {
+                cacheable = false;
+                (HashSet::new(), false)
+            }
         };
         let snapshot = ConfigSnapshot {
+            public_keys_valid,
             revocations_valid,
             keys_stamp,
             revoked_stamp,
             public_keys,
             revoked,
         };
-        if let Ok(mut guard) = self.config_cache.write() {
-            *guard = Some(snapshot.clone());
+        if cacheable {
+            if let Ok(mut guard) = self.config_cache.write() {
+                *guard = Some(snapshot.clone());
+            }
         }
         snapshot
     }
@@ -396,16 +465,16 @@ impl LicenseStore {
             billing_email: None,
         };
 
-        let (stored_token, has_stored_license) = if owner_stamp.exists {
-            match fs::read_to_string(&owner_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<StoredOwnerLicense>(&raw).ok())
-            {
-                Some(stored) if !stored.token.trim().is_empty() => (Some(stored.token), true),
+        let (stored_token, has_stored_license) = match read_regular_nofollow_to_string_bounded(
+            &owner_path,
+            crate::MAX_NATIVE_JSON_BODY_BYTES,
+        ) {
+            Ok(raw) => match serde_json::from_str::<StoredOwnerLicense>(&raw) {
+                Ok(stored) if !stored.token.trim().is_empty() => (Some(stored.token), true),
                 _ => (None, true),
-            }
-        } else {
-            (None, false)
+            },
+            Err(BoundedReadError::NotFound) if owner_stamp.is_missing() => (None, false),
+            Err(err) => return Err(map_bounded_read_error(err, "owner license")),
         };
 
         let key_refs: Vec<&str> = cfg.public_keys.iter().map(String::as_str).collect();
@@ -428,19 +497,23 @@ impl LicenseStore {
         };
 
         let next_transition_unix = Self::next_transition(&report);
-        if let Ok(mut guard) = self.owner_cache.write() {
-            guard.insert(
-                cache_key,
-                CachedOwnerReport {
-                    evaluated_at: now_unix,
-                    owner_stamp,
-                    keys_stamp: cfg.keys_stamp,
-                    revoked_stamp: cfg.revoked_stamp,
-                    has_stored_license,
-                    next_transition_unix,
-                    report: report.clone(),
-                },
-            );
+        let cacheable = (!has_stored_license && owner_stamp.is_missing())
+            || (has_stored_license && owner_stamp.is_regular());
+        if cacheable {
+            if let Ok(mut guard) = self.owner_cache.write() {
+                guard.insert(
+                    cache_key,
+                    CachedOwnerReport {
+                        evaluated_at: now_unix,
+                        owner_stamp,
+                        keys_stamp: cfg.keys_stamp,
+                        revoked_stamp: cfg.revoked_stamp,
+                        has_stored_license,
+                        next_transition_unix,
+                        report: report.clone(),
+                    },
+                );
+            }
         }
 
         Ok(OwnerLicenseSnapshot {
@@ -546,19 +619,21 @@ impl LicenseStore {
         let owner_stamp = FileStamp::read(&owner_path);
         let cache_key = Self::owner_cache_key(owner, normalized_tenant);
         let next_transition_unix = Self::next_transition(&report);
-        if let Ok(mut guard) = self.owner_cache.write() {
-            guard.insert(
-                cache_key,
-                CachedOwnerReport {
-                    evaluated_at: now_unix,
-                    owner_stamp,
-                    keys_stamp: cfg.keys_stamp,
-                    revoked_stamp: cfg.revoked_stamp,
-                    has_stored_license: true,
-                    next_transition_unix,
-                    report: report.clone(),
-                },
-            );
+        if owner_stamp.is_regular() {
+            if let Ok(mut guard) = self.owner_cache.write() {
+                guard.insert(
+                    cache_key,
+                    CachedOwnerReport {
+                        evaluated_at: now_unix,
+                        owner_stamp,
+                        keys_stamp: cfg.keys_stamp,
+                        revoked_stamp: cfg.revoked_stamp,
+                        has_stored_license: true,
+                        next_transition_unix,
+                        report: report.clone(),
+                    },
+                );
+            }
         }
 
         Ok(OwnerLicenseSnapshot {
@@ -1098,5 +1173,177 @@ mod tests {
             .join("owners")
             .join("1.json")
             .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_rejects_symlinked_revocations_public_keys_and_owner_license() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let token = make_token(&kp, CommercialTier::Pro, "1", 1000, Some(2000), None);
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let ext_empty_rev = outside.join("revoked.json");
+        let ext_pks = outside.join("public_keys.json");
+        let ext_owner = outside.join("owner.json");
+        fs::write(&ext_empty_rev, "[]").expect("write ext_empty_rev");
+        fs::write(
+            &ext_pks,
+            serde_json::to_vec(&vec![kp.public_key_b64()]).expect("json"),
+        )
+        .expect("write ext_pks");
+        fs::write(
+            &ext_owner,
+            serde_json::to_vec(&StoredOwnerLicense {
+                schema: "tofu.stored-license/v1".to_owned(),
+                owner_user_id: "1".to_owned(),
+                token: token.clone(),
+                activated_at: 1000,
+            })
+            .expect("json"),
+        )
+        .expect("write ext_owner");
+
+        // 1. Commercial-enforced store fails closed when revoked.json becomes a symlink
+        //    even after caching the initial missing revocation file.
+        let comm_dir = tempfile::tempdir().expect("comm_dir");
+        let comm = LicenseStore::new(comm_dir.path(), vec![kp.public_key_b64()]);
+        comm.activate("1", None, &token, 1050).expect("activate");
+        assert_eq!(
+            comm.status("1", None, 1051).expect("cached").report.status,
+            LicenseStatus::Active
+        );
+        symlink(&ext_empty_rev, comm.revoked_file()).expect("symlink revoked");
+        assert_ne!(
+            FileStamp::read(&comm.revoked_file()),
+            FileStamp::read(&outside.join("nope"))
+        );
+        let rev_err = comm
+            .read_revocations()
+            .expect_err("read_revocations rejects symlink");
+        assert!(
+            matches!(
+                rev_err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error, got {rev_err:?}"
+        );
+        assert!(
+            comm.status("1", None, 1052).is_err(),
+            "commercial status must fail closed on symlinked revoked.json"
+        );
+        assert!(
+            comm.activate("1", None, &token, 1052).is_err(),
+            "commercial activate must fail closed on symlinked revoked.json"
+        );
+        // Dangling revoked.json symlink also fails closed in commercial mode.
+        fs::remove_file(comm.revoked_file()).expect("rm");
+        symlink(outside.join("missing.json"), comm.revoked_file()).expect("dangling revoked");
+        assert!(comm.status("1", None, 1053).is_err());
+
+        // 2. Unpinned store rejects symlinked public_keys.json (neither follows nor treats as empty).
+        let pk_dir = tempfile::tempdir().expect("pk_dir");
+        let pk_store = LicenseStore::new(pk_dir.path(), vec![]);
+        assert_eq!(
+            pk_store
+                .status("1", None, 1050)
+                .expect("initial")
+                .trusted_keys_configured,
+            0
+        );
+        fs::create_dir_all(pk_store.root_dir()).expect("mkdir");
+        symlink(&ext_pks, pk_store.public_keys_file()).expect("symlink pks");
+        assert!(
+            pk_store.trusted_public_keys_snapshot().is_empty(),
+            "symlinked public_keys.json must not load external keys"
+        );
+        assert!(matches!(
+            pk_store.status("1", None, 1051),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(
+            pk_store.activate("1", None, &token, 1051),
+            Err(StoreError::Io(_))
+        ));
+
+        // 3. Symlinked owner license file (live and dangling) is rejected (not followed or empty).
+        let own_dir = tempfile::tempdir().expect("own_dir");
+        let own_store = LicenseStore::new(own_dir.path(), vec![kp.public_key_b64()]);
+        assert!(
+            !own_store
+                .status("1", None, 1050)
+                .expect("initial")
+                .has_stored_license
+        );
+        let owner_path = own_store.owner_file("1", None).expect("owner path");
+        fs::create_dir_all(owner_path.parent().expect("parent")).expect("mkdir");
+        symlink(&ext_owner, &owner_path).expect("symlink owner");
+        let own_err = own_store
+            .status("1", None, 1051)
+            .expect_err("symlinked owner license must be rejected");
+        assert!(
+            matches!(
+                own_err,
+                StoreError::Io(ref io) if io.to_string().contains("symlink")
+            ),
+            "expected symlink error, got {own_err:?}"
+        );
+        fs::remove_file(&owner_path).expect("rm");
+        symlink(outside.join("missing.json"), &owner_path).expect("dangling owner");
+        assert!(matches!(
+            own_store.status("1", None, 1052),
+            Err(StoreError::Io(ref io)) if io.to_string().contains("symlink")
+        ));
+    }
+
+    #[test]
+    fn store_rejects_oversized_sparse_files_and_non_regular_files() {
+        let kp = SigningKeypair::generate().expect("keygen");
+        let oversize = (crate::MAX_NATIVE_JSON_BODY_BYTES + 1) as u64;
+        let make_sparse = |path: &Path| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            let f = fs::File::create(path).expect("create");
+            f.set_len(oversize).expect("set_len");
+        };
+
+        // Oversized revoked.json fails closed in commercial mode.
+        let d1 = tempfile::tempdir().expect("d1");
+        let s1 = LicenseStore::new(d1.path(), vec![kp.public_key_b64()]);
+        make_sparse(&s1.revoked_file());
+        assert!(matches!(
+            s1.read_revocations(),
+            Err(StoreError::Io(ref io)) if io.to_string().contains("exceeds maximum size")
+        ));
+        assert!(s1.status("1", None, 1000).is_err());
+
+        // Oversized public_keys.json is rejected on unpinned store.
+        let d2 = tempfile::tempdir().expect("d2");
+        let s2 = LicenseStore::new(d2.path(), vec![]);
+        make_sparse(&s2.public_keys_file());
+        assert!(s2.trusted_public_keys_snapshot().is_empty());
+        assert!(matches!(s2.status("1", None, 1000), Err(StoreError::Io(_))));
+
+        // Oversized owner license file is rejected with TooLarge Io error.
+        let d3 = tempfile::tempdir().expect("d3");
+        let s3 = LicenseStore::new(d3.path(), vec![kp.public_key_b64()]);
+        let owner_path = s3.owner_file("1", None).expect("owner path");
+        make_sparse(&owner_path);
+        assert!(matches!(
+            s3.status("1", None, 1000),
+            Err(StoreError::Io(ref io)) if io.to_string().contains("exceeds maximum size")
+        ));
+
+        // Directory standing in for owner license file is rejected as non-regular.
+        fs::remove_file(&owner_path).expect("rm");
+        fs::create_dir(&owner_path).expect("mkdir owner");
+        assert!(matches!(
+            s3.status("1", None, 1001),
+            Err(StoreError::Io(ref io)) if io.to_string().contains("not a regular file")
+        ));
     }
 }

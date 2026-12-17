@@ -996,29 +996,7 @@ impl LifecycleManager {
             true,
             Some(prepared),
         );
-        let mut outcome = s.state.obj_of("lastRestart").str_of("outcome").to_owned();
-        if outcome == "spawned" {
-            let serving = self.storage.record().obj_of("plan");
-            if serving.contains_key("deploymentBinary") {
-                crate::runtime_binaries::retire_storage_slots(
-                    &self.project,
-                    serving.str_of("binarySha256"),
-                );
-            }
-        }
-        if outcome == "started" {
-            outcome = if result.truthy("alreadyRunning") {
-                "spawned"
-            } else if s.state.str_of("desired") == "running" {
-                "deferred"
-            } else {
-                "refused"
-            }
-            .to_owned();
-            let message = result.str_of("message").to_owned();
-            self.settle_restart(&mut s, &outcome, &message, obj(json!({"stage": "start"})));
-            self.save_logged(&mut s);
-        }
+        let outcome = self.settle_restart_start_outcome(&mut s, &result);
         let elapsed = started.elapsed().as_secs_f64();
         if outcome == "spawned" {
             let closes: String = s
@@ -1071,6 +1049,38 @@ impl LifecycleManager {
             result.insert("engineDecision".into(), Value::Object(engine_decision));
         }
         result
+    }
+
+    fn settle_restart_start_outcome(&self, s: &mut Inner, result: &Object) -> String {
+        let mut outcome = s.state.obj_of("lastRestart").str_of("outcome").to_owned();
+        if outcome == "started" {
+            outcome = if result.truthy("alreadyRunning") {
+                "spawned"
+            } else if s.state.str_of("desired") == "running" {
+                "deferred"
+            } else {
+                "refused"
+            }
+            .to_owned();
+            let message = result.str_of("message").to_owned();
+            self.settle_restart(s, &outcome, &message, obj(json!({"stage": "start"})));
+            self.save_logged(s);
+        }
+        // `retire_storage_slots` retains the digest recorded in the active
+        // `self.storage.record()` plan rather than the candidate `prepared`
+        // plan, so normalizing `started` + `alreadyRunning` first retires
+        // leaked/unlaunched staged slots without removing the active slot.
+        if outcome == "spawned" {
+            let record = self.storage.record();
+            let serving = record.obj_of("plan");
+            if record.str_of("state") == "ready" && serving.contains_key("deploymentBinary") {
+                crate::runtime_binaries::retire_storage_slots(
+                    &self.project,
+                    serving.str_of("binarySha256"),
+                );
+            }
+        }
+        outcome
     }
 
     pub fn status(&self, probe_health: bool) -> Object {
@@ -1282,5 +1292,141 @@ mod restart_identity_tests {
             restart_identity(1_700_000_000.25),
             "one restart keeps one identity"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settle_restart_start_outcome_retires_unused_slots_only_for_ready_serving_slot() {
+        use super::{obj, LifecycleManager};
+        use crate::json::ObjectExt;
+        use serde_json::json;
+
+        let raw_dir = std::env::temp_dir().join(format!(
+            "tofu-lifecycle-retire-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&raw_dir);
+        std::fs::create_dir_all(raw_dir.join("data")).unwrap();
+        std::fs::write(raw_dir.join("data/.keep"), "").unwrap();
+        std::fs::write(raw_dir.join(".env"), "TOFU_DATA_LAYOUT=intree\n").unwrap();
+        let dir = std::fs::canonicalize(&raw_dir).unwrap();
+        let mgr = LifecycleManager::new(&dir, dir.clone()).unwrap();
+
+        let deployment = dir.join("target/release/tofu-db");
+        crate::write_executable(&deployment, "#!/bin/sh\necho old\n");
+        let old_sha = crate::certification::sha256_file(&deployment).unwrap();
+        let old_slot =
+            crate::runtime_binaries::stage_storage_binary(&dir, &deployment, &old_sha).unwrap();
+
+        crate::write_executable(&deployment, "#!/bin/sh\necho new\n");
+        let new_sha = crate::certification::sha256_file(&deployment).unwrap();
+        let new_slot =
+            crate::runtime_binaries::stage_storage_binary(&dir, &deployment, &new_sha).unwrap();
+
+        let write_storage_record = |state: &str, binary: &std::path::Path, sha: &str| {
+            crate::json::write_private_atomic(
+                &mgr.storage.state_path,
+                &json!({
+                    "format": mgr.storage.record_format(),
+                    "projectPath": mgr.project.to_string_lossy(),
+                    "connectionFile": mgr.storage.connection_path().to_string_lossy(),
+                    "state": state,
+                    "plan": {
+                        "binary": binary,
+                        "deploymentBinary": deployment,
+                        "binarySha256": sha,
+                    },
+                }),
+            )
+            .unwrap();
+        };
+
+        // 1. When `started` + `alreadyRunning` adopts an already-running worker still
+        //    backed by `old_sha`, the active `old_sha` slot stays while unused `new_sha` is retired.
+        write_storage_record("ready", &old_slot, &old_sha);
+        {
+            let mut s = mgr.lock();
+            s.state.insert(
+                "lastRestart".into(),
+                json!({"source": "deploy", "outcome": "started"}),
+            );
+            let outcome = mgr.settle_restart_start_outcome(
+                &mut s,
+                &obj(json!({"ok": true, "alreadyRunning": true, "message": "already running"})),
+            );
+            assert_eq!(outcome, "spawned");
+            assert_eq!(s.state.obj_of("lastRestart").str_of("outcome"), "spawned");
+        }
+        assert!(old_slot.exists(), "active serving slot must be preserved");
+        assert!(
+            !new_slot.exists(),
+            "unused staged slot must be retired after alreadyRunning normalizes to spawned"
+        );
+
+        // 2. When `new_sha` is the active ready serving slot, `old_sha` is retired instead.
+        let new_slot =
+            crate::runtime_binaries::stage_storage_binary(&dir, &deployment, &new_sha).unwrap();
+        write_storage_record("ready", &new_slot, &new_sha);
+        {
+            let mut s = mgr.lock();
+            s.state.insert(
+                "lastRestart".into(),
+                json!({"source": "deploy", "outcome": "started"}),
+            );
+            let outcome = mgr.settle_restart_start_outcome(
+                &mut s,
+                &obj(json!({"ok": true, "alreadyRunning": true, "message": "already running"})),
+            );
+            assert_eq!(outcome, "spawned");
+        }
+        assert!(new_slot.exists(), "active new slot must be preserved");
+        assert!(!old_slot.exists(), "obsolete old slot must be retired");
+
+        // 3. Non-ready storage record (e.g. draining) must not retire any slot.
+        let stale_src = dir.join("target/release/tofu-db-stale");
+        crate::write_executable(&stale_src, "#!/bin/sh\necho stale\n");
+        let stale_sha = crate::certification::sha256_file(&stale_src).unwrap();
+        let stale_slot =
+            crate::runtime_binaries::stage_storage_binary(&dir, &stale_src, &stale_sha).unwrap();
+        write_storage_record("draining", &new_slot, &new_sha);
+        {
+            let mut s = mgr.lock();
+            s.state.insert(
+                "lastRestart".into(),
+                json!({"source": "deploy", "outcome": "started"}),
+            );
+            let outcome = mgr.settle_restart_start_outcome(
+                &mut s,
+                &obj(json!({"ok": true, "alreadyRunning": true, "message": "already running"})),
+            );
+            assert_eq!(outcome, "spawned");
+        }
+        assert!(
+            stale_slot.exists(),
+            "non-ready storage record must not trigger slot retirement"
+        );
+
+        // 4. Deferred normalization (alreadyRunning = false) must not retire any slot.
+        write_storage_record("ready", &new_slot, &new_sha);
+        {
+            let mut s = mgr.lock();
+            s.state.insert("desired".into(), json!("running"));
+            s.state.insert(
+                "lastRestart".into(),
+                json!({"source": "deploy", "outcome": "started"}),
+            );
+            let outcome = mgr.settle_restart_start_outcome(
+                &mut s,
+                &obj(json!({"ok": false, "alreadyRunning": false, "message": "deferred"})),
+            );
+            assert_eq!(outcome, "deferred");
+        }
+        assert!(
+            stale_slot.exists(),
+            "deferred restart must preserve staged slots for retry"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

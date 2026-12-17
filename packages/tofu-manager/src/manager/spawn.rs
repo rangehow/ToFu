@@ -10,6 +10,24 @@ use crate::server_binary;
 use crate::timing::now;
 use serde_json::{json, Value};
 
+fn retain_prepared_storage_plan(plan: &Value) -> bool {
+    if plan.get("deploymentBinary").is_some() {
+        return true;
+    }
+    plan.get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or("tofudb")
+        == "tofudb"
+        && plan
+            .get("binary")
+            .and_then(Value::as_str)
+            .is_some_and(|binary| !binary.is_empty())
+        && plan
+            .get("binarySha256")
+            .and_then(Value::as_str)
+            .is_some_and(crate::certification::is_sha256)
+}
+
 impl LifecycleManager {
     // ── spawn ──────────────────────────────────────────────────────────
 
@@ -157,8 +175,8 @@ impl LifecycleManager {
             },
         };
         let retry_inputs = retry_inputs.or_else(|| {
-            prepared.storage_plan.as_ref()?.get("deploymentBinary")?;
-            Some(prepared.clone())
+            let plan = prepared.storage_plan.as_ref()?;
+            retain_prepared_storage_plan(plan).then(|| prepared.clone())
         });
         let env = match self.ensure_resident_services(s, &prepared, reset_failed_storage) {
             Ok(env) => env,
@@ -636,6 +654,137 @@ mod tests {
             Some(json!({"engine": "new"}))
         );
         assert!(s.worker_process.is_none());
+        lock_file.unlock().expect("unlock flock explicitly");
+        drop(lock_file);
+    }
+
+    #[test]
+    fn spawn_retains_prepared_retry_inputs_for_external_tofudb_when_lease_held() {
+        let fx = ScratchManager::new("external-lease-defer");
+        std::fs::create_dir_all(fx.dir.join("data/tofudb-authority"))
+            .expect("create authority dir");
+        std::fs::create_dir_all(fx.dir.join("contracts")).expect("create contracts dir");
+        std::fs::write(
+            fx.dir.join("contracts/native_storage_connection_v2.json"),
+            "{}",
+        )
+        .expect("write connection contract");
+
+        // Place tofu-db outside target/ so prepare_rust_storage_plan emits an external plan
+        // without `deploymentBinary`.
+        let external_db = fx.dir.join("external/tofu-db");
+        crate::write_executable(&external_db, "#!/bin/sh\nexit 0\n");
+        let db_sha = crate::certification::sha256_file(&external_db).expect("hash external db");
+
+        let cli = fx.dir.join("external/tofu");
+        let decision = json!({"decision": "current", "deployedBinarySha256": db_sha});
+        crate::write_executable(
+            &cli,
+            &format!("#!/bin/sh\necho 'TOFU_ENGINE_DECISION {decision}'\n"),
+        );
+        let server = fx.dir.join("external/tofu-server");
+        crate::write_executable(&server, "#!/bin/sh\nexit 0\n");
+        let engine = fx.dir.join("external/tofu-engine");
+        crate::write_executable(&engine, "#!/bin/sh\nexit 0\n");
+
+        std::fs::write(
+            fx.dir.join(".env"),
+            format!(
+                "TOFU_DATA_LAYOUT=intree\n\
+                 TOFU_PERSONAL_STORAGE_BACKEND=tofudb\n\
+                 TOFUDB_BIN={}\n\
+                 TOFU_CLI_BINARY={}\n\
+                 TOFU_SERVER_BINARY={}\n\
+                 TOFU_CORE_RS_BIN={}\n",
+                external_db.display(),
+                cli.display(),
+                server.display(),
+                engine.display(),
+            ),
+        )
+        .expect("write .env");
+
+        let mut s = fx.mgr.lock();
+        s.state.insert(
+            "lastRestart".into(),
+            json!({"source": "manual-start", "outcome": "started"}),
+        );
+        let storage_dir = fx.mgr.storage_data_dir(&s);
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        crate::json::write_private_atomic(
+            &fx.mgr.storage.state_path,
+            &json!({
+                "format": fx.mgr.storage.record_format(),
+                "projectPath": fx.mgr.project.to_string_lossy(),
+                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
+                "state": "stopped",
+                "plan": {"engine": "old"},
+            }),
+        )
+        .expect("write old storage record");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(storage_dir.join(".storage-sidecar.lock"))
+            .expect("open storage lock");
+        lock_file.lock().expect("acquire flock");
+        std::fs::write(
+            storage_dir.join(".storage-sidecar-lease.json"),
+            json!({
+                "owner_kind": "offline_maintenance",
+                "owner_label": "external backup",
+                "host": hostname(),
+            })
+            .to_string(),
+        )
+        .expect("write lease stamp");
+
+        // Cold Parts::All start (prepared = None, reset_failed_storage = true, prepare_engine = true).
+        let res = fx.mgr.spawn(&mut s, "manual-start", None, true, true);
+        assert!(res.truthy("blockedByStorageLease"), "{res:?}");
+        assert_eq!(s.state["lastRestart"]["outcome"], "deferred");
+        let retry = s.state.obj_of("replacementRetry");
+        assert!(
+            !retry.is_empty(),
+            "expected replacementRetry to be recorded for external tofu-db: {s_state:?}",
+            s_state = s.state
+        );
+        assert_eq!(retry.get("resetFailed"), Some(&json!(true)));
+        let saved = s
+            .replacement_inputs
+            .as_ref()
+            .expect("expected prepared retry_inputs to be retained for external tofu-db");
+        let saved_plan = saved
+            .storage_plan
+            .as_ref()
+            .expect("expected storage_plan on retained retry_inputs");
+        assert!(
+            saved_plan.get("deploymentBinary").is_none(),
+            "external plan must not synthesize deploymentBinary: {saved_plan:?}"
+        );
+        assert_eq!(saved_plan["binarySha256"], db_sha);
+        assert!(retain_prepared_storage_plan(saved_plan));
+        assert!(retain_prepared_storage_plan(&json!({
+            "deploymentBinary": "/tmp/managed/tofu-db",
+            "binary": "/tmp/staged/tofu-db",
+            "binarySha256": db_sha,
+        })));
+        assert!(!retain_prepared_storage_plan(&json!({
+            "backend": "sqlite",
+            "binary": "/tmp/tofu-sql-authority",
+            "binarySha256": db_sha,
+        })));
+        assert!(!retain_prepared_storage_plan(&json!({
+            "binary": "",
+            "binarySha256": db_sha,
+        })));
+        assert!(!retain_prepared_storage_plan(&json!({
+            "binary": "/tmp/tofu-db",
+            "binarySha256": "not-a-sha256",
+        })));
+
         lock_file.unlock().expect("unlock flock explicitly");
         drop(lock_file);
     }

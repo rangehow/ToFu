@@ -25,13 +25,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::compositor::{mux_av_video, render_cutlist_video_with_rasterizer};
+use super::compositor::{mux_av_video, render_cutlist_video_with_rasterizer, FrameRate};
 use super::cutlist::{
     CinemaCutList, CutShot, GradeConfig, LowerThirdSpec, ShotModality, ShotTransition,
     CUTLIST_CONTRACT_VERSION,
 };
 use super::score::{
-    format_vtt_timestamp, mix_narration_with_bgm, stitch_narration_segments,
+    format_vtt_timestamp, mix_narration_with_bgm, stitch_narration_track,
     synthesize_ambient_bgm_wav, write_wav_file, AudioBuffer, NarrationSegmentInput,
 };
 use super::typography::{rasterize_html_batch_default, HtmlBatchRasterizer};
@@ -693,7 +693,7 @@ pub fn render_narrated_deck(
             pause_after_s: p.pause_after_s,
         })
         .collect();
-    let stitch_receipt = stitch_narration_segments(
+    let track = stitch_narration_track(
         &stitch_inputs,
         &narr_wav,
         Some(&srt_path),
@@ -702,15 +702,7 @@ pub fn render_narrated_deck(
     )
     .map_err(|e| format!("failed stitching narration segments: {e}"))?;
 
-    let cues = stitch_receipt
-        .get("timeline_cues")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let total_audio_dur = stitch_receipt
-        .get("total_duration_s")
-        .and_then(Value::as_f64)
-        .unwrap_or(3.0);
+    let total_audio_dur = track.duration_s;
 
     // 4. Resolve or synthesize zero-cost ambient BGM + sidechain-ducked broadcast mix (-14 LUFS)
     let effective_bgm: Option<PathBuf> = if let Some(ref bgm) = req.bgm_path {
@@ -744,30 +736,16 @@ pub fn render_narrated_deck(
     )
     .map_err(|e| format!("failed mixing narration + BGM: {e}"))?;
 
-    // 5. Build zero-drift cumulative-rounded CinemaCutList with Ken Burns + lower-thirds + transitions
+    // 5. Place each cut on the encoder's frame grid from the stitched WAV.
     let mut shots = Vec::with_capacity(page_plans.len());
     let mut lower_thirds = Vec::new();
-    let mut cum_s = 0.0f64;
+    let rate = FrameRate::from_fps(req.fps.max(1.0));
     let mut prev_cum_frames = 0usize;
     let mut manifest_segments = Vec::with_capacity(page_plans.len());
 
     for (idx, plan) in page_plans.iter().enumerate() {
-        let cue = cues.get(idx);
-        let slot_s = cue
-            .and_then(|c| c.get("slot_duration_s"))
-            .and_then(Value::as_f64)
-            .unwrap_or(3.0);
-        let start_s = cue
-            .and_then(|c| c.get("start_s"))
-            .and_then(Value::as_f64)
-            .unwrap_or(cum_s);
-        let end_s = cue
-            .and_then(|c| c.get("end_s"))
-            .and_then(Value::as_f64)
-            .unwrap_or(cum_s + slot_s);
-        cum_s += slot_s;
-        let next_cum_frames = (cum_s * req.fps).round().max((prev_cum_frames + 1) as f64) as usize;
-        let shot_frames = (next_cum_frames - prev_cum_frames).max(1);
+        let cue = &track.cues[idx];
+        let shot_frames = cue.shot_frames(rate, prev_cum_frames);
 
         // Gentle alternating Ken Burns motion (slow push-in on even pages, gentle settle on odd)
         let (zoom_start, zoom_rate) = if req.ken_burns {
@@ -828,9 +806,9 @@ pub fn render_narrated_deck(
             "speaker": plan.speaker,
             "voice": plan.voice,
             "text": plan.text,
-            "start_s": start_s,
-            "end_s": end_s,
-            "slot_duration_s": slot_s,
+            "start_s": cue.start_s(),
+            "end_s": cue.end_s(),
+            "slot_duration_s": cue.slot_duration_s(),
             "pause_after_s": plan.pause_after_s,
             "start_frame": prev_cum_frames,
             "frames": shot_frames,
@@ -841,7 +819,7 @@ pub fn render_narrated_deck(
             "tts_tier": plan.tier,
         }));
 
-        prev_cum_frames = next_cum_frames;
+        prev_cum_frames += shot_frames;
     }
 
     let cutlist = CinemaCutList {

@@ -1006,6 +1006,108 @@ fn optical_flow_warping_clamps_boundaries_and_consistency_measures_cancellation(
 }
 
 #[test]
+fn narration_shot_lengths_follow_the_stitched_sample_clock() {
+    let dir = temp_test_dir("narration-clock");
+    let clip = dir.join("clip.wav");
+    // 200.5 ms of speech and a 50 ms pause per shot, including the last pause.
+    write_wav_file(
+        &AudioBuffer {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25; 9_624],
+        },
+        &clip,
+    )
+    .unwrap();
+    let segments: Vec<_> = (1..=20)
+        .map(|i| NarrationSegmentInput {
+            id: i.to_string(),
+            text: format!("Line {i}"),
+            audio_path: clip.clone(),
+            pause_after_s: 0.05,
+        })
+        .collect();
+    let wav = dir.join("speech.wav");
+    let srt = dir.join("speech.srt");
+    let vtt = dir.join("speech.vtt");
+    let receipt = stitch_narration_segments(&segments, &wav, Some(&srt), Some(&vtt), None).unwrap();
+    let frames = read_wav_file(&wav).unwrap().num_frames();
+    assert_eq!(frames, 20 * 12_024);
+    assert_eq!(receipt["total_duration_s"], 5.01);
+    let cues = receipt["timeline_cues"].as_array().unwrap();
+    assert_eq!(cues.len(), segments.len());
+    let (srt, _) = crate::motion::srt::parse_srt(&std::fs::read_to_string(srt).unwrap());
+    let (vtt, _) = crate::motion::srt::parse_srt(&std::fs::read_to_string(vtt).unwrap());
+    assert_eq!(srt.len(), segments.len());
+    assert_eq!(vtt.len(), segments.len());
+    assert_eq!(srt[0].end, 0.201);
+    assert_eq!(srt[1].start, 0.251);
+    for ((s, v), cue) in srt.iter().zip(&vtt).zip(cues) {
+        assert_eq!((s.start, s.end), (v.start, v.end));
+        assert_eq!(cue["start_s"], s.start);
+        assert_eq!(cue["end_s"], s.end);
+    }
+    for fps in [24, 30] {
+        let key = format!("recommended_frames_{fps}fps");
+        let total = format!("recommended_total_frames_{fps}fps");
+        let mut cursor = 0;
+        for (i, cue) in cues.iter().enumerate() {
+            cursor += cue[&key].as_u64().unwrap() as usize;
+            assert_eq!(cursor, ((i + 1) * 12_024 * fps).div_ceil(48_000));
+        }
+        assert_eq!(cursor, (frames * fps).div_ceil(48_000));
+        assert_eq!(receipt[total], cursor);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn narrated_deck_cuts_distinguish_one_sample_at_ntsc_rate() {
+    use super::compositor::FrameRate;
+    use super::score::stitch_narration_track;
+
+    let dir = temp_test_dir("narration-ntsc");
+    let clip = dir.join("clip.wav");
+    // At 30000/1001 fps exactly five video frames span 8008 PCM frames.
+    write_wav_file(&AudioBuffer::new(48_000, 2, 8_008), &clip).unwrap();
+    let segments = [0, 1].map(|i| NarrationSegmentInput {
+        id: i.to_string(),
+        text: format!("Line {i}"),
+        audio_path: clip.clone(),
+        pause_after_s: i as f64 / 48_000.0,
+    });
+    let track =
+        stitch_narration_track(&segments, &dir.join("speech.wav"), None, None, None).unwrap();
+    let rate = FrameRate::from_fps(30_000.0 / 1001.0);
+    assert_eq!(track.cues[0].shot_frames(rate, 0), 5);
+    assert_eq!(track.cues[1].shot_frames(rate, 5), 6);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn subframe_narration_keeps_one_frame_per_shot_in_the_total() {
+    let dir = temp_test_dir("narration-short");
+    let clip = dir.join("clip.wav");
+    write_wav_file(&AudioBuffer::new(48_000, 1, 480), &clip).unwrap();
+    let segments = ["a", "b"].map(|id| NarrationSegmentInput {
+        id: id.into(),
+        text: id.into(),
+        audio_path: clip.clone(),
+        pause_after_s: 0.0,
+    });
+    let receipt =
+        stitch_narration_segments(&segments, &dir.join("speech.wav"), None, None, None).unwrap();
+    assert_eq!(receipt["ok"], false, "silent audio must still fail QA");
+    assert_eq!(receipt["recommended_total_frames_24fps"], 2);
+    assert_eq!(receipt["recommended_total_frames_30fps"], 2);
+    for cue in receipt["timeline_cues"].as_array().unwrap() {
+        assert_eq!(cue["recommended_frames_24fps"], 1);
+        assert_eq!(cue["recommended_frames_30fps"], 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn voiceover_sidechain_ducking_narration_stitch_and_transitions_work_pure_rust() {
     let dir = temp_test_dir("av-studio");
     let sr = 16000u32;

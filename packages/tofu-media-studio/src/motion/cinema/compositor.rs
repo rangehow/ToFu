@@ -377,7 +377,7 @@ fn load_shot_source(
 }
 
 #[derive(Clone, Copy)]
-struct FrameRate {
+pub(super) struct FrameRate {
     num: u64,
     den: u64,
 }
@@ -386,7 +386,7 @@ impl FrameRate {
     /// Pick the closest rate accepted unchanged by FFmpeg's av_parse_video_rate.
     /// Validated cutlists are at least 1 fps, so bounding the numerator also
     /// bounds the denominator. Keep the full input precision for rates like 30000/1001.
-    fn from_fps(fps: f64) -> Self {
+    pub(super) fn from_fps(fps: f64) -> Self {
         const AV_PARSE_VIDEO_RATE_MAX: u64 = 1_001_000;
         let mut prev = Self { num: 0, den: 1 };
         let mut rate = Self { num: 1, den: 0 };
@@ -421,7 +421,12 @@ impl FrameRate {
         // SRT has at most two hour digits and three fractional digits. Recover
         // its integer milliseconds exactly before converting to the frame grid.
         let millis = (seconds * 1000.0).round() as u64;
-        (millis * self.num).div_ceil(1000 * self.den) as usize
+        self.first_frame_at_tick(millis, 1000)
+    }
+
+    pub(super) fn first_frame_at_tick(self, tick: u64, ticks_per_second: u32) -> usize {
+        (u128::from(tick) * u128::from(self.num))
+            .div_ceil(u128::from(ticks_per_second) * u128::from(self.den)) as usize
     }
 
     fn ffmpeg_arg(self) -> String {

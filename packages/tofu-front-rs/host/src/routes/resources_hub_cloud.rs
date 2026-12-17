@@ -6,18 +6,35 @@ use crate::auth::AuthContext;
 use crate::routes::fernet::open_bound_secret_async;
 use crate::routes::{
     now_millis, parse_json_body, parse_query_pairs, v4_bad_request, v4_conditional_read_response,
-    v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
-    NativeRoutes,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_payload_too_large,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
+#[cfg(unix)]
+use rustix::fd::OwnedFd;
+#[cfg(unix)]
+use rustix::fs::{
+    fcntl_getfl, fcntl_setfl, mkdirat, open, openat, statat, AtFlags, Dir, FileType, Mode, OFlags,
+};
+#[cfg(unix)]
+use rustix::io::Errno;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::future::Future;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tofu_knowledge_studio::knowledge::ingest::{py_splitext_ext, PLAIN_EXTENSIONS};
+use tofu_knowledge_studio::knowledge::store_domain::op_sanitize_display_name;
 use tofu_resource_fabric::cloud_drive::{
     self, CloudDriveConfig, CloudDriveDriver, CloudDriveEntry, CloudDriveError, CloudHttpTransport,
     HttpReply, HttpRequest,
@@ -32,6 +49,66 @@ const DEFAULT_PREVIEW_BYTES: usize = 65_536;
 const MAX_PREVIEW_BYTES: usize = 262_144;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const LOCAL_PROBE_TIMEOUT_MS: u64 = 250;
+const KNOWLEDGE_UPLOAD_PATH: &str = "/api/v4/knowledge/documents";
+const UNSUPPORTED_KNOWLEDGE_FORMAT_MSG: &str = "This document format has no native parser";
+const SYMLINK_FORBIDDEN_MSG: &str =
+    "Symlink traversal is not permitted inside mounted directories.";
+const NON_REGULAR_FILE_MSG: &str = "Only regular files can be accessed inside mounted directories.";
+
+#[cfg(unix)]
+const DIR_OFLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+#[cfg(unix)]
+type LocalDirHandle = OwnedFd;
+#[cfg(not(unix))]
+type LocalDirHandle = PathBuf;
+
+struct LocalMountRoot {
+    dir: LocalDirHandle,
+}
+
+#[derive(Debug)]
+enum ConfinedFsError {
+    Escaped(&'static str),
+    NotFound,
+    NotADirectory,
+    IsADirectory,
+    Io(io::Error),
+}
+
+enum ConfinedEntryKind {
+    Directory,
+    RegularFile,
+}
+
+struct FilePreviewBytes {
+    bytes: Vec<u8>,
+    size_bytes: u64,
+    truncated: bool,
+}
+
+enum BoundedImportReadError {
+    TooLarge,
+    Fs(ConfinedFsError),
+}
+
+enum ConfinedImportTarget {
+    File {
+        display_name: String,
+        bytes: Vec<u8>,
+    },
+    Unsupported {
+        display_name: String,
+    },
+    TooLarge,
+    Dir {
+        dir: Arc<LocalDirHandle>,
+        children: Vec<(String, OsString)>,
+    },
+}
 
 fn now_secs_i64() -> i64 {
     now_millis().div_euclid(1000)
@@ -129,31 +206,703 @@ fn stat_disk_bytes(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-async fn resolve_confined_local_path(
-    canonical_root: &Path,
-    raw_rel: &str,
-) -> Result<PathBuf, &'static str> {
+fn parse_confined_segments(raw_rel: &str) -> Result<Vec<String>, &'static str> {
     let trimmed = raw_rel.trim();
+    if trimmed.contains('\0') {
+        return Err("Path contains invalid null byte.");
+    }
     if trimmed.is_empty() || trimmed == "." || trimmed == "/" {
-        return Ok(canonical_root.to_path_buf());
+        return Ok(Vec::new());
     }
     let rel_str = trimmed.trim_start_matches(['/', '\\']);
-    let mut joined = canonical_root.to_path_buf();
-    for comp in Path::new(rel_str).components() {
-        match comp {
-            Component::Normal(part) => joined.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("Path escapes mounted directory root.");
+    let mut segments = Vec::new();
+    for piece in rel_str.split(['/', '\\']) {
+        if piece.is_empty() || piece == "." {
+            continue;
+        }
+        if piece == ".." {
+            return Err("Path escapes mounted directory root.");
+        }
+        let mut comps = Path::new(piece).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => segments.push(piece.to_owned()),
+            _ => return Err("Path escapes mounted directory root."),
+        }
+    }
+    Ok(segments)
+}
+
+fn sanitize_knowledge_display_name(raw_name: &str) -> String {
+    op_sanitize_display_name(&json!({ "filename": raw_name }))
+        .ok()
+        .and_then(|value| value["display_name"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "document".into())
+}
+
+fn is_supported_knowledge_filename(name: &str) -> bool {
+    let ext = py_splitext_ext(name);
+    PLAIN_EXTENSIONS.contains(&ext.as_str()) || matches!(ext.as_str(), ".rtf" | ".docx")
+}
+
+fn format_upload_ceiling_error(max_bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if max_bytes % MIB == 0 {
+        format!(
+            "File exceeds maximum knowledge upload size ({} MiB)",
+            max_bytes / MIB
+        )
+    } else {
+        format!("File exceeds maximum knowledge upload size ({max_bytes} bytes)")
+    }
+}
+
+/// Resolve a protected server directory (`config_dir`, `data_dir`, `logs_dir`)
+/// to its canonical path, falling back to its deepest existing ancestor ONLY
+/// when the missing suffix genuinely does not exist. Any unexpected error
+/// (including `EACCES`, `ELOOP`, `ENOTDIR`, dangling symlinks, or `..` above a
+/// missing segment) returns `Err` so callers fail closed.
+fn canonicalize_for_policy(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut cur = abs.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(cur) {
+            Ok(mut base) => {
+                for part in tail.into_iter().rev() {
+                    base.push(part);
+                }
+                return Ok(base);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(cur) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Protected server directory contains a dangling symlink.",
+                        ));
+                    }
+                    Err(meta_err) if meta_err.kind() != io::ErrorKind::NotFound => {
+                        return Err(meta_err);
+                    }
+                    Err(_) => {}
+                }
+                match (cur.components().next_back(), cur.parent()) {
+                    (Some(Component::Normal(name)), Some(parent)) => {
+                        tail.push(name.to_os_string());
+                        cur = parent;
+                    }
+                    (Some(Component::CurDir), Some(parent)) => {
+                        cur = parent;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn classify_dir_open_err(parent: &OwnedFd, name: &OsStr, err: Errno) -> ConfinedFsError {
+    match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::NOTDIR => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(_) => ConfinedFsError::NotADirectory,
+            Err(Errno::NOENT) => ConfinedFsError::NotFound,
+            Err(stat_err) => ConfinedFsError::Io(stat_err.into()),
+        },
+        other => ConfinedFsError::Io(other.into()),
+    }
+}
+
+#[cfg(unix)]
+fn classify_file_open_err(parent: &OwnedFd, name: &OsStr, err: Errno) -> ConfinedFsError {
+    match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::ISDIR => ConfinedFsError::IsADirectory,
+        Errno::NXIO => ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG),
+        Errno::NOTDIR => classify_dir_open_err(parent, name, err),
+        other => match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(st)
+                if !matches!(
+                    FileType::from_raw_mode(st.st_mode),
+                    FileType::RegularFile | FileType::Directory
+                ) =>
+            {
+                ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG)
+            }
+            _ => ConfinedFsError::Io(other.into()),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> io::Result<()> {
+    let flags = fcntl_getfl(file).map_err(io::Error::from)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(file, flags.difference(OFlags::NONBLOCK)).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_root_dir(canonical_root: &Path) -> Result<LocalDirHandle, ConfinedFsError> {
+    open(canonical_root, DIR_OFLAGS, Mode::empty()).map_err(|err| match err {
+        Errno::NOENT => ConfinedFsError::NotFound,
+        Errno::LOOP => ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG),
+        Errno::NOTDIR => match std::fs::symlink_metadata(canonical_root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)
+            }
+            Ok(_) => ConfinedFsError::NotADirectory,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ConfinedFsError::NotFound,
+            Err(e) => ConfinedFsError::Io(e),
+        },
+        other => ConfinedFsError::Io(other.into()),
+    })
+}
+
+#[cfg(not(unix))]
+fn open_root_dir(canonical_root: &Path) -> Result<LocalDirHandle, ConfinedFsError> {
+    let meta = std::fs::symlink_metadata(canonical_root).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ConfinedFsError::NotFound
+        } else {
+            ConfinedFsError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG));
+    }
+    if !meta.is_dir() {
+        return Err(ConfinedFsError::NotADirectory);
+    }
+    Ok(canonical_root.to_path_buf())
+}
+
+#[cfg(unix)]
+fn walk_dir(
+    mut current: LocalDirHandle,
+    segments: &[String],
+    create: bool,
+) -> Result<LocalDirHandle, ConfinedFsError> {
+    let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    for seg in segments {
+        let name = OsStr::new(seg);
+        current = match openat(&current, name, DIR_OFLAGS, Mode::empty()) {
+            Ok(next) => next,
+            Err(Errno::NOENT) if create => {
+                match mkdirat(&current, name, dir_mode) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => return Err(classify_dir_open_err(&current, name, err)),
+                }
+                openat(&current, name, DIR_OFLAGS, Mode::empty())
+                    .map_err(|err| classify_dir_open_err(&current, name, err))?
+            }
+            Err(err) => return Err(classify_dir_open_err(&current, name, err)),
+        };
+    }
+    Ok(current)
+}
+
+#[cfg(not(unix))]
+fn walk_dir(
+    mut current: LocalDirHandle,
+    segments: &[String],
+    create: bool,
+) -> Result<LocalDirHandle, ConfinedFsError> {
+    for seg in segments {
+        current.push(seg);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(ConfinedFsError::NotADirectory),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && create => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => return Err(ConfinedFsError::Io(create_err)),
+                }
+                let meta = std::fs::symlink_metadata(&current).map_err(ConfinedFsError::Io)?;
+                if meta.file_type().is_symlink() {
+                    return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG));
+                }
+                if !meta.is_dir() {
+                    return Err(ConfinedFsError::NotADirectory);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(ConfinedFsError::NotFound);
+            }
+            Err(err) => return Err(ConfinedFsError::Io(err)),
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn open_child_dir(
+    parent: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<LocalDirHandle, ConfinedFsError> {
+    openat(parent, name, DIR_OFLAGS, Mode::empty())
+        .map_err(|err| classify_dir_open_err(parent, name, err))
+}
+
+#[cfg(not(unix))]
+fn open_child_dir(
+    parent: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<LocalDirHandle, ConfinedFsError> {
+    let child = parent.join(name);
+    open_root_dir(&child)
+}
+
+#[cfg(unix)]
+fn inspect_entry_kind(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<(ConfinedEntryKind, Option<u64>), ConfinedFsError> {
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| classify_file_open_err(dir, name, err))?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Directory => Ok((ConfinedEntryKind::Directory, None)),
+        FileType::RegularFile => Ok((
+            ConfinedEntryKind::RegularFile,
+            u64::try_from(st.st_size).ok(),
+        )),
+        FileType::Symlink => Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG)),
+        _ => Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG)),
+    }
+}
+
+#[cfg(not(unix))]
+fn inspect_entry_kind(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<(ConfinedEntryKind, Option<u64>), ConfinedFsError> {
+    let meta = std::fs::symlink_metadata(dir.join(name)).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ConfinedFsError::NotFound
+        } else {
+            ConfinedFsError::Io(err)
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(ConfinedFsError::Escaped(SYMLINK_FORBIDDEN_MSG));
+    }
+    if meta.is_dir() {
+        Ok((ConfinedEntryKind::Directory, None))
+    } else if meta.is_file() {
+        Ok((ConfinedEntryKind::RegularFile, Some(meta.len())))
+    } else {
+        Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG))
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file_for_read_in_dir(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<(File, std::fs::Metadata), ConfinedFsError> {
+    match inspect_entry_kind(dir, name)? {
+        (ConfinedEntryKind::RegularFile, _) => {}
+        (ConfinedEntryKind::Directory, _) => return Err(ConfinedFsError::IsADirectory),
+    }
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| classify_file_open_err(dir, name, err))?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+    if meta.is_dir() {
+        return Err(ConfinedFsError::IsADirectory);
+    }
+    if !meta.is_file() {
+        return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+    }
+    clear_nonblock(&file).map_err(ConfinedFsError::Io)?;
+    Ok((file, meta))
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_for_read_in_dir(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+) -> Result<(File, std::fs::Metadata), ConfinedFsError> {
+    match inspect_entry_kind(dir, name)? {
+        (ConfinedEntryKind::RegularFile, _) => {}
+        (ConfinedEntryKind::Directory, _) => return Err(ConfinedFsError::IsADirectory),
+    }
+    let file = File::open(dir.join(name)).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            ConfinedFsError::NotFound
+        } else {
+            ConfinedFsError::Io(err)
+        }
+    })?;
+    let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+    if meta.is_dir() {
+        return Err(ConfinedFsError::IsADirectory);
+    }
+    if !meta.is_file() {
+        return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+    }
+    Ok((file, meta))
+}
+
+#[cfg(unix)]
+fn write_regular_file_in_dir(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+    bytes: &[u8],
+) -> Result<(), ConfinedFsError> {
+    match inspect_entry_kind(dir, name) {
+        Ok((ConfinedEntryKind::RegularFile, _)) | Err(ConfinedFsError::NotFound) => {}
+        Ok((ConfinedEntryKind::Directory, _)) => return Err(ConfinedFsError::IsADirectory),
+        Err(err) => return Err(err),
+    }
+    let file_mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH;
+    let fd = openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        file_mode,
+    )
+    .map_err(|err| classify_file_open_err(dir, name, err))?;
+    let mut file = File::from(fd);
+    let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+    if meta.is_dir() {
+        return Err(ConfinedFsError::IsADirectory);
+    }
+    if !meta.is_file() {
+        return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+    }
+    clear_nonblock(&file).map_err(ConfinedFsError::Io)?;
+    file.set_len(0).map_err(ConfinedFsError::Io)?;
+    file.write_all(bytes).map_err(ConfinedFsError::Io)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_regular_file_in_dir(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+    bytes: &[u8],
+) -> Result<(), ConfinedFsError> {
+    let target = dir.join(name);
+    let mut file = match inspect_entry_kind(dir, name) {
+        Err(ConfinedFsError::NotFound) => {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    match inspect_entry_kind(dir, name)? {
+                        (ConfinedEntryKind::RegularFile, _) => {}
+                        (ConfinedEntryKind::Directory, _) => {
+                            return Err(ConfinedFsError::IsADirectory);
+                        }
+                    }
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&target)
+                        .map_err(ConfinedFsError::Io)?
+                }
+                Err(err) => return Err(ConfinedFsError::Io(err)),
+            }
+        }
+        Ok((ConfinedEntryKind::RegularFile, _)) => OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .map_err(ConfinedFsError::Io)?,
+        Ok((ConfinedEntryKind::Directory, _)) => return Err(ConfinedFsError::IsADirectory),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata().map_err(ConfinedFsError::Io)?;
+    if meta.is_dir() {
+        return Err(ConfinedFsError::IsADirectory);
+    }
+    if !meta.is_file() {
+        return Err(ConfinedFsError::Escaped(NON_REGULAR_FILE_MSG));
+    }
+    file.set_len(0).map_err(ConfinedFsError::Io)?;
+    file.write_all(bytes).map_err(ConfinedFsError::Io)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_dir_entry_names(dir: &LocalDirHandle) -> Result<Vec<OsString>, ConfinedFsError> {
+    let mut names = Vec::new();
+    let mut iter = Dir::read_from(dir).map_err(|err| ConfinedFsError::Io(err.into()))?;
+    while let Some(entry) = iter.read() {
+        let entry = entry.map_err(|err| ConfinedFsError::Io(err.into()))?;
+        let raw = entry.file_name().to_bytes();
+        if matches!(raw, b"." | b"..") {
+            continue;
+        }
+        names.push(OsStr::from_bytes(raw).to_os_string());
+    }
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+fn read_dir_entry_names(dir: &LocalDirHandle) -> Result<Vec<OsString>, ConfinedFsError> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(ConfinedFsError::Io)? {
+        let entry = entry.map_err(ConfinedFsError::Io)?;
+        names.push(entry.file_name());
+    }
+    Ok(names)
+}
+
+fn list_confined_dir(
+    root: LocalMountRoot,
+    segments: &[String],
+    needle: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, bool, Option<u64>)>, ConfinedFsError> {
+    let dir = walk_dir(root.dir, segments, false)?;
+    let mut out = Vec::new();
+    for raw_name in read_dir_entry_names(&dir)? {
+        let fname = raw_name.to_string_lossy().into_owned();
+        if let Some(q) = needle {
+            if !fname.to_lowercase().contains(q) {
+                continue;
+            }
+        }
+        let Ok((kind, size_bytes)) = inspect_entry_kind(&dir, &raw_name) else {
+            // Skip symlinks, special files, and concurrently removed entries.
+            continue;
+        };
+        let is_folder = matches!(kind, ConfinedEntryKind::Directory);
+        out.push((fname, is_folder, size_bytes));
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn list_regular_children(dir: &LocalDirHandle) -> Result<Vec<(String, OsString)>, ConfinedFsError> {
+    let mut children = Vec::new();
+    for raw_name in read_dir_entry_names(dir)? {
+        let fname = raw_name.to_string_lossy().into_owned();
+        if fname.starts_with('.') {
+            continue;
+        }
+        if matches!(
+            inspect_entry_kind(dir, &raw_name),
+            Ok((ConfinedEntryKind::RegularFile, _))
+        ) {
+            children.push((fname, raw_name));
+        }
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(children)
+}
+
+fn read_preview_from_reader<R: Read>(
+    reader: R,
+    stat_len: u64,
+    max_bytes: usize,
+) -> io::Result<FilePreviewBytes> {
+    let probe_limit = (max_bytes as u64).saturating_add(1);
+    let cap = stat_len.min(probe_limit) as usize;
+    let mut bytes = Vec::with_capacity(cap);
+    reader.take(probe_limit).read_to_end(&mut bytes)?;
+    let read_more = bytes.len() > max_bytes;
+    let size_bytes = stat_len.max(bytes.len() as u64);
+    let truncated = read_more || stat_len > max_bytes as u64;
+    bytes.truncate(max_bytes);
+    Ok(FilePreviewBytes {
+        bytes,
+        size_bytes,
+        truncated,
+    })
+}
+
+fn read_confined_file_preview(
+    root: LocalMountRoot,
+    segments: &[String],
+    max_bytes: usize,
+) -> Result<FilePreviewBytes, ConfinedFsError> {
+    let Some((leaf, parent_segs)) = segments.split_last() else {
+        return Err(ConfinedFsError::IsADirectory);
+    };
+    let parent = walk_dir(root.dir, parent_segs, false)?;
+    let (file, meta) = open_regular_file_for_read_in_dir(&parent, OsStr::new(leaf))?;
+    read_preview_from_reader(file, meta.len(), max_bytes).map_err(ConfinedFsError::Io)
+}
+
+fn mkdir_confined(root: LocalMountRoot, segments: &[String]) -> Result<(), ConfinedFsError> {
+    let _ = walk_dir(root.dir, segments, true)?;
+    Ok(())
+}
+
+fn write_confined_file(
+    root: LocalMountRoot,
+    segments: &[String],
+    bytes: &[u8],
+) -> Result<(), ConfinedFsError> {
+    let Some((leaf, parent_segs)) = segments.split_last() else {
+        return Err(ConfinedFsError::IsADirectory);
+    };
+    let parent = walk_dir(root.dir, parent_segs, true)?;
+    write_regular_file_in_dir(&parent, OsStr::new(leaf), bytes)
+}
+
+fn read_file_within_ceiling(
+    file: File,
+    stat_len: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedImportReadError> {
+    let ceiling = max_bytes as u64;
+    if stat_len > ceiling {
+        return Err(BoundedImportReadError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(stat_len as usize);
+    file.take(ceiling.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| BoundedImportReadError::Fs(ConfinedFsError::Io(err)))?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedImportReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_confined_child_for_import(
+    dir: &LocalDirHandle,
+    name: &OsStr,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedImportReadError> {
+    let (file, meta) =
+        open_regular_file_for_read_in_dir(dir, name).map_err(BoundedImportReadError::Fs)?;
+    read_file_within_ceiling(file, meta.len(), max_bytes)
+}
+
+fn open_confined_import_target(
+    root: LocalMountRoot,
+    segments: &[String],
+    explicit_name: Option<String>,
+    max_bytes: usize,
+) -> Result<ConfinedImportTarget, ConfinedFsError> {
+    let Some((leaf, parent_segs)) = segments.split_last() else {
+        let dir = Arc::new(root.dir);
+        let children = list_regular_children(&dir)?;
+        return Ok(ConfinedImportTarget::Dir { dir, children });
+    };
+    let parent = walk_dir(root.dir, parent_segs, false)?;
+    let leaf_os = OsStr::new(leaf);
+    match inspect_entry_kind(&parent, leaf_os)? {
+        (ConfinedEntryKind::Directory, _) => {
+            let dir = Arc::new(open_child_dir(&parent, leaf_os)?);
+            let children = list_regular_children(&dir)?;
+            Ok(ConfinedImportTarget::Dir { dir, children })
+        }
+        (ConfinedEntryKind::RegularFile, _) => {
+            let raw_name = explicit_name.as_deref().unwrap_or(leaf.as_str());
+            let display_name = sanitize_knowledge_display_name(raw_name);
+            if !is_supported_knowledge_filename(&display_name) {
+                return Ok(ConfinedImportTarget::Unsupported { display_name });
+            }
+            match read_confined_child_for_import(&parent, leaf_os, max_bytes) {
+                Ok(bytes) => Ok(ConfinedImportTarget::File {
+                    display_name,
+                    bytes,
+                }),
+                Err(BoundedImportReadError::TooLarge) => Ok(ConfinedImportTarget::TooLarge),
+                Err(BoundedImportReadError::Fs(err)) => Err(err),
             }
         }
     }
-    if let Ok(canon) = tokio::fs::canonicalize(&joined).await {
-        if !canon.starts_with(canonical_root) {
-            return Err("Symlink target escapes mounted directory root.");
+}
+
+fn open_mount_root_blocking(
+    expanded: &Path,
+    raw_mount: &str,
+    protected_dirs: &[(&'static str, PathBuf)],
+    tenant_scope: Option<&Path>,
+) -> Result<LocalMountRoot, (StatusCode, &'static str, String)> {
+    let canonical_root = std::fs::canonicalize(expanded).map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "mount_unavailable",
+            format!("Mounted directory '{raw_mount}' is unreachable: {err}"),
+        )
+    })?;
+    for (label, protected_raw) in protected_dirs {
+        let protected = canonicalize_for_policy(protected_raw).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                format!(
+                    "Unable to verify Tofu server {label} directory boundary for mounted storage."
+                ),
+            )
+        })?;
+        if canonical_root.starts_with(&protected) || protected.starts_with(&canonical_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden",
+                format!("Mounted storage resources cannot access Tofu server {label} directories."),
+            ));
         }
     }
-    Ok(joined)
+    if let Some(scoped_root) = tenant_scope {
+        let canonical_tenant_root = std::fs::canonicalize(scoped_root).map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                "Mounted directory is outside the caller's tenant storage root.".into(),
+            )
+        })?;
+        if !canonical_root.starts_with(&canonical_tenant_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "mount_forbidden_multitenant",
+                "Mounted directory escapes the caller's tenant storage root.".into(),
+            ));
+        }
+    }
+    let dir = open_root_dir(&canonical_root).map_err(|err| match err {
+        ConfinedFsError::NotADirectory => (
+            StatusCode::BAD_GATEWAY,
+            "mount_not_dir",
+            format!("Mount path '{raw_mount}' is not a directory."),
+        ),
+        ConfinedFsError::Escaped(msg) => (StatusCode::FORBIDDEN, "mount_forbidden", msg.into()),
+        ConfinedFsError::NotFound | ConfinedFsError::IsADirectory => (
+            StatusCode::BAD_GATEWAY,
+            "mount_unavailable",
+            format!("Mounted directory '{raw_mount}' is unreachable."),
+        ),
+        ConfinedFsError::Io(io_err) => (
+            StatusCode::BAD_GATEWAY,
+            "mount_unavailable",
+            format!("Mounted directory '{raw_mount}' is unreachable: {io_err}"),
+        ),
+    })?;
+    Ok(LocalMountRoot { dir })
 }
 
 async fn open_local_mount_root(
@@ -161,7 +910,7 @@ async fn open_local_mount_root(
     principal: Option<&AuthContext>,
     owner: i64,
     record: &CustomResourceRecord,
-) -> Result<PathBuf, (StatusCode, &'static str, String)> {
+) -> Result<LocalMountRoot, (StatusCode, &'static str, String)> {
     let Some(raw_mount) = record
         .mount_path
         .as_deref()
@@ -175,38 +924,17 @@ async fn open_local_mount_root(
         ));
     };
     let expanded = expand_tilde(raw_mount);
-    let canonical_root = tokio::fs::canonicalize(&expanded).await.map_err(|err| {
-        (
-            StatusCode::BAD_GATEWAY,
-            "mount_unavailable",
-            format!("Mounted directory '{raw_mount}' is unreachable: {err}"),
-        )
-    })?;
-    if !tokio::fs::metadata(&canonical_root)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "mount_not_dir",
-            format!("Mount path '{raw_mount}' is not a directory."),
-        ));
-    }
-    if let Ok(cfg) = tokio::fs::canonicalize(routes.config_dir()).await {
-        if canonical_root.starts_with(&cfg) || cfg.starts_with(&canonical_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden",
-                "Mounted storage resources cannot access Tofu server configuration directories."
-                    .into(),
-            ));
-        }
-    }
+    let raw_mount_owned = raw_mount.to_owned();
+    let protected_dirs = vec![
+        ("configuration", routes.config_dir()),
+        ("data", routes.data_dir()),
+        ("log", routes.logs_dir()),
+    ];
     // Enterprise multi-tenant isolation (default-deny): host-local workstation
     // paths are permitted only for single-tenant personal requests unless the
     // deployment explicitly configures `TOFU_TENANT_MOUNTS_ROOT` and confines
     // the mount within `<TOFU_TENANT_MOUNTS_ROOT>/<tenant_id>/u<owner>`.
-    if let Some(tenant_id) = principal
+    let tenant_scope = if let Some(tenant_id) = principal
         .and_then(|ctx| ctx.tenant_id.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -237,25 +965,30 @@ async fn open_local_mount_root(
                     .into(),
             ));
         };
-        let scoped_root = PathBuf::from(base_root)
-            .join(tenant_id)
-            .join(format!("u{owner}"));
-        let canonical_tenant_root = tokio::fs::canonicalize(&scoped_root).await.map_err(|_| {
-            (
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                "Mounted directory is outside the caller's tenant storage root.".into(),
-            )
-        })?;
-        if !canonical_root.starts_with(&canonical_tenant_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "mount_forbidden_multitenant",
-                "Mounted directory escapes the caller's tenant storage root.".into(),
-            ));
-        }
-    }
-    Ok(canonical_root)
+        Some(
+            PathBuf::from(base_root)
+                .join(tenant_id)
+                .join(format!("u{owner}")),
+        )
+    } else {
+        None
+    };
+    crate::spawn_blocking(move || {
+        open_mount_root_blocking(
+            &expanded,
+            &raw_mount_owned,
+            &protected_dirs,
+            tenant_scope.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Mounted filesystem worker stopped unexpectedly.".into(),
+        )
+    })?
 }
 
 /// Protocol-aware live health + account + storage quota probe for any custom resource item.
@@ -695,37 +1428,56 @@ pub(super) async fn handle_files_list(
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path).await {
-        Ok(p) => p,
+    let segments = match parse_confined_segments(req_path) {
+        Ok(s) => s,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    if !tokio::fs::metadata(&target).await.is_ok_and(|m| m.is_dir()) {
-        return v4_bad_request(method, "Target path is not a directory.", path, request_id);
-    }
-
-    let mut files: Vec<CloudDriveEntry> = Vec::new();
     let needle = search_q.map(str::to_lowercase);
-    if let Ok(mut rd) = tokio::fs::read_dir(&target).await {
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let fname = entry.file_name().to_string_lossy().into_owned();
-            if let Some(q) = needle.as_deref() {
-                if !fname.to_lowercase().contains(q) {
-                    continue;
-                }
-            }
-            let meta = entry.metadata().await.ok();
-            let is_folder = meta.as_ref().is_some_and(|m| m.is_dir());
-            let size_bytes = if is_folder {
-                None
-            } else {
-                meta.as_ref().map(|m| m.len())
-            };
+    let raw_entries = match crate::spawn_blocking(move || {
+        list_confined_dir(root, &segments, needle.as_deref(), limit)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(ConfinedFsError::Escaped(msg))) => {
+            return v4_forbidden(method, msg, path, request_id);
+        }
+        Ok(Err(
+            ConfinedFsError::NotFound
+            | ConfinedFsError::NotADirectory
+            | ConfinedFsError::IsADirectory,
+        )) => {
+            return v4_bad_request(method, "Target path is not a directory.", path, request_id);
+        }
+        Ok(Err(ConfinedFsError::Io(err))) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_GATEWAY,
+                "mount_read_failed",
+                &format!("Failed to list mounted directory: {err}"),
+                path,
+                request_id,
+            );
+        }
+        Err(_) => {
+            return v4_internal_error(
+                method,
+                "Mounted filesystem worker stopped unexpectedly.",
+                path,
+                request_id,
+            );
+        }
+    };
+
+    let mut files: Vec<CloudDriveEntry> = raw_entries
+        .into_iter()
+        .map(|(fname, is_folder, size_bytes)| {
             let rel_path = if req_path == "/" || req_path == "." {
                 format!("/{fname}")
             } else {
                 format!("{}/{fname}", req_path.trim_end_matches('/'))
             };
-            files.push(CloudDriveEntry {
+            CloudDriveEntry {
                 id: rel_path.clone(),
                 name: fname,
                 path: rel_path,
@@ -734,12 +1486,9 @@ pub(super) async fn handle_files_list(
                 mime_type: None,
                 modified_time: None,
                 web_view_link: None,
-            });
-            if files.len() >= limit {
-                break;
             }
-        }
-    }
+        })
+        .collect();
     files.sort_by(|a, b| {
         b.is_folder
             .cmp(&a.is_folder)
@@ -875,44 +1624,57 @@ pub(super) async fn handle_files_read(
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path).await {
-        Ok(p) => p,
+    let segments = match parse_confined_segments(req_path) {
+        Ok(s) => s,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    if !tokio::fs::metadata(&target)
-        .await
-        .is_ok_and(|m| m.is_file())
-    {
-        return v4_not_found(
-            method,
-            "File not found in mounted directory.",
-            path,
-            request_id,
-        );
-    }
-    let bytes = match tokio::fs::read(&target).await {
-        Ok(b) => b,
-        Err(err) => {
-            return v4_problem_with_code(
-                method,
-                StatusCode::BAD_GATEWAY,
-                "mount_read_failed",
-                &format!("Failed to read mounted file: {err}"),
-                path,
-                request_id,
-            )
-        }
-    };
-    let total = bytes.len();
-    let truncated = total > max_bytes;
-    let slice = &bytes[..total.min(max_bytes)];
+    let preview =
+        match crate::spawn_blocking(move || read_confined_file_preview(root, &segments, max_bytes))
+            .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(ConfinedFsError::Escaped(msg))) => {
+                return v4_forbidden(method, msg, path, request_id);
+            }
+            Ok(Err(
+                ConfinedFsError::NotFound
+                | ConfinedFsError::IsADirectory
+                | ConfinedFsError::NotADirectory,
+            )) => {
+                return v4_not_found(
+                    method,
+                    "File not found in mounted directory.",
+                    path,
+                    request_id,
+                );
+            }
+            Ok(Err(ConfinedFsError::Io(err))) => {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    "mount_read_failed",
+                    &format!("Failed to read mounted file: {err}"),
+                    path,
+                    request_id,
+                );
+            }
+            Err(_) => {
+                return v4_internal_error(
+                    method,
+                    "Mounted filesystem worker stopped unexpectedly.",
+                    path,
+                    request_id,
+                );
+            }
+        };
+    let slice = preview.bytes.as_slice();
     let binary = slice.iter().take(8192).any(|&b| b == 0);
     let entry = CloudDriveEntry {
         id: req_path.to_owned(),
         name: req_path.rsplit('/').next().unwrap_or(req_path).to_owned(),
         path: req_path.to_owned(),
         is_folder: false,
-        size_bytes: Some(total as u64),
+        size_bytes: Some(preview.size_bytes),
         mime_type: None,
         modified_time: None,
         web_view_link: None,
@@ -923,8 +1685,8 @@ pub(super) async fn handle_files_read(
         &json!({
             "file": entry,
             "binary": binary,
-            "size_bytes": total,
-            "truncated": truncated,
+            "size_bytes": preview.size_bytes,
+            "truncated": preview.truncated,
             "content": (!binary).then(|| String::from_utf8_lossy(slice).into_owned()),
         }),
         request_id,
@@ -1056,20 +1818,45 @@ pub(super) async fn handle_files_write(
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path).await {
-        Ok(p) => p,
+    let segments = match parse_confined_segments(req_path) {
+        Ok(s) => s,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
     if action == "mkdir" {
-        if let Err(err) = tokio::fs::create_dir_all(&target).await {
-            return v4_problem_with_code(
-                method,
-                StatusCode::BAD_GATEWAY,
-                "mount_mkdir_failed",
-                &format!("Failed to create directory: {err}"),
-                path,
-                request_id,
-            );
+        match crate::spawn_blocking(move || mkdir_confined(root, &segments)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(ConfinedFsError::Escaped(msg))) => {
+                return v4_forbidden(method, msg, path, request_id);
+            }
+            Ok(Err(ConfinedFsError::NotADirectory)) => {
+                return v4_bad_request(
+                    method,
+                    "Target path component is not a directory.",
+                    path,
+                    request_id,
+                );
+            }
+            Ok(Err(ConfinedFsError::IsADirectory | ConfinedFsError::NotFound)) => {
+                return v4_bad_request(method, "Invalid directory target path.", path, request_id);
+            }
+            Ok(Err(ConfinedFsError::Io(err))) => {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    "mount_mkdir_failed",
+                    &format!("Failed to create directory: {err}"),
+                    path,
+                    request_id,
+                );
+            }
+            Err(_) => {
+                return v4_internal_error(
+                    method,
+                    "Mounted filesystem worker stopped unexpectedly.",
+                    path,
+                    request_id,
+                );
+            }
         }
         return v4_json_response(
             method,
@@ -1078,18 +1865,57 @@ pub(super) async fn handle_files_write(
             request_id,
         );
     }
-    if let Some(parent) = target.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    if let Err(err) = tokio::fs::write(&target, content.as_bytes()).await {
-        return v4_problem_with_code(
+    if segments.is_empty() {
+        return v4_bad_request(
             method,
-            StatusCode::BAD_GATEWAY,
-            "mount_write_failed",
-            &format!("Failed to write file: {err}"),
+            "Target path must name a file inside the mounted directory.",
             path,
             request_id,
         );
+    }
+    let write_bytes = content.as_bytes().to_vec();
+    match crate::spawn_blocking(move || write_confined_file(root, &segments, &write_bytes)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(ConfinedFsError::Escaped(msg))) => {
+            return v4_forbidden(method, msg, path, request_id);
+        }
+        Ok(Err(ConfinedFsError::NotADirectory)) => {
+            return v4_bad_request(
+                method,
+                "Target path component is not a directory.",
+                path,
+                request_id,
+            );
+        }
+        Ok(Err(ConfinedFsError::IsADirectory)) => {
+            return v4_bad_request(method, "Target path is a directory.", path, request_id);
+        }
+        Ok(Err(ConfinedFsError::NotFound)) => {
+            return v4_not_found(
+                method,
+                "Parent directory not found in mounted directory.",
+                path,
+                request_id,
+            );
+        }
+        Ok(Err(ConfinedFsError::Io(err))) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_GATEWAY,
+                "mount_write_failed",
+                &format!("Failed to write file: {err}"),
+                path,
+                request_id,
+            );
+        }
+        Err(_) => {
+            return v4_internal_error(
+                method,
+                "Mounted filesystem worker stopped unexpectedly.",
+                path,
+                request_id,
+            );
+        }
     }
     v4_json_response(
         method,
@@ -1116,12 +1942,8 @@ async fn ingest_drive_bytes_to_knowledge(
     use crate::routes::knowledge::row_to_document;
     use crate::routes::media::attachment_ref;
     use crate::routes::media_document_upload::{store_document, UploadError, UploadTarget};
-    use tofu_knowledge_studio::knowledge::store_domain::op_sanitize_display_name;
 
-    let display_name = op_sanitize_display_name(&json!({ "filename": raw_name }))
-        .ok()
-        .and_then(|value| value["display_name"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "document".into());
+    let display_name = sanitize_knowledge_display_name(raw_name);
     match store_document(
         routes,
         owner,
@@ -1142,7 +1964,7 @@ async fn ingest_drive_bytes_to_knowledge(
         }
         Err(error) => {
             let detail = match error {
-                UploadError::Unsupported => "This document format has no native parser",
+                UploadError::Unsupported => UNSUPPORTED_KNOWLEDGE_FORMAT_MSG,
                 UploadError::Invalid => "No searchable text could be extracted",
                 UploadError::Storage(err) if err.code == "database_conflict" => {
                     "The document changed during import"
@@ -1345,13 +2167,22 @@ pub(super) async fn handle_files_import_knowledge(
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path).await {
-        Ok(p) => p,
+    let segments = match parse_confined_segments(req_path) {
+        Ok(s) => s,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    let meta = match tokio::fs::metadata(&target).await {
-        Ok(m) => m,
-        Err(_) => {
+    let max_import_bytes = routes.max_mutation_body_bytes(&Method::POST, KNOWLEDGE_UPLOAD_PATH);
+    let explicit_name_owned = explicit_name.map(str::to_owned);
+    let target = match crate::spawn_blocking(move || {
+        open_confined_import_target(root, &segments, explicit_name_owned, max_import_bytes)
+    })
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(ConfinedFsError::Escaped(msg))) => {
+            return v4_forbidden(method, msg, path, request_id);
+        }
+        Ok(Err(ConfinedFsError::NotFound | ConfinedFsError::NotADirectory)) => {
             return v4_not_found(
                 method,
                 "Target file or folder not found in mounted directory.",
@@ -1359,76 +2190,109 @@ pub(super) async fn handle_files_import_knowledge(
                 request_id,
             );
         }
+        Ok(Err(ConfinedFsError::IsADirectory)) => {
+            return v4_bad_request(method, "Target path is a directory.", path, request_id);
+        }
+        Ok(Err(ConfinedFsError::Io(err))) => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::BAD_GATEWAY,
+                "mount_read_failed",
+                &format!("Failed to read mounted path: {err}"),
+                path,
+                request_id,
+            );
+        }
+        Err(_) => {
+            return v4_internal_error(
+                method,
+                "Mounted filesystem worker stopped unexpectedly.",
+                path,
+                request_id,
+            );
+        }
     };
-    if meta.is_file() {
-        let raw_name = explicit_name
-            .or_else(|| target.file_name().and_then(|n| n.to_str()))
-            .unwrap_or("document");
-        match tokio::fs::read(&target).await {
-            Ok(bytes) => {
-                ingest_drive_bytes_to_knowledge(
-                    routes,
-                    owner,
-                    raw_name,
-                    bytes,
-                    &mut indexed,
-                    &mut errors,
-                    &mut duplicate_count,
-                )
-                .await;
-            }
-            Err(err) => {
-                return v4_problem_with_code(
-                    method,
-                    StatusCode::BAD_GATEWAY,
-                    "mount_read_failed",
-                    &format!("Failed to read mounted file: {err}"),
-                    path,
-                    request_id,
-                );
-            }
+    match target {
+        ConfinedImportTarget::File {
+            display_name,
+            bytes,
+        } => {
+            ingest_drive_bytes_to_knowledge(
+                routes,
+                owner,
+                &display_name,
+                bytes,
+                &mut indexed,
+                &mut errors,
+                &mut duplicate_count,
+            )
+            .await;
         }
-    } else if meta.is_dir() {
-        let mut rd = match tokio::fs::read_dir(&target).await {
-            Ok(rd) => rd,
-            Err(err) => {
-                return v4_problem_with_code(
-                    method,
-                    StatusCode::BAD_GATEWAY,
-                    "mount_read_failed",
-                    &format!("Failed to list mounted directory: {err}"),
-                    path,
-                    request_id,
-                );
-            }
-        };
-        let mut child_files: Vec<(String, std::path::PathBuf)> = Vec::new();
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
-                child_files.push((name, entry.path()));
-            }
+        ConfinedImportTarget::Unsupported { display_name } => {
+            errors.push(json!({
+                "name": display_name,
+                "error": UNSUPPORTED_KNOWLEDGE_FORMAT_MSG,
+            }));
         }
-        child_files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, file_path) in child_files {
-            match tokio::fs::read(&file_path).await {
-                Ok(bytes) => {
-                    ingest_drive_bytes_to_knowledge(
-                        routes,
-                        owner,
-                        &name,
-                        bytes,
-                        &mut indexed,
-                        &mut errors,
-                        &mut duplicate_count,
-                    )
-                    .await;
+        ConfinedImportTarget::TooLarge => {
+            return v4_payload_too_large(method, max_import_bytes, path, request_id);
+        }
+        ConfinedImportTarget::Dir { dir, children } => {
+            for (name, os_name) in children {
+                let display_name = sanitize_knowledge_display_name(&name);
+                if !is_supported_knowledge_filename(&display_name) {
+                    errors.push(json!({
+                        "name": display_name,
+                        "error": UNSUPPORTED_KNOWLEDGE_FORMAT_MSG,
+                    }));
+                    continue;
                 }
-                Err(err) => {
-                    errors.push(json!({ "name": name, "error": err.to_string() }));
+                let dir_handle = Arc::clone(&dir);
+                match crate::spawn_blocking(move || {
+                    read_confined_child_for_import(&dir_handle, &os_name, max_import_bytes)
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => {
+                        ingest_drive_bytes_to_knowledge(
+                            routes,
+                            owner,
+                            &display_name,
+                            bytes,
+                            &mut indexed,
+                            &mut errors,
+                            &mut duplicate_count,
+                        )
+                        .await;
+                    }
+                    Ok(Err(BoundedImportReadError::TooLarge)) => {
+                        errors.push(json!({
+                            "name": display_name,
+                            "error": format_upload_ceiling_error(max_import_bytes),
+                        }));
+                    }
+                    Ok(Err(BoundedImportReadError::Fs(ConfinedFsError::Escaped(msg)))) => {
+                        errors.push(json!({ "name": display_name, "error": msg }));
+                    }
+                    Ok(Err(BoundedImportReadError::Fs(
+                        ConfinedFsError::NotFound
+                        | ConfinedFsError::IsADirectory
+                        | ConfinedFsError::NotADirectory,
+                    ))) => {
+                        errors.push(json!({
+                            "name": display_name,
+                            "error": "File is no longer a readable regular file.",
+                        }));
+                    }
+                    Ok(Err(BoundedImportReadError::Fs(ConfinedFsError::Io(err)))) => {
+                        errors.push(json!({ "name": display_name, "error": err.to_string() }));
+                    }
+                    Err(_) => {
+                        errors.push(json!({
+                            "name": display_name,
+                            "error": "Mounted filesystem worker stopped unexpectedly.",
+                        }));
+                    }
                 }
             }
         }
@@ -1911,4 +2775,195 @@ pub(super) async fn collect_channel_items(
         });
     }
     items
+}
+
+#[cfg(test)]
+mod resources_hub_cloud_tests {
+    use super::*;
+
+    struct CountingReader {
+        remaining: usize,
+        bytes_read: usize,
+        fill: u8,
+    }
+
+    impl Read for &mut CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(self.fill);
+            self.remaining -= n;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn parse_confined_segments_rejects_traversal_and_nul() {
+        assert_eq!(parse_confined_segments("").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_confined_segments("/").unwrap(), Vec::<String>::new());
+        assert_eq!(parse_confined_segments(".").unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_confined_segments("/a/./b//c.txt").unwrap(),
+            vec!["a", "b", "c.txt"]
+        );
+        assert!(parse_confined_segments("../etc/passwd").is_err());
+        assert!(parse_confined_segments("/a/../../b").is_err());
+        assert!(parse_confined_segments(r"a\..\b").is_err());
+        assert!(parse_confined_segments("a/\0b.txt").is_err());
+    }
+
+    #[test]
+    fn canonicalize_for_policy_handles_absent_tail_and_fails_closed() {
+        let base = tempfile::tempdir().unwrap();
+        let canon_base = std::fs::canonicalize(base.path()).unwrap();
+
+        let absent = base.path().join("no").join("such").join("logs");
+        assert_eq!(
+            canonicalize_for_policy(&absent).unwrap(),
+            canon_base.join("no").join("such").join("logs")
+        );
+
+        let file_path = base.path().join("not-a-dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        assert!(canonicalize_for_policy(&file_path.join("child")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dangling = base.path().join("dangling");
+            symlink(base.path().join("missing-target"), &dangling).unwrap();
+            assert!(canonicalize_for_policy(&dangling).is_err());
+            assert!(canonicalize_for_policy(&dangling.join("nested")).is_err());
+
+            let loop_a = base.path().join("loop-a");
+            let loop_b = base.path().join("loop-b");
+            symlink(&loop_b, &loop_a).unwrap();
+            symlink(&loop_a, &loop_b).unwrap();
+            assert!(canonicalize_for_policy(&loop_a).is_err());
+        }
+    }
+
+    #[test]
+    fn read_preview_from_reader_reads_at_most_max_plus_one() {
+        let huge_len: u64 = 1 << 30;
+        let mut reader = CountingReader {
+            remaining: usize::MAX,
+            bytes_read: 0,
+            fill: b'x',
+        };
+        let preview = read_preview_from_reader(&mut reader, huge_len, 4096).unwrap();
+        assert_eq!(reader.bytes_read, 4097);
+        assert_eq!(preview.bytes.len(), 4096);
+        assert!(preview.truncated);
+        assert_eq!(preview.size_bytes, huge_len);
+
+        let mut exact = CountingReader {
+            remaining: 16,
+            bytes_read: 0,
+            fill: b'z',
+        };
+        let exact_preview = read_preview_from_reader(&mut exact, 16, 16).unwrap();
+        assert_eq!(exact.bytes_read, 16);
+        assert!(!exact_preview.truncated);
+        assert_eq!(exact_preview.size_bytes, 16);
+
+        let mut growing = CountingReader {
+            remaining: 100,
+            bytes_read: 0,
+            fill: b'g',
+        };
+        let growing_preview = read_preview_from_reader(&mut growing, 0, 16).unwrap();
+        assert_eq!(growing.bytes_read, 17);
+        assert!(growing_preview.truncated);
+        assert_eq!(growing_preview.size_bytes, 17);
+        assert_eq!(growing_preview.bytes.len(), 16);
+    }
+
+    #[test]
+    fn is_supported_knowledge_filename_matches_native_parsers() {
+        for ok in [
+            "note.md",
+            "README.TXT",
+            "table.csv",
+            "table.tsv",
+            "memo.rtf",
+            "paper.docx",
+            "main.rs",
+        ] {
+            assert!(is_supported_knowledge_filename(ok), "expected ok: {ok}");
+        }
+        for bad in [
+            "video.bin",
+            "photo.png",
+            "movie.mp4",
+            "archive.zip",
+            "app.exe",
+            "paper.pdf",
+            "README",
+        ] {
+            assert!(!is_supported_knowledge_filename(bad), "expected bad: {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_helpers_reject_fifo_without_blocking() {
+        let base = tempfile::tempdir().unwrap();
+        let fifo_path = base.path().join("pipe.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let dir = open_root_dir(&std::fs::canonicalize(base.path()).unwrap()).unwrap();
+        assert!(matches!(
+            open_regular_file_for_read_in_dir(&dir, OsStr::new("pipe.md")),
+            Err(ConfinedFsError::Escaped(_))
+        ));
+        assert!(matches!(
+            write_regular_file_in_dir(&dir, OsStr::new("pipe.md"), b"data"),
+            Err(ConfinedFsError::Escaped(_))
+        ));
+        assert!(matches!(
+            open_confined_import_target(
+                LocalMountRoot { dir },
+                &["pipe.md".to_owned()],
+                None,
+                1024,
+            ),
+            Err(ConfinedFsError::Escaped(_))
+        ));
+    }
+
+    #[test]
+    fn write_confined_file_truncates_and_read_handles_1gib_sparse_file() {
+        let base = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(base.path()).unwrap();
+
+        let root = LocalMountRoot {
+            dir: open_root_dir(&canon).unwrap(),
+        };
+        write_confined_file(root, &["a".into(), "msg.txt".into()], b"hello-world").unwrap();
+        let root = LocalMountRoot {
+            dir: open_root_dir(&canon).unwrap(),
+        };
+        write_confined_file(root, &["a".into(), "msg.txt".into()], b"hi").unwrap();
+        assert_eq!(std::fs::read(canon.join("a/msg.txt")).unwrap(), b"hi");
+
+        let sparse = canon.join("huge.bin");
+        let mut f = File::create(&sparse).unwrap();
+        f.write_all(&vec![b'B'; 512]).unwrap();
+        let len_1gib: u64 = 1 << 30;
+        f.set_len(len_1gib).unwrap();
+        drop(f);
+
+        let root = LocalMountRoot {
+            dir: open_root_dir(&canon).unwrap(),
+        };
+        let preview = read_confined_file_preview(root, &["huge.bin".into()], 256).unwrap();
+        assert_eq!(preview.bytes, vec![b'B'; 256]);
+        assert!(preview.truncated);
+        assert_eq!(preview.size_bytes, len_1gib);
+    }
 }

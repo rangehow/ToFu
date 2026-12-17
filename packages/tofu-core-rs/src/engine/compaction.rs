@@ -98,15 +98,31 @@ pub struct AdmissionBudget {
 impl AdmissionBudget {
     pub fn resolve(context_window: u64, output_tokens: u64) -> Self {
         let safety = window_safety(context_window);
-        let hard_ceiling = safety
-            .max(1)
-            .min(context_window.saturating_sub(output_tokens).max(1));
+        let hard_ceiling = safety.min(context_window.saturating_sub(output_tokens));
         Self {
             context_window,
             window_safety: safety,
             output_tokens,
             hard_ceiling,
         }
+    }
+
+    /// Maximum prompt tokens that simultaneously satisfy `hard_ceiling`,
+    /// `window_safety`, and `context_window - output_tokens` (0 when no room).
+    fn effective_ceiling(&self) -> u64 {
+        self.hard_ceiling
+            .min(self.window_safety)
+            .min(self.context_window.saturating_sub(self.output_tokens))
+    }
+
+    /// Returns `true` when the budget has strictly positive prompt headroom and
+    /// `total_tokens` fits within both `effective_ceiling()` and
+    /// `context_window` after reserving `output_tokens` (without overflowing).
+    fn fits_prompt(&self, total_tokens: u64) -> bool {
+        let ceiling = self.effective_ceiling();
+        ceiling > 0
+            && total_tokens <= ceiling
+            && total_tokens.saturating_add(self.output_tokens) <= self.context_window
     }
 
     /// Resolve dispatch budget guarded ONLY by an explicit external provider
@@ -126,7 +142,7 @@ impl AdmissionBudget {
         if let Some(cliff) = pricing_cliff_tokens.filter(|&c| c > 0 && context_window > c) {
             let cliff_safety = window_safety(cliff);
             budget.window_safety = budget.window_safety.min(cliff_safety);
-            budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety.max(1));
+            budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety);
         }
         if is_dispatch_coordinator {
             let cap = super::ledger_runtime::DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS;
@@ -217,8 +233,8 @@ pub enum Refusal {
 
 /// The first decision of `enforce_dispatch_prompt_limit`.
 pub fn admit(measured: PromptMeasurement, budget: &AdmissionBudget) -> Admission {
-    let target = budget.hard_ceiling;
-    if measured.total_tokens <= target {
+    let target = budget.effective_ceiling();
+    if budget.fits_prompt(measured.total_tokens) {
         return Admission::Admit;
     }
     if target <= measured.tool_schema_tokens {
@@ -246,24 +262,22 @@ pub enum CompactionResult {
 }
 
 /// The decision after compaction (`enforce_dispatch_prompt_limit` tail).
-/// There is no truncation outcome: a prompt that still does not fit is
-/// refused with its typed reason.
+/// There is no truncation outcome: a prompt that still does not fit (or faces
+/// a degenerate zero-room budget) is refused with its typed reason. A failed
+/// compaction defers to uncompacted dispatch only when the prompt still fits
+/// and `output_tokens > 0` (matching
+/// `tofu_compaction::pipeline_resume::admission_post_summary_decision`).
 pub fn admit_after_compaction(
     after: PromptMeasurement,
     budget: &AdmissionBudget,
     result: &CompactionResult,
 ) -> Admission {
-    if after.total_tokens <= budget.hard_ceiling {
-        return Admission::Admit;
-    }
+    let fits = budget.fits_prompt(after.total_tokens);
     match result {
         CompactionResult::Kept {
             failure: Some(code),
         } => {
-            let fits = after.total_tokens <= budget.hard_ceiling.min(budget.window_safety)
-                && after.total_tokens + budget.output_tokens <= budget.context_window
-                && budget.output_tokens > 0;
-            if fits {
+            if fits && budget.output_tokens > 0 {
                 return Admission::Admit;
             }
             if code == SummaryFailure::CredentialsUnavailable.code() {
@@ -276,6 +290,7 @@ pub fn admit_after_compaction(
                 total_tokens: after.total_tokens,
             })
         }
+        _ if fits => Admission::Admit,
         _ => Admission::Refuse(Refusal::StillOverCeiling {
             total_tokens: after.total_tokens,
             hard_ceiling: budget.hard_ceiling,

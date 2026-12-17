@@ -580,28 +580,32 @@ pub(crate) fn retention_refusal_for_source(
     )
 }
 
+fn deployment_contract_binding(
+    project: &Path,
+    binary_path: &Path,
+    binary_sha256: &str,
+) -> Option<String> {
+    binary_path.file_name()?;
+    let resolved_binary = realpath_non_strict(binary_path);
+    if !resolved_binary.starts_with(managed_engine_root(project)) {
+        return None;
+    }
+    let receipt = deployment_receipt(&resolved_binary);
+    let contract = receipt.str_of("storage_contract_sha256");
+    (receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(contract))
+        .then(|| contract.to_owned())
+}
+
 fn storage_contract_refusal(
     project: &Path,
     binary_path: &Path,
     binary_sha256: &str,
     contract: &str,
 ) -> String {
-    let mut bound: Option<String> = None;
-    if binary_path.file_name().is_some() {
-        let resolved_binary = realpath_non_strict(binary_path);
-        if resolved_binary.starts_with(managed_engine_root(project)) {
-            let receipt = deployment_receipt(&resolved_binary);
-            let receipt_contract = receipt.str_of("storage_contract_sha256");
-            if receipt.str_of("binary_sha256") == binary_sha256 && is_sha256(receipt_contract) {
-                bound = Some(receipt_contract.to_owned());
-            }
-        }
-    }
-    if bound.is_none()
-        && certification::record_for_binary(project, binary_sha256, contract).is_some()
-    {
-        bound = Some(contract.to_owned());
-    }
+    let bound = deployment_contract_binding(project, binary_path, binary_sha256).or_else(|| {
+        certification::record_for_binary(project, binary_sha256, contract)
+            .map(|_| contract.to_owned())
+    });
     let short_bin: String = binary_sha256.chars().take(12).collect();
     let short_contract: String = contract.chars().take(12).collect();
     match bound {
@@ -630,7 +634,7 @@ fn copy2(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Exact port of `NativeStorageService.retain_known_good`.
+/// Keep a verified copy of the engine that reached readiness with its proven contract.
 pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Object, String> {
     if storage_record.str_of("state") != "ready" {
         return Ok(Object::new());
@@ -643,16 +647,23 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
         .and_then(Value::as_str)
         .unwrap_or("");
     let binary_str = plan_val.get("binary").and_then(Value::as_str).unwrap_or("");
-    if digest.is_empty() || binary_str.is_empty() {
+    if !is_sha256(digest) || binary_str.is_empty() {
         return Ok(Object::new());
     }
-    if !retention_refusal(project, plan_val).is_empty() {
-        return Ok(Object::new());
-    }
-    let contract = storage_contract_sha256(project)?;
-    if contract.is_empty() {
-        return Ok(Object::new());
-    }
+    let project = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let deployment = deployment_binary(plan_val);
+    // The deployed digest has already been admitted. Bind its rollback copy
+    // to the same contract even if the working checkout has since changed.
+    let contract = match deployment_contract_binding(&project, Path::new(deployment), digest) {
+        Some(contract) => contract,
+        None => {
+            let contract = storage_contract_sha256(&project)?;
+            if certification::record_for_binary(&project, digest, &contract).is_none() {
+                return Ok(Object::new());
+            }
+            contract
+        }
+    };
     let binary = Path::new(binary_str);
     let binary_name = binary
         .file_name()
@@ -660,7 +671,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     let root = project.join("data").join("native-storage-known-good");
     let target = root.join(digest);
     let copy = target.join(binary_name);
-    if !copy.is_file() {
+    if !copy.is_file() || sha256_file(&copy).ok().as_deref() != Some(digest) {
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let staging = root.join(format!(
             ".staging-{}-{}",
@@ -678,8 +689,8 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
                     binary.display()
                 ));
             }
-            let _ = fs::remove_dir_all(&target);
-            fs::rename(&staging, &target).map_err(|e| e.to_string())
+            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            fs::rename(&staged_bin, &copy).map_err(|e| e.to_string())
         })();
         let _ = fs::remove_dir_all(&staging);
         outcome?;
@@ -698,7 +709,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     }
     let mut out = Object::new();
     out.insert("binarySha256".into(), json!(digest));
-    out.insert("binary".into(), json!(deployment_binary(plan_val)));
+    out.insert("binary".into(), json!(deployment));
     out.insert("copy".into(), json!(copy.to_string_lossy()));
     out.insert("storageContractSha256".into(), json!(contract));
     Ok(out)
@@ -1926,6 +1937,37 @@ esac
             missing.contains("whose storage contract is not recorded"),
             "{missing}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_good_copy_uses_the_serving_digest_contract_and_repairs_corruption() {
+        let root = temp("known-good-proof");
+        let engine = make_mini_project(&root);
+        let serving_contract = storage_contract_sha256(&root).unwrap();
+        let digest = sha256_file(&engine).unwrap();
+        let staged =
+            crate::runtime_binaries::stage_storage_binary(&root, &engine, &digest).unwrap();
+        let record = serde_json::from_value::<Object>(json!({
+            "state": "ready",
+            "plan": {"binary": staged, "deploymentBinary": engine, "binarySha256": digest},
+        }))
+        .unwrap();
+        let copy = retain_known_good(&root, &record).unwrap();
+        let copy_path = Path::new(copy.str_of("copy"));
+        fs::set_permissions(copy_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(copy_path, "corrupted cache").unwrap();
+        fs::write(
+            root.join("contracts/tofudb_ir_v1.json"),
+            "{\"uncommitted\":true}",
+        )
+        .unwrap();
+        assert_ne!(storage_contract_sha256(&root).unwrap(), serving_contract);
+
+        let retained = retain_known_good(&root, &record).unwrap();
+        assert_eq!(retained.str_of("storageContractSha256"), serving_contract);
+        assert_eq!(retained.str_of("copy"), copy.str_of("copy"));
+        assert_eq!(sha256_file(copy_path).unwrap(), digest);
         let _ = fs::remove_dir_all(&root);
     }
 

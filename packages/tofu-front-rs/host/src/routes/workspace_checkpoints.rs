@@ -24,9 +24,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,12 +34,18 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
+use tofu_paper::build_runner::toolchain::{
+    helper_subprocess_timeout, run_command_bounded, subprocess_output_max_bytes,
+};
 
 use crate::auth::AuthContext;
-use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
+use crate::routes::database_panel::{
+    open_regular_nofollow, read_regular_nofollow_to_string_bounded, BoundedReadError,
+};
 use crate::routes::{
     optional_bool, optional_list_str, optional_str, parse_json_body, parse_query_pairs,
-    percent_decode_segment, query_param, read_json_file_bounded, require_owner_id,
+    percent_decode_segment, query_param, random_hex, read_json_file_bounded, require_owner_id,
     require_principal, sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_problem_with_code,
     v4_storage_problem, v4_unauthorized, FileMutexLease, NativeRoutes,
@@ -339,26 +345,48 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()
     let parent = path
         .parent()
         .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+    }
     let nonce = SHADOW_INDEX_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".tofu-cp-tmp-{}-{nonce}", std::process::id()));
+    let suffix = random_hex(16).map_err(|e| format!("generate temp file suffix: {e}"))?;
+    let tmp = parent.join(format!(
+        ".tofu-cp-tmp-{}-{nonce}-{suffix}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = open(&tmp, flags, Mode::RUSR | Mode::WUSR)
+            .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&tmp)
         .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(m))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(format!("write temp file {}: {err}", tmp.display()));
     }
-    drop(file);
-    #[cfg(unix)]
-    if let Some(m) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(m));
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!(
@@ -471,6 +499,36 @@ fn resolve_confined_relative_path(
     Ok((rel, resolved))
 }
 
+fn run_git_bounded(
+    cmd: &mut Command,
+    max_stream_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, String> {
+    cmd.stdin(Stdio::null());
+    let output = run_command_bounded(cmd, helper_subprocess_timeout(), max_stream_bytes, context)
+        .map_err(|err| format!("failed to execute {context}: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let (detail, truncated) = if !stderr.is_empty() {
+            (stderr, output.stderr_truncated)
+        } else {
+            (stdout, output.stderr_truncated || output.stdout_truncated)
+        };
+        let suffix = if truncated { " (output truncated)" } else { "" };
+        return Err(format!(
+            "{context} failed (exit {:?}): {detail}{suffix}",
+            output.status.code()
+        ));
+    }
+    if output.stdout_truncated {
+        return Err(format!(
+            "{context} output truncated at {max_stream_bytes} bytes"
+        ));
+    }
+    Ok(output.stdout)
+}
+
 fn run_shadow_git(
     git_dir: &Path,
     work_tree: Option<&Path>,
@@ -505,20 +563,8 @@ fn run_shadow_git(
         cmd.env("GIT_INDEX_FILE", idx);
     }
     cmd.args(args);
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to execute git: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!(
-            "shadow git {:?} failed (exit {:?}): {detail}",
-            args.first().copied().unwrap_or(""),
-            output.status.code()
-        ));
-    }
-    Ok(output.stdout)
+    let context = format!("shadow git {:?}", args.first().copied().unwrap_or(""));
+    run_git_bounded(&mut cmd, subprocess_output_max_bytes(), &context)
 }
 
 fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, String> {
@@ -526,20 +572,14 @@ fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, 
     if !git_dir.join("HEAD").is_file() {
         fs::create_dir_all(&git_dir)
             .map_err(|err| format!("failed creating shadow store dir: {err}"))?;
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["init", "--bare", "--quiet"])
-            .arg(&git_dir)
-            .output()
-            .map_err(|err| format!("failed initializing shadow git repo: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git init --bare failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+            // No template hooks or sample files in a private object store.
+            .args(["init", "--bare", "--quiet", "--template="])
+            .arg(&git_dir);
+        let _ = run_git_bounded(&mut cmd, subprocess_output_max_bytes(), "git init --bare")?;
     }
     let info_dir = git_dir.join("info");
     fs::create_dir_all(&info_dir)
@@ -620,6 +660,22 @@ fn create_shadow_commit(
     parent_commit: Option<&str>,
     label: &str,
 ) -> Result<String, String> {
+    create_shadow_commit_with_cap(
+        git_dir,
+        tree_oid,
+        parent_commit,
+        label,
+        subprocess_output_max_bytes(),
+    )
+}
+
+fn create_shadow_commit_with_cap(
+    git_dir: &Path,
+    tree_oid: &str,
+    parent_commit: Option<&str>,
+    label: &str,
+    max_stream_bytes: usize,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.env("GIT_DIR", git_dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -634,16 +690,8 @@ fn create_shadow_commit(
         cmd.args(["-p", parent]);
     }
     cmd.args(["-m", label]);
-    let out = cmd
-        .output()
-        .map_err(|err| format!("git commit-tree failed: {err}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git commit-tree failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let stdout = run_git_bounded(&mut cmd, max_stream_bytes, "git commit-tree")?;
+    Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1134,41 +1182,66 @@ enum DiskPreimage {
 }
 
 fn snapshot_disk_preimage(path: &Path) -> Result<DiskPreimage, CheckpointOpError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(DiskPreimage::Absent),
-        Err(err) => {
-            return Err(CheckpointOpError::Internal(format!(
-                "failed stat preimage {}: {err}",
+    let file = match open_regular_nofollow(path) {
+        Ok(file) => file,
+        Err(BoundedReadError::NotFound) => return Ok(DiskPreimage::Absent),
+        Err(BoundedReadError::Symlink) => {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(path).map_err(|err| {
+                    CheckpointOpError::Internal(format!(
+                        "failed reading symlink {}: {err}",
+                        path.display()
+                    ))
+                })?;
+                return Ok(DiskPreimage::Symlink { target });
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(DiskPreimage::Absent);
+            }
+        }
+        Err(BoundedReadError::NotRegularFile) => {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+                return Err(CheckpointOpError::BadRequest(format!(
+                    "cannot overwrite directory {} during rewind",
+                    path.display()
+                )));
+            }
+            return Err(CheckpointOpError::BadRequest(format!(
+                "cannot snapshot non-regular file {} during rewind",
                 path.display()
-            )))
+            )));
+        }
+        Err(BoundedReadError::TooLarge { limit }) => {
+            return Err(CheckpointOpError::BadRequest(format!(
+                "preimage {} exceeds maximum size of {limit} bytes",
+                path.display()
+            )));
+        }
+        Err(BoundedReadError::Io(err)) => {
+            return Err(CheckpointOpError::Internal(format!(
+                "failed opening preimage {}: {err}",
+                path.display()
+            )));
         }
     };
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            let target = fs::read_link(path).map_err(|err| {
-                CheckpointOpError::Internal(format!(
-                    "failed reading symlink {}: {err}",
-                    path.display()
-                ))
-            })?;
-            return Ok(DiskPreimage::Symlink { target });
-        }
-        #[cfg(not(unix))]
-        {
-            return Ok(DiskPreimage::Absent);
-        }
-    }
-    if meta.is_dir() {
+    let meta = file.metadata().map_err(|err| {
+        CheckpointOpError::Internal(format!("failed stat preimage {}: {err}", path.display()))
+    })?;
+    if !meta.is_file() {
         return Err(CheckpointOpError::BadRequest(format!(
-            "cannot overwrite directory {} during rewind",
+            "cannot snapshot non-regular file {} during rewind",
             path.display()
         )));
     }
-    let bytes = fs::read(path).map_err(|err| {
-        CheckpointOpError::Internal(format!("failed reading preimage {}: {err}", path.display()))
-    })?;
+    let limit_u64 = u64::try_from(MAX_PAYLOAD_BYTES).unwrap_or(u64::MAX);
+    if meta.len() > limit_u64 {
+        return Err(CheckpointOpError::BadRequest(format!(
+            "preimage {} exceeds maximum size of {MAX_PAYLOAD_BYTES} bytes",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -1176,6 +1249,21 @@ fn snapshot_disk_preimage(path: &Path) -> Result<DiskPreimage, CheckpointOpError
     };
     #[cfg(not(unix))]
     let mode = None;
+    let mut bytes = Vec::new();
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            CheckpointOpError::Internal(format!(
+                "failed reading preimage {}: {err}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > MAX_PAYLOAD_BYTES {
+        return Err(CheckpointOpError::BadRequest(format!(
+            "preimage {} exceeds maximum size of {MAX_PAYLOAD_BYTES} bytes",
+            path.display()
+        )));
+    }
     Ok(DiskPreimage::File { bytes, mode })
 }
 
@@ -2590,5 +2678,222 @@ mod tests {
             ensure_shadow_repo(&canon_ws, &store_dir).is_err(),
             "ensure_shadow_repo must reject symlinked shadow exclude file"
         );
+    }
+
+    #[test]
+    fn snapshot_disk_preimage_rejects_oversized_and_preserves_regular_dir_and_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing path yields Absent.
+        assert!(matches!(
+            snapshot_disk_preimage(&tmp.path().join("missing")).unwrap(),
+            DiskPreimage::Absent
+        ));
+
+        // Directory is rejected with BadRequest.
+        let subdir = tmp.path().join("dir");
+        fs::create_dir(&subdir).unwrap();
+        assert!(matches!(
+            snapshot_disk_preimage(&subdir),
+            Err(CheckpointOpError::BadRequest(_))
+        ));
+
+        // Regular file preserves exact bytes and Unix mode.
+        let reg = tmp.path().join("script.sh");
+        fs::write(&reg, b"#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reg, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        match snapshot_disk_preimage(&reg).unwrap() {
+            DiskPreimage::File { bytes, mode } => {
+                assert_eq!(bytes, b"#!/bin/sh\necho ok\n");
+                #[cfg(unix)]
+                assert_eq!(mode, Some(0o755));
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+            _ => panic!("expected regular file preimage"),
+        }
+
+        // Oversized regular file (> MAX_PAYLOAD_BYTES) returns an error.
+        let big = tmp.path().join("big.bin");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES as u64 + 1)
+            .unwrap();
+        drop(f);
+        assert!(
+            matches!(
+                snapshot_disk_preimage(&big),
+                Err(CheckpointOpError::BadRequest(_))
+            ),
+            "oversized preimage must be rejected with a clear typed error"
+        );
+
+        #[cfg(unix)]
+        {
+            // Live and dangling symlinks preserve their symlink target.
+            let live_link = tmp.path().join("live-link");
+            std::os::unix::fs::symlink("script.sh", &live_link).unwrap();
+            match snapshot_disk_preimage(&live_link).unwrap() {
+                DiskPreimage::Symlink { target } => assert_eq!(target, Path::new("script.sh")),
+                _ => panic!("expected symlink preimage for live symlink"),
+            }
+            let dangling_link = tmp.path().join("dangling-link");
+            std::os::unix::fs::symlink("nowhere.txt", &dangling_link).unwrap();
+            match snapshot_disk_preimage(&dangling_link).unwrap() {
+                DiskPreimage::Symlink { target } => assert_eq!(target, Path::new("nowhere.txt")),
+                _ => panic!("expected symlink preimage for dangling symlink"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_disk_preimage_rejects_fifo_without_blocking() {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pipe.txt");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let fifo_bg = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(snapshot_disk_preimage(&fifo_bg).map(|_| ()));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => {
+                let _ = handle.join();
+                assert!(
+                    matches!(res, Err(CheckpointOpError::BadRequest(_))),
+                    "FIFO preimage must be rejected with BadRequest, got {res:?}"
+                );
+            }
+            Err(_) => {
+                let _ = open(
+                    &fifo,
+                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                );
+                let _ = handle.join();
+                panic!("snapshot_disk_preimage blocked on FIFO");
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_shadow_repo_and_shadow_git_reject_truncated_output_and_commit_normally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("hello.txt"), "hello world\n").unwrap();
+        let canon_ws = fs::canonicalize(&ws).unwrap();
+
+        let git_dir = ensure_shadow_repo(&canon_ws, &store_dir).unwrap();
+        assert!(git_dir.join("HEAD").is_file());
+        let hooks_dir = git_dir.join("hooks");
+        assert!(
+            !hooks_dir.exists() || fs::read_dir(&hooks_dir).unwrap().next().is_none(),
+            "ensure_shadow_repo must initialize bare repo with --template= (no template hooks)"
+        );
+
+        // Normal tree capture, commit, and cat-file succeed.
+        let tree_oid = capture_workspace_tree(&git_dir, &canon_ws).unwrap();
+        let commit_oid = create_shadow_commit(&git_dir, &tree_oid, None, "initial").unwrap();
+        assert_eq!(commit_oid.len(), 40);
+        let obj_type =
+            run_shadow_git(&git_dir, None, None, &["cat-file", "-t", &commit_oid]).unwrap();
+        assert_eq!(obj_type, b"commit\n");
+
+        // Blob exceeding subprocess_output_max_bytes() must be rejected as truncated.
+        let max_bytes = tofu_paper::build_runner::toolchain::subprocess_output_max_bytes();
+        let huge_path = tmp.path().join("huge.bin");
+        fs::write(&huge_path, vec![b'a'; max_bytes + 1]).unwrap();
+        let huge_str = huge_path.to_str().unwrap();
+        let blob_raw =
+            run_shadow_git(&git_dir, None, None, &["hash-object", "-w", huge_str]).unwrap();
+        let blob_oid = String::from_utf8(blob_raw).unwrap().trim().to_owned();
+        let err = run_shadow_git(&git_dir, None, None, &["cat-file", "blob", &blob_oid])
+            .expect_err("run_shadow_git must reject truncated stdout");
+        assert!(
+            err.contains("truncat"),
+            "expected truncation error message, got: {err}"
+        );
+
+        // `commit-tree` (41-byte OID + newline) rejects truncated stdout when capped below its output.
+        let commit_err = create_shadow_commit_with_cap(&git_dir, &tree_oid, None, "capped", 16)
+            .expect_err("create_shadow_commit must reject truncated stdout");
+        assert!(
+            commit_err.contains("truncat"),
+            "expected truncation error message, got: {commit_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_bytes_preserves_mode_defaults_private_and_cleans_up_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exec_path = tmp.path().join("run.sh");
+        atomic_write_bytes(&exec_path, b"#!/bin/sh\n", Some(0o755)).unwrap();
+        assert_eq!(fs::read(&exec_path).unwrap(), b"#!/bin/sh\n");
+        assert_eq!(
+            fs::symlink_metadata(&exec_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let priv_path = tmp.path().join("manifest.json");
+        atomic_write_bytes(&priv_path, b"[]", None).unwrap();
+        assert_eq!(fs::read(&priv_path).unwrap(), b"[]");
+        assert_eq!(
+            fs::symlink_metadata(&priv_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let ro_path = tmp.path().join("readonly.txt");
+        atomic_write_bytes(&ro_path, b"ro", Some(0o444)).unwrap();
+        assert_eq!(fs::read(&ro_path).unwrap(), b"ro");
+        assert_eq!(
+            fs::symlink_metadata(&ro_path).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+
+        // Pre-planted predictable symlink does not get followed or overwritten.
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"intact").unwrap();
+        let next_nonce = SHADOW_INDEX_NONCE.load(Ordering::Relaxed);
+        let decoy = tmp
+            .path()
+            .join(format!(".tofu-cp-tmp-{}-{next_nonce}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &decoy).unwrap();
+        let safe_path = tmp.path().join("safe.txt");
+        atomic_write_bytes(&safe_path, b"new", Some(0o644)).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"intact");
+        assert_eq!(fs::read(&safe_path).unwrap(), b"new");
+        fs::remove_file(&decoy).unwrap();
+
+        let dir_target = tmp.path().join("existing-dir");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(atomic_write_bytes(&dir_target, b"nope", None).is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tofu-cp-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

@@ -5,7 +5,7 @@
  * Entry points: compactionGlyph, buildCompactionTokenFlow,
  * renderCompactionBlock.
  * Dependencies: conversation-view-model, ports, stable-dom, icons,
- * localized-copy, features/compaction-snapshot.
+ * localized-copy, features/compaction-snapshot-summary.
  */
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
@@ -18,7 +18,7 @@ import {
   describeCompactionReason,
   describeCompactionStatus,
   describeCompactionStrategy,
-} from '../../../features/compaction-snapshot';
+} from '../../../features/compaction-snapshot-summary';
 
 interface CompactionAccounting {
   tokensBefore?: number;

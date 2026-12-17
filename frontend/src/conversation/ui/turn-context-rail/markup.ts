@@ -17,7 +17,7 @@ import {
   describeCompactionReason,
   describeCompactionStatus,
   formatTokenCompact,
-} from '../../../features/compaction-snapshot';
+} from '../../../features/compaction-snapshot-summary';
 import type {
   TurnContextChecklist,
   TurnContextCompaction,

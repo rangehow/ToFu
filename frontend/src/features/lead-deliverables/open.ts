@@ -7,12 +7,12 @@
  * exact Turn. Modes differ only in `openTurn` (the studio docks the conversation column first).
  * Entry points: createDeliverableOpener, openConversationTurn.
  * Dependencies: the retained runtime's artifact panel, Turn navigation and markdown services (read
- * through feature-registry bindings, never window globals), the tool-card presentation, ui dialog.
+ * through feature-registry bindings, never window globals), ui dialog, and the demand-loaded
+ * tool-card presentation for non-completion reports.
  */
 import { t } from '../../i18n';
 import { createDialog, createButton } from '../../ui';
 import { readLiveRuntimeBinding } from '../../feature-registry';
-import { createToolCardPresentation } from '../../conversation/ui/tool-cards';
 import { deliverableCopy, deliverableTarget, type LeadDeliverable, type LeadDeliverableTurn } from './model';
 import '../../styles/application/36-lead-deliverables.css';
 
@@ -85,7 +85,10 @@ export function runtimeOpenPorts(overrides: Partial<DeliverableOpenPorts> = {}):
   };
 }
 
-function reportCard(item: LeadDeliverable, ports: DeliverableOpenPorts): HTMLElement {
+function reportCard(
+  item: LeadDeliverable,
+  ports: DeliverableOpenPorts,
+): { host: HTMLElement; load?: (isCurrent: () => boolean) => void } {
   const copy = deliverableCopy(item);
   if (item.kind === 'completion') {
     // No report message exists: the task's final progress note, under what it is.
@@ -98,18 +101,63 @@ function reportCard(item: LeadDeliverable, ports: DeliverableOpenPorts): HTMLEle
     body.className = 'md-content';
     body.innerHTML = ports.markdown(copy.summary || t('leadDeliverables.completionEmpty'));
     host.append(label, body);
-    return host;
+    return { host };
   }
-  const cards = createToolCardPresentation({ translate: t, markdown: source => ports.markdown(source), conversationTitle: () => undefined });
   const host = document.createElement('div');
   host.className = 'lead-deliverable-report';
-  host.innerHTML = cards.renderCardHtml({
-    toolName: 'report_to_user', status: 'done', roundNum: 0,
-    toolArgs: { title: copy.title, message: copy.summary, kind: item.reportKind || 'delivery' },
-    toolContent: JSON.stringify({ conversationId: item.source?.conversationId || '', turnId: item.source?.turnId || '', published: true }),
-  }, { iconHtml: '' });
-  host.querySelector('details')?.setAttribute('open', '');
-  return host;
+  const slot = document.createElement('div');
+  const loading = document.createElement('p');
+  loading.className = 'lead-deliverable-report__label';
+  loading.setAttribute('role', 'status');
+  loading.textContent = t('common.loading');
+  slot.append(loading);
+  host.append(slot);
+
+  const renderFallback = () => {
+    const note = document.createElement('p');
+    note.className = 'lead-deliverable-report__label';
+    note.setAttribute('role', 'alert');
+    note.textContent = t('leadDeliverables.error');
+    if (!copy.summary) {
+      slot.replaceChildren(note);
+      return;
+    }
+    const fallback = document.createElement('div');
+    fallback.className = 'md-content';
+    try {
+      fallback.innerHTML = ports.markdown(copy.summary);
+    } catch {
+      fallback.textContent = copy.summary;
+    }
+    slot.replaceChildren(note, fallback);
+  };
+
+  return {
+    host,
+    load(isCurrent) {
+      // Load the tool-card registry only when a non-completion report opens so `#/world` boot stays lean.
+      void import('../../conversation/ui/tool-cards').then(({ createToolCardPresentation }) => {
+        if (!isCurrent()) return;
+        const cards = createToolCardPresentation({
+          translate: t, markdown: source => ports.markdown(source), conversationTitle: () => undefined,
+        });
+        const html = cards.renderCardHtml({
+          toolName: 'report_to_user', status: 'done', roundNum: 0,
+          toolArgs: { title: copy.title, message: copy.summary, kind: item.reportKind || 'delivery' },
+          toolContent: JSON.stringify({ conversationId: item.source?.conversationId || '', turnId: item.source?.turnId || '', published: true }),
+        }, { iconHtml: '' });
+        if (!html) {
+          renderFallback();
+          return;
+        }
+        slot.innerHTML = html;
+        slot.querySelector('details')?.setAttribute('open', '');
+      }).catch(() => {
+        if (!isCurrent()) return;
+        renderFallback();
+      });
+    },
+  };
 }
 
 /** The files a report attached, each opening the file itself. */
@@ -138,21 +186,32 @@ export function createDeliverableOpener(ports: DeliverableOpenPorts): Deliverabl
     return true;
   }
 
+  let openToken = 0;
+  let activeDialog: ReturnType<typeof createDialog> | null = null;
+
   function showReport(item: LeadDeliverable) {
-    const body = reportCard(item, ports);
+    const token = ++openToken;
+    activeDialog?.close(null);
+    const { host, load } = reportCard(item, ports);
+    let closed = false;
     const files = reportFiles(item, artifactId => {
       dialog.close(null);
       ports.openArtifact(artifactId);
     });
-    if (files) body.append(files);
+    if (files) host.append(files);
     const dialog = createDialog({
-      title: deliverableCopy(item).title, body, appearance: 'reading',
+      title: deliverableCopy(item).title, body: host, appearance: 'reading',
+      onClose: () => {
+        closed = true;
+        if (activeDialog === dialog) activeDialog = null;
+      },
       actions: [
         ...(item.kind !== 'completion' ? [{ id: 'share', label: t('publicShare.btnLabel'), variant: 'secondary' as const }] : []),
         ...(item.source ? [{ id: 'source', label: t('leadDeliverables.source'), variant: 'ghost' as const }] : []),
         { id: 'close', label: t('leadDeliverables.close') },
       ],
     });
+    activeDialog = dialog;
     dialog.el.classList.add('lead-deliverable-dialog');
     void dialog.open().then(action => {
       if (action === 'source') {
@@ -166,6 +225,7 @@ export function createDeliverableOpener(ports: DeliverableOpenPorts): Deliverabl
         ));
       }
     });
+    load?.(() => token === openToken && !closed && dialog.el.isConnected && dialog.el.open);
   }
 
   return {

@@ -218,7 +218,8 @@ impl ManagedSearch {
             return Err(CallError::Invalid("Web search requires a query".into()));
         }
         let policy_error = || CallError::Error("Web search settings cannot be verified".into());
-        let settings = std::fs::read_to_string(self.config_dir.join("server_config.json"))
+        let settings = tokio::fs::read_to_string(self.config_dir.join("server_config.json"))
+            .await
             .map_err(|_| policy_error())?;
         let settings = json_lite::parse(&settings).map_err(|_| policy_error())?;
         let mut config = RuntimeConfig::from_env();

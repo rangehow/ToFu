@@ -109,6 +109,121 @@ fn shared_inputs(staged: &[(BlockId, Vec<u8>)]) -> Vec<(BlockId, Arc<Vec<u8>>)> 
 }
 
 #[test]
+fn put_loose_retries_a_renamed_file_after_reopen_without_power_loss() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"history manifest waiting for its directory barrier".to_vec();
+    let id = BlockId::for_payload(&payload);
+    store.ensure_shard(id).unwrap();
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Other),
+    )
+    .unwrap();
+    assert_eq!(
+        store.put_loose(&payload).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert!(store.loose_metadata(id).unwrap().is_some());
+    drop(store);
+
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    vfs.arm_fault(None).unwrap();
+    assert_eq!(reopened.put_loose(&payload).unwrap(), id);
+    assert!(!vfs.trace().unwrap().contains(&Operation::Write));
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &[(id, payload)]);
+}
+
+#[test]
+fn put_loose_retries_a_shard_whose_root_barrier_failed_before_reopen() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"publication in a newly created hash shard".to_vec();
+    let id = BlockId::for_payload(&payload);
+    vfs.arm_operation_fault(
+        Operation::SyncDirectory,
+        1,
+        FaultAction::ErrorBefore(io::ErrorKind::Other),
+    )
+    .unwrap();
+    assert_eq!(
+        store.put_loose(&payload).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert!(vfs.operation_fault_fired().unwrap());
+    assert!(store.loose_metadata(id).unwrap().is_none());
+    drop(store);
+
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    assert_eq!(reopened.put_loose(&payload).unwrap(), id);
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &[(id, payload)]);
+}
+
+#[test]
+fn reopening_defers_the_inherited_root_barrier_until_writers_share_it() {
+    let (vfs, store) = concurrent_store();
+    let staged = staged_batch(&store, 8);
+    let shards = staged.iter().map(|(id, _)| id.0[0]).collect::<HashSet<_>>();
+    for (id, _) in &staged {
+        store.ensure_shard(*id).unwrap();
+    }
+    drop(store);
+    vfs.arm_fault(None).unwrap();
+    let reopened = BlockStore::open_with_vfs(Path::new(DATA), Arc::new(vfs.clone())).unwrap();
+    let directory_syncs = || {
+        vfs.trace()
+            .unwrap()
+            .into_iter()
+            .filter(|op| *op == Operation::SyncDirectory)
+            .count()
+    };
+    assert_eq!(directory_syncs(), 0);
+    reopened.put_loose_batch(&shared_inputs(&staged)).unwrap();
+    assert_eq!(directory_syncs(), 2 * (shards.len() + 1));
+    vfs.arm_fault(None).unwrap();
+    for (id, _) in &staged {
+        reopened.ensure_shard(*id).unwrap();
+    }
+    assert_eq!(directory_syncs(), 0);
+    drop(reopened);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
+fn put_loose_retries_existing_file_sync_marks_before_retiring_pending_bytes() {
+    let vfs = DeterministicVfs::new(None);
+    let store = simulated_store(&vfs);
+    let payload = b"legacy loose file requiring a file sync".to_vec();
+    let id = store.put_loose(&payload).unwrap();
+    store.put_deferred_fresh(&payload).unwrap();
+    store.stage_pending_sync(id).unwrap();
+    let staged = [(id, payload)];
+    for operation in [Operation::SyncAll, Operation::SyncDirectory] {
+        vfs.arm_operation_fault(operation, 1, FaultAction::ErrorBefore(io::ErrorKind::Other))
+            .unwrap();
+        assert_eq!(
+            store.put_loose(&staged[0].1).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert!(vfs.operation_fault_fired().unwrap());
+        assert_staged(&store, &staged);
+        assert!(store.pending.lock().unwrap().sync_only.contains(&id));
+    }
+    vfs.arm_fault(None).unwrap();
+    assert_eq!(store.put_loose(&staged[0].1).unwrap(), id);
+    assert_retired(&store, &staged);
+    assert!(!store.pending.lock().unwrap().sync_only.contains(&id));
+    drop(store);
+    assert_durable_after_power_loss(&vfs, &staged);
+}
+
+#[test]
 fn put_loose_batch_keeps_every_pending_copy_on_partial_failure_and_resyncs_on_retry() {
     let vfs = DeterministicVfs::new(None);
     let store = simulated_store(&vfs);

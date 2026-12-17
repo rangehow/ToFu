@@ -420,22 +420,9 @@
         || (typeof id === 'string' && id.startsWith('coordinator-'))) return 'lead';
     return null;
   };
-  // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
-  runtimeScope.observeCoordinatorProgress = function (progress) {
-    resetProjectReadEpoch(false);
-    surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
-  };
-  // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
-  runtimeScope.recoverProjectCoordination = function () {
-    resetProjectReadEpoch(false);
-    surface.recover(); sidebarSurface.recover();
-    globalRouter.recover?.();
-  };
-  // Reached from the main coordinator's card and settings, never as list rows.
-  runtimeScope.routerConversationIds = function () {
-    return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
-  };
   let _presenceDeferred = false;
+  let _presenceRecoverDeferred = false;
+  const _pendingCoordinatorProgress = new Map();
   function _worldHidesClassicChrome() {
     if (typeof runtimeScope._worldHidesClassicChrome === 'function') {
       return runtimeScope._worldHidesClassicChrome();
@@ -444,6 +431,46 @@
       && document.body?.dataset?.workspace === 'world'
       && document.body?.dataset?.conversationDock !== 'chat';
   }
+  function coordinatorProgressKey(progress) {
+    if (!progress || typeof progress !== 'object') return '__latest__';
+    var project = typeof progress.projectPath === 'string' ? norm(progress.projectPath) : '';
+    var conv = typeof progress.conversationId === 'string' ? progress.conversationId : '';
+    var binding = Number.isInteger(progress.bindingRevision) ? String(progress.bindingRevision) : '';
+    return (project || conv || binding) ? project + '\0' + conv + '\0' + binding : '__latest__';
+  }
+  function recordPendingCoordinatorProgress(progress) {
+    if (!progress) return;
+    var key = coordinatorProgressKey(progress);
+    var existing = _pendingCoordinatorProgress.get(key);
+    if (existing && Number.isInteger(existing.revision) && Number.isInteger(progress.revision)
+        && progress.revision < existing.revision) {
+      return;
+    }
+    _pendingCoordinatorProgress.set(key, progress);
+  }
+  // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
+  runtimeScope.observeCoordinatorProgress = function (progress) {
+    if (_worldHidesClassicChrome()) {
+      recordPendingCoordinatorProgress(progress);
+      return;
+    }
+    resetProjectReadEpoch(false);
+    surface.observeProgress(progress); sidebarSurface.observeProgress(progress);
+  };
+  // The shared revalidation (core/conversation_invalidation.js) retries failed binding reads.
+  runtimeScope.recoverProjectCoordination = function () {
+    if (_worldHidesClassicChrome()) {
+      _presenceRecoverDeferred = true;
+      return;
+    }
+    resetProjectReadEpoch(false);
+    surface.recover(); sidebarSurface.recover();
+    globalRouter.recover?.();
+  };
+  // Reached from the main coordinator's card and settings, never as list rows.
+  runtimeScope.routerConversationIds = function () {
+    return [globalRouter.conversationId(), routerWatchdog.conversationId()].filter(Boolean);
+  };
   runtimeScope.presenceRefresh = function () {
     if (_worldHidesClassicChrome()) {
       _presenceDeferred = true;
@@ -467,8 +494,31 @@
     if (typeof runtimeScope.ensureBackgroundActivityRuntime === 'function') {
       void runtimeScope.ensureBackgroundActivityRuntime();
     }
-    if (_presenceDeferred) {
+    var shouldRefresh = _presenceDeferred;
+    var shouldRecover = _presenceRecoverDeferred;
+    var pendingProgress = _pendingCoordinatorProgress.size > 0
+      ? Array.from(_pendingCoordinatorProgress.values())
+      : [];
+    if (!shouldRefresh && !shouldRecover && pendingProgress.length === 0) return;
+    _presenceDeferred = false;
+    _presenceRecoverDeferred = false;
+    _pendingCoordinatorProgress.clear();
+    // Reset the shared read epoch once before starting any refresh, progress,
+    // or recovery reads so later hooks in the same flush do not abort earlier ones.
+    if (pendingProgress.length > 0 || shouldRecover) {
+      resetProjectReadEpoch(false);
+    }
+    if (shouldRefresh) {
       runtimeScope.presenceRefresh();
+    }
+    for (var i = 0; i < pendingProgress.length; i += 1) {
+      surface.observeProgress(pendingProgress[i]);
+      sidebarSurface.observeProgress(pendingProgress[i]);
+    }
+    if (shouldRecover) {
+      surface.recover();
+      sidebarSurface.recover();
+      globalRouter.recover?.();
     }
   };
   // Remove with the retained catalog bridge; grouping policy, rendering and
@@ -553,6 +603,9 @@
   window.addEventListener('pagehide', function (event) {
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
+      _presenceDeferred = false;
+      _presenceRecoverDeferred = false;
+      _pendingCoordinatorProgress.clear();
       stopProjectReadReconnect?.(); stopProjectReadPush?.();
       epochReadCache.clear();
       projectReadListeners.clear();

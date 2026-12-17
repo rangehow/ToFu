@@ -1,7 +1,9 @@
 //! Owner-scoped commercial workstation seat registry (`max_devices` enforcement).
 //!
 //! Persists per-owner device seats atomically under
-//! `<data_dir>/licensing/devices/<owner_id>.json` (`0o600` on Unix) and enforces
+//! `<data_dir>/licensing/devices/<owner_id>.json` (personal scope) or
+//! `<data_dir>/licensing/tenants/<sha256(tenant_id)>/devices/<owner_id>.json`
+//! (tenant scope, `0o600` on Unix) and enforces
 //! the active commercial tier's `max_devices` ceiling:
 //! - Community: 1 device
 //! - Pro Studio: 5 devices
@@ -80,16 +82,20 @@ fn sanitize_text(raw: &str, fallback: &str, max_len: usize) -> String {
 }
 
 impl LicenseStore {
-    fn devices_file(&self, owner_user_id: &str) -> Result<PathBuf, StoreError> {
-        let owner = validate_owner_id(owner_user_id)?;
-        Ok(self
-            .root_dir()
-            .join("devices")
-            .join(format!("{owner}.json")))
+    fn devices_file(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<PathBuf, StoreError> {
+        self.scoped_owner_file("devices", owner_user_id, tenant_id, "json")
     }
 
-    fn read_devices_raw(&self, owner_user_id: &str) -> Result<Vec<DeviceSeat>, StoreError> {
-        let path = self.devices_file(owner_user_id)?;
+    fn read_devices_raw(
+        &self,
+        owner_user_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<DeviceSeat>, StoreError> {
+        let path = self.devices_file(owner_user_id, tenant_id)?;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -109,8 +115,9 @@ impl LicenseStore {
         tenant_id: Option<&str>,
         now_unix: u64,
     ) -> Result<DeviceSeatSummary, StoreError> {
-        let snap = self.status(owner_user_id, tenant_id, now_unix)?;
-        let mut devices = self.read_devices_raw(owner_user_id)?;
+        let owner = validate_owner_id(owner_user_id)?;
+        let snap = self.status(owner, tenant_id, now_unix)?;
+        let mut devices = self.read_devices_raw(owner, tenant_id)?;
         devices.sort_by(|a, b| {
             b.last_seen_at
                 .cmp(&a.last_seen_at)
@@ -120,7 +127,7 @@ impl LicenseStore {
         let max_devices = snap.report.max_devices;
         let remaining_devices = max_devices.map(|cap| (cap as usize).saturating_sub(used));
         Ok(DeviceSeatSummary {
-            owner_user_id: validate_owner_id(owner_user_id)?.to_owned(),
+            owner_user_id: owner.to_owned(),
             tier: snap.report.tier,
             max_devices,
             used_devices: used,
@@ -151,7 +158,7 @@ impl LicenseStore {
         let max_devices = snap.report.max_devices;
 
         let _lock = self.device_mutation_lock();
-        let mut devices = self.read_devices_raw(owner)?;
+        let mut devices = self.read_devices_raw(owner, tenant_id)?;
         if let Some(existing) = devices.iter_mut().find(|d| d.device_id == clean_id) {
             existing.label = clean_label;
             existing.platform = clean_platform;
@@ -179,7 +186,7 @@ impl LicenseStore {
             owner_user_id: owner.to_owned(),
             devices: devices.clone(),
         };
-        let path = self.devices_file(owner)?;
+        let path = self.devices_file(owner, tenant_id)?;
         write_json_atomic(&path, &record)?;
 
         devices.sort_by(|a, b| {
@@ -211,7 +218,7 @@ impl LicenseStore {
         let snap = self.status(owner, tenant_id, now_unix)?;
 
         let _lock = self.device_mutation_lock();
-        let mut devices = self.read_devices_raw(owner)?;
+        let mut devices = self.read_devices_raw(owner, tenant_id)?;
         let before = devices.len();
         devices.retain(|d| d.device_id != clean_id);
         if devices.len() != before {
@@ -220,7 +227,7 @@ impl LicenseStore {
                 owner_user_id: owner.to_owned(),
                 devices: devices.clone(),
             };
-            let path = self.devices_file(owner)?;
+            let path = self.devices_file(owner, tenant_id)?;
             write_json_atomic(&path, &record)?;
         }
 
@@ -363,5 +370,149 @@ mod tests {
         assert_eq!(owner2.used_devices, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_are_isolated_across_tenants_and_personal_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kp = SigningKeypair::generate().expect("keygen");
+        let store = LicenseStore::new(dir.path(), vec![kp.public_key_b64()]);
+        let now = 1_710_000_000;
+
+        let personal = store
+            .register_device("1", None, "dev-personal", "Personal", "macOS", now)
+            .expect("personal device");
+        assert_eq!(personal.used_devices, 1);
+
+        let tenant_a = store
+            .register_device("1", Some("tenant-a"), "dev-a", "Lab A", "Linux", now + 1)
+            .expect("tenant-a device");
+        assert_eq!(tenant_a.used_devices, 1);
+        assert_eq!(tenant_a.devices.len(), 1);
+        assert_eq!(tenant_a.devices[0].device_id, "dev-a");
+
+        let tenant_b = store
+            .register_device("1", Some("tenant-b"), "dev-b", "Lab B", "Linux", now + 2)
+            .expect("tenant-b device");
+        assert_eq!(tenant_b.used_devices, 1);
+        assert_eq!(tenant_b.devices[0].device_id, "dev-b");
+
+        assert!(dir
+            .path()
+            .join("licensing")
+            .join("devices")
+            .join("1.json")
+            .exists());
+        assert!(dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("tenant-a"))
+            .join("devices")
+            .join("1.json")
+            .exists());
+        assert!(dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str("tenant-b"))
+            .join("devices")
+            .join("1.json")
+            .exists());
+
+        // Seat limit is enforced per tenant, not shared across tenants.
+        let denied = store
+            .register_device("1", Some("tenant-a"), "dev-a-2", "Lab A2", "Linux", now + 3)
+            .expect_err("second seat in tenant-a must fail closed");
+        assert!(matches!(
+            denied,
+            DeviceError::SeatLimitReached { used: 1, max: 1 }
+        ));
+
+        // Listing is isolated and normalizes whitespace/blank tenants.
+        let list_a = store
+            .list_devices("1", Some(" tenant-a "), now + 4)
+            .expect("list tenant-a");
+        assert_eq!(list_a.used_devices, 1);
+        assert_eq!(list_a.devices[0].device_id, "dev-a");
+
+        let list_b = store
+            .list_devices("1", Some("tenant-b"), now + 4)
+            .expect("list tenant-b");
+        assert_eq!(list_b.used_devices, 1);
+        assert_eq!(list_b.devices[0].device_id, "dev-b");
+
+        let list_p = store
+            .list_devices("1", Some("   "), now + 4)
+            .expect("list personal");
+        assert_eq!(list_p.used_devices, 1);
+        assert_eq!(list_p.devices[0].device_id, "dev-personal");
+
+        // Cross-tenant and personal/tenant revokes cannot touch another scope's seat.
+        store
+            .revoke_device("1", Some("tenant-b"), "dev-a", now + 5)
+            .expect("cross-tenant revoke is a no-op");
+        store
+            .revoke_device("1", None, "dev-a", now + 6)
+            .expect("personal revoke cannot touch tenant-a");
+        store
+            .revoke_device("1", Some("tenant-a"), "dev-personal", now + 7)
+            .expect("tenant-a revoke cannot touch personal");
+
+        assert_eq!(
+            store
+                .list_devices("1", Some("tenant-a"), now + 8)
+                .expect("still in tenant-a")
+                .used_devices,
+            1
+        );
+        assert_eq!(
+            store
+                .list_devices("1", Some("tenant-b"), now + 8)
+                .expect("still in tenant-b")
+                .used_devices,
+            1
+        );
+        assert_eq!(
+            store
+                .list_devices("1", None, now + 8)
+                .expect("still in personal")
+                .used_devices,
+            1
+        );
+
+        // Revoking inside the owning tenant clears only that tenant's seat.
+        let cleared = store
+            .revoke_device("1", Some("tenant-a"), "dev-a", now + 9)
+            .expect("revoke own device");
+        assert_eq!(cleared.used_devices, 0);
+        assert_eq!(
+            store
+                .list_devices("1", Some("tenant-b"), now + 10)
+                .expect("tenant-b unaffected")
+                .used_devices,
+            1
+        );
+        assert_eq!(
+            store
+                .list_devices("1", None, now + 10)
+                .expect("personal unaffected")
+                .used_devices,
+            1
+        );
+
+        // Traversal-like tenant identifiers remain confined inside hashed tenant buckets.
+        let raw_tenant = "../../escape/tenant";
+        store
+            .register_device("1", Some(raw_tenant), "dev-esc", "Esc", "Linux", now + 11)
+            .expect("register traversal-like tenant");
+        assert!(dir
+            .path()
+            .join("licensing")
+            .join("tenants")
+            .join(tofu_bytes_util::sha256_hex_str(raw_tenant))
+            .join("devices")
+            .join("1.json")
+            .exists());
     }
 }

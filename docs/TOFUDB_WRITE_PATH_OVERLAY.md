@@ -122,7 +122,7 @@ draining an unbounded overlay under authority. Operator full-drain contracts
 remain at their existing exclusive boundary.
 
 Replay coverage is `(commit_sequence, inclusive_key_prefix)`, with no key
-meaning the whole commit. A chunk consumes at most 2,048 oldest delta positions
+meaning the whole commit. An online slice consumes at most 2,048 oldest delta positions
 and targets an adaptive number of physical keys. For each consumed position,
 the key index proves whether a newer committed position dominates it. Obsolete
 positions advance coverage without rewriting tree pages. A latest version is
@@ -137,6 +137,28 @@ root/index pair. No acknowledged value depends on an uncommitted replacement.
 A chunk containing only obsolete positions still publishes coverage atomically;
 it does not confuse zero physical keys with no progress. The existing version-2
 root/WAL format remains sufficient and older readers replay the same suffix.
+
+### Exclusive full drain
+
+The caller of `merge_overlay_fully` already holds the writer until the
+entire suffix has been published. Applying the online slice limit to a
+bulk load previously produced several intermediate, separately synced
+roots even when all resulting pages fit in one WAL record.
+
+When all pending key and value capacities together fit the existing
+carried-payload budget, the writer checks where the first and last key
+route in the base tree. If the tree is empty or the two keys reach one
+leaf, one ordered traversal of the key index selects the latest version
+of each key. The normal encoded-page and reference checks still apply.
+A span across multiple leaves or an oversized encoding takes the bounded
+prefix path. This avoids attempting a tree-wide copy for scattered edits.
+Using a larger fixed slice would retain the unnecessary intermediate
+publications for other value sizes.
+
+When a publication covers the last record, the writer releases both
+persistent index roots at once. Existing reader handles keep their own
+paths alive and charged until the final reference drops. Partial coverage
+continues to remove only the records through the exact replay cursor.
 
 Both the historical-position bound and the 2-MiB carried-byte bound remain.
 Indexed dominance checks cost logarithmic work per visited position; they do

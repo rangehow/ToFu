@@ -1277,6 +1277,50 @@ fn replace_and_delete(db: &mut AuthorityDatabase) -> io::Result<u64> {
 }
 
 #[test]
+fn full_drain_publishes_one_root_for_an_in_budget_leaf_span() {
+    let (vfs, mut db) = overlay_authority();
+    for base in [0u32, 4096] {
+        for batch in 0..32 {
+            let mut tx = db.begin(TENANT, OWNER).unwrap();
+            for i in 0..128 {
+                let key = base + batch * 128 + i;
+                db.entity_put(
+                    &mut tx,
+                    entity_key("span", &key.to_be_bytes()),
+                    vec![7; 128],
+                )
+                .unwrap();
+            }
+            db.commit(tx).unwrap();
+        }
+        let first = base.to_be_bytes();
+        let last = (base + 4095).to_be_bytes();
+        let pinned = db.build_read_replica().unwrap();
+        put(&mut db, "span", &first, b"new");
+        delete(&mut db, "span", &last);
+        let head = db.writer_engine().unwrap().state().durable_sequence;
+        db.merge_entity_overlay_fully().unwrap();
+        assert_eq!(
+            db.writer_engine().unwrap().state().durable_sequence,
+            head + 1
+        );
+        assert_eq!(db.entity_overlay_entries_for_test(), 0);
+        assert_eq!(get(&pinned, "span", &first), Some(vec![7; 128]));
+        assert_eq!(get(&pinned, "span", &last), Some(vec![7; 128]));
+        let recovered = reopen(&Arc::new(vfs.fork_durable().unwrap()));
+        assert_eq!(recovered.entity_overlay_entries_for_test(), 0);
+        assert_eq!(get(&recovered, "span", &first), Some(b"new".to_vec()));
+        assert_eq!(get(&recovered, "span", &last), None);
+        for i in 1..4095 {
+            assert_eq!(
+                get(&recovered, "span", &(base + i).to_be_bytes()),
+                Some(vec![7; 128])
+            );
+        }
+    }
+}
+
+#[test]
 fn foreground_merge_and_new_writes_share_one_durable_sequence() {
     // The initial slice consumes at most 64 positions, then adds three.
     for (count, pending) in [(8, 3), (256, 195)] {

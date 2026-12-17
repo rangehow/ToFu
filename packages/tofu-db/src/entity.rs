@@ -1628,6 +1628,13 @@ struct PreparedDelta {
     merged: Option<MergeProgress>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeMode {
+    WithDelta,
+    SingleSlice,
+    FullDrain,
+}
+
 struct StagedMerge {
     next_root: Option<BlockId>,
     written_block_ids: Vec<BlockId>,
@@ -3956,6 +3963,31 @@ impl<'a> Tree<'a> {
             }),
             RootNode::Directory(directory) => Ok(directory),
         }
+    }
+
+    /// An ordered key span routed to one old leaf cannot amplify a small
+    /// set of writes into replacements across an entire scattered tree.
+    fn routes_to_one_leaf(
+        &self,
+        mut root: Option<BlockId>,
+        first: &[u8],
+        last: &[u8],
+    ) -> io::Result<bool> {
+        for _ in 0..=MAX_TREE_DEPTH {
+            let Some(id) = root else { return Ok(true) };
+            match &*self.load_node(id)? {
+                RootNode::Page(Page::Leaf(_)) => return Ok(true),
+                RootNode::Page(Page::Internal(page)) => {
+                    let index = page.child_index_for(first);
+                    if index != page.child_index_for(last) {
+                        return Ok(false);
+                    }
+                    root = Some(page.block_id_at(index));
+                }
+                RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
+            }
+        }
+        Err(invalid_data("entity tree exceeds maximum depth"))
     }
 
     fn subtract_mount_ranges(
@@ -7553,7 +7585,7 @@ impl EntityDatabase {
         let current = self
             .merge_chunk_entries_adaptive
             .load(std::sync::atomic::Ordering::Acquire);
-        let outcome = self.merge_overlay_chunk_with_limit(current);
+        let outcome = self.merge_overlay_chunk_with_limit(current, MergeMode::SingleSlice);
         self.observe_merge_slice(current, started.elapsed(), outcome.as_ref().copied());
         outcome.map(|slice| slice.is_some())
     }
@@ -7583,8 +7615,9 @@ impl EntityDatabase {
     fn merge_overlay_chunk_with_limit(
         &mut self,
         chunk_entries: usize,
+        mode: MergeMode,
     ) -> io::Result<Option<(usize, usize, usize)>> {
-        let Some(staged) = self.stage_merge_chunk(chunk_entries, false)? else {
+        let Some(staged) = self.stage_merge_chunk(chunk_entries, mode)? else {
             return Ok(None);
         };
         let next_root = staged.next_root;
@@ -7610,9 +7643,32 @@ impl EntityDatabase {
     fn stage_merge_chunk(
         &self,
         mut chunk_entries: usize,
-        incoming_delta: bool,
+        mode: MergeMode,
     ) -> io::Result<Option<StagedMerge>> {
         self.writer_engine()?.require_write_admission()?;
+        let tree = Tree {
+            backend: self.backend(),
+            page_cache: Some(self.page_cache.as_ref()),
+        };
+        let overlay = || {
+            self.overlay
+                .read()
+                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))
+        };
+        let mut complete = false;
+        if mode == MergeMode::FullDrain {
+            let span = {
+                let pending = overlay()?;
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                pending.drain_span(crate::transaction::MAX_CARRIED_PAYLOAD_BYTES)
+            };
+            if let Some((first, last)) = span {
+                let base = tree.split_root(self.root)?.base_root;
+                complete = tree.routes_to_one_leaf(base, &first, &last)?;
+            }
+        }
         // Bound both page count and actual staged bytes. Crossing the
         // carried-WAL byte ceiling would otherwise fsync hundreds of loose
         // pages synchronously under authority, turning one merge into a
@@ -7621,11 +7677,11 @@ impl EntityDatabase {
         loop {
             let select_timer =
                 crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_OVERLAY_SELECT);
-            let chunk = self
-                .overlay
-                .read()
-                .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                .merge_chunk(chunk_entries, Self::MERGE_CHUNK_ENTRIES);
+            let chunk = if complete {
+                Some(overlay()?.complete_chunk())
+            } else {
+                overlay()?.merge_chunk(chunk_entries, Self::MERGE_CHUNK_ENTRIES)
+            };
             let Some(crate::entity_overlay::OverlayMergeChunk {
                 entries: batch,
                 position: boundary,
@@ -7637,10 +7693,6 @@ impl EntityDatabase {
             };
             drop(select_timer);
             let actual_entries = batch.len();
-            let tree = Tree {
-                backend: self.backend(),
-                page_cache: Some(self.page_cache.as_ref()),
-            };
             let mut directory = tree.split_root(self.root)?;
             let reclaim_below =
                 self.effective_tombstone_reclaim_below(self.oldest_live_pin_sequence()?);
@@ -7657,12 +7709,8 @@ impl EntityDatabase {
                 )?
             };
             directory.base_root = written_root;
-            directory.materialized = if incoming_delta
-                || self
-                    .overlay
-                    .read()
-                    .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?
-                    .has_work_after(&boundary)
+            directory.materialized = if mode == MergeMode::WithDelta
+                || (!complete && overlay()?.has_work_after(&boundary))
             {
                 Some(boundary)
             } else {
@@ -7705,6 +7753,12 @@ impl EntityDatabase {
                     },
                     written_block_ids,
                 }));
+            }
+            if complete {
+                // Page headers, splits or old values can push the result
+                // over budget. Retry the ordinary bounded prefix.
+                complete = false;
+                continue;
             }
             if chunk_entries == 1 {
                 return Err(invalid_data(
@@ -7778,7 +7832,7 @@ impl EntityDatabase {
     /// bounds and leave the online adaptive slice unchanged.
     pub fn merge_overlay_fully(&mut self) -> io::Result<()> {
         while self
-            .merge_overlay_chunk_with_limit(Self::MERGE_CHUNK_ENTRIES)?
+            .merge_overlay_chunk_with_limit(Self::MERGE_CHUNK_ENTRIES, MergeMode::FullDrain)?
             .is_some()
         {}
         Ok(())
@@ -7824,7 +7878,7 @@ impl EntityDatabase {
         let current = self
             .merge_chunk_entries_adaptive
             .load(std::sync::atomic::Ordering::Acquire);
-        let staged = self.stage_merge_chunk(current, true);
+        let staged = self.stage_merge_chunk(current, MergeMode::WithDelta);
         let sample = staged.as_ref().map(|candidate| {
             candidate.as_ref().map(|merge| {
                 let p = &merge.progress;

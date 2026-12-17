@@ -35,7 +35,7 @@ fn parts_to_seconds(h: &str, m: &str, s: &str, ms: &str) -> f64 {
     let hh: u64 = h.parse().unwrap_or(0);
     let mm: u64 = m.parse().unwrap_or(0);
     let ss: u64 = s.parse().unwrap_or(0);
-    // Round once so a cue exactly on a frame boundary compares equal to frame / fps.
+    // Accumulate whole milliseconds before converting to the public seconds representation.
     let total_ms = (hh * 3600 + mm * 60 + ss) * 1000 + millis;
     total_ms as f64 / 1000.0
 }

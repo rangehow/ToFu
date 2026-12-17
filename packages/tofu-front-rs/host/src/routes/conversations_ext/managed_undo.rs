@@ -3451,9 +3451,10 @@ mod tests {
             http::HeaderValue::from_static("application/json"),
         )]);
         let body = json!({"taskId": task_id}).to_string();
-        for (operation, revision, pending_state, target_state, expected, current) in [
+        for (operation, endpoint, revision, pending_state, target_state, expected, current) in [
             (
                 "undo",
+                "/api/v4/project/undo",
                 10,
                 "undoing",
                 "undone",
@@ -3462,6 +3463,7 @@ mod tests {
             ),
             (
                 "redo",
+                "/api/v4/project/redo",
                 12,
                 "redoing",
                 "applied",
@@ -3498,12 +3500,11 @@ mod tests {
             journal.reserve(&turn["projection"]["fileChanges"]).unwrap();
             drop(journal);
 
-            let endpoint = format!("/api/v4/project/{operation}");
             let request = || {
                 crate::routes::project_workspace::handle(
                     &routes,
                     &Method::POST,
-                    &endpoint,
+                    endpoint,
                     None,
                     &headers,
                     body.as_bytes(),

@@ -61,7 +61,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3) var(--space-1);
+  padding: var(--space-2) var(--space-4) var(--space-1);
 }
 .conv-ref-container:empty { display: none; }
 
@@ -74,10 +74,10 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-1-5) var(--space-1) var(--space-2-5);
   background: var(--accent-subtle);
-  border: var(--control-edge-inset) solid var(--border);
-  border-radius: var(--radius-xs);
+  border: var(--control-edge-inset) solid var(--accent-border);
+  border-radius: var(--radius-sm);
   font-size: var(--font-size-sm);
   line-height: var(--leading-tight);
   max-width: 280px;
@@ -119,11 +119,16 @@
   white-space: nowrap;
 }
 .conv-ref-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
   background: none;
   border: 0;
   color: var(--text-tertiary);
   cursor: pointer;
-  padding: var(--space-0) var(--space-1);
+  padding: 0;
   font-size: var(--font-size-lg);
   line-height: 1;
   transition: color var(--motion-fast) var(--ease-standard),
@@ -133,8 +138,12 @@
   margin-left: auto;
 }
 .conv-ref-chip-remove:hover {
-  color: var(--accent);
-  background: var(--bg-hover);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.conv-ref-chip-remove:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 /* ── Conversation Reference badge (in chat messages) ── */

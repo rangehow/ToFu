@@ -9,6 +9,7 @@ import { request as transportRequest, type RequestOptions } from '../api/transpo
 import { goToWorkspace } from '../application-shell/page-host';
 import { attachPendingComposerIntent } from '../conversation/application/turn-intent';
 import { t } from '../i18n';
+import { iconHtml } from '../icons';
 import { createButton, createSpinner } from '../ui';
 import type { DevicesStore } from './devices/live';
 import { getDevicesStore } from './devices/shell';
@@ -150,7 +151,11 @@ export function toggleBrowserSitePacksHub(
     closeBtn.type = 'button';
     closeBtn.className = 'browser-hub-popover__close';
     closeBtn.setAttribute('aria-label', t('common.close'));
-    closeBtn.textContent = '×';
+    closeBtn.title = t('common.close');
+    const closeIcon = doc.createElement('span');
+    closeIcon.setAttribute('aria-hidden', 'true');
+    closeIcon.innerHTML = iconHtml('x', 15, 'display:block;vertical-align:0');
+    closeBtn.append(closeIcon);
     closeBtn.addEventListener('click', dispose);
     head.append(title, closeBtn);
     popover.append(head);
@@ -231,6 +236,7 @@ export function toggleBrowserSitePacksHub(
         nameRow.className = 'browser-hub-popover__pack-name-row';
         const nameEl = doc.createElement('strong');
         nameEl.textContent = pack.name || pack.id;
+        nameEl.title = nameEl.textContent;
         nameRow.append(nameEl);
         if (pack.auth_projected) {
           const authBadge = doc.createElement('span');
@@ -241,10 +247,12 @@ export function toggleBrowserSitePacksHub(
         const metaEl = doc.createElement('span');
         metaEl.className = 'browser-hub-popover__pack-meta';
         const opsCount = Array.isArray(pack.operations) ? pack.operations.length : 0;
+        const opsText = opsCount > 0 ? t('browserHub.packOpsCount', { count: String(opsCount) }) : '';
         metaEl.textContent = [
           pack.domains.slice(0, 2).join(', '),
-          opsCount > 0 ? t('browserHub.packOpsCount', { count: String(opsCount) }) : '',
+          opsText,
         ].filter(Boolean).join(' · ');
+        metaEl.title = [pack.domains.join(', '), opsText].filter(Boolean).join(' · ');
         info.append(nameRow, metaEl);
 
         const launchBtn = createButton({
@@ -266,7 +274,7 @@ export function toggleBrowserSitePacksHub(
                     packName: label,
                     domains: pack.domains,
                   },
-                  displayLabel: `${t('browserHub.panelTitle')}: ${label}`,
+                  displayLabel: `Site Pack: ${label}`,
                 },
                 { doc },
               );
@@ -301,8 +309,13 @@ export function toggleBrowserSitePacksHub(
   if (trigger) {
     const rect = trigger.getBoundingClientRect();
     if (rect.bottom > 0) {
+      const margin = 12;
+      const viewportWidth = doc.defaultView?.innerWidth ?? window.innerWidth;
+      const popoverWidth = Math.min(420, Math.max(240, viewportWidth - margin * 2));
+      const maxRight = Math.max(margin, viewportWidth - margin - popoverWidth);
+      const desiredRight = Math.round(viewportWidth - rect.right);
       popover.style.top = `${Math.round(rect.bottom + 8)}px`;
-      popover.style.right = `${Math.max(12, Math.round(window.innerWidth - rect.right))}px`;
+      popover.style.right = `${Math.min(maxRight, Math.max(margin, desiredRight))}px`;
     }
     trigger.setAttribute('aria-expanded', 'true');
   }

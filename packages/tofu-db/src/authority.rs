@@ -2076,7 +2076,14 @@ impl AuthorityDatabase {
         owner_user_id: u64,
         additional_scope_prefixes: Vec<Vec<u8>>,
     ) -> io::Result<AuthorityTransaction> {
-        let pinned_snapshot = Some(self.entities.current_snapshot());
+        let snap_before = self.entities.current_snapshot();
+        let entity = self.entities.begin_with_additional_scope_prefixes(
+            tenant_id,
+            owner_user_id,
+            additional_scope_prefixes,
+        )?;
+        let pinned_snapshot =
+            (self.entities.current_snapshot() == snap_before).then_some(snap_before);
         Ok(AuthorityTransaction {
             prepared_blobs: self.preparation.clone(),
             conversation_notices: std::collections::BTreeMap::new(),
@@ -2084,11 +2091,7 @@ impl AuthorityDatabase {
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
-            entity: self.entities.begin_with_additional_scope_prefixes(
-                tenant_id,
-                owner_user_id,
-                additional_scope_prefixes,
-            )?,
+            entity,
             pinned_snapshot,
             stream_appends: Vec::new(),
             stream_bytes: 0,
@@ -3568,9 +3571,11 @@ impl AuthorityDatabase {
                 // Validate business predicates before commit-owned index/counter
                 // maintenance. Independent business writes must not conflict on
                 // the physical representation of a shared secondary index.
+                let snap_before = self.entities.current_snapshot();
                 self.entities
                     .rebase_validated_for_commit(&mut transaction.entity)?;
-                transaction.pinned_snapshot = Some(self.entities.current_snapshot());
+                transaction.pinned_snapshot =
+                    (self.entities.current_snapshot() == snap_before).then_some(snap_before);
             }
             if !transaction.deferred_indexes.is_empty() {
                 // Backfill may read a business document staged as a private

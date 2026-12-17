@@ -721,7 +721,11 @@ impl DeclarativeHookRunner {
         call: &ToolCall,
         result: &str,
         is_error: bool,
+        cancel: &CancelToken,
     ) -> Option<String> {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let dedup_key = format!("{round}:{}", call.id);
         {
             let mut seen = self
@@ -741,6 +745,9 @@ impl DeclarativeHookRunner {
             if rule.event != HookEventKind::PostToolUse || !rule.matches_tool(&call.name, &paths) {
                 continue;
             }
+            if cancel.is_cancelled() {
+                return None;
+            }
             let payload = json!({
                 "event": HookEventKind::PostToolUse.as_str(),
                 "hook_event_name": HookEventKind::PostToolUse.as_str(),
@@ -753,13 +760,17 @@ impl DeclarativeHookRunner {
                 "is_error": is_error,
                 "workspace": self.workspace.to_string_lossy(),
             });
-            let outcome = execute_hook_rule(
+            let outcome = execute_hook_rule_with_cancel(
                 rule,
                 &self.workspace,
                 &payload,
                 Some(call.name.clone()),
                 Some(call.id.clone()),
+                cancel,
             );
+            if cancel.is_cancelled() {
+                return None;
+            }
             if let Some(note) = outcome.format_model_note() {
                 notes.push(note);
             } else if outcome.decision == HookDecisionKind::Deny {
@@ -773,7 +784,7 @@ impl DeclarativeHookRunner {
                 .push(outcome);
         }
 
-        if notes.is_empty() {
+        if cancel.is_cancelled() || notes.is_empty() {
             None
         } else {
             Some(notes.join("\n"))
@@ -808,7 +819,10 @@ impl HarnessHook for DeclarativeHookRunner {
             .any(HookRule::could_match_readonly_tool)
     }
 
-    fn before_tool(&self, round: u32, call: &ToolCall) -> HookDecision {
+    fn before_tool(&self, round: u32, call: &ToolCall, cancel: &CancelToken) -> HookDecision {
+        if cancel.is_cancelled() {
+            return HookDecision::Continue;
+        }
         let parsed_args =
             serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_| json!({}));
         let paths = extract_call_paths(&self.workspace, &parsed_args);
@@ -816,6 +830,9 @@ impl HarnessHook for DeclarativeHookRunner {
         for rule in &self.config.rules {
             if rule.event != HookEventKind::PreToolUse || !rule.matches_tool(&call.name, &paths) {
                 continue;
+            }
+            if cancel.is_cancelled() {
+                return HookDecision::Continue;
             }
             let payload = json!({
                 "event": HookEventKind::PreToolUse.as_str(),
@@ -827,13 +844,17 @@ impl HarnessHook for DeclarativeHookRunner {
                 "paths": paths,
                 "workspace": self.workspace.to_string_lossy(),
             });
-            let outcome = execute_hook_rule(
+            let outcome = execute_hook_rule_with_cancel(
                 rule,
                 &self.workspace,
                 &payload,
                 Some(call.name.clone()),
                 Some(call.id.clone()),
+                cancel,
             );
+            if cancel.is_cancelled() {
+                return HookDecision::Continue;
+            }
             let decision = if outcome.decision == HookDecisionKind::Deny {
                 let mut reason = outcome
                     .reason
@@ -879,8 +900,9 @@ impl HarnessHook for DeclarativeHookRunner {
         call: &ToolCall,
         result: &str,
         is_error: bool,
+        cancel: &CancelToken,
     ) -> Option<String> {
-        self.run_post_tool_and_collect_feedback(round, call, result, is_error)
+        self.run_post_tool_and_collect_feedback(round, call, result, is_error, cancel)
     }
 
     fn before_settle(&self, round: u32, final_text: &str, cancel: &CancelToken) -> SettleDecision {
@@ -998,23 +1020,6 @@ pub fn extract_call_paths(workspace: &Path, args: &Value) -> Vec<String> {
         }
     }
     out
-}
-
-fn execute_hook_rule(
-    rule: &HookRule,
-    workspace: &Path,
-    payload: &Value,
-    tool_name: Option<String>,
-    tool_call_id: Option<String>,
-) -> HookFeedback {
-    execute_hook_rule_with_cancel(
-        rule,
-        workspace,
-        payload,
-        tool_name,
-        tool_call_id,
-        &CancelToken::new(),
-    )
 }
 
 fn execute_hook_rule_with_cancel(
@@ -1420,8 +1425,9 @@ mod tests {
             name: "edit_file".into(),
             arguments: json!({"path": "secrets/key.txt"}).to_string(),
         };
+        let cancel = CancelToken::new();
         assert_eq!(
-            runner.before_tool(1, &blocked_call),
+            runner.before_tool(1, &blocked_call, &cancel),
             HookDecision::Refuse {
                 reason: "Protected secret path blocked by policy".into()
             }
@@ -1433,18 +1439,27 @@ mod tests {
             name: "edit_file".into(),
             arguments: json!({"path": "src/lib.rs"}).to_string(),
         };
-        assert_eq!(runner.before_tool(1, &allowed_call), HookDecision::Continue);
+        assert_eq!(
+            runner.before_tool(1, &allowed_call, &cancel),
+            HookDecision::Continue
+        );
 
         // 3. PostToolUse returns structured feedback + additionalContext once per call ID.
         let note = runner
-            .run_post_tool_and_collect_feedback(1, &allowed_call, "Edited src/lib.rs", false)
+            .run_post_tool_and_collect_feedback(
+                1,
+                &allowed_call,
+                "Edited src/lib.rs",
+                false,
+                &cancel,
+            )
             .expect("PostToolUse feedback expected");
         assert!(note.contains("Run cargo check after editing Rust files"));
         assert!(note.contains("<hook_additional_context event=\"PostToolUse\">"));
         assert!(note.contains("Formatter rule: rustfmt required"));
 
         // Second invocation for same `(round, call.id)` is deduplicated (no double execution).
-        runner.after_tool(1, &allowed_call, "Edited src/lib.rs", false);
+        runner.after_tool(1, &allowed_call, "Edited src/lib.rs", false, &cancel);
         assert_eq!(
             runner
                 .records()
@@ -1510,8 +1525,9 @@ mod tests {
             name: "run_command".into(),
             arguments: json!({"command": "rm -rf /tmp/foo"}).to_string(),
         };
+        let cancel = CancelToken::new();
         assert_eq!(
-            runner.before_tool(1, &bad),
+            runner.before_tool(1, &bad, &cancel),
             HookDecision::Refuse {
                 reason: "destructive command denied".into()
             }
@@ -1522,7 +1538,10 @@ mod tests {
             name: "run_command".into(),
             arguments: json!({"command": "cargo test --locked --offline"}).to_string(),
         };
-        assert_eq!(runner.before_tool(1, &good), HookDecision::Continue);
+        assert_eq!(
+            runner.before_tool(1, &good, &cancel),
+            HookDecision::Continue
+        );
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1680,7 +1699,14 @@ mod tests {
         let ws_worker = ws.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let out = execute_hook_rule(&rule, &ws_worker, &json!({}), None, None);
+            let out = execute_hook_rule_with_cancel(
+                &rule,
+                &ws_worker,
+                &json!({}),
+                None,
+                None,
+                &CancelToken::new(),
+            );
             let _ = tx.send(out);
         });
         let received = rx.recv_timeout(Duration::from_millis(2200));
@@ -1718,7 +1744,8 @@ mod tests {
             timeout_seconds: Some(5),
             source: ws.join(".tofu/hooks.json"),
         };
-        let outcome = execute_hook_rule(&rule, &ws, &json!({}), None, None);
+        let outcome =
+            execute_hook_rule_with_cancel(&rule, &ws, &json!({}), None, None, &CancelToken::new());
         let _ = std::fs::remove_dir_all(&ws);
         let captured = outcome.additional_context.unwrap_or_default();
         assert_eq!(
@@ -1728,5 +1755,230 @@ mod tests {
             PIPE_CAPTURE_MAX_BYTES,
             captured.len()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_hook_cancels_promptly_without_spawning_second_rule() {
+        let ws = temp_workspace("pre-tool-cancel");
+        let child_pid = ws.join("child.pid");
+        let gp_pid = ws.join("grandchild.pid");
+        let second_marker = ws.join("second.ran");
+        let script = format!(
+            "echo $$ > '{c}'.tmp && mv '{c}'.tmp '{c}'; sleep 10 & echo $! > '{g}'.tmp && mv '{g}'.tmp '{g}'; exec sleep 10",
+            c = child_pid.display(),
+            g = gp_pid.display(),
+        );
+        let cfg = DeclarativeHookConfig {
+            rules: vec![
+                HookRule {
+                    event: HookEventKind::PreToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: script,
+                    args: Vec::new(),
+                    timeout_seconds: Some(10),
+                    source: ws.join(".tofu/hooks.json"),
+                },
+                HookRule {
+                    event: HookEventKind::PreToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: format!(
+                        "echo ran > '{}'; echo 'should not run' >&2; exit 2",
+                        second_marker.display()
+                    ),
+                    args: Vec::new(),
+                    timeout_seconds: Some(5),
+                    source: ws.join(".tofu/hooks.json"),
+                },
+            ],
+            loaded_sources: Vec::new(),
+        };
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+        let call = ToolCall {
+            id: "c-pre-cancel".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "src/lib.rs"}).to_string(),
+        };
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let decision = runner.before_tool(1, &call, &cancel_worker);
+            let _ = tx.send((decision, runner.records()));
+        });
+        wait_for_file(&gp_pid, Duration::from_secs(2));
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1500));
+        kill_pid_file(&child_pid);
+        kill_pid_file(&gp_pid);
+        let second_exists = second_marker.exists();
+        let _ = std::fs::remove_dir_all(&ws);
+        match received {
+            Ok((decision, records)) => {
+                let _ = handle.join();
+                assert_eq!(decision, HookDecision::Continue);
+                assert!(!second_exists, "second PreToolUse rule must not spawn");
+                assert!(
+                    records.is_empty(),
+                    "cancelled PreToolUse rule must not record refusal/outcome: {records:?}"
+                );
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("before_tool did not abort promptly on cancel");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_use_hook_skips_spawn_when_already_cancelled() {
+        let ws = temp_workspace("pre-tool-precancel");
+        let marker = ws.join("spawned");
+        let cfg = DeclarativeHookConfig {
+            rules: vec![HookRule {
+                event: HookEventKind::PreToolUse,
+                matcher: None,
+                tools: Vec::new(),
+                paths: Vec::new(),
+                command: format!(
+                    "echo ran > '{}'; echo 'denied' >&2; exit 2",
+                    marker.display()
+                ),
+                args: Vec::new(),
+                timeout_seconds: Some(5),
+                source: ws.join(".tofu/hooks.json"),
+            }],
+            loaded_sources: Vec::new(),
+        };
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+        let call = ToolCall {
+            id: "c-precancel".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "src/lib.rs"}).to_string(),
+        };
+        let cancel = CancelToken::new();
+        cancel.cancel("user_stop");
+        let decision = runner.before_tool(1, &call, &cancel);
+        let spawned = marker.exists();
+        let _ = std::fs::remove_dir_all(&ws);
+        assert_eq!(decision, HookDecision::Continue);
+        assert!(!spawned, "pre-cancelled before_tool must skip spawn");
+        assert!(runner.records().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_tool_use_hook_cancels_promptly_and_returns_none() {
+        let ws = temp_workspace("post-tool-cancel");
+        let child_pid = ws.join("child.pid");
+        let gp_pid = ws.join("grandchild.pid");
+        let second_marker = ws.join("second.ran");
+        let script = format!(
+            "echo $$ > '{c}'.tmp && mv '{c}'.tmp '{c}'; sleep 10 & echo $! > '{g}'.tmp && mv '{g}'.tmp '{g}'; exec sleep 10",
+            c = child_pid.display(),
+            g = gp_pid.display(),
+        );
+        let cfg = DeclarativeHookConfig {
+            rules: vec![
+                HookRule {
+                    event: HookEventKind::PostToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: script,
+                    args: Vec::new(),
+                    timeout_seconds: Some(10),
+                    source: ws.join(".tofu/hooks.json"),
+                },
+                HookRule {
+                    event: HookEventKind::PostToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: format!(
+                        "echo ran > '{}'; printf '%s\\n' '{{\"feedback\":\"stale\"}}'",
+                        second_marker.display()
+                    ),
+                    args: Vec::new(),
+                    timeout_seconds: Some(5),
+                    source: ws.join(".tofu/hooks.json"),
+                },
+            ],
+            loaded_sources: Vec::new(),
+        };
+        let runner = DeclarativeHookRunner::new(ws.clone(), cfg);
+        let call = ToolCall {
+            id: "c-post-cancel".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "src/lib.rs"}).to_string(),
+        };
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let call_worker = call.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let feedback = runner.run_post_tool_and_collect_feedback(
+                1,
+                &call_worker,
+                "ok",
+                false,
+                &cancel_worker,
+            );
+            let _ = tx.send((feedback, runner.records(), runner));
+        });
+        wait_for_file(&gp_pid, Duration::from_secs(2));
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1500));
+        kill_pid_file(&child_pid);
+        kill_pid_file(&gp_pid);
+        let second_exists = second_marker.exists();
+        match received {
+            Ok((feedback, records, runner)) => {
+                let _ = handle.join();
+                assert_eq!(feedback, None);
+                assert!(!second_exists, "second PostToolUse rule must not spawn");
+                assert!(
+                    records.is_empty(),
+                    "cancelled PostToolUse rule must not record feedback: {records:?}"
+                );
+                // Pre-cancelled after_tool must also skip spawning entirely.
+                let pre_marker = ws.join("precancel.ran");
+                let pre_cfg = DeclarativeHookConfig {
+                    rules: vec![HookRule {
+                        event: HookEventKind::PostToolUse,
+                        matcher: None,
+                        tools: Vec::new(),
+                        paths: Vec::new(),
+                        command: format!(
+                            "echo ran > '{}'; printf '%s\\n' '{{\"feedback\":\"stale\"}}'",
+                            pre_marker.display()
+                        ),
+                        args: Vec::new(),
+                        timeout_seconds: Some(5),
+                        source: ws.join(".tofu/hooks.json"),
+                    }],
+                    loaded_sources: Vec::new(),
+                };
+                let pre_runner = DeclarativeHookRunner::new(ws.clone(), pre_cfg);
+                assert_eq!(pre_runner.after_tool(1, &call, "ok", false, &cancel), None);
+                assert!(
+                    !pre_marker.exists(),
+                    "pre-cancelled after_tool must skip spawn"
+                );
+                assert!(pre_runner.records().is_empty());
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&ws);
+            }
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&ws);
+                drop(handle);
+                panic!("PostToolUse hook did not abort promptly on cancel");
+            }
+        }
     }
 }

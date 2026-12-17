@@ -528,7 +528,7 @@ fn cancellation_while_awaiting_approval_fences_the_entire_unstarted_batch() {
 
     struct CancelOnApproval(ApprovalDecision);
     impl HarnessHook for CancelOnApproval {
-        fn before_tool(&self, _: u32, call: &ToolCall) -> HookDecision {
+        fn before_tool(&self, _: u32, call: &ToolCall, _: &CancelToken) -> HookDecision {
             assert_eq!(call.id, "ready", "hook invoked after Stop");
             HookDecision::Continue
         }
@@ -1490,4 +1490,311 @@ fn context_overflow_triggers_reactive_compaction_and_fails_immediately_when_unsh
         1,
         "non-shrinkable overflow must fail immediately without retry loop"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn before_tool_and_after_tool_cancellation_abort_promptly_without_hook_refused() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tofu_core_rs::engine::hooks_declarative::{
+        DeclarativeHookConfig, DeclarativeHookRunner, HookEventKind, HookRule,
+    };
+    use tofu_core_rs::engine::ports::{HarnessHook, HookDecision};
+    use tofu_core_rs::engine::session::{run_with_runtime, RuntimeOptions};
+    use tofu_core_rs::engine::settlement::TerminalKind;
+
+    fn mk_tmp(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-engine-loop-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn wait_marker(path: &std::path::Path) {
+        let start = Instant::now();
+        while !path.is_file() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.is_file(), "expected marker {}", path.display());
+    }
+
+    fn kill_pid(path: &std::path::Path) {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    struct CountTools(Arc<AtomicUsize>);
+    impl ToolPort for CountTools {
+        fn effect_class(&self, _: &str) -> EffectClass {
+            EffectClass::Mutating
+        }
+        fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ToolRun::Finished {
+                output: "ok".into(),
+                is_error: false,
+            }
+        }
+    }
+
+    struct MustNotRunHook(Arc<AtomicUsize>);
+    impl HarnessHook for MustNotRunHook {
+        fn before_tool(&self, _: u32, _: &ToolCall, _: &CancelToken) -> HookDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            HookDecision::Continue
+        }
+        fn after_tool(
+            &self,
+            _: u32,
+            _: &ToolCall,
+            _: &str,
+            _: bool,
+            _: &CancelToken,
+        ) -> Option<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some("stale-feedback".into())
+        }
+    }
+
+    // 1. Slow PreToolUse hook is cancelled promptly; no second hook runs and no hook_refused is emitted.
+    {
+        let ws = mk_tmp("pre-hook-cancel");
+        let pid = ws.join("child.pid");
+        let runner = Arc::new(DeclarativeHookRunner::new(
+            ws.clone(),
+            DeclarativeHookConfig {
+                rules: vec![HookRule {
+                    event: HookEventKind::PreToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: format!(
+                        "echo $$ > '{p}'.tmp && mv '{p}'.tmp '{p}'; exec sleep 10",
+                        p = pid.display()
+                    ),
+                    args: Vec::new(),
+                    timeout_seconds: Some(10),
+                    source: ws.join(".tofu/hooks.json"),
+                }],
+                loaded_sources: Vec::new(),
+            },
+        ));
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+        let later_hook_runs = Arc::new(AtomicUsize::new(0));
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let tool_runs_w = Arc::clone(&tool_runs);
+        let later_w = Arc::clone(&later_hook_runs);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let provider = Script(Mutex::new(vec![calls(&[
+                ("w1", "write_file"),
+                ("w2", "write_file"),
+            ])]));
+            let store = MemoryStore::new();
+            let sink = Published(Mutex::new(Vec::new()));
+            let tools = CountTools(tool_runs_w);
+            let outcome = run_with_runtime(
+                &config(),
+                vec![Message::text(Role::User, "go")],
+                String::new(),
+                &Ports {
+                    provider: &provider,
+                    tools: &tools,
+                    store: &store,
+                    sink: &sink,
+                    redactor: &ExactValueRedactor::new([]),
+                    pause: &|_| {},
+                },
+                &RuntimeOptions::default()
+                    .with_hook(runner as Arc<dyn HarnessHook>)
+                    .with_hook(Arc::new(MustNotRunHook(later_w)) as Arc<dyn HarnessHook>),
+                &cancel_worker,
+            );
+            let events = sink.0.into_inner().unwrap();
+            let _ = tx.send((outcome, events));
+        });
+        wait_marker(&pid);
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1500));
+        kill_pid(&pid);
+        let _ = std::fs::remove_dir_all(&ws);
+        let (outcome, events) = match received {
+            Ok(pair) => {
+                let _ = handle.join();
+                pair
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("session did not abort promptly while blocked in PreToolUse hook");
+            }
+        };
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.finish_reason.as_deref(), Some("aborted"));
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(later_hook_runs.load(Ordering::SeqCst), 0);
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["rejection"]["code"] == "hook_refused"),
+            "cancelled PreToolUse must not emit hook_refused: {events:?}"
+        );
+        assert_eq!(outcome.tools.len(), 2);
+        for rec in &outcome.tools {
+            assert_eq!(rec.effect.as_ref().unwrap().state.as_str(), "not_started");
+            let receipt: Value = serde_json::from_str(&rec.result).unwrap();
+            assert_eq!(receipt["code"], "tool_execution_cancelled");
+        }
+    }
+
+    // 2. Even if a custom before_tool hook returns Refuse after cancel fires, session records Cancelled, not hook_refused.
+    {
+        struct RefuseOnCancel;
+        impl HarnessHook for RefuseOnCancel {
+            fn before_tool(&self, _: u32, _: &ToolCall, cancel: &CancelToken) -> HookDecision {
+                cancel.cancel("user_stop");
+                HookDecision::Refuse {
+                    reason: "spurious refusal after cancel".into(),
+                }
+            }
+        }
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+        let later_hook_runs = Arc::new(AtomicUsize::new(0));
+        let provider = Script(Mutex::new(vec![calls(&[("w1", "write_file")])]));
+        let store = MemoryStore::new();
+        let sink = Published(Mutex::new(Vec::new()));
+        let tools = CountTools(Arc::clone(&tool_runs));
+        let outcome = run_with_runtime(
+            &config(),
+            vec![Message::text(Role::User, "go")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &ExactValueRedactor::new([]),
+                pause: &|_| {},
+            },
+            &RuntimeOptions::default()
+                .with_hook(Arc::new(RefuseOnCancel) as Arc<dyn HarnessHook>)
+                .with_hook(
+                    Arc::new(MustNotRunHook(Arc::clone(&later_hook_runs))) as Arc<dyn HarnessHook>
+                ),
+            &CancelToken::new(),
+        );
+        let events = sink.0.into_inner().unwrap();
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.finish_reason.as_deref(), Some("aborted"));
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 0);
+        assert_eq!(later_hook_runs.load(Ordering::SeqCst), 0);
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["rejection"]["code"] == "hook_refused"),
+            "Refuse after cancel must not emit hook_refused: {events:?}"
+        );
+        let receipt: Value = serde_json::from_str(&outcome.tools[0].result).unwrap();
+        assert_eq!(receipt["code"], "tool_execution_cancelled");
+    }
+
+    // 3. Slow PostToolUse hook is cancelled promptly; subsequent after_tool hooks are skipped.
+    {
+        let ws = mk_tmp("post-hook-cancel");
+        let pid = ws.join("child.pid");
+        let runner = Arc::new(DeclarativeHookRunner::new(
+            ws.clone(),
+            DeclarativeHookConfig {
+                rules: vec![HookRule {
+                    event: HookEventKind::PostToolUse,
+                    matcher: None,
+                    tools: Vec::new(),
+                    paths: Vec::new(),
+                    command: format!(
+                        "echo $$ > '{p}'.tmp && mv '{p}'.tmp '{p}'; exec sleep 10",
+                        p = pid.display()
+                    ),
+                    args: Vec::new(),
+                    timeout_seconds: Some(10),
+                    source: ws.join(".tofu/hooks.json"),
+                }],
+                loaded_sources: Vec::new(),
+            },
+        ));
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+        let later_hook_runs = Arc::new(AtomicUsize::new(0));
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
+        let tool_runs_w = Arc::clone(&tool_runs);
+        let later_w = Arc::clone(&later_hook_runs);
+        let runner_w = Arc::clone(&runner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let provider = Script(Mutex::new(vec![
+                calls(&[("w1", "write_file")]),
+                answer("done"),
+            ]));
+            let store = MemoryStore::new();
+            let sink = Published(Mutex::new(Vec::new()));
+            let tools = CountTools(tool_runs_w);
+            let outcome = run_with_runtime(
+                &config(),
+                vec![Message::text(Role::User, "go")],
+                String::new(),
+                &Ports {
+                    provider: &provider,
+                    tools: &tools,
+                    store: &store,
+                    sink: &sink,
+                    redactor: &ExactValueRedactor::new([]),
+                    pause: &|_| {},
+                },
+                &RuntimeOptions::default()
+                    .with_hook(runner_w as Arc<dyn HarnessHook>)
+                    .with_hook(Arc::new(MustNotRunHook(later_w)) as Arc<dyn HarnessHook>),
+                &cancel_worker,
+            );
+            let _ = tx.send(outcome);
+        });
+        wait_marker(&pid);
+        cancel.cancel("user_stop");
+        let received = rx.recv_timeout(Duration::from_millis(1500));
+        kill_pid(&pid);
+        let _ = std::fs::remove_dir_all(&ws);
+        let outcome = match received {
+            Ok(outcome) => {
+                let _ = handle.join();
+                outcome
+            }
+            Err(_) => {
+                drop(handle);
+                panic!("session did not abort promptly while blocked in PostToolUse hook");
+            }
+        };
+        assert_eq!(outcome.kind, TerminalKind::Done);
+        assert_eq!(outcome.finish_reason.as_deref(), Some("aborted"));
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.request_count, 1);
+        assert_eq!(
+            later_hook_runs.load(Ordering::SeqCst),
+            1,
+            "only before_tool may have run on second hook"
+        );
+        assert!(runner.records().is_empty());
+        assert_eq!(outcome.tools.len(), 1);
+    }
 }

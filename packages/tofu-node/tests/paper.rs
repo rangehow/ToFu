@@ -104,6 +104,9 @@ fn params(dir: &str, build_id: &str) -> Value {
 type Frames = Arc<Mutex<Vec<(String, String)>>>;
 
 fn run(worker: &PaperBuildWorker, id: &str, params: &Value) -> (Result<Value, String>, Frames) {
+    // The fixture shares one TMPDIR. Observe cleanup before another test starts a build.
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _build = BUILD.lock().unwrap();
     let frames: Frames = Arc::default();
     let sink = frames.clone();
     let emit = move |stream: &str, data: String| -> Result<(), String> {
@@ -112,6 +115,7 @@ fn run(worker: &PaperBuildWorker, id: &str, params: &Value) -> (Result<Value, St
     };
     assert!(worker.admit(id));
     let outcome = worker.execute(id, params, &emit);
+    assert!(leftovers("tofu-paper-").is_empty());
     (outcome, frames)
 }
 
@@ -202,7 +206,6 @@ fn resolve_and_build_stream_the_bundle_the_home_accepts() {
     assert_eq!(location["build_id"], json!(id));
     assert_eq!(location["page"], json!(1));
     assert_eq!(location["file"], "main.tex");
-    assert!(leftovers("tofu-paper-").is_empty());
 }
 
 #[test]

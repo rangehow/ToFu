@@ -62,6 +62,16 @@ be truncated, the audit keeps the key, file and line but withholds metadata
 to prevent a title-only match. Appending such a record fails with
 `bibtex_invalid`.
 
+When an incoming entry claims a DOI, reusing its key requires exactly one
+complete definition with a matching DOI in the target bibliography or
+earlier in the same batch. Otherwise the append planner returns
+`bibtex_invalid` before the caller can insert a citation to the wrong work.
+A matching key and DOI remain an idempotent retry.
+Batch appends skip a DOI already recorded under another key, including
+resolver URL and case variants. With a TeX anchor, `paper_cite_insert`
+refuses that alias before writing either file so the author can supply
+the existing key.
+
 Source citation audits and frozen builds index top-level BibTeX keys across
 all supplied bibliographies. A repeated key produces one `duplicate_bib_key`
 warning at its first definition. For a conflict between files, the message

@@ -1281,6 +1281,34 @@ Everything is reproducible.
     assert_eq!(dedup["already_cited"], true);
     assert_eq!(dedup["inserted"], false);
 
+    // DOI deduplication must never leave an undefined cite key in the source.
+    let original_bib = fs::read_to_string(ws.join("paper/refs.bib")).unwrap();
+    let original_tex = fs::read_to_string(ws.join("paper/main.tex")).unwrap();
+    let refusal = expect_error_text(
+        call_port(
+            &port,
+            "paper_cite_insert",
+            json!({
+                "path": "paper/main.tex",
+                "cite_file": "paper/refs.bib",
+                "tex_file": "paper/main.tex",
+                "work": mock_openalex["results"][1],
+                "key": "undefined_alias",
+                "anchor": "Everything is reproducible."
+            }),
+        ),
+        "duplicate DOI under a different key",
+    );
+    assert!(refusal.contains("undefined_alias"), "{refusal}");
+    assert_eq!(
+        fs::read_to_string(ws.join("paper/refs.bib")).unwrap(),
+        original_bib
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("paper/main.tex")).unwrap(),
+        original_tex
+    );
+
     // 8. paper_propose_edits validates hunks without mutating files on disk!
     let before_main = fs::read_to_string(ws.join("paper/main.tex")).unwrap();
     let proposed = expect_json_ok(

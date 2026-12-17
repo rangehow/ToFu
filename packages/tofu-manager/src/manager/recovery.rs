@@ -139,7 +139,8 @@ impl LifecycleManager {
             self.max_failures,
             if action.is_empty() { "replacing the failed storage host and the unready worker" } else { &action }
         );
-        let stopped = self.stop_locked(s, "storage-recovery", true);
+        let drain = self.worker_drain(s);
+        let stopped = self.stop_locked(s, "storage-recovery", true, drain);
         if !stopped.truthy("ok") {
             mlog!(
                 Error,

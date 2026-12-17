@@ -501,6 +501,45 @@ mod tests {
     }
 
     #[test]
+    fn restart_does_not_lose_foreign_lock_when_data_directory_changes() {
+        let fx = ScratchManager::new("restart-lock");
+        let mut s = fx.mgr.lock();
+        let old = fx.dir.join("data");
+        let new = fx.dir.join("replacement/data");
+        std::fs::create_dir_all(&new).unwrap();
+        s.state
+            .insert("serverEnv".into(), json!({"TOFU_DATA_DIR": old}));
+        let forwarded = Env::from([("TOFU_DATA_DIR".into(), new.display().to_string())]);
+        for dir in [&old, &new] {
+            let lock = dir.join(".server.lock");
+            std::fs::write(&lock, "1@another-host").unwrap();
+            let error = fx.mgr.prepare_restart_drain(&s, &forwarded).unwrap_err();
+            assert!(error.contains("another-host"), "{error}");
+            assert_eq!(fx.mgr.worker_data_directory(&s), old);
+            std::fs::remove_file(lock).unwrap();
+        }
+        assert!(fx.mgr.prepare_restart_drain(&s, &forwarded).is_ok());
+    }
+
+    #[test]
+    fn restart_drains_with_the_outgoing_workers_shutdown_budget() {
+        let fx = ScratchManager::new("restart-drain");
+        let mut s = fx.mgr.lock();
+        let key = "TOFU_SHUTDOWN_HARD_SECS";
+        s.state.insert("serverEnv".into(), json!({(key): "90"}));
+        let project = Env::from([(key.into(), "5".into())]);
+
+        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &project).unwrap();
+        assert_eq!(drain_seconds, 90.0);
+        s.state.insert("serverEnv".into(), json!({(key): "5"}));
+
+        // A later operator override must apply only to the next generation.
+        let forwarded = Env::from([(key.into(), "120".into())]);
+        let (_, drain_seconds) = fx.mgr.prepare_restart_drain(&s, &forwarded).unwrap();
+        assert_eq!(drain_seconds, 5.0);
+    }
+
+    #[test]
     fn restart_refuses_invalid_worker_arguments_before_runtime_preparation() {
         let fx = ScratchManager::new("restart-args");
         // A missing pin makes reaching runtime preparation observable without

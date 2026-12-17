@@ -163,6 +163,11 @@ clears the previous rows, counts and cursor together so a failed search cannot
 page through unrelated results. A board refresh keeps the current results
 visible on failure. Retry rereads the loaded pages in place.
 
+On a board refresh, the drawer preserves the screen position of a visible
+task that stayed in its group. It prefers the focused task, then the first
+visible one, using the scroll position when the read finishes. At the top,
+new work stays visible unless a task control has keyboard focus.
+
 The task history drawer reconciles keyed rows on each server read. Scrolling
 within the same window skips row work. Overlapping windows keep shared rows
 untouched so focus and text selection survive. Detaching every row on a jump
@@ -189,6 +194,12 @@ The board is the single progress source. A report, note or chat message may
 point at a board row, but it cannot create a second progress ledger. The
 browser reads the board projection; the Coordinator writes through the
 dispatch service.
+
+After a full board read, a Coordinator can repeat a title in `remove_titles`
+to remove that many rows in board order. If any row with a requested title
+has changed, appeared, disappeared or moved relative to its namesakes, the
+patch returns `TaskBoardChanged`. Unrelated changes allow cleanup to proceed.
+Edits through `changes` still require a unique title.
 
 When Worker evidence shows an orphaned assignment, the progress read flags
 pending tasks assigned to it or waiting on it as idle. A queued or active

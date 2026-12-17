@@ -219,6 +219,62 @@ it('keeps the loaded pages and reading position through a failed refresh and ret
   m.view.destroy();
 });
 
+it('keeps the reading position and keyboard focus when a refresh inserts a group above the viewport', async () => {
+  let tasks = Array.from({ length: 12 }, (_, index) => task(index, { status: 'cancelled', reason: 'Superseded' }));
+  const m = mount(() => tasks, 2 * ROW.task);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  tasks = [task(12), task(13), ...tasks];
+  m.changed();
+  // The user can keep navigating while the server reads the new board.
+  const top = ROW.group + 5 * ROW.task + 17;
+  m.scroll(top);
+  const button = m.rows()[1].querySelector('button')!;
+  button.focus();
+  await vi.waitFor(() => expect(m.viewport.querySelector('[role="feed"]')?.getAttribute('aria-busy')).toBe('false'));
+  expect(m.titles()).toEqual(['Task 5', 'Task 6', 'Task 7']);
+  expect(m.viewport.scrollTop).toBe(top + ROW.group + 2 * ROW.task);
+  expect(document.activeElement).toBe(button);
+  expect(m.rows()[1].getAttribute('aria-posinset')).toBe('9');
+  m.view.destroy();
+});
+
+it('keeps focus on the same task when its explanation changes and it moves within the group', async () => {
+  let tasks = Array.from({ length: 12 }, (_, index) => task(index, { status: 'cancelled', reason: 'Superseded' }));
+  const m = mount(() => tasks, 2 * ROW.task);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  m.scroll(ROW.group + 5 * ROW.task);
+  m.rows()[1].querySelector('button')!.focus();
+  const updated = { ...tasks[6], reason: 'Replaced by a new request', changedAt: NOW };
+  tasks = [tasks[0], updated, ...tasks.slice(1, 6), ...tasks.slice(7)];
+  m.changed();
+  await vi.waitFor(() => expect(m.viewport.querySelector('[role="feed"]')?.getAttribute('aria-busy')).toBe('false'));
+  expect(m.titles()).toEqual(['Task 0', 'Task 6']);
+  expect(m.rows()[1].textContent).toContain(updated.reason);
+  expect(document.activeElement).toBe(m.rows()[1].querySelector('button'));
+  m.view.destroy();
+});
+
+it('anchors to a surviving task in its group and still shows new work at the top', async () => {
+  let tasks = Array.from({ length: 12 }, (_, index) => task(index, { status: 'pending', onBoard: true }));
+  const m = mount(() => tasks, 2 * ROW.task);
+  await vi.waitFor(() => expect(m.rows().length).toBeGreaterThan(0));
+  const top = ROW.group + 5 * ROW.task;
+  m.scroll(top);
+  const retained = m.rows()[1];
+  // The first visible task completed. Keep Task 6 in place instead of following Task 5 to another group.
+  tasks = [...tasks.filter(item => item !== tasks[5]), task(5)];
+  m.changed();
+  await vi.waitFor(() => expect(m.viewport.querySelector('[role="feed"]')?.getAttribute('aria-busy')).toBe('false'));
+  expect(m.viewport.scrollTop).toBe(top - ROW.task);
+  expect(m.rows()[1]).toBe(retained);
+  m.scroll(0);
+  tasks = [task(12, { status: 'in_progress', onBoard: true }), ...tasks];
+  m.changed();
+  await vi.waitFor(() => expect(m.titles()[0]).toBe('Task 12'));
+  expect(m.viewport.scrollTop).toBe(0);
+  m.view.destroy();
+});
+
 it('re-reads the loaded pages in place on a newer board, rebuilding only rows whose content changed', async () => {
   let tasks = Array.from({ length: 100 }, (_, index) => task(index, index === 1 ? { onBoard: true } : {}));
   const m = mount(() => tasks);

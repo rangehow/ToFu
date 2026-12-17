@@ -141,7 +141,8 @@ impl LifecycleManager {
                 );
                 Self::set_observed(s, "stopping", "");
                 self.save_logged(s);
-                let (ok, _, error) = self.terminate(s, &status);
+                let drain_seconds = self.worker_shutdown_hard_seconds(s);
+                let (ok, _, error) = self.terminate(s, &status, drain_seconds);
                 if !ok {
                     Self::set_observed(s, "conflict", &error);
                     self.save_logged(s);
@@ -181,7 +182,8 @@ impl LifecycleManager {
                         Warning,
                         "native storage host is not serving worker pid={pid}; draining the worker to restart the storage generation"
                     );
-                    self.stop_locked(s, "native-storage-recovery", true);
+                    let drain = self.worker_drain(s);
+                    self.stop_locked(s, "native-storage-recovery", true, drain);
                     return;
                 }
                 Ok(true) => {}

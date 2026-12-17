@@ -9,11 +9,15 @@ use super::distance::{
 };
 use super::index::VectorIndex;
 use super::quantization::{decode_neighbors_into, decode_stored_vector, QueryVector, StoredVector};
-use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_M, HNSW_M_MAX0};
+use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_EF_SEARCH, HNSW_M, HNSW_M_MAX0};
 
 /// One uncached search on one KV snapshot. Upper layers can compare the same
 /// neighbor repeatedly. At layer zero each score is consumed once, so this
 /// map also serves as the beam's visited set.
+///
+/// The requested beam can be arbitrarily wide and the graph size is only
+/// known from a stored header. Start query buffers at the minimum search
+/// beam and grow with actual visits, keeping the full beam for traversal.
 pub(super) struct QueryDistances<'a> {
     query: QueryVector<'a>,
     metric: DistanceMetric,
@@ -21,11 +25,11 @@ pub(super) struct QueryDistances<'a> {
 }
 
 impl<'a> QueryDistances<'a> {
-    pub(super) fn new(query: QueryVector<'a>, metric: DistanceMetric, ef: usize) -> Self {
+    pub(super) fn new(query: QueryVector<'a>, metric: DistanceMetric) -> Self {
         Self {
             query,
             metric,
-            pending: HashMap::with_capacity(ef.saturating_mul(4)),
+            pending: HashMap::with_capacity(HNSW_EF_SEARCH * 4),
         }
     }
 
@@ -74,6 +78,13 @@ impl<'a> QueryDistances<'a> {
             None => self.read(kv, scratch, id),
         }
     }
+}
+
+fn query_heaps() -> (BinaryHeap<MinCand>, BinaryHeap<MaxCand>) {
+    (
+        BinaryHeap::with_capacity(HNSW_EF_SEARCH * 2),
+        BinaryHeap::with_capacity(HNSW_EF_SEARCH + 1),
+    )
 }
 
 /// Reusable scratch buffers for HNSW beam search, avoiding per-layer heap churn.
@@ -330,8 +341,7 @@ impl VectorIndex {
         entry_point: u64,
         ef: usize,
     ) -> Result<Vec<(f32, u64)>, IndexError> {
-        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
-        let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
+        let (mut candidates, mut results) = query_heaps();
 
         if let Some(ep_dist) = distances.visit_base(kv, scratch, entry_point)? {
             candidates.push(MinCand {
@@ -457,9 +467,8 @@ impl VectorIndex {
         K: KvRead + ?Sized,
         F: FnMut(&str) -> Result<bool, IndexError>,
     {
-        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
-        let mut matched: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
-        let mut doc_ids: HashMap<u64, String> = HashMap::with_capacity(ef + 1);
+        let (mut candidates, mut matched) = query_heaps();
+        let mut doc_ids: HashMap<u64, String> = HashMap::with_capacity(HNSW_EF_SEARCH + 1);
 
         if let Some(ep_dist) = distances.visit_base(kv, scratch, entry_point)? {
             candidates.push(MinCand {

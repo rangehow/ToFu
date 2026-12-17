@@ -1281,15 +1281,25 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                 }
                 Err(e) => return Err(map_bounded_read_err(&bib_path, "", e)),
             };
-            let append_plan = tofu_paper::bib_citations::plan_append_bib_entries(
-                &existing_bib,
-                &[(bibtex.clone(), key.clone())],
-                tofu_paper::bib_citations::MAX_BIB_ENTRIES,
-                tofu_paper::bib_citations::MAX_BIB_BYTES,
-            )
+            let anchor = payload
+                .get("anchor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let entry = (bibtex, key);
+            let append_plan = if anchor.is_some() {
+                tofu_paper::bib_citations::plan_cite_entry(&existing_bib, &entry)
+            } else {
+                tofu_paper::bib_citations::plan_append_bib_entries(
+                    &existing_bib,
+                    std::slice::from_ref(&entry),
+                    tofu_paper::bib_citations::MAX_BIB_ENTRIES,
+                    tofu_paper::bib_citations::MAX_BIB_BYTES,
+                )
+            }
             .map_err(|e| {
                 paper_err_typed(e.code.as_deref().unwrap_or("PaperError"), e.to_string())
             })?;
+            let (bibtex, key) = entry;
 
             let addition = append_plan["addition"].as_str().unwrap_or("");
             if !addition.is_empty() {
@@ -1308,11 +1318,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
             let mut already_cited = false;
             let mut tex_path_out: Option<String> = None;
 
-            if let Some(anchor) = payload
-                .get("anchor")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(anchor) = anchor {
                 let tex_path = if let Some(tf) = payload
                     .get("tex_file")
                     .and_then(Value::as_str)

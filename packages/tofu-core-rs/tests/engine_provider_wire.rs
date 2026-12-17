@@ -1747,6 +1747,107 @@ fn http_streaming_transport_sends_basic_proxy_authorization_over_authenticated_p
 }
 
 #[test]
+fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let body = read_http_post_request(&mut stream);
+        assert_eq!(body["model"], "gpt-4.1");
+    });
+    let target = WireEndpointTarget {
+        wire_model_id: "gpt-4.1".into(),
+        base_url,
+        api_key: "scratch-key".into(),
+        protocol: Protocol::OpenAi,
+        max_tokens: 64,
+        ..WireEndpointTarget::default()
+    };
+    let provider = ResilientStreamingProvider {
+        routes: std::collections::HashMap::from([("gpt-4.1".into(), vec![target])]),
+        transport: HttpStreamingTransport::new().unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "lost-reply".into(),
+        sleep_fn: Some(std::sync::Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+    };
+    let (outcome, attempts) =
+        provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
+    server.join().unwrap();
+    assert_eq!(attempts, 1, "{outcome:?}");
+    assert!(
+        matches!(outcome, ProviderOutcome::Internal { detail } if detail.contains("response head failed"))
+    );
+}
+
+#[test]
+fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use tofu_core_rs::engine::provider_wire::{
+        HttpStreamingTransport, OwnerProviderNetwork, StreamingTransportPort, TransportFailure,
+    };
+    use tofu_core_rs::wire::SealedRequest;
+
+    for managed in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // A redial would now report connection refused, masking the lost reply.
+            drop(listener);
+            let mut reader = BufReader::new(stream);
+            for reply in [true, false] {
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                }
+                let mut body = [0; 2];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"{}");
+                if reply {
+                    reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK").unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("server_config.json"), "{}").unwrap();
+        let transport = if managed {
+            OwnerProviderNetwork::new(1, dir.path().to_owned())
+                .unwrap()
+                .transport
+        } else {
+            std::sync::Arc::new(HttpStreamingTransport::new().unwrap())
+        };
+        let request = SealedRequest {
+            url: format!("http://{addr}/chat"),
+            headers: vec![],
+            payload: b"{}".to_vec(),
+            tool_names: vec![],
+        };
+        let send = || transport.open_stream(&request, "pooled", &CancelToken::new());
+        let mut first = send().unwrap();
+        first.reader.read_to_end(&mut Vec::new()).unwrap();
+        drop(first);
+        let second = send().err().unwrap();
+        server.join().unwrap();
+        assert!(
+            matches!(&second, TransportFailure::Internal(s) if s.contains("response head failed")),
+            "{second:?}"
+        );
+    }
+}
+
+#[test]
 fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -1767,12 +1868,12 @@ fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
     std::fs::create_dir_all(&tmp_dir).unwrap();
     std::fs::write(tmp_dir.join("server_config.json"), "{}").unwrap();
 
-    // Fake authenticated HTTP proxy handling both the cold HEAD probe and the POST request.
+    // One cold HEAD, one successful POST and a subsequent proxy auth failure.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for _ in 0..2 {
+        for attempt in 0..3 {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut writer = stream;
@@ -1799,6 +1900,8 @@ fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
             }
             let resp = if head.starts_with("HEAD ") {
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+            } else if attempt == 2 {
+                "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
             } else {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".to_owned()
             };
@@ -1818,7 +1921,7 @@ fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
     let svc = build_engine_route_service_with_env(1, tmp_dir.clone(), env).unwrap();
     let transport = HttpStreamingTransport::new()
         .unwrap()
-        .with_route_service(1, Arc::clone(&svc));
+        .with_route_service_scope(1, Arc::clone(&svc), "subscription");
 
     // Use RFC 2606 `.invalid` host so direct DNS fails immediately and the admitted proxy wins.
     let req = SealedRequest {
@@ -1835,9 +1938,26 @@ fn http_streaming_transport_with_route_service_routes_via_admitted_proxy() {
     body.reader.read_to_string(&mut text).unwrap();
     assert_eq!(text, "OK");
 
+    let denied = transport
+        .open_stream(&req, "auth-failed", &CancelToken::new())
+        .unwrap();
+    assert_eq!(denied.status, 407);
+    let delay = svc
+        .dispatch(
+            1,
+            "network.recovery_delay",
+            &serde_json::json!({
+                "url": req.url, "scope": "subscription"
+            }),
+        )
+        .unwrap();
+    assert!(
+        delay["delay_ms"].as_u64().is_some_and(|ms| ms > 0),
+        "{delay}"
+    );
     svc.close();
     let seen = server.join().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 3);
     assert!(seen
         .iter()
         .any(|h| h.starts_with("HEAD http://codex-test.invalid/ HTTP/1.1")));

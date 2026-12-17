@@ -2153,17 +2153,6 @@ pub fn synthesize_structured_compaction_fallback(history: &[Message]) -> String 
     out
 }
 
-fn shared_standalone_transport() -> Result<Arc<HttpStreamingTransport>, String> {
-    static TRANSPORT: OnceLock<Result<Arc<HttpStreamingTransport>, String>> = OnceLock::new();
-    TRANSPORT
-        .get_or_init(|| {
-            HttpStreamingTransport::new()
-                .map(Arc::new)
-                .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))
-        })
-        .clone()
-}
-
 #[derive(Default)]
 struct StandaloneMcpRuntimeState {
     initialized: bool,
@@ -2198,6 +2187,7 @@ fn is_ephemeral_layer4_meta_message(msg: &Message) -> bool {
 /// `PtySessionManager`, `McpHostClient`, `DeclarativeHookRunner`, and
 /// `ToolProfile` surfaces with zero daemon or DB.
 pub struct AgentRunner {
+    transport: OnceLock<Result<Arc<HttpStreamingTransport>, String>>,
     config: StandaloneRunConfig,
     read_tracker: Arc<Mutex<ReadFileTracker>>,
     pty_sessions: Arc<PtySessionManager>,
@@ -2211,6 +2201,23 @@ pub struct AgentRunner {
 }
 
 impl AgentRunner {
+    fn standalone_transport(&self) -> Result<Arc<HttpStreamingTransport>, String> {
+        use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+        self.transport
+            .get_or_init(|| {
+                match self.config.data_root.as_deref() {
+                    Some(root) => super::provider_wire::model_transport_for_data_root(
+                        self.config.owner_user_id,
+                        root,
+                    ),
+                    None => HttpStreamingTransport::with_environment(ProxyEnvironment::capture())
+                        .map(Arc::new),
+                }
+                .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))
+            })
+            .clone()
+    }
+
     pub fn new(config: StandaloneRunConfig) -> Self {
         let initial_ledger_cfg = LedgerStorageConfig::select_for_model(
             config.context_window,
@@ -2226,6 +2233,7 @@ impl AgentRunner {
         );
         Self {
             config,
+            transport: OnceLock::new(),
             read_tracker: Arc::new(Mutex::new(ReadFileTracker::default())),
             pty_sessions: Arc::new(PtySessionManager::new()),
             ledger: Arc::new(InMemoryContextLedgerPort::new(initial_ledger_cfg)),
@@ -2599,7 +2607,7 @@ impl AgentRunner {
             .wire_model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let transport = shared_standalone_transport()?;
+        let transport = self.standalone_transport()?;
         let target = WireEndpointTarget {
             wire_model_id,
             base_url: self.config.provider_url.clone(),
@@ -2876,7 +2884,7 @@ impl AgentRunner {
         approval_gate: Option<&dyn ApprovalGatePort>,
         cancel: &CancelToken,
     ) -> Result<AgentRunResult, String> {
-        let transport = shared_standalone_transport()?;
+        let transport = self.standalone_transport()?;
         let PreparedSurface {
             wire_tools,
             wire_extras,

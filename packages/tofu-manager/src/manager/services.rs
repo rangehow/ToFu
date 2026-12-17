@@ -40,6 +40,7 @@ impl LifecycleManager {
         execution_enabled: bool,
         retain_storage: bool,
         runtime: Option<&crate::runtime_binaries::PreparedRuntime>,
+        engine_preflight: Option<&crate::preparation::Preflight>,
     ) -> Result<Prepared, String> {
         let runtime = match runtime {
             Some(runtime) => runtime.clone(),
@@ -63,7 +64,11 @@ impl LifecycleManager {
             }
             Some(plan)
         } else {
-            self.storage.prepare(&env)?
+            let plan = self.storage.prepare(&env)?;
+            if let (Some(preflight), Some(plan)) = (engine_preflight, &plan) {
+                preflight.verify_storage_plan(plan)?;
+            }
+            plan
         };
         let mut execution_plan = None;
         if execution_enabled {
@@ -264,7 +269,7 @@ mod tests {
         // Retaining storage without a ready host fails closed.
         let retain_err = fx
             .mgr
-            .prepare_resident_services(&env, false, true, Some(&runtime))
+            .prepare_resident_services(&env, false, true, Some(&runtime), None)
             .unwrap_err();
         assert_eq!(
             retain_err,
@@ -277,12 +282,73 @@ mod tests {
         no_storage_env.insert("DATABASE_URL".into(), "postgres://localhost/test".into());
         let exec_err = fx
             .mgr
-            .prepare_resident_services(&no_storage_env, true, false, Some(&runtime))
+            .prepare_resident_services(&no_storage_env, true, false, Some(&runtime), None)
             .unwrap_err();
         assert_eq!(
             exec_err,
             "Independent execution requires a shared storage endpoint"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn storage_preflight_binds_cold_and_restart_plans_across_file_replacement() {
+        use crate::preparation::{run_frontend_preflight, Parts};
+        use std::fs;
+
+        let fx = ScratchManager::new("preflight-drift");
+        let runtime = dummy_runtime(&fx.dir);
+        fs::create_dir_all(fx.dir.join("data/tofudb-authority")).unwrap();
+        fs::create_dir_all(fx.dir.join("contracts")).unwrap();
+        fs::write(
+            fx.dir.join("contracts/native_storage_connection_v2.json"),
+            "{}",
+        )
+        .unwrap();
+        let cli = fx.dir.join("tofu");
+        let engine = fx.dir.join("target/release/tofu-db");
+        let mut env = Env::from([
+            ("TOFU_PERSONAL_STORAGE_BACKEND".into(), "tofudb".into()),
+            ("TOFU_DATA_LAYOUT".into(), "intree".into()),
+            ("TOFU_CLI_BINARY".into(), cli.to_string_lossy().into_owned()),
+        ]);
+        for (parts, legacy) in [
+            (Parts::All, false),
+            (Parts::StorageEngine, false),
+            (Parts::StorageEngine, true),
+        ] {
+            crate::write_executable(&engine, "#!/bin/sh\nexit 0\n");
+            let sha = crate::certification::sha256_file(&engine).unwrap();
+            let decision = if legacy {
+                json!({"decision": "kept"})
+            } else {
+                json!({"decision": "current", "deployedBinarySha256": sha})
+            };
+            crate::write_executable(
+                &cli,
+                &format!("#!/bin/sh\necho 'TOFU_ENGINE_DECISION {decision}'\n"),
+            );
+            let preflight = run_frontend_preflight(&fx.dir, &fx.dir, &mut env, "test", parts, None);
+            assert!(preflight.ready, "{}", preflight.error);
+            assert_eq!(Value::Object(preflight.engine_decision.clone()), decision);
+            let prepare = || {
+                fx.mgr.prepare_resident_services(
+                    &env,
+                    false,
+                    false,
+                    Some(&runtime),
+                    Some(&preflight),
+                )
+            };
+            let plan = prepare().unwrap().storage_plan.unwrap();
+            assert_eq!(plan["binarySha256"], sha);
+            assert_eq!(prepare().unwrap().storage_plan.as_ref(), Some(&plan));
+            let other = engine.with_extension("new");
+            crate::write_executable(&other, "#!/bin/sh\nexit 1\n");
+            fs::rename(other, &engine).unwrap();
+            let error = prepare().unwrap_err();
+            assert!(error.contains("changed during preflight"), "{error}");
+        }
     }
 
     #[test]

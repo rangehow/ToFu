@@ -13,6 +13,25 @@ use serde_json::{json, Value};
 impl LifecycleManager {
     // ── spawn ──────────────────────────────────────────────────────────
 
+    /// Both lease checks can defer an already committed replacement. Resume
+    /// that exact plan instead of resolving mutable build outputs again.
+    pub(super) fn remember_blocked_replacement(
+        s: &mut Inner,
+        source: &str,
+        lease: &Object,
+        prepared: Option<Prepared>,
+        reset_failed: bool,
+    ) {
+        if prepared.is_some() {
+            s.state.insert(
+                "replacementRetry".into(),
+                json!({"source": source, "resetFailed": reset_failed, "failedAt": now(),
+                       "error": format!("storage authority lease is still held by pid {}", value_text(lease.get("pid").unwrap_or(&Value::Null)))}),
+            );
+            s.replacement_inputs = prepared;
+        }
+    }
+
     pub(super) fn spawn(
         &self,
         s: &mut Inner,
@@ -84,8 +103,11 @@ impl LifecycleManager {
                 }
             }
         }
+        let mut engine_preflight = None;
         if prepared.is_none() {
-            let parts = if prepare_engine && !retain_storage {
+            // An explicit replacement with no saved plan (e.g. after reload)
+            // must repeat storage admission before rediscovering its engine.
+            let parts = if (prepare_engine || retry.truthy("resetFailed")) && !retain_storage {
                 Parts::All
             } else {
                 Parts::Frontend
@@ -108,6 +130,9 @@ impl LifecycleManager {
                 mlog!(Error, "{message}");
                 return obj(json!({"ok": false, "message": message}));
             }
+            if parts == Parts::All {
+                engine_preflight = Some(preflight);
+            }
         }
         let retry_inputs = prepared.clone();
         let prepared = match prepared {
@@ -117,6 +142,7 @@ impl LifecycleManager {
                 composition.execution_enabled,
                 retain_storage,
                 runtime.as_ref(),
+                engine_preflight.as_ref(),
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -130,18 +156,21 @@ impl LifecycleManager {
                 }
             },
         };
+        let retry_inputs = retry_inputs.or_else(|| {
+            prepared.storage_plan.as_ref()?.get("deploymentBinary")?;
+            Some(prepared.clone())
+        });
         let env = match self.ensure_resident_services(s, &prepared, reset_failed_storage) {
             Ok(env) => env,
             Err(SpawnError::StorageLeaseStillHeld(lease)) => {
                 let maintenance = lease.str_of("kind") == "offline_maintenance";
-                if retry_inputs.is_some() {
-                    s.state.insert(
-                        "replacementRetry".into(),
-                        json!({"source": source, "resetFailed": reset_failed_storage, "failedAt": now(),
-                               "error": format!("storage authority lease is still held by pid {}", value_text(lease.get("pid").unwrap_or(&Value::Null)))}),
-                    );
-                    s.replacement_inputs = retry_inputs;
-                }
+                Self::remember_blocked_replacement(
+                    s,
+                    source,
+                    &lease,
+                    retry_inputs,
+                    reset_failed_storage,
+                );
                 let message = Self::storage_blocker_message(&lease);
                 self.settle_restart(s, "deferred", &message, Object::new());
                 self.defer_for_storage_lease(s, &lease, source);
@@ -543,6 +572,10 @@ mod tests {
         assert!(res.truthy("blockedByStorageLease"));
         assert_eq!(s.state.str_of("observed"), "maintenance");
         assert_eq!(s.state["lastRestart"]["outcome"], "deferred");
+        assert_eq!(
+            s.replacement_inputs.as_ref().unwrap().storage_plan,
+            Some(json!({"engine": "new"}))
+        );
         assert!(s.worker_process.is_none());
         lock_file.unlock().expect("unlock flock explicitly");
         drop(lock_file);

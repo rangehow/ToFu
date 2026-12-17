@@ -529,6 +529,15 @@ fn deployment_receipt(binary: &Path) -> Object {
     }
 }
 
+// The resident runs an immutable copy. Receipts, pins and rollback still
+// belong to the original destination. Older records only have `binary`.
+fn deployment_binary(plan: &Value) -> &str {
+    plan.get("deploymentBinary")
+        .or_else(|| plan.get("binary"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 /// Exact port of `native_engine.retention_refusal`.
 pub fn retention_refusal(root: &Path, plan: &Value) -> String {
     let binary_sha256 = plan
@@ -546,8 +555,7 @@ pub fn retention_refusal(root: &Path, plan: &Value) -> String {
         }
     };
     let mut bound: Option<String> = None;
-    let binary_raw = plan.get("binary").and_then(Value::as_str).unwrap_or("");
-    let binary_path = Path::new(binary_raw);
+    let binary_path = Path::new(deployment_binary(plan));
     if binary_path.file_name().is_some() {
         let resolved_binary = realpath_non_strict(binary_path);
         if resolved_binary.starts_with(managed_engine_root(&root)) {
@@ -659,7 +667,7 @@ pub fn retain_known_good(project: &Path, storage_record: &Object) -> Result<Obje
     }
     let mut out = Object::new();
     out.insert("binarySha256".into(), json!(digest));
-    out.insert("binary".into(), json!(binary_str));
+    out.insert("binary".into(), json!(deployment_binary(plan_val)));
     out.insert("copy".into(), json!(copy.to_string_lossy()));
     out.insert("storageContractSha256".into(), json!(contract));
     Ok(out)
@@ -1278,11 +1286,11 @@ pub fn restore_known_good(
             "the known-good engine {short_digest} serves storage contract {short_known}; this source needs {short_contract}"
         ));
     }
-    let dest_str = if !current.str_of("binary").is_empty() {
-        current.str_of("binary")
-    } else {
-        known_good.str_of("binary")
-    };
+    let dest_str = storage_record
+        .get("plan")
+        .map(deployment_binary)
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| known_good.str_of("binary"));
     let failed = current_sha;
     let short_failed: String = failed.chars().take(12).collect();
     let short_digest: String = digest.chars().take(12).collect();
@@ -1389,23 +1397,34 @@ fn uncertified_engine_override(
 
 fn pinned_engine_digest(binary: &Path, environment: &Env) -> Result<String, String> {
     let digest = sha256_file(binary).map_err(|error| error.to_string())?;
+    verify_engine_pin(binary, environment, &digest)?;
+    Ok(digest)
+}
+
+pub(crate) fn verify_engine_pin(
+    binary: &Path,
+    environment: &Env,
+    digest: &str,
+) -> Result<(), String> {
     let pin = environment
         .get(ENV_PIN_KEY)
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .or_else(|| read_previous_pin(binary));
-    if pin.as_ref().is_some_and(|pin| pin != &digest) {
+    if pin.as_ref().is_some_and(|pin| pin != digest) {
         return Err(format!(
             "Storage engine {} does not match its SHA-256 pin.",
             binary.display()
         ));
     }
-    Ok(digest)
+    Ok(())
 }
 
 fn installed_engine_identity(binary: &Path, environment: &Env) -> Result<(String, String), String> {
-    let source = certification::build_source_identity(binary)?;
+    // Bind the bytes before executing --build-info. A replacement during
+    // that call must not inherit the source identity of the old process.
     let digest = pinned_engine_digest(binary, environment)?;
+    let source = certification::build_source_identity(binary)?;
     Ok((source, digest))
 }
 
@@ -1425,13 +1444,14 @@ pub fn prepare_managed_engine(
         // Without a checkout-owned engine source there is no source identity to
         // compare; a configured external engine stays under its owner's path,
         // but its configured pin still has to match its bytes.
-        if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
-            installed_engine_identity(&binary, environment)?;
+        let digest = if binary.starts_with(project.join(MANAGED_ENGINE_ROOT)) {
+            let (_, digest) = installed_engine_identity(&binary, environment)?;
             store_features_require_readable(project, &binary, "restart preparation")?;
+            digest
         } else {
-            pinned_engine_digest(&binary, environment)?;
-        }
-        return Ok(json!({"decision": "current"}));
+            pinned_engine_digest(&binary, environment)?
+        };
+        return Ok(json!({"decision": "current", "deployedBinarySha256": digest}));
     };
     let contract = storage_contract_sha256(source_root)?;
     let _gate = try_gate_lock_nonblocking(project)?
@@ -1470,6 +1490,7 @@ pub fn prepare_managed_engine(
                 .is_ok_and(|record| &record.binary_sha256 == digest);
             return Ok(json!({
                 "decision": "current", "headSourceSha256": source, "certified": certified,
+                "deployedBinarySha256": digest,
                 "message": "The installed storage engine matches the checkout source.",
             }));
         }
@@ -1477,6 +1498,7 @@ pub fn prepare_managed_engine(
 
     let record = certification::passing_record(project, &source, &contract);
     let manages_destination = binary.starts_with(managed_engine_root(project))
+        && !binary.starts_with(crate::runtime_binaries::storage_slots(project))
         && !binary.starts_with(realpath_non_strict(&certification::certifications_root(
             project,
         )))
@@ -1544,17 +1566,20 @@ pub fn prepare_managed_engine(
 
     let compatible = match &installed {
         Ok((_, digest)) => {
-            retention_refusal(project, &json!({"binary": binary, "binarySha256": digest}))
+            let refusal =
+                retention_refusal(project, &json!({"binary": binary, "binarySha256": digest}));
+            if refusal.is_empty() {
+                store_features_require_readable(project, &binary, "restart preparation")?;
+                return Ok(json!({
+                    "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
+                    "deployedBinarySha256": digest,
+                    "message": "The installed storage engine is bound to this storage contract.",
+                }));
+            }
+            refusal
         }
         Err(error) => error.clone(),
     };
-    if compatible.is_empty() {
-        store_features_require_readable(project, &binary, "restart preparation")?;
-        return Ok(json!({
-            "decision": "kept", "headSourceSha256": source, "headStorageContractSha256": contract,
-            "message": "The installed storage engine is bound to this storage contract.",
-        }));
-    }
     let condition = if manages_destination {
         "There is no passing certification for this engine source and storage contract."
     } else {
@@ -1692,6 +1717,10 @@ esac
         })
         .unwrap();
         assert_eq!(decision["decision"], "current");
+        assert_eq!(
+            decision["deployedBinarySha256"],
+            sha256_file(&installed).unwrap()
+        );
 
         let error = prepare_managed_engine(&root, &root, &env, None, || {
             Err("dirty checkout build".into())
@@ -1785,24 +1814,30 @@ esac
         )
         .unwrap();
 
+        let staged = crate::runtime_binaries::stage_storage_binary(&root, &engine, &good).unwrap();
         let ready_record = serde_json::from_value::<Object>(json!({
             "state": "ready",
-            "plan": {"binary": engine.to_string_lossy(), "binarySha256": good},
+            "plan": {"binary": staged, "deploymentBinary": engine, "binarySha256": good},
         }))
         .unwrap();
-        let retained = retain_known_good(&root, &ready_record).unwrap();
-        assert_eq!(retained.str_of("binarySha256"), good);
-        assert!(Path::new(retained.str_of("copy")).is_file());
 
-        // Replace deployed engine with a "bad" engine.
+        // The deployment may already have changed when worker readiness is observed.
         fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&engine, "#!/bin/sh\necho tofu-db bad\n").unwrap();
         let bad = sha256_file(&engine).unwrap();
         assert_ne!(bad, good);
+        let retained = retain_known_good(&root, &ready_record).unwrap();
+        assert_eq!(retained.str_of("binarySha256"), good);
+        assert_eq!(retained["binary"], json!(engine));
+        assert_eq!(
+            sha256_file(Path::new(retained.str_of("copy"))).unwrap(),
+            good
+        );
 
+        let failed = crate::runtime_binaries::stage_storage_binary(&root, &engine, &bad).unwrap();
         let failed_record = serde_json::from_value::<Object>(json!({
             "state": "failed",
-            "plan": {"binary": engine.to_string_lossy(), "binarySha256": bad},
+            "plan": {"binary": failed, "deploymentBinary": engine, "binarySha256": bad},
         }))
         .unwrap();
         let action = restore_known_good(&root, &failed_record, &retained).unwrap();
@@ -1812,6 +1847,14 @@ esac
         );
         assert!(action.contains(&good[..12]), "{action}");
         assert_eq!(sha256_file(&engine).unwrap(), good);
+        assert_eq!(sha256_file(&failed).unwrap(), bad);
+        crate::runtime_binaries::retire_storage_slots(&root, &good);
+        assert!(!failed.exists());
+        assert_eq!(sha256_file(&staged).unwrap(), good);
+        assert_eq!(
+            sha256_file(Path::new(retained.str_of("copy"))).unwrap(),
+            good
+        );
         assert_eq!(
             envpolicy::read_dotenv(&root.join(".env"))
                 .unwrap()

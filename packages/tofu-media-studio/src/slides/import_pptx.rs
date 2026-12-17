@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use super::ooxml::{
     atomic_write_bytes, clark, html_escape_no_quote, html_escape_quote, local_name,
     parse_xml_strict, parse_zip_directory, posix_split, read_zip_entry, rels_part_for,
-    resolve_rel_target, XmlNode, NS_A, NS_C, NS_P, NS_R, NS_REL,
+    resolve_rel_target, XmlNode, NS_A, NS_C, NS_P, NS_R, NS_REL, OOXML_FULL_SCALE,
 };
 use crate::common::{RpcError, RpcResult};
 
@@ -249,17 +249,41 @@ fn read_xfrm_bounds(xfrm: Option<&XmlNode>) -> [f64; 4] {
     [emu_to_pt(x), emu_to_pt(y), emu_to_pt(cx), emu_to_pt(cy)]
 }
 
+fn solid_srgb(parent: &XmlNode) -> Option<&XmlNode> {
+    parent.find_path(&[&clark(NS_A, "solidFill"), &clark(NS_A, "srgbClr")])
+}
+
 fn solid_srgb_hex(parent: &XmlNode) -> String {
-    let solid_tag = clark(NS_A, "solidFill");
-    let srgb_tag = clark(NS_A, "srgbClr");
-    if let Some(solid) = parent.find_direct(&solid_tag) {
-        if let Some(srgb) = solid.find_direct(&srgb_tag) {
-            if let Some(v) = srgb.get_attr("val") {
-                return format!("#{v}");
-            }
-        }
+    solid_srgb(parent)
+        .and_then(|color| color.get_attr("val"))
+        .map(|rgb| format!("#{rgb}"))
+        .unwrap_or_default()
+}
+
+fn slide_background_color(slide: &XmlNode) -> Option<String> {
+    let properties = slide.find_path(&[
+        &clark(NS_P, "cSld"),
+        &clark(NS_P, "bg"),
+        &clark(NS_P, "bgPr"),
+    ])?;
+    let color = solid_srgb(properties)?;
+    let rgb = color.get_attr("val")?;
+    // The page background goes directly into preview CSS.
+    if rgb.len() != 6 || !rgb.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    String::new()
+    match color.children.as_slice() {
+        [] => Some(format!("#{rgb}")),
+        [alpha] if alpha.tag == clark(NS_A, "alpha") => {
+            let value = alpha.get_attr("val")?.parse::<i64>().ok()?;
+            if !(0..=OOXML_FULL_SCALE).contains(&value) {
+                return None;
+            }
+            let byte = (value * 255 + OOXML_FULL_SCALE / 2) / OOXML_FULL_SCALE;
+            Some(format!("#{rgb}{byte:02X}"))
+        }
+        _ => None,
+    }
 }
 
 fn parse_align(algn: Option<&str>) -> &'static str {
@@ -1052,9 +1076,10 @@ fn import_pptx_into(
         }
         let mut page = Map::new();
         page.insert("pageType".to_string(), json!("content"));
+        let background = slide_background_color(&slide_doc).unwrap_or_else(|| "#FFFFFF".into());
         page.insert(
             "background".to_string(),
-            json!({"type": "solid", "color": "#FFFFFF"}),
+            json!({"type": "solid", "color": background}),
         );
         page.insert("elements".to_string(), Value::Array(elements));
         if !dropped.is_empty() {
@@ -1158,4 +1183,29 @@ fn pptd_theme(theme: &Value) -> Value {
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_ignores_shape_fills_and_invalid_or_unsupported_colors() {
+        for fill in [
+            "",
+            r#"<a:schemeClr val="bg1"/>"#,
+            r#"<a:srgbClr val="112233;display:none"/>"#,
+            r#"<a:srgbClr val="112233"><a:alpha val="100001"/></a:srgbClr>"#,
+            r#"<a:srgbClr val="112233"><a:tint val="50000"/></a:srgbClr>"#,
+        ] {
+            let xml = format!(
+                r#"<p:sld xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:cSld>
+                <p:bg><p:bgPr><a:solidFill>{fill}</a:solidFill></p:bgPr></p:bg>
+                <p:spTree><p:sp><p:spPr><a:solidFill><a:srgbClr val="123456"/></a:solidFill>
+                </p:spPr></p:sp></p:spTree></p:cSld></p:sld>"#
+            );
+            let slide = parse_xml_strict(xml.as_bytes()).unwrap();
+            assert_eq!(slide_background_color(&slide), None, "{fill}");
+        }
+    }
 }

@@ -68,7 +68,7 @@ fn re_arxiv_citation() -> &'static Regex {
 fn re_openalex_id() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)^(?:https?://openalex\.org/)?(W\d{1,12})$").expect("static regex")
+        Regex::new(r"(?i-u)^(?:https?://openalex\.org/)?(W[0-9]{1,12})$").expect("static regex")
     })
 }
 
@@ -570,11 +570,10 @@ pub fn bibtex_key_of(bibtex: &str) -> String {
 
 pub fn normalize_work(work: &Value) -> Value {
     let openalex_url = value_as_string(work.get("id"));
-    let openalex_id = openalex_url
-        .rsplit_once('/')
-        .map(|(_, tail)| tail)
-        .unwrap_or(&openalex_url)
-        .to_owned();
+    let openalex_id = re_openalex_id()
+        .captures(&openalex_url)
+        .map(|cap| cap[1].to_ascii_uppercase())
+        .unwrap_or_default();
 
     let raw_doi = value_as_string(work.get("doi"));
     let doi = raw_doi
@@ -663,15 +662,19 @@ pub fn normalize_work(work: &Value) -> Value {
     Value::Object(final_obj)
 }
 
-pub fn identifier_kind(identifier: &str) -> PaperResult<(String, String)> {
-    let mut ident = identifier.trim();
+fn strip_doi_wrapper(identifier: &str) -> &str {
+    let ident = identifier.trim();
     let lower = ident.to_ascii_lowercase();
     for prefix in ["https://doi.org/", "http://doi.org/", "doi:"] {
         if lower.starts_with(prefix) {
-            ident = &ident[prefix.len()..];
-            break;
+            return &ident[prefix.len()..];
         }
     }
+    ident
+}
+
+pub fn identifier_kind(identifier: &str) -> PaperResult<(String, String)> {
+    let ident = strip_doi_wrapper(identifier);
     if let Some(cap) = re_openalex_id().captures(ident) {
         return Ok(("openalex".to_owned(), cap[1].to_ascii_uppercase()));
     }
@@ -887,6 +890,17 @@ pub fn round_n(val: f64, digits: i32) -> f64 {
     (val * factor).round() / factor
 }
 
+// A DOI field needs a literal DOI. Unlike identifier_kind, do not turn a
+// bare arXiv ID into a claim that the provider supplied a DOI.
+fn citation_doi(value: &str) -> Option<&str> {
+    let doi = strip_doi_wrapper(value);
+    let prefix = re_doi_prefix().find(doi)?;
+    (prefix.end() < doi.len()
+        && prefix.as_str().is_ascii()
+        && !doi.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then_some(doi)
+}
+
 pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -> Value {
     let entry_key = value_as_string(entry.get("key"));
     let entry_doi = value_as_string(entry.get("doi"));
@@ -900,13 +914,22 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
                 "matched_year": "",
                 "matched_venue": "",
                 "matched_authors": [],
-                "doi": entry_doi,
+                "claimed_doi": entry_doi,
+                "doi": "",
                 "openalex_id": "",
                 "similarity": sim_rounded,
             }
         });
     };
-    let normalized = normalize_work(w);
+    // The paper audit passes normalize_work output, while index searches
+    // pass raw works. Normalizing twice loses the OpenAlex ID and metadata.
+    let owned;
+    let normalized = if w.get("openalex_id").is_some() && w.get("display_name").is_none() {
+        w
+    } else {
+        owned = normalize_work(w);
+        &owned
+    };
     let norm_title = value_as_string(normalized.get("title"));
     let norm_venue = value_as_string(normalized.get("venue"));
     let norm_doi = value_as_string(normalized.get("doi"));
@@ -923,16 +946,22 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
 
     let matched_title: String = norm_title.chars().take(300).collect();
     let matched_venue: String = norm_venue.chars().take(200).collect();
-    let final_doi = if !norm_doi.is_empty() {
-        norm_doi
-    } else {
-        entry_doi
-    };
 
     let status = if is_retracted {
         "retracted"
     } else {
         let entry_title = value_as_string(entry.get("title"));
+        let returned_doi = w.get("doi").and_then(Value::as_str).and_then(citation_doi);
+        let pid_ok = if entry_doi.trim().is_empty() {
+            let openalex_id = normalized.get("openalex_id").and_then(Value::as_str);
+            !entry_title.trim().is_empty()
+                && (returned_doi.is_some()
+                    || openalex_id.is_some_and(|id| re_openalex_id().is_match(id)))
+        } else {
+            citation_doi(&entry_doi)
+                .zip(returned_doi)
+                .is_some_and(|(claimed, returned)| claimed.eq_ignore_ascii_case(returned))
+        };
         let title_ok = entry_title.is_empty() || similarity >= SIMILARITY_THRESHOLD;
 
         let entry_year_str = value_as_string(entry.get("year"));
@@ -955,7 +984,7 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
             surname(&entry_author) == surname(&first_norm)
         };
 
-        if title_ok && year_ok && author_ok {
+        if pid_ok && title_ok && year_ok && author_ok {
             "verified"
         } else {
             "mismatch"
@@ -970,7 +999,8 @@ pub fn classify_citation(entry: &Value, work: Option<&Value>, similarity: f64) -
             "matched_year": norm_year,
             "matched_venue": matched_venue,
             "matched_authors": norm_authors,
-            "doi": final_doi,
+            "claimed_doi": entry_doi,
+            "doi": norm_doi,
             "openalex_id": value_as_string(normalized.get("openalex_id")),
             "similarity": sim_rounded,
         }
@@ -1868,9 +1898,22 @@ fn first_xml_tag_text(block: &str, tag: &str) -> String {
         .unwrap_or_default()
 }
 
-fn arxiv_version_suffix_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"v\d+$").expect("valid version regex"))
+fn arxiv_atom_doi(id: &str) -> String {
+    // The entire Atom ID must identify a work. A substring match could
+    // turn a malformed URL into evidence for a different paper.
+    let id = id.trim();
+    if !id.is_ascii() {
+        return String::new();
+    }
+    let aid = id
+        .strip_prefix("https://arxiv.org/abs/")
+        .or_else(|| id.strip_prefix("http://arxiv.org/abs/"))
+        .unwrap_or(id);
+    re_arxiv_modern()
+        .captures(aid)
+        .or_else(|| re_arxiv_legacy().captures(aid))
+        .map(|cap| format!("https://doi.org/10.48550/arXiv.{}", &cap[1]))
+        .unwrap_or_default()
 }
 
 fn audit_cursor_re() -> &'static Regex {
@@ -1956,18 +1999,9 @@ pub fn parse_arxiv_verify_atom(payload: &Value) -> PaperResult<Value> {
                 })
                 .collect();
 
-            let id_text = first_xml_tag_text(node, "id");
-            let aid = id_text.rsplit("/abs/").next().unwrap_or("");
-            let aid_clean = arxiv_version_suffix_re().replace(aid, "").into_owned();
-            let doi = if !aid_clean.is_empty() {
-                format!("https://doi.org/10.48550/arXiv.{aid_clean}")
-            } else {
-                String::new()
-            };
-
             best = Some(json!({
                 "id": "",
-                "doi": doi,
+                "doi": arxiv_atom_doi(&first_xml_tag_text(node, "id")),
                 "display_name": t,
                 "authorships": authors,
                 "publication_year": year_val,
@@ -2320,6 +2354,13 @@ pub fn format_skipped_verify_row(payload: &Value) -> PaperResult<Value> {
     let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
     let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
     match reason {
+        "local_audit_only" => Ok(json!({
+            "key": key,
+            "status": "skipped",
+            "evidence": {},
+            "reason": reason,
+            "note": "pass verify_remote=true for a live OpenAlex check",
+        })),
         "no_doi_or_title" => Ok(json!({
             "key": key,
             "status": "skipped",
@@ -2848,6 +2889,22 @@ mod deep_pass2_tests {
         }))
         .unwrap();
         assert_eq!(verified["status"], "verified");
+        assert_eq!(verified["evidence"]["doi"], "10.48550/arXiv.2501.00001");
+
+        for id in [
+            "",
+            "not-an-id",
+            "https://arxiv.org/abs/2501.00001v2junk",
+            "2501.００００１",
+        ] {
+            let row = parse_arxiv_verify_atom(&json!({
+                "xml": xml.replace("http://arxiv.org/abs/2501.00001v2", id),
+                "entry": {"key": "smith2025", "title": "Attention Is All & Everything"},
+            }))
+            .unwrap();
+            assert_eq!(row["status"], "mismatch", "{row}");
+            assert_eq!(row["evidence"]["doi"], "");
+        }
     }
 
     #[test]
@@ -2923,6 +2980,98 @@ mod deep_pass2_tests {
         let rewritten =
             rewrite_bibtex_key("@article{old_key,\n  title={Hi}\n}", "new_key").unwrap();
         assert_eq!(bibtex_key_of(&rewritten), "new_key");
+    }
+
+    #[test]
+    fn citation_verification_requires_the_cited_doi() {
+        let entry = json!({"key": "edition", "title": "Same Title", "doi": "10.1000/edition"});
+        for doi in ["10.1000/preprint", ""] {
+            let row = select_and_classify_crossref_items(&json!({
+                "entry": entry,
+                "by_doi": true,
+                "data": {"message": {"title": ["Same Title"], "DOI": doi}},
+            }))
+            .unwrap();
+            assert_eq!(row["status"], "mismatch", "{row}");
+            assert_eq!(row["evidence"]["claimed_doi"], entry["doi"]);
+            assert_eq!(row["evidence"]["doi"], doi);
+        }
+        let absent = classify_citation(&entry, None, 0.0);
+        assert_eq!(absent["status"], "not_found");
+        assert_eq!(absent["evidence"]["claimed_doi"], entry["doi"]);
+        assert_eq!(absent["evidence"]["doi"], "");
+    }
+
+    #[test]
+    fn normalization_cannot_create_an_identifier_from_an_unrelated_url() {
+        let entry = json!({"key": "test", "title": "Shared Evidence"});
+        for id in [
+            "https://invalid.example/W123",
+            "https://openalex.org/extra/W123",
+            "W１２３",
+        ] {
+            let raw = json!({"display_name": "Shared Evidence", "id": id});
+            for work in [&raw, &normalize_work(&raw)] {
+                let row = classify_citation(&entry, Some(work), 1.0);
+                assert_eq!(row["status"], "mismatch", "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_and_normalized_works_need_a_matching_pid() {
+        let work = json!({
+            "id": "https://openalex.org/W123",
+            "display_name": "Same Title",
+            "publication_year": 2024,
+            "doi": "https://doi.org/10.1000/Edition"
+        });
+        let mut entry = json!({"key": "edition", "title": "Same Title", "year": "2024"});
+        for candidate in [&work, &normalize_work(&work)] {
+            for doi in [
+                "10.1000/edition",
+                "DOI:10.1000/EDITION",
+                "http://doi.org/10.1000/Edition",
+            ] {
+                entry["doi"] = json!(doi);
+                let row = classify_citation(&entry, Some(candidate), 1.0);
+                assert_eq!(row["status"], "verified", "{row}");
+                assert_eq!(row["evidence"]["claimed_doi"], doi);
+                assert_eq!(row["evidence"]["doi"], "10.1000/Edition");
+                assert_eq!(row["evidence"]["openalex_id"], "W123");
+                assert_eq!(row["evidence"]["matched_year"], 2024);
+            }
+            entry["doi"] = json!("10.1000/preprint");
+            assert_eq!(
+                classify_citation(&entry, Some(candidate), 1.0)["status"],
+                "mismatch"
+            );
+        }
+
+        let mut no_doi = work;
+        no_doi["doi"] = Value::Null;
+        assert_eq!(
+            classify_citation(&entry, Some(&no_doi), 1.0)["status"],
+            "mismatch"
+        );
+        entry["doi"] = json!("");
+        assert_eq!(
+            classify_citation(&entry, Some(&no_doi), 1.0)["status"],
+            "verified"
+        );
+        no_doi["id"] = Value::Null;
+        assert_eq!(
+            classify_citation(&entry, Some(&no_doi), 1.0)["status"],
+            "mismatch"
+        );
+        for invalid in ["10.1000/", "10.1000/not a doi", "2501.00001"] {
+            entry["doi"] = json!(invalid);
+            no_doi["doi"] = json!(invalid);
+            assert_eq!(
+                classify_citation(&entry, Some(&no_doi), 1.0)["status"],
+                "mismatch"
+            );
+        }
     }
 
     #[test]

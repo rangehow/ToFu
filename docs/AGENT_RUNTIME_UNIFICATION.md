@@ -81,6 +81,11 @@ unchanged. For an `external`-authority runtime:
   the runtime's own reported usage. Sending bytes to a CLI stdin is not evidence
   that a model consumed them.
 
+For a fresh CLI session, `tofu-tasks::external_runtime` selects prior user and
+assistant text newest first so older messages cannot exhaust the handoff
+budget before the latest failure or retry instructions. It emits the selected
+text and matching IDs in chronological order and keeps the current prompt separate.
+
 `src/context.rs` owns projection and content-addressed handoff records. A
 handoff id covers conversation, runtime instance, native session, generation,
 covered Turn ids and the delivered digest, so a stale or edited record fails

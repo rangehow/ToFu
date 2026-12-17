@@ -151,9 +151,9 @@ impl Workflow {
 
     fn take_receipt(&mut self, key: &Key) -> Option<Receipt> {
         let index = self.entries.iter().position(|entry| entry.matches(key))?;
-        let entry = self.entries.remove(index)?;
-        self.bytes -= entry.charge();
-        entry.receipt
+        let previous = self.entries.remove(index)?;
+        self.bytes -= previous.charge();
+        previous.receipt
     }
 
     fn capture(&mut self, mut receipt: Receipt, input: Option<Snapshot>, capacity: usize) {
@@ -198,25 +198,24 @@ impl Workflow {
                     .collect::<HashMap<_, _>>(),
             ),
         };
-        let absent = if self.incomplete {
-            "unknown"
-        } else {
-            "missing"
-        };
-        let [mut confirmed, mut failed, mut unknown, mut missing, mut repeated] = [0usize; 5];
+        let mut confirmed = 0usize;
+        let mut failed = 0usize;
+        let mut unknown = 0usize;
+        let mut missing = 0usize;
+        let mut repeated = 0usize;
         let mut items = Vec::new();
         for (index, key) in keys.iter().enumerate() {
             let receipt = match &by_key {
                 Some(map) => map.get(key).copied(),
                 None => receipts.clone().find(|r| &r.key == key),
             };
-            let state = receipt.map_or(absent, |r| r.state);
-            match state {
-                "confirmed" => confirmed += 1,
-                "failed" => failed += 1,
-                "missing" => missing += 1,
-                _ => unknown += 1,
-            }
+            let (state, count) = match receipt.map(|r| r.state) {
+                Some("confirmed") => ("confirmed", &mut confirmed),
+                Some("failed") => ("failed", &mut failed),
+                None if !self.incomplete => ("missing", &mut missing),
+                _ => ("unknown", &mut unknown),
+            };
+            *count += 1;
             let attempts = receipt.map_or(0, |r| r.attempts);
             repeated += usize::from(attempts > 1);
             if detailed {
@@ -227,8 +226,9 @@ impl Workflow {
             }
         }
         let mut out = json!({
-            "total": keys.len(), "confirmed": confirmed, "failed": failed, "unknown": unknown,
-            "missing": missing, "repeated": repeated, "historyIncomplete": self.incomplete,
+            "total": keys.len(), "confirmed": confirmed, "failed": failed,
+            "unknown": unknown, "missing": missing, "repeated": repeated,
+            "historyIncomplete": self.incomplete
         });
         if detailed {
             out["items"] = Value::Array(items);
@@ -663,6 +663,35 @@ mod tests {
             detail,
             json!({"total":4,"confirmed":2,"failed":1,"unknown":0,
             "missing":1,"repeated":2,"historyIncomplete":false})
+        );
+    }
+
+    #[test]
+    fn summary_counts_distinct_bindings_and_keeps_unknown_states_unconfirmed() {
+        let mut bank = Workflow::default();
+        let mut keys = Vec::new();
+        for (name, state) in [
+            ("save", "confirmed"),
+            ("send", "failed"),
+            ("check", "unrecognized"),
+        ] {
+            let entry = observed(name, state);
+            keys.push(entry.key);
+            bank.capture(entry, None, 16);
+        }
+        bank.capture(observed("send", "failed"), None, 16);
+        keys.push(binding("absent", &json!({})));
+        let mut detailed = bank.summary(&keys, true);
+        assert_eq!(detailed["items"][2]["state"], "unknown");
+        assert_eq!(detailed["items"][1]["attempts"], 2);
+        detailed.as_object_mut().unwrap().remove("items");
+        assert_eq!(detailed, bank.summary(&keys, false));
+        assert_eq!(
+            detailed,
+            json!({
+                "total":4, "confirmed":1, "failed":1, "unknown":1, "missing":1,
+                "repeated":1, "historyIncomplete":false
+            })
         );
     }
 

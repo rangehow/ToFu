@@ -808,17 +808,10 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                             url_encode_query(title)
                         );
                         http_get_json(&url).and_then(|resp| {
-                            let items = resp
-                                .get("results")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            let sel =
-                                tofu_paper::bib_citations::select_and_classify_openalex_results(
-                                    &json!({"entry": entry, "results": items}),
-                                )
-                                .map_err(|e| paper_err(e.to_string()))?;
-                            Ok(sel)
+                            tofu_paper::bib_citations::select_and_classify_openalex_results(
+                                &json!({"entry": entry, "data": resp}),
+                            )
+                            .map_err(|e| paper_err(e.to_string()))
                         })
                     } else {
                         Err(paper_err("entry lacks DOI and title"))
@@ -838,7 +831,7 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                         }
                         Err(e) => {
                             let skipped = tofu_paper::bib_citations::format_skipped_verify_row(
-                                &json!({"entry": entry, "reason": e.to_string()}),
+                                &json!({"key": entry["key"], "reason": e.to_string()}),
                             )
                             .unwrap_or_else(|_| json!({"key": entry["key"], "status": "skipped", "reason": e.to_string()}));
                             rows.push(skipped);
@@ -846,8 +839,8 @@ pub fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError
                     }
                 } else {
                     let skipped = tofu_paper::bib_citations::format_skipped_verify_row(&json!({
-                        "entry": entry,
-                        "reason": "local_audit_only (pass verify_remote=true for live OpenAlex check)"
+                        "key": entry["key"],
+                        "reason": "local_audit_only"
                     }))
                     .unwrap_or_else(|_| json!({"key": entry["key"], "status": "skipped"}));
                     rows.push(skipped);

@@ -347,6 +347,11 @@ fs.writeFileSync(sha, digest + "  " + name + "\\n");
     assert.ok(fs.existsSync(zipPath));
     assert.ok(fs.existsSync(`${zipPath}.sha256`));
     assert.ok(fs.existsSync(`${zipPath}.attestation.json`));
+    const attestation = JSON.parse(fs.readFileSync(`${zipPath}.attestation.json`, "utf8"));
+    const { treeSha256 } = JSON.parse(execFileSync(process.execPath, [
+      path.join(repo, "scripts/frontend_bundle_digest.mjs"), "--project", repo,
+    ], { encoding: "utf8" }));
+    assert.equal(attestation.build_fingerprint.split(":").at(-1), treeSha256.slice(0, 12));
 
     const psText = fs.readFileSync(capturedPs, "utf8");
     for (const token of [

@@ -133,16 +133,82 @@ impl EphemeralProcess {
         }
     }
 
-    fn stop_gracefully(&mut self, timeout: Duration, interval: Duration) {
-        let pid = self.child.id();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        let deadline = Instant::now() + timeout;
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            thread::sleep(interval);
+    fn shutdown_failure(&self, reason: impl std::fmt::Display) -> String {
+        format!(
+            "ephemeral {} {reason}; stderr:\n{}",
+            self.name,
+            self.stderr_tail(25)
+        )
+    }
+
+    fn stop_gracefully(&mut self, timeout: Duration, interval: Duration) -> Result<(), String> {
+        if let Some(status) = self
+            .child
+            .try_wait()
+            .map_err(|e| self.shutdown_failure(e))?
+        {
+            return Err(self.shutdown_failure(format!("exited before SIGTERM: {status}")));
         }
-        // Drop handles forced termination and reaping.
+        let pid = self.child.id();
+        let signal = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output()
+            .map_err(|e| self.shutdown_failure(format!("send SIGTERM: {e}")))?;
+        if !signal.status.success() {
+            let detail = String::from_utf8_lossy(&signal.stderr);
+            return Err(self.shutdown_failure(format!(
+                "SIGTERM failed: {} {}",
+                signal.status,
+                detail.trim()
+            )));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .child
+                .try_wait()
+                .map_err(|e| self.shutdown_failure(e))?
+            {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => {
+                    return Err(self.shutdown_failure(format!("exited after SIGTERM: {status}")))
+                }
+                None => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let cleanup = match self.terminate() {
+                    Ok(status) => format!("forced cleanup: {status}"),
+                    Err(e) => format!("cleanup failed: {e}"),
+                };
+                return Err(self.shutdown_failure(format!(
+                    "did not exit after SIGTERM within {timeout:?}; {cleanup}"
+                )));
+            }
+            thread::sleep(interval.min(remaining));
+        }
+    }
+
+    fn verify_server_shutdown(&self) -> Result<(), String> {
+        let log = self.stderr.reopen().map_err(|e| self.shutdown_failure(e))?;
+        let mut received_sigterm = false;
+        for line in BufReader::new(log).lines() {
+            let line = line.map_err(|e| self.shutdown_failure(e))?;
+            let mut fields = line.split_whitespace();
+            match fields.nth(2) {
+                Some("event=server.shutdown.signal") => {
+                    received_sigterm = fields.any(|field| field == "signal=sigterm");
+                }
+                Some("event=server.stopped") if received_sigterm => {
+                    if fields.any(|field| field.starts_with("timed_out_stages=")) {
+                        return Err(self.shutdown_failure("reported timed-out shutdown stages"));
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Err(self.shutdown_failure("exited without a completed SIGTERM shutdown event"))
     }
 }
 
@@ -166,7 +232,8 @@ impl EphemeralStorage {
     }
 
     pub(super) fn stop_gracefully(mut self) {
-        self.process
+        let _ = self
+            .process
             .stop_gracefully(Duration::from_secs(5), Duration::from_millis(50));
     }
 }
@@ -239,8 +306,8 @@ impl EphemeralServer {
 
     pub(super) fn stop_gracefully(mut self) -> Result<(), String> {
         self.process
-            .stop_gracefully(Duration::from_secs(10), Duration::from_millis(100));
-        Ok(())
+            .stop_gracefully(Duration::from_secs(10), Duration::from_millis(100))?;
+        self.process.verify_server_shutdown()
     }
 
     pub(super) fn stderr_tail(&self) -> String {
@@ -305,7 +372,7 @@ pub(super) fn spawn_ephemeral_server(
     fs::create_dir_all(&data_dir).map_err(|e| format!("create ephemeral data dir: {e}"))?;
 
     let mut cmd = Command::new(server_bin);
-    cmd.arg("serve")
+    cmd.args(["serve", "--log-level", "info"])
         .env_remove("TOFU_INTEGRATION_CHECKOUT")
         .env_remove("TOFU_FRONT_UPSTREAM")
         .env_remove("TOFU_PUSH_SECRET")
@@ -541,7 +608,7 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
         &verify_cmds,
     );
 
-    let boot1_ok = smoke1_ok
+    let boot1_checks_ok = smoke1_ok
         && boot1_sha == expected_binary_sha
         && probes1.iter().all(|p| p.ok)
         && cmds1.iter().all(|c| c.ok);
@@ -556,17 +623,19 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
     let mut cmds2: Vec<VerifyCmdOutcome> = Vec::new();
     let mut failure_stderr = String::new();
 
-    if !boot1_ok {
+    if !boot1_checks_ok {
         failure_stderr = boot1.stderr_tail();
-        let _ = boot1.stop_gracefully();
-    } else if test_restart {
+    }
+    let boot1_shutdown_error = boot1.stop_gracefully().err();
+    let boot1_ok = boot1_checks_ok && boot1_shutdown_error.is_none();
+    let mut boot2_shutdown_error = None;
+    if boot1_ok && test_restart {
         if !json_output {
             eprintln!(
-                "[verify-live] boot #1 passed ({url1}, bootId={}); testing SIGTERM restart continuity...",
+                "[verify-live] boot #1 passed ({url1}, bootId={}); starting restart continuity verification...",
                 &boot1_id[..boot1_id.len().min(12)]
             );
         }
-        boot1.stop_gracefully()?;
         restart_checked = true;
         let boot2 = spawn_ephemeral_server(&server_bin, root, &instance_dir, &storage_conn)?;
         let url2 = boot2.base_url();
@@ -593,9 +662,8 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
         if !restart_ok {
             failure_stderr = boot2.stderr_tail();
         }
-        let _ = boot2.stop_gracefully();
-    } else {
-        let _ = boot1.stop_gracefully();
+        boot2_shutdown_error = boot2.stop_gracefully().err();
+        restart_ok &= boot2_shutdown_error.is_none();
     }
     let storage_stderr_tail = if boot1_ok && (!restart_checked || restart_ok) {
         String::new()
@@ -624,6 +692,7 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
             "ok": boot1_ok,
             "pid": boot1_pid,
             "bootId": boot1_id,
+            "shutdownError": boot1_shutdown_error,
             "smoke": { "ok": smoke1_ok, "exit": smoke1_rc, "elapsedMs": smoke1_ms, "tail": if smoke1_ok { "" } else { &smoke1_tail } },
             "probes": probes1.iter().map(|p| json!({
                 "spec": p.spec, "ok": p.ok, "status": p.status, "elapsedMs": p.elapsed_ms, "detail": p.detail
@@ -640,6 +709,7 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
                 "boot2Pid": boot2_pid,
                 "boot2Id": boot2_id,
                 "smokeOk": smoke2_ok,
+                "shutdownError": boot2_shutdown_error,
                 "smokeTail": if smoke2_ok { "" } else { &smoke2_tail },
                 "probes": probes2.iter().map(|p| json!({
                     "spec": p.spec, "ok": p.ok, "status": p.status, "elapsedMs": p.elapsed_ms, "detail": p.detail
@@ -690,6 +760,12 @@ pub(crate) fn run_verify_live(args: &[String], root: &Path) -> Result<ExitCode, 
             );
         }
         if !overall_ok {
+            if let Some(error) = boot1_shutdown_error {
+                eprintln!("boot #1 shutdown failed: {error}");
+            }
+            if let Some(error) = boot2_shutdown_error {
+                eprintln!("boot #2 shutdown failed: {error}");
+            }
             if !smoke1_ok {
                 eprintln!("boot #1 smoke failed:\n{smoke1_tail}");
             }
@@ -724,6 +800,67 @@ mod tests {
     fn idle_process(root: &Path) -> EphemeralProcess {
         // An open stdin pipe keeps the child alive without timing assumptions.
         EphemeralProcess::spawn(Command::new("cat").stdin(Stdio::piped()), root, "fixture").unwrap()
+    }
+
+    #[test]
+    fn server_shutdown_rejects_a_child_that_exited_abnormally() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(dir.path(), "exit 23");
+        assert_eq!(process.child.wait().unwrap().code(), Some(23));
+        let server = EphemeralServer {
+            pid: process.child.id(),
+            process,
+            addr: "127.0.0.1:1".parse().unwrap(),
+            boot_id: "boot-1".into(),
+            binary_sha: String::new(),
+        };
+        let result = server.stop_gracefully();
+        let error = result.expect_err("a crash cannot certify graceful restart");
+        assert!(error.contains("exit status: 23"), "{error}");
+        assert!(error.contains("final diagnostic"), "{error}");
+    }
+
+    #[test]
+    fn sigterm_timeout_reaps_the_fixture_and_fails_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut process = fixture(
+            dir.path(),
+            r#"
+trap '' TERM
+echo 'tofu-server listening on http://127.0.0.1:1'
+kill -STOP $$"#,
+        );
+        process
+            .announcement("listener", server_announcement, EPHEMERAL_STARTUP_TIMEOUT)
+            .unwrap();
+        let error = process
+            .stop_gracefully(Duration::ZERO, Duration::ZERO)
+            .unwrap_err();
+        assert!(
+            error.contains("did not exit after SIGTERM") && error.contains("forced cleanup"),
+            "{error}"
+        );
+        assert!(process.child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn clean_exit_requires_the_sigterm_and_stopped_events_without_a_stage_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        for (events, expected_error) in [
+            ("", Some("without a completed SIGTERM shutdown event")),
+            ("ts=1 level=INFO event=server.shutdown.signal signal=sigterm\nts=2 level=INFO event=server.stopped lifecycle=stopped timed_out_stages=execution", Some("timed-out shutdown stages")),
+            ("ts=1 level=INFO event=server.shutdown.signal signal=sigterm\nts=2 level=INFO event=server.stopped lifecycle=stopped", None),
+        ] {
+            let mut process = fixture(dir.path(), &format!("printf '\\n%s\\n' '{events}' >&2"));
+            assert!(process.child.wait().unwrap().success());
+            let result = process.verify_server_shutdown();
+            if let Some(expected) = expected_error {
+                let error = result.unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[test]

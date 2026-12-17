@@ -61,6 +61,8 @@ jobs:
         run: >-
           cargo run --quiet --locked --offline -p tofu-xtask -- test-parallel
           --with-server-test-authority -p tofu-front-host -p tofu-server
+      - name: Run native trading replay through HTTP, the resident and both storage authorities
+        run: make test-trading-e2e
 
   rust-engine:
     runs-on: ubuntu-latest

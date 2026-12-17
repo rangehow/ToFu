@@ -23,7 +23,7 @@ Unify all four generation modalities (`image`, `video`, `music`, `speech`) behin
 
 2. **Subscription-Backed Capability Compiler (`packages/tofu-model-routing/src/media_capabilities.rs`)**:
    - Compiles explicit v2 offerings plus automatic subscription unlocks from `lib/model_info/media_model_facts.json` for every enabled `provider_access` + `credential` (respecting `revocation_history`).
-   - Shares `HealthTable` circuit cooldowns, live OAuth `QuotaSnapshot` windows, multi-account ranking, and companion API-credit (`sub_credit_<id>`) overflow ordering with chat routing.
+   - Shares owner/tenant-scoped `OwnerRouteHealth` transient circuit cooldowns (hydrated from each owner's durable `SupplyHealthLedger` via `route_health_for_owner`), live OAuth `QuotaSnapshot` windows, multi-account ranking, and companion API-credit (`sub_credit_<id>`) overflow ordering with chat routing.
    - Never invents prices: uses maintained official pricing facts, marks `included_in_subscription: true` for primary plan/OAuth channels (`channel_tier == 0`), and marks `pricing_known: false` otherwise.
 
 3. **Pure-Rust Adapter Kernel & Persistent Async State Machine (`packages/tofu-media-studio/src/generation/`)**:

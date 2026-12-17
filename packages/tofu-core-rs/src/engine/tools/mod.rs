@@ -201,6 +201,7 @@ pub struct ProductionToolPort {
     media_provider: Option<Arc<MediaGenTool>>,
     dag_read_only: bool,
     pub data_root: Option<PathBuf>,
+    tenant_id: Option<String>,
     pub disabled_tools: std::collections::HashSet<String>,
     pub disabled_rules: Vec<String>,
     pub plan_mode_soft_revoked: std::collections::HashSet<String>,
@@ -317,6 +318,7 @@ impl ProductionToolPort {
             media_provider: None,
             dag_read_only: false,
             data_root: None,
+            tenant_id: None,
             disabled_tools: std::collections::HashSet::new(),
             disabled_rules: Vec::new(),
             plan_mode_soft_revoked: std::collections::HashSet::new(),
@@ -437,6 +439,17 @@ impl ProductionToolPort {
     pub fn with_data_root(mut self, data_root: PathBuf) -> Self {
         self.data_root = Some(data_root);
         self
+    }
+
+    pub fn with_tenant_id(mut self, tenant_id: Option<String>) -> Self {
+        self.tenant_id = tenant_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
     }
 
     pub fn with_disabled_tools(mut self, disabled: std::collections::HashSet<String>) -> Self {
@@ -2943,25 +2956,13 @@ impl ProductionToolPort {
                 "resource_storage" if self.tool_schemas.contains_key("resource_storage") => {
                     let config_dir = self.colab_execution.as_ref().map(|(cfg, _, _)| cfg.as_path());
                     let mcp_host = self.colab_execution.as_ref().map(|(_, host, _)| host.as_ref());
-                    // TODO(enterprise): `execute_job.rs` does not yet plumb the authenticated
-                    // API `tenant_id` unconditionally onto `ProductionToolPort` / engine RPC.
-                    // Reuse the bound working-file scope's verified `tenant` when present; turns
-                    // without `working_files` (non-Unix, restricted projects, attended
-                    // checkpoints, delegated workers) remain unscoped until plumbed on every turn.
-                    #[cfg(unix)]
-                    let tenant_id = self
-                        .working_files
-                        .as_ref()
-                        .and_then(|scope| scope.tenant.as_deref());
-                    #[cfg(not(unix))]
-                    let tenant_id: Option<&str> = None;
                     self.run_storage_tool(call, |ctx| {
                         resource_tools::storage::execute(
                             ctx,
                             args,
                             config_dir,
                             self.data_root.as_deref(),
-                            tenant_id,
+                            self.tenant_id.as_deref(),
                             mcp_host,
                             cancel,
                         )
@@ -4820,3 +4821,97 @@ fn is_human_gate_tool(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tenant_id_tests {
+    use super::resource_tools::storage::tests::{seed_mount, EnvGuard, TestDb, MOUNT_ENV_LOCK};
+    use super::*;
+    use crate::engine::ports::ToolPort;
+    use crate::engine::types::ToolCall;
+    use tofu_resource_fabric::mount_confinement::{
+        MOUNT_FORBIDDEN_MULTITENANT_MSG, MOUNT_MULTITENANT_DISABLED_MSG, TENANT_MOUNTS_ROOT_ENV,
+    };
+
+    #[test]
+    fn production_tool_port_enforces_tenant_id_without_working_files() {
+        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
+
+        let db = TestDb::start("port-tenant", 7);
+        let client = db.client();
+        let data_dir = db.root.join("srv").join("data");
+        let tenants = db.root.join("tenants");
+        let my_drive = tenants.join("acme").join("u7").join("drive");
+        let outside = db.root.join("outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&my_drive).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        seed_mount(&client, 7, "mine", &my_drive);
+        seed_mount(&client, 7, "outside", &outside);
+
+        let build_port = |tenant: Option<String>| {
+            let mut port = ProductionToolPort::new(db.root.clone(), 7, "task-tenant", None, None)
+                .with_storage(Arc::clone(&client), "conv-tenant")
+                .with_data_root(data_dir.clone())
+                .with_tenant_id(tenant);
+            port.tool_schemas.insert(
+                resource_tools::storage::NAME.into(),
+                resource_tools::storage::schema(),
+            );
+            assert!(
+                !port.has_working_facts(),
+                "working_files must remain None in this test"
+            );
+            port
+        };
+        let call = |resource_id: &str| ToolCall {
+            id: format!("call-{resource_id}"),
+            name: resource_tools::storage::NAME.into(),
+            arguments: json!({"resource_id": resource_id, "action": "list"}).to_string(),
+        };
+        let cancel = CancelToken::new();
+
+        {
+            let _unset = EnvGuard::remove(TENANT_MOUNTS_ROOT_ENV);
+            let port = build_port(Some("  acme  ".into()));
+            assert_eq!(port.tenant_id(), Some("acme"));
+            let res = port.run(&call("mine"), &cancel);
+            assert_eq!(
+                res,
+                ToolRun::RefusedBeforeEntry {
+                    reason: MOUNT_MULTITENANT_DISABLED_MSG.into(),
+                },
+                "expected tenant confinement even when working_files is None, got {res:?}"
+            );
+        }
+
+        let _set = EnvGuard::set(TENANT_MOUNTS_ROOT_ENV, &tenants);
+        let scoped = build_port(Some("acme".into()));
+        assert_eq!(
+            scoped.run(&call("outside"), &cancel),
+            ToolRun::RefusedBeforeEntry {
+                reason: MOUNT_FORBIDDEN_MULTITENANT_MSG.into(),
+            }
+        );
+        assert!(matches!(
+            scoped.run(&call("mine"), &cancel),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+
+        let personal = build_port(Some("   ".into()));
+        assert_eq!(personal.tenant_id(), None);
+        assert!(matches!(
+            personal.run(&call("outside"), &cancel),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+    }
+}

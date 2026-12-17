@@ -168,6 +168,8 @@ pub(super) fn git_changed_files_since(
             ".",
             ":(exclude)static/vite",
             ":(exclude)static/.vite-build-*",
+            ":(exclude)static/.vite-restore-*",
+            ":(exclude)static/.vite-old-*",
         ],
     )? {
         let name = record

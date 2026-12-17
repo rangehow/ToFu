@@ -203,6 +203,13 @@ fn sanitize_slug(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// Authoritative revocation check shared by `admin_overview` and renewal successor checks.
+/// `admin_set_revoked` mutates `revoked.json` rather than rewriting `issued.json`, so
+/// `revoked.json` (plus `refunded_at`) governs whether a record is revoked.
+pub(super) fn is_revoked_record(record: &IssuedLicenseRecord, revoked: &HashSet<&str>) -> bool {
+    record.refunded_at.is_some() || revoked.contains(record.license_id.as_str())
+}
+
 impl LicenseStore {
     // A per-instance mutex alone cannot serialize two issuer processes sharing a directory.
     fn lock_registry(&self) -> Result<fs::File, StoreError> {
@@ -290,9 +297,7 @@ impl LicenseStore {
         let mut issued = self.read_issued_records()?;
         let renewed: HashSet<String> = issued
             .iter()
-            .filter(|record| {
-                record.refunded_at.is_none() && !revoked_set.contains(record.license_id.as_str())
-            })
+            .filter(|record| !is_revoked_record(record, &revoked_set))
             .filter_map(|record| record.renewed_from.clone())
             .collect();
         let mut active_pro = 0usize;
@@ -300,8 +305,7 @@ impl LicenseStore {
         let mut active_enterprise = 0usize;
         let mut revoked_count = 0usize;
         for item in &mut issued {
-            item.revoked =
-                item.refunded_at.is_some() || revoked_set.contains(item.license_id.as_str());
+            item.revoked = is_revoked_record(item, &revoked_set);
             let expired = item
                 .grace_until
                 .or(item.expires_at)
@@ -1027,5 +1031,244 @@ mod tests {
             .iter()
             .any(|item| item.license_id == minted.minted[0].license_id
                 && item.tenant_id.as_deref() == Some("tenant-a")));
+    }
+
+    #[test]
+    fn renewal_normalizes_padded_and_blank_tenants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        store.init_issuer_key(false, 100).expect("init issuer");
+        let order = |no: &str, tenant: Option<&str>| {
+            let mut value = serde_json::json!({
+                "tier": "pro",
+                "days": 30,
+                "order_ref": no,
+                "payment": {"currency": "CNY", "amount_minor": 19900}
+            });
+            if let Some(t) = tenant {
+                value["tenant_id"] = serde_json::json!(t);
+            }
+            serde_json::from_value::<AdminMintRequest>(value).expect("mint req")
+        };
+
+        let tenant_old = store
+            .admin_mint(order("T-1", Some("tenant-a")), 101)
+            .expect("mint tenant-a")
+            .minted
+            .remove(0);
+        let personal_old = store
+            .admin_mint(order("P-1", None), 101)
+            .expect("mint personal")
+            .minted
+            .remove(0);
+
+        // Simulate legacy unnormalized tenant_id entries in issued.json.
+        let mut reg: StoredIssuedRegistry =
+            serde_json::from_slice(&fs::read(store.issued_registry_file()).expect("read registry"))
+                .expect("parse registry");
+        for item in &mut reg.items {
+            if item.license_id == tenant_old.license_id {
+                item.tenant_id = Some("  tenant-a  ".to_owned());
+            } else if item.license_id == personal_old.license_id {
+                item.tenant_id = Some("   ".to_owned());
+            }
+        }
+        write_json_atomic(&store.issued_registry_file(), &reg).expect("write registry");
+
+        // Direct renewal_record call with padded/blank caller tenant must also normalize.
+        let records = store.read_issued_records().expect("records");
+        assert!(store
+            .renewal_record(
+                &records,
+                &tenant_old.license_id,
+                &order("T-check", Some("tenant-a")),
+                Some(" tenant-a "),
+                1,
+                102,
+            )
+            .is_ok());
+        assert!(store
+            .renewal_record(
+                &records,
+                &personal_old.license_id,
+                &order("P-check", None),
+                Some("   "),
+                1,
+                102,
+            )
+            .is_ok());
+
+        // Mismatched tenants remain rejected.
+        for wrong in [Some("tenant-b"), None, Some("   ")] {
+            assert!(store
+                .admin_mint_with_renewal(order("T-bad", wrong), Some(&tenant_old.license_id), 102)
+                .is_err());
+        }
+        assert!(store
+            .admin_mint_with_renewal(
+                order("P-bad", Some("tenant-a")),
+                Some(&personal_old.license_id),
+                102,
+            )
+            .is_err());
+
+        // Normalized matches succeed and record canonical tenant_id.
+        let tenant_new = store
+            .admin_mint_with_renewal(
+                order("T-2", Some(" tenant-a ")),
+                Some(&tenant_old.license_id),
+                103,
+            )
+            .expect("renew padded tenant")
+            .minted
+            .remove(0);
+        assert_eq!(tenant_new.tenant_id.as_deref(), Some("tenant-a"));
+
+        let personal_new = store
+            .admin_mint_with_renewal(order("P-2", None), Some(&personal_old.license_id), 103)
+            .expect("renew blank tenant as personal")
+            .minted
+            .remove(0);
+        assert_eq!(personal_new.tenant_id, None);
+    }
+
+    #[test]
+    fn revoked_renewal_unblocks_predecessor_renewal_and_refund() {
+        use fulfillment::Action::{Delivered, Refunded};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LicenseStore::new(dir.path(), vec![]);
+        store.init_issuer_key(false, 100).expect("init issuer");
+        let order = |no: &str| {
+            serde_json::from_value::<AdminMintRequest>(serde_json::json!({
+                "tier": "pro",
+                "days": 30,
+                "order_ref": no,
+                "payment": {"currency": "CNY", "amount_minor": 19900}
+            }))
+            .expect("mint req")
+        };
+
+        // Chain 1: revoking renewal via revoked.json (without refund) unblocks renewing predecessor.
+        let old1 = store
+            .admin_mint(order("O1"), 101)
+            .expect("old1")
+            .minted
+            .remove(0);
+        let ren1 = store
+            .admin_mint_with_renewal(order("R1"), Some(&old1.license_id), 102)
+            .expect("ren1")
+            .minted
+            .remove(0);
+        assert!(store
+            .admin_mint_with_renewal(order("R2"), Some(&old1.license_id), 103)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment(&old1.license_id, Refunded, 103)
+            .is_err());
+
+        let overview = store
+            .admin_set_revoked(&ren1.license_id, true, 104)
+            .expect("revoke ren1");
+        assert_eq!(overview.stats.active_pro, 1);
+
+        let ren2 = store
+            .admin_mint_with_renewal(order("R2"), Some(&old1.license_id), 105)
+            .expect("renew old1 after revoking ren1")
+            .minted
+            .remove(0);
+        assert_eq!(ren2.renewed_from.as_deref(), Some(old1.license_id.as_str()));
+
+        // Chain 2: revoking renewal without refund unblocks delivering and refunding predecessor.
+        let old2 = store
+            .admin_mint(order("O2"), 106)
+            .expect("old2")
+            .minted
+            .remove(0);
+        let ren3 = store
+            .admin_mint_with_renewal(order("R3"), Some(&old2.license_id), 107)
+            .expect("ren3")
+            .minted
+            .remove(0);
+        assert!(store
+            .confirm_fulfillment(&old2.license_id, Delivered, 108)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment(&old2.license_id, Refunded, 108)
+            .is_err());
+        store
+            .admin_set_revoked(&ren3.license_id, true, 109)
+            .expect("revoke ren3");
+        let delivered = store
+            .confirm_fulfillment(&old2.license_id, Delivered, 110)
+            .expect("deliver old2 after revoking ren3");
+        assert!(delivered
+            .issued
+            .iter()
+            .find(|r| r.license_id == old2.license_id)
+            .expect("old2 in overview")
+            .delivered_at
+            .is_some());
+        let refunded = store
+            .confirm_fulfillment(&old2.license_id, Refunded, 111)
+            .expect("refund old2 after revoking ren3");
+        assert_eq!(
+            refunded
+                .issued
+                .iter()
+                .find(|r| r.license_id == old2.license_id)
+                .expect("old2 in overview")
+                .refunded_at,
+            Some(111)
+        );
+
+        // Chain 3: restoring a revoked renewal blocks predecessor again, and a stale
+        // `revoked: true` flag in issued.json absent from revoked.json does not bypass
+        // admin_overview's authoritative revocation check.
+        let old3 = store
+            .admin_mint(order("O3"), 112)
+            .expect("old3")
+            .minted
+            .remove(0);
+        let ren4 = store
+            .admin_mint_with_renewal(order("R4"), Some(&old3.license_id), 113)
+            .expect("ren4")
+            .minted
+            .remove(0);
+        store
+            .admin_set_revoked(&ren4.license_id, true, 114)
+            .expect("revoke ren4");
+        store
+            .admin_set_revoked(&ren4.license_id, false, 115)
+            .expect("restore ren4");
+        assert!(store
+            .confirm_fulfillment(&old3.license_id, Refunded, 116)
+            .is_err());
+        assert!(store
+            .admin_mint_with_renewal(order("R5"), Some(&old3.license_id), 116)
+            .is_err());
+
+        let mut reg: StoredIssuedRegistry =
+            serde_json::from_slice(&fs::read(store.issued_registry_file()).expect("read registry"))
+                .expect("parse registry");
+        reg.items
+            .iter_mut()
+            .find(|r| r.license_id == ren4.license_id)
+            .expect("ren4")
+            .revoked = true;
+        write_json_atomic(&store.issued_registry_file(), &reg).expect("write registry");
+        let ov = store.admin_overview(117).expect("overview");
+        assert!(
+            !ov.issued
+                .iter()
+                .find(|r| r.license_id == ren4.license_id)
+                .expect("ren4 in overview")
+                .revoked
+        );
+        assert!(store
+            .admin_mint_with_renewal(order("R5"), Some(&old3.license_id), 117)
+            .is_err());
+        assert!(store
+            .confirm_fulfillment(&old3.license_id, Refunded, 117)
+            .is_err());
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -158,6 +159,11 @@ pub fn validate_create_turn_input(data: &Map<String, Value>) -> Result<String, (
     Ok(command_id.to_owned())
 }
 
+fn re_notranslate() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)</?(?:notranslate|nt)>").expect("valid static regex"))
+}
+
 /// Build sanitized `conversation_defaults` for `create_turn`, including
 /// persisted interaction-mode settings and `<notranslate>/<nt>`-stripped title.
 pub fn prepare_create_turn_defaults(
@@ -190,8 +196,7 @@ pub fn prepare_create_turn_defaults(
     if !has_title {
         if let Some(msg) = raw_message.and_then(Value::as_object) {
             let raw_text = msg.get("text").and_then(Value::as_str).unwrap_or("");
-            let re = Regex::new(r"(?i)</?(?:notranslate|nt)>").expect("valid static regex");
-            let cleaned = re.replace_all(raw_text, "");
+            let cleaned = re_notranslate().replace_all(raw_text, "");
             if !cleaned.is_empty() {
                 let char_count = cleaned.chars().count();
                 let title = if char_count > 60 {
@@ -560,4 +565,71 @@ pub fn plan_create_turn_phase2(p: &Map<String, Value>) -> Result<Value, String> 
         "pairKwargs": pair["kwargs"],
         "dispatchPatch": pair["dispatchPatch"],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_create_turn_defaults_strips_notranslate_tags_consistently() {
+        let cfg = Map::new();
+        let private_keys = BTreeSet::new();
+
+        for _ in 0..3 {
+            let defs = prepare_create_turn_defaults(
+                Some(&json!({})),
+                &cfg,
+                Some(&json!({
+                    "text": "<nt>Alpha</NT> <NoTranslate>Beta</NOTRANSLATE> <b>ok</b>"
+                })),
+                false,
+                &private_keys,
+            )
+            .expect("defaults object");
+            assert_eq!(defs["title"], "Alpha Beta <b>ok</b>");
+        }
+
+        let empty_after_strip = prepare_create_turn_defaults(
+            Some(&json!({})),
+            &cfg,
+            Some(&json!({"text": "<nt></nt><NOTRANSLATE></NOTRANSLATE>"})),
+            false,
+            &private_keys,
+        )
+        .expect("defaults object");
+        assert!(empty_after_strip.get("title").is_none());
+
+        let exact_60 = format!("<nt>{}</nt>", "x".repeat(60));
+        let defs_60 = prepare_create_turn_defaults(
+            Some(&json!({})),
+            &cfg,
+            Some(&json!({"text": exact_60})),
+            false,
+            &private_keys,
+        )
+        .expect("defaults object");
+        assert_eq!(defs_60["title"], "x".repeat(60));
+
+        let over_60 = format!("<notranslate>{}</notranslate>", "x".repeat(61));
+        let defs_61 = prepare_create_turn_defaults(
+            Some(&json!({})),
+            &cfg,
+            Some(&json!({"text": over_60})),
+            false,
+            &private_keys,
+        )
+        .expect("defaults object");
+        assert_eq!(defs_61["title"], format!("{}...", "x".repeat(60)));
+
+        let kept = prepare_create_turn_defaults(
+            Some(&json!({"title": "Existing"})),
+            &cfg,
+            Some(&json!({"text": "<nt>Ignored</nt>"})),
+            false,
+            &private_keys,
+        )
+        .expect("defaults object");
+        assert_eq!(kept["title"], "Existing");
+    }
 }

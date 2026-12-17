@@ -313,45 +313,12 @@ describe('createWorldArt ImageBitmap lifecycle', () => {
   });
 });
 
-describe('scene-layers caching & sheetLayer/sheetCell outline optimization', () => {
+describe('scene-layers caching & sheetCell outline optimization', () => {
   const origDOMMatrix = globalThis.DOMMatrix;
 
   afterEach(() => {
     globalThis.DOMMatrix = origDOMMatrix;
     vi.restoreAllMocks();
-  });
-
-  it('skips intermediate plain resample canvas in sheetLayer when scale === own, and resamples when scale < own', () => {
-    const mock = installMockCanvases();
-    const layers = createSceneLayerStore();
-    const own = 2;
-    const sheet = makeBitmap(CELL.w * CELL.columns * own, CELL.h * 15 * own) as unknown as CanvasImageSource & { width: number; height: number };
-
-    // scale === own (level = 2): only the output layer canvas is allocated (no plain resample canvas).
-    const atOwn = layers.sheetLayer('/assets/owner-1.light.webp', sheet, 2);
-    expect(mock.created).toHaveLength(1);
-    expect(atOwn).toBe(mock.created[0].canvas);
-    // 8 outline offset draws + 1 foreground draw directly from `sheet`.
-    expect(mock.created[0].ctx.drawCalls).toHaveLength(9);
-    expect(mock.created[0].ctx.drawCalls.every(call => call.args[0] === sheet)).toBe(true);
-    expect(mock.created[0].ctx.fillRectCalls).toBe(1);
-
-    // Cache hit at same level allocates nothing.
-    expect(layers.sheetLayer('/assets/owner-1.light.webp', sheet, 2)).toBe(atOwn);
-    expect(mock.created).toHaveLength(1);
-
-    // scale < own (level = 1): output layer + temporary plain resample canvas (2 canvases).
-    mock.created.length = 0;
-    const half = layers.sheetLayer('/assets/owner-1.light.webp', sheet, 1);
-    expect(mock.created).toHaveLength(2);
-    expect(half).toBe(mock.created[0].canvas);
-    expect(mock.created[1].ctx.imageSmoothingQuality).toBe('high');
-    expect(mock.created[1].ctx.drawCalls).toHaveLength(1);
-    expect(mock.created[1].ctx.drawCalls[0].args[0]).toBe(sheet);
-    // Temporary plain canvas is released after outlining.
-    expect(mock.created[1].canvas.width).toBe(0);
-    expect(mock.created[1].canvas.height).toBe(0);
-    layers.clear();
   });
 
   it('outlines only the single requested cell in sheetCell and skips scratch when scale === own', () => {

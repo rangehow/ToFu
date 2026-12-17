@@ -11,7 +11,7 @@
 //!   confinement whenever a non-empty `tenant_id` is active.
 //! - Enforces `access_mode` (`read_only` refuses writes; `read_write` allows atomic writes).
 
-use super::super::fs_ops::{atomic_write_file, looks_binary, resolve_confined_path};
+use super::super::fs_ops::looks_binary;
 use super::super::storage_tools::{storage_err_run, StorageToolContext};
 use super::super::McpHostClient;
 use crate::engine::{
@@ -20,7 +20,7 @@ use crate::engine::{
     types::ToolRun,
 };
 use serde_json::{json, Value};
-use std::fs;
+use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -33,8 +33,9 @@ use tofu_resource_fabric::{
     },
     hub::{CustomResourceRecord, HubAccessMode, HUB_ITEMS_NAMESPACE, HUB_SECRET_PURPOSE},
     mount_confinement::{
-        expand_tilde, resolve_allowed_mount_path, resolve_protected_dirs,
-        validate_tenant_mount_scope, ResolvedMountPath,
+        expand_tilde, parse_confined_segments, resolve_allowed_mount_path, resolve_protected_dirs,
+        validate_tenant_mount_scope, ConfinedDir, ConfinedEntryKind, ConfinedFsError,
+        ResolvedMountPath,
     },
 };
 
@@ -581,53 +582,112 @@ pub(in crate::engine::tools) fn execute(
     } else {
         raw_rel_input
     };
-    let target = match resolve_confined_path(&canonical_root, raw_rel) {
-        Ok(path) => path,
+    let confined_rel = if let Ok(stripped) = Path::new(raw_rel).strip_prefix(&canonical_root) {
+        match stripped.to_str() {
+            Some(rel) => rel,
+            None => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Invalid path '{raw_rel}' inside '{}': Path is not valid UTF-8.",
+                        item.name
+                    ),
+                    is_error: true,
+                };
+            }
+        }
+    } else {
+        raw_rel
+    };
+    let segments = match parse_confined_segments(confined_rel) {
+        Ok(segs) => segs,
         Err(err) => {
             return ToolRun::Finished {
                 output: format!("Invalid path '{raw_rel}' inside '{}': {err}", item.name),
                 is_error: true,
-            }
+            };
+        }
+    };
+    let root_dir = match ConfinedDir::open_root(&canonical_root) {
+        Ok(dir) => dir,
+        Err(ConfinedFsError::NotFound) => {
+            return ToolRun::Finished {
+                output: format!(
+                    "Mounted resource '{}' is unavailable at '{}'.",
+                    item.name, raw_mount
+                ),
+                is_error: true,
+            };
+        }
+        Err(ConfinedFsError::NotADirectory) => {
+            return ToolRun::Finished {
+                output: format!(
+                    "Mounted resource '{}' path '{}' is not a directory.",
+                    item.name, raw_mount
+                ),
+                is_error: true,
+            };
+        }
+        Err(ConfinedFsError::Escaped(msg)) => {
+            return ToolRun::RefusedBeforeEntry { reason: msg.into() };
+        }
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!(
+                    "Mounted resource '{}' is unavailable at '{}': {err}",
+                    item.name, raw_mount
+                ),
+                is_error: true,
+            };
         }
     };
 
     match action {
         "list" => {
-            if !target.is_dir() {
-                return ToolRun::Finished {
-                    output: format!("'{}' in '{}' is not a directory.", raw_rel, item.name),
-                    is_error: true,
-                };
-            }
+            let dir = match root_dir.open_dir_segments(&segments) {
+                Ok(dir) => dir,
+                Err(ConfinedFsError::NotFound | ConfinedFsError::NotADirectory) => {
+                    return ToolRun::Finished {
+                        output: format!("'{}' in '{}' is not a directory.", raw_rel, item.name),
+                        is_error: true,
+                    };
+                }
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Failed to list '{}' in '{}': {err}", raw_rel, item.name),
+                        is_error: true,
+                    };
+                }
+            };
             let max_entries = args["max_entries"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(DEFAULT_MAX_ENTRIES)
                 .clamp(1, MAX_ENTRIES);
-            let read_dir = match fs::read_dir(&target) {
-                Ok(rd) => rd,
+            let names = match dir.read_dir_names() {
+                Ok(names) => names,
                 Err(err) => {
                     return ToolRun::Finished {
                         output: format!("Failed to list '{}' in '{}': {err}", raw_rel, item.name),
                         is_error: true,
-                    }
+                    };
                 }
             };
             let mut entries = Vec::new();
             let mut truncated = false;
-            for entry in read_dir.flatten() {
+            for raw_name in names {
+                let Ok(meta) = dir.stat_child(&raw_name) else {
+                    // Skip symlinks, non-regular files, and concurrently removed entries.
+                    continue;
+                };
                 if entries.len() >= max_entries {
                     truncated = true;
                     break;
                 }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let meta = entry.metadata().ok();
-                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let name = raw_name.to_string_lossy().into_owned();
                 entries.push(json!({
                     "name": name,
-                    "kind": if is_dir { "dir" } else { "file" },
-                    "size_bytes": size,
+                    "kind": if meta.kind == ConfinedEntryKind::Directory { "dir" } else { "file" },
+                    "size_bytes": meta.size_bytes,
                 }));
             }
             entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
@@ -645,21 +705,21 @@ pub(in crate::engine::tools) fn execute(
                 is_error: false,
             }
         }
-        "stat" => match fs::metadata(&target) {
+        "stat" => match root_dir.stat_segments(&segments) {
             Ok(meta) => ToolRun::Finished {
                 output: json!({
                     "resource_id": item.id,
                     "resource_name": item.name,
                     "path": raw_rel,
                     "exists": true,
-                    "kind": if meta.is_dir() { "dir" } else { "file" },
-                    "size_bytes": meta.len(),
+                    "kind": if meta.kind == ConfinedEntryKind::Directory { "dir" } else { "file" },
+                    "size_bytes": meta.size_bytes,
                     "access_mode": item.access_mode,
                 })
                 .to_string(),
                 is_error: false,
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ToolRun::Finished {
+            Err(ConfinedFsError::NotFound) => ToolRun::Finished {
                 output: json!({
                     "resource_id": item.id,
                     "resource_name": item.name,
@@ -675,30 +735,48 @@ pub(in crate::engine::tools) fn execute(
             },
         },
         "read" => {
-            if !target.is_file() {
-                return ToolRun::Finished {
-                    output: format!("'{raw_rel}' in '{}' is not a readable file.", item.name),
-                    is_error: true,
-                };
-            }
             let max_bytes = args["max_bytes"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(DEFAULT_MAX_BYTES)
                 .clamp(1, MAX_READ_BYTES);
-            let bytes = match fs::read(&target) {
-                Ok(b) => b,
+            let file = match root_dir.open_read_segments(&segments) {
+                Ok(file) => file,
+                Err(ConfinedFsError::NotFound | ConfinedFsError::IsADirectory) => {
+                    return ToolRun::Finished {
+                        output: format!("'{raw_rel}' in '{}' is not a readable file.", item.name),
+                        is_error: true,
+                    };
+                }
                 Err(err) => {
                     return ToolRun::Finished {
                         output: format!("Failed to read '{raw_rel}' in '{}': {err}", item.name),
                         is_error: true,
-                    }
+                    };
                 }
             };
-            let total_bytes = bytes.len();
-            let truncated = total_bytes > max_bytes;
-            let slice = &bytes[..total_bytes.min(max_bytes)];
-            if looks_binary(slice) {
+            let stat_len = match file.metadata() {
+                Ok(meta) => meta.len(),
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Failed to read '{raw_rel}' in '{}': {err}", item.name),
+                        is_error: true,
+                    };
+                }
+            };
+            let probe_limit = (max_bytes as u64).saturating_add(1);
+            let mut bytes = Vec::with_capacity(stat_len.min(probe_limit) as usize);
+            if let Err(err) = file.take(probe_limit).read_to_end(&mut bytes) {
+                return ToolRun::Finished {
+                    output: format!("Failed to read '{raw_rel}' in '{}': {err}", item.name),
+                    is_error: true,
+                };
+            }
+            let read_more = bytes.len() > max_bytes;
+            let total_bytes = stat_len.max(bytes.len() as u64);
+            let truncated = read_more || stat_len > max_bytes as u64;
+            bytes.truncate(max_bytes);
+            if looks_binary(&bytes) {
                 return ToolRun::Finished {
                     output: json!({
                         "resource_id": item.id,
@@ -711,7 +789,7 @@ pub(in crate::engine::tools) fn execute(
                     is_error: false,
                 };
             }
-            let text = String::from_utf8_lossy(slice).into_owned();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             ToolRun::Finished {
                 output: json!({
                     "resource_id": item.id,
@@ -734,7 +812,7 @@ pub(in crate::engine::tools) fn execute(
                     ),
                 };
             }
-            if raw_rel == "." {
+            if raw_rel == "." || segments.is_empty() {
                 return ToolRun::Finished {
                     output: "Specify a file path inside the mounted resource to write.".into(),
                     is_error: true,
@@ -754,18 +832,7 @@ pub(in crate::engine::tools) fn execute(
                     is_error: true,
                 };
             }
-            if let Some(parent) = target.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
-                    return ToolRun::Finished {
-                        output: format!(
-                            "Failed to create parent directory in '{}': {err}",
-                            item.name
-                        ),
-                        is_error: true,
-                    };
-                }
-            }
-            if let Err(err) = atomic_write_file(&target, content.as_bytes()) {
+            if let Err(err) = root_dir.write_atomic_segments(&segments, content.as_bytes()) {
                 return ToolRun::Finished {
                     output: format!("Failed to write '{raw_rel}' in '{}': {err}", item.name),
                     is_error: true,
@@ -802,40 +869,69 @@ pub(in crate::engine::tools) fn execute(
                 .unwrap_or(DEFAULT_MAX_ENTRIES)
                 .clamp(1, MAX_ENTRIES);
             let needle = query_str.to_lowercase();
-            let mut stack = vec![target.clone()];
             let mut entries = Vec::new();
-            let mut visited_dirs = 0usize;
-            while let Some(dir) = stack.pop() {
-                if visited_dirs >= 256 || entries.len() >= max_entries {
-                    break;
+            let start_dir = match root_dir.open_dir_segments(&segments) {
+                Ok(dir) => Some(dir),
+                Err(ConfinedFsError::NotFound | ConfinedFsError::NotADirectory) => None,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Failed to search '{raw_rel}' in '{}': {err}", item.name),
+                        is_error: true,
+                    };
                 }
-                visited_dirs += 1;
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let path = ent.path();
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    let meta = ent.metadata().ok();
-                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                    if name.to_lowercase().contains(&needle) {
-                        let rel = path
-                            .strip_prefix(&canonical_root)
-                            .unwrap_or(&path)
-                            .to_string_lossy()
-                            .into_owned();
-                        entries.push(json!({
-                            "name": name,
-                            "path": format!("/{rel}"),
-                            "kind": if is_dir { "dir" } else { "file" },
-                            "size_bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                        }));
-                        if entries.len() >= max_entries {
-                            break;
-                        }
+            };
+            if let Some(start_dir) = start_dir {
+                let mut stack: Vec<(Vec<OsString>, String)> =
+                    vec![(Vec::new(), segments.join("/"))];
+                let mut visited_dirs = 0usize;
+                while let Some((rel_parts, rel_prefix)) = stack.pop() {
+                    if visited_dirs >= 256 || entries.len() >= max_entries {
+                        break;
                     }
-                    if is_dir && !name.starts_with('.') {
-                        stack.push(path);
+                    visited_dirs += 1;
+                    let owned_dir;
+                    let dir = if rel_parts.is_empty() {
+                        &start_dir
+                    } else {
+                        match start_dir.open_dir_segments(&rel_parts) {
+                            Ok(dir) => {
+                                owned_dir = dir;
+                                &owned_dir
+                            }
+                            Err(_) => continue,
+                        }
+                    };
+                    let Ok(names) = dir.read_dir_names() else {
+                        continue;
+                    };
+                    for raw_name in names {
+                        let Ok(meta) = dir.stat_child(&raw_name) else {
+                            // Never follow or leak metadata for symlinks or non-regular files.
+                            continue;
+                        };
+                        let name = raw_name.to_string_lossy().into_owned();
+                        let is_dir = meta.kind == ConfinedEntryKind::Directory;
+                        let child_rel = if rel_prefix.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{rel_prefix}/{name}")
+                        };
+                        if name.to_lowercase().contains(&needle) {
+                            entries.push(json!({
+                                "name": name,
+                                "path": format!("/{child_rel}"),
+                                "kind": if is_dir { "dir" } else { "file" },
+                                "size_bytes": meta.size_bytes,
+                            }));
+                            if entries.len() >= max_entries {
+                                break;
+                            }
+                        }
+                        if is_dir && !name.starts_with('.') {
+                            let mut next_parts = rel_parts.clone();
+                            next_parts.push(raw_name);
+                            stack.push((next_parts, child_rel));
+                        }
                     }
                 }
             }
@@ -859,7 +955,7 @@ pub(in crate::engine::tools) fn execute(
                     ),
                 };
             }
-            if let Err(err) = fs::create_dir_all(&target) {
+            if let Err(err) = root_dir.mkdir_segments(&segments) {
                 return ToolRun::Finished {
                     output: format!(
                         "Failed to create directory '{raw_rel}' in '{}': {err}",
@@ -888,32 +984,36 @@ pub(in crate::engine::tools) fn execute(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::engine::tools) mod tests {
     use super::*;
     use std::ffi::OsString;
+    use std::fs;
     use std::io::{BufRead, BufReader};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
-    pub(in super::super) static MOUNT_ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(in crate::engine::tools) static MOUNT_ENV_LOCK: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(1);
     const SECRET: &[u8] = b"storage-tool-confinement-secret-01234";
 
-    pub(in super::super) struct EnvGuard {
+    pub(in crate::engine::tools) struct EnvGuard {
         key: &'static str,
         prev: Option<OsString>,
     }
 
     impl EnvGuard {
-        pub(in super::super) fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+        pub(in crate::engine::tools) fn set(
+            key: &'static str,
+            val: impl AsRef<std::ffi::OsStr>,
+        ) -> Self {
             let prev = std::env::var_os(key);
             std::env::set_var(key, val);
             Self { key, prev }
         }
 
-        pub(in super::super) fn remove(key: &'static str) -> Self {
+        pub(in crate::engine::tools) fn remove(key: &'static str) -> Self {
             let prev = std::env::var_os(key);
             std::env::remove_var(key);
             Self { key, prev }
@@ -929,8 +1029,8 @@ pub(super) mod tests {
         }
     }
 
-    struct TestDb {
-        root: PathBuf,
+    pub(in crate::engine::tools) struct TestDb {
+        pub(in crate::engine::tools) root: PathBuf,
         lease: Option<std::io::PipeWriter>,
         worker: Option<JoinHandle<()>>,
         port: u16,
@@ -938,7 +1038,7 @@ pub(super) mod tests {
     }
 
     impl TestDb {
-        fn start(label: &str, owner_id: u64) -> Self {
+        pub(in crate::engine::tools) fn start(label: &str, owner_id: u64) -> Self {
             use tofu_db::daemon::{serve_supervised, DaemonConfig};
             use tofu_db::engine::Engine;
 
@@ -969,7 +1069,7 @@ pub(super) mod tests {
             }
         }
 
-        fn client(&self) -> Arc<tofu_storage_client::StorageV2Client> {
+        pub(in crate::engine::tools) fn client(&self) -> Arc<tofu_storage_client::StorageV2Client> {
             use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
             let client = Arc::new(
                 StorageV2Client::new(ClientConfig::new(
@@ -996,7 +1096,7 @@ pub(super) mod tests {
         }
     }
 
-    fn seed_mount(
+    pub(in crate::engine::tools) fn seed_mount(
         client: &tofu_storage_client::StorageV2Client,
         owner: u64,
         id: &str,
@@ -1330,5 +1430,411 @@ pub(super) mod tests {
                 reason: MOUNT_FORBIDDEN_MSG.into(),
             }
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_rchar() -> Option<u64> {
+        let text = fs::read_to_string("/proc/thread-self/io").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("rchar:") {
+                return rest.trim().parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resource_storage_does_not_follow_or_leak_symlinks_in_list_stat_search() {
+        use std::os::unix::fs::symlink;
+
+        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
+        let _g_tenants = EnvGuard::remove("TOFU_TENANT_MOUNTS_ROOT");
+
+        let db = TestDb::start("symlink-confinement", 7);
+        let client = db.client();
+        let data_dir = db.root.join("srv").join("data");
+        let secret_dir = data_dir.join("secret-dir");
+        let config_dir = data_dir.join("config");
+        let outside = db.root.join("outside");
+        let vault = db.root.join("vault");
+        let sub = vault.join("sub");
+        for dir in [&secret_dir, &config_dir, &outside, &sub] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let secret_file = secret_dir.join("secret-leak.txt");
+        fs::write(&secret_file, vec![b'S'; 1337]).unwrap();
+        let outside_file = outside.join("outside-big.txt");
+        fs::write(&outside_file, vec![b'O'; 4242]).unwrap();
+        fs::write(vault.join("note.md"), b"hello").unwrap();
+        fs::write(sub.join("inside-secret.txt"), b"ok").unwrap();
+
+        symlink(&data_dir, vault.join("escape_dir")).unwrap();
+        symlink(&outside_file, vault.join("escape_file")).unwrap();
+        symlink(&secret_dir, sub.join("nested_escape")).unwrap();
+        symlink(vault.join("note.md"), vault.join("note_alias")).unwrap();
+        symlink(&sub, vault.join("sub_alias")).unwrap();
+
+        seed_mount(&client, 7, "vault", &vault);
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-sym",
+            task_id: "t-sym",
+            turn_id: "turn-sym",
+            call_id: "call-sym",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cancel = CancelToken::new();
+        let run = |args: Value| {
+            execute(
+                &ctx,
+                &args,
+                Some(&config_dir),
+                Some(&data_dir),
+                None,
+                None,
+                &cancel,
+            )
+        };
+
+        // `search` must not traverse symlinks escaping into protected `data_dir`.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run(json!({"resource_id": "vault", "action": "search", "query": "secret"}))
+        else {
+            panic!("expected search to succeed");
+        };
+        let search_json: Value = serde_json::from_str(&output).unwrap();
+        let paths: Vec<&str> = search_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["path"].as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/sub/inside-secret.txt"],
+            "search leaked entries through symlink: {search_json}"
+        );
+
+        // `list` must not follow symlinks or leak target `kind` / `size_bytes`.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run(json!({"resource_id": "vault", "action": "list"}))
+        else {
+            panic!("expected list to succeed");
+        };
+        let list_json: Value = serde_json::from_str(&output).unwrap();
+        let names: Vec<&str> = list_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["note.md", "sub"],
+            "list must skip symlinks without leaking target metadata: {list_json}"
+        );
+        assert!(
+            !output.contains("4242"),
+            "list output leaked outside file size: {output}"
+        );
+
+        // Direct operations on symlinks must fail without leaking target metadata or mutating targets.
+        for args in [
+            json!({"resource_id": "vault", "action": "stat", "path": "escape_file"}),
+            json!({"resource_id": "vault", "action": "stat", "path": "escape_dir"}),
+            json!({"resource_id": "vault", "action": "stat", "path": "note_alias"}),
+            json!({"resource_id": "vault", "action": "list", "path": "escape_dir"}),
+            json!({"resource_id": "vault", "action": "list", "path": "sub_alias"}),
+            json!({"resource_id": "vault", "action": "search", "path": "escape_dir", "query": "secret"}),
+            json!({"resource_id": "vault", "action": "read", "path": "escape_file"}),
+            json!({"resource_id": "vault", "action": "read", "path": "note_alias"}),
+            json!({"resource_id": "vault", "action": "write", "path": "escape_file", "content": "pwn"}),
+            json!({"resource_id": "vault", "action": "write", "path": "note_alias", "content": "pwn"}),
+            json!({"resource_id": "vault", "action": "mkdir", "path": "escape_dir/pwned"}),
+        ] {
+            let res = run(args.clone());
+            assert!(
+                matches!(res, ToolRun::Finished { is_error: true, .. }),
+                "expected error for symlink call {args}, got {res:?}"
+            );
+        }
+        assert_eq!(fs::read(&outside_file).unwrap().len(), 4242);
+        assert_eq!(fs::read(vault.join("note.md")).unwrap(), b"hello");
+        assert!(!data_dir.join("pwned").exists());
+
+        // Normal confined operations continue to work.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run(json!({"resource_id": "vault", "action": "stat", "path": "/"}))
+        else {
+            panic!("expected root stat to succeed");
+        };
+        let root_stat: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(root_stat["exists"], true);
+        assert_eq!(root_stat["kind"], "dir");
+
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run(json!({"resource_id": "vault", "action": "stat", "path": "missing.txt"}))
+        else {
+            panic!("expected missing stat to return exists=false");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["exists"],
+            false
+        );
+
+        assert!(matches!(
+            run(json!({"resource_id": "vault", "action": "mkdir", "path": "deep/folder"})),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            run(json!({
+                "resource_id": "vault",
+                "action": "write",
+                "path": "deep/folder/new.txt",
+                "content": "atomic-ok"
+            })),
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run(json!({"resource_id": "vault", "action": "read", "path": "deep/folder/new.txt"}))
+        else {
+            panic!("expected read after write to succeed");
+        };
+        let read_json: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(read_json["content"], "atomic-ok");
+        assert_eq!(read_json["truncated"], false);
+        assert_eq!(read_json["size_bytes"], 9);
+    }
+
+    #[test]
+    fn resource_storage_bounds_sparse_read_and_rejects_fifo_without_blocking() {
+        use std::io::Write as _;
+
+        let _lock = MOUNT_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g_data = EnvGuard::remove("TOFU_DATA_DIR");
+        let _g_cfg = EnvGuard::remove("TOFU_CONFIG_DIR");
+        let _g_logs = EnvGuard::remove("TOFU_LOGS_DIR");
+        let _g_uploads = EnvGuard::remove("TOFU_UPLOADS_DIR");
+        let _g_tenants = EnvGuard::remove("TOFU_TENANT_MOUNTS_ROOT");
+
+        let db = TestDb::start("sparse-fifo", 7);
+        let client = db.client();
+        let data_dir = db.root.join("srv").join("data");
+        let config_dir = data_dir.join("config");
+        let vault = db.root.join("vault");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+
+        let sparse_len: u64 = 100 * 1024 * 1024;
+        let sparse_text = vault.join("huge.txt");
+        {
+            let mut f = fs::File::create(&sparse_text).unwrap();
+            f.write_all(&vec![b'A'; MAX_READ_BYTES + 1024]).unwrap();
+            f.set_len(sparse_len).unwrap();
+        }
+        let sparse_bin = vault.join("huge.bin");
+        {
+            let f = fs::File::create(&sparse_bin).unwrap();
+            f.set_len(sparse_len).unwrap();
+        }
+
+        seed_mount(&client, 7, "vault", &vault);
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-sf",
+            task_id: "t-sf",
+            turn_id: "turn-sf",
+            call_id: "call-sf",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cancel = CancelToken::new();
+
+        #[cfg(target_os = "linux")]
+        let rchar_before = thread_rchar();
+        let text_run = execute(
+            &ctx,
+            &json!({"resource_id": "vault", "action": "read", "path": "huge.txt", "max_bytes": MAX_READ_BYTES}),
+            Some(&config_dir),
+            Some(&data_dir),
+            None,
+            None,
+            &cancel,
+        );
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(after)) = (rchar_before, thread_rchar()) {
+            let delta = after.saturating_sub(before);
+            assert!(
+                delta < 16 * 1024 * 1024,
+                "sparse read read {delta} bytes (expected bounded <= {MAX_READ_BYTES} + overhead)"
+            );
+        }
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = text_run
+        else {
+            panic!("expected bounded sparse read to succeed, got {text_run:?}");
+        };
+        let parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["size_bytes"], sparse_len);
+        assert_eq!(parsed["content"].as_str().unwrap().len(), MAX_READ_BYTES);
+
+        #[cfg(target_os = "linux")]
+        let bin_rchar_before = thread_rchar();
+        let bin_run = execute(
+            &ctx,
+            &json!({"resource_id": "vault", "action": "read", "path": "huge.bin", "max_bytes": 1024}),
+            Some(&config_dir),
+            Some(&data_dir),
+            None,
+            None,
+            &cancel,
+        );
+        #[cfg(target_os = "linux")]
+        if let (Some(before), Some(after)) = (bin_rchar_before, thread_rchar()) {
+            let delta = after.saturating_sub(before);
+            assert!(
+                delta < 16 * 1024 * 1024,
+                "binary sparse read read {delta} bytes"
+            );
+        }
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = bin_run
+        else {
+            panic!("expected binary sparse read to succeed, got {bin_run:?}");
+        };
+        let bin_parsed: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(bin_parsed["binary"], true);
+        assert_eq!(bin_parsed["size_bytes"], sparse_len);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let fifo_path = vault.join("pipe.txt");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed");
+
+            let client_bg = Arc::clone(&client);
+            let config_bg = config_dir.clone();
+            let data_bg = data_dir.clone();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let ctx_bg = StorageToolContext {
+                    client: &client_bg,
+                    owner_user_id: 7,
+                    conversation_id: "conv-sf",
+                    task_id: "t-sf",
+                    turn_id: "turn-sf",
+                    call_id: "call-sf",
+                    frame_id: 0,
+                    pending_subframe_folds: None,
+                };
+                let cancel_bg = CancelToken::new();
+                let r_read = execute(
+                    &ctx_bg,
+                    &json!({"resource_id": "vault", "action": "read", "path": "pipe.txt"}),
+                    Some(&config_bg),
+                    Some(&data_bg),
+                    None,
+                    None,
+                    &cancel_bg,
+                );
+                let r_stat = execute(
+                    &ctx_bg,
+                    &json!({"resource_id": "vault", "action": "stat", "path": "pipe.txt"}),
+                    Some(&config_bg),
+                    Some(&data_bg),
+                    None,
+                    None,
+                    &cancel_bg,
+                );
+                let r_write = execute(
+                    &ctx_bg,
+                    &json!({"resource_id": "vault", "action": "write", "path": "pipe.txt", "content": "nope"}),
+                    Some(&config_bg),
+                    Some(&data_bg),
+                    None,
+                    None,
+                    &cancel_bg,
+                );
+                let r_list = execute(
+                    &ctx_bg,
+                    &json!({"resource_id": "vault", "action": "list"}),
+                    Some(&config_bg),
+                    Some(&data_bg),
+                    None,
+                    None,
+                    &cancel_bg,
+                );
+                let _ = tx.send((r_read, r_stat, r_write, r_list));
+            });
+            let (r_read, r_stat, r_write, r_list) = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("FIFO operations must not block");
+            assert!(
+                matches!(r_read, ToolRun::Finished { is_error: true, .. }),
+                "FIFO read must fail: {r_read:?}"
+            );
+            assert!(
+                matches!(r_stat, ToolRun::Finished { is_error: true, .. }),
+                "FIFO stat must fail: {r_stat:?}"
+            );
+            assert!(
+                matches!(r_write, ToolRun::Finished { is_error: true, .. }),
+                "FIFO write must fail without replacing FIFO: {r_write:?}"
+            );
+            assert!(
+                fs::symlink_metadata(&fifo_path)
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "FIFO must not be overwritten by write"
+            );
+            let ToolRun::Finished {
+                output: list_out,
+                is_error: false,
+            } = r_list
+            else {
+                panic!("list must succeed skipping FIFO: {r_list:?}");
+            };
+            assert!(
+                !list_out.contains("pipe.txt"),
+                "list must skip FIFO: {list_out}"
+            );
+        }
     }
 }

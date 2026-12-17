@@ -507,26 +507,23 @@ const _modelPickerStartup = createModelPickerStartup({
     /* Never turn a transport failure into a fake one-model authority. */
     const dropdown = document.getElementById('presetDropdownList');
     if (dropdown) {
-      if (_modelPickerLastRouting && ![401, 403].includes(error?.status)) {
+      const keepCatalog = Boolean(_modelPickerLastRouting && ![401, 403].includes(error?.status));
+      if (keepCatalog) {
         _populateModelDropdown(_modelRoutingDropdownModels(_modelPickerLastRouting));
       } else {
         _modelPickerLastRouting = null;
         _registeredModels = [];
-        dropdown.innerHTML = '';
       }
-      dropdown.querySelectorAll('.ps-dd-loading').forEach(row => row.remove());
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.className = 'ps-dd-loading';
-      retry.dataset.i18n = 'toolbar.retryLoadingModels';
-      retry.textContent = t('toolbar.retryLoadingModels');
-      retry.addEventListener('click', () => {
-        if (!_modelPickerLastRouting) _populateModelDropdown([], false);
-        void (_routingDeferredByWorld()
-          ? _modelPickerStartup.ensureRouting()
-          : _modelPickerStartup.load());
-      }, { once: true });
-      dropdown.appendChild(retry);
+      _getModelPickerUi(dropdown).showFailure({
+        keepCatalog,
+        label: t('toolbar.retryLoadingModels'),
+        onRetry: () => {
+          if (!_modelPickerLastRouting) _populateModelDropdown([], false);
+          void (_routingDeferredByWorld()
+            ? _modelPickerStartup.ensureRouting()
+            : _modelPickerStartup.load());
+        },
+      });
     }
     void loadFeatureFlags();
   },

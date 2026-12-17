@@ -37,6 +37,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use tofu_memory::contracts::{
+    MEMORY_SEARCH_BODY_MAX_CHARS, MEMORY_SEARCH_QUERY_MAX_CHARS, MEMORY_SEARCH_TOP_K_DEFAULT,
+    MEMORY_SEARCH_TOP_K_MAX, MEMORY_SEARCH_TOP_K_MIN, MEMORY_VERIFIED_BY_ACCEPTED_RESULT,
+};
 
 const CONTEXT_VERSION: i64 = 1;
 const CONTEXT_TYPES: [&str; 4] = [
@@ -50,12 +54,6 @@ const CONTEXT_STATUSES: [&str; 3] = ["active", "superseded", "needs_confirmation
 const CONTEXT_CHANGE_LIMIT: usize = 50;
 const DEFAULT_HEADER: &str = "## Preferences";
 const CLAIM_LEASE_SECONDS: f64 = 300.0;
-const MEMORY_SEARCH_QUERY_MAX_CHARS: usize = 2_048;
-const MEMORY_SEARCH_BODY_MAX_CHARS: usize = 2_000;
-const MEMORY_SEARCH_TOP_K_MIN: i64 = 1;
-const MEMORY_SEARCH_TOP_K_MAX: i64 = 50;
-const MEMORY_SEARCH_TOP_K_DEFAULT: i64 = 30;
-const MEMORY_VERIFIED_BY_ACCEPTED_RESULT: &str = "accepted_result";
 
 const USER_PROFILE_FILE: &str = ".tofu_user_profile.md";
 const USER_CONTEXT_FILE: &str = ".tofu_user_context.json";

@@ -265,8 +265,10 @@ arrivals. Within the [mailbox contract](../contracts/project_messages_v1.json)
 CAS budget, a retryable ticket or locator write error sends the writer back
 to the message locator. It follows a committed claim or replays the same
 ticket command. If a retryable arrival write leaves the claimed slot empty,
-the writer rechecks the locator within that same budget. A later sender may
-already have advanced the counter. Only the validated original message
+the writer rechecks the locator. A transient locator read failure consumes
+the same budget. The writer retries the read before filling or voiding a
+ticket and returns the storage error if the budget runs out. A later sender
+may already have advanced the counter. Only the validated original message
 confirms the append.
 
 ## Deliverables indexing and coordination route resilience (2026-12-08)

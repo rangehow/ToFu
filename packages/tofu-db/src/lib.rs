@@ -18,23 +18,70 @@ mod allocator_diagnostics;
 static EMBEDDED_ALLOCATOR: allocator_diagnostics::AccountingMiMalloc =
     allocator_diagnostics::AccountingMiMalloc::new();
 
-/// Returns freed heap arenas back to the OS immediately after major bulk drops
-/// (GC epoch completion, catalog location table replacement). Calls mimalloc's
-/// program-wide arena collection (`mi_collect(true)`) and, on Linux GNU targets,
-/// glibc `malloc_trim(0)` for C-allocated buffers (e.g. zstd contexts). Safe
-/// no-op when a thread's mimalloc heap has not been initialized.
-pub(crate) fn reclaim_allocator_memory() {
+/// Monotonic counter incremented by [`reclaim_allocator_memory`] after major
+/// bulk drops so pooled worker threads (`tofu-db-v2-dispatch`,
+/// `tofu-db-online-gc`, `tofu-db-background-pack`) run `mi_collect(true)` on
+/// their own thread-local mimalloc heap the next time they park.
+static ALLOCATOR_RECLAIM_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static LAST_THREAD_RECLAIM_GENERATION: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Collects and (when `force` is `true`) purges freed pages from the **calling
+/// thread's** default mimalloc heap. Unlike glibc's `malloc_trim`, mimalloc's
+/// `mi_collect` operates strictly on the invoking thread's heap, never other
+/// threads' heaps. Safe no-op when the thread's heap is not initialized.
+pub(crate) fn reclaim_thread_allocator_memory(force: bool) {
     // Reference `mimalloc::MiMalloc` so `libmimalloc-sys` stays linked even in
     // default rlib builds without `embedded-mimalloc`.
     let _keep_linked = std::hint::black_box(mimalloc::MiMalloc);
     extern "C" {
         fn mi_collect(force: bool);
     }
-    // SAFETY: `mi_collect(true)` is exported by `libmimalloc-sys`, checks heap
-    // initialization internally, and safely collects/purges freed arenas.
+    // SAFETY: `mi_collect` is exported by `libmimalloc-sys`, checks thread-heap
+    // initialization internally, and safely collects/purges the calling thread's
+    // freed segments without affecting live allocations.
     unsafe {
-        mi_collect(true);
+        mi_collect(force);
     }
+    if force {
+        let generation = ALLOCATOR_RECLAIM_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let _ = LAST_THREAD_RECLAIM_GENERATION.try_with(|last| last.set(generation));
+    }
+}
+
+/// Invoked by long-lived worker threads immediately before parking after work:
+/// performs a forced `mi_collect(true)` if a process-wide bulk drop occurred
+/// since this thread last collected, or a lightweight `mi_collect(false)`
+/// otherwise. Must be called without holding pool or authority locks.
+pub(crate) fn reclaim_thread_allocator_on_park() {
+    let generation = ALLOCATOR_RECLAIM_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    let force = LAST_THREAD_RECLAIM_GENERATION
+        .try_with(|last| {
+            if last.get() != generation {
+                last.set(generation);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    reclaim_thread_allocator_memory(force);
+}
+
+/// Returns freed heap pages back to the OS after major bulk drops (GC epoch
+/// completion, catalog location table replacement). Calls `mi_collect(true)` on
+/// the **calling thread's** mimalloc heap, advances the reclaim generation so
+/// pooled worker threads run `mi_collect(true)` on their own heaps when they
+/// next park, and on Linux GNU targets calls glibc `malloc_trim(0)` for
+/// C-allocated buffers (e.g. zstd contexts). Safe no-op when the thread's
+/// mimalloc heap has not been initialized.
+pub(crate) fn reclaim_allocator_memory() {
+    ALLOCATOR_RECLAIM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    reclaim_thread_allocator_memory(true);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         extern "C" {

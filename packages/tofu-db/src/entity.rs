@@ -2397,6 +2397,22 @@ impl PinCatalogTally {
         }
     }
 
+    pub(crate) fn into_parts(self) -> (Option<usize>, usize) {
+        (self.declared_count, self.pins)
+    }
+
+    pub(crate) fn from_parts(declared_count: Option<usize>, pins: usize) -> io::Result<Self> {
+        if pins > MAX_PERSISTENT_ENTITY_ROOT_PINS
+            || declared_count.is_some_and(|count| count > MAX_PERSISTENT_ENTITY_ROOT_PINS)
+        {
+            return Err(invalid_data("persistent entity root pin bound exceeded"));
+        }
+        Ok(Self {
+            declared_count,
+            pins,
+        })
+    }
+
     fn is_empty(self) -> bool {
         self.declared_count.is_none() && self.pins == 0
     }
@@ -2901,6 +2917,36 @@ fn decode_page_bounds(encoded: &[u8]) -> io::Result<(u8, Vec<u8>, Vec<u8>)> {
 /// cached pin tally and deferred pin roots, and skips reading its entire
 /// subtree from disk in O(1). A localized write walks only the `O(log_B N)`
 /// dirty spine pages down to the affected Level-1 leaf parent(s).
+fn dedup_discovered_roots(roots: &mut Vec<BlockId>) {
+    if roots.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(roots.len());
+        roots.retain(|id| seen.insert(*id));
+    }
+}
+
+fn finish_subtree_unit<OnSubtreeClosed>(
+    sid: usize,
+    completed: usize,
+    pushed: usize,
+    built_subtrees: &mut [BuiltSubtreeSummary],
+    subtree_remaining: &mut [usize],
+    on_subtree_closed: &mut OnSubtreeClosed,
+) -> io::Result<()>
+where
+    OnSubtreeClosed: FnMut(usize, &BuiltSubtreeSummary) -> io::Result<()>,
+{
+    let remaining = subtree_remaining[sid]
+        .checked_sub(completed)
+        .and_then(|value| value.checked_add(pushed))
+        .ok_or_else(|| invalid_data("entity subtree closure count overflow"))?;
+    subtree_remaining[sid] = remaining;
+    if remaining == 0 {
+        dedup_discovered_roots(&mut built_subtrees[sid].summary.discovered_roots);
+        on_subtree_closed(sid, &built_subtrees[sid])?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visit_entity_page_graphs_incremental<
     LookupCached,
@@ -2908,6 +2954,7 @@ pub(crate) fn visit_entity_page_graphs_incremental<
     ReadBlock,
     VisitPage,
     VisitValue,
+    OnSubtreeClosed,
 >(
     roots: &[Option<BlockId>],
     mut batching: LeafBatching<'_>,
@@ -2916,6 +2963,7 @@ pub(crate) fn visit_entity_page_graphs_incremental<
     mut read_block: ReadBlock,
     mut visit_page: VisitPage,
     mut visit_value: VisitValue,
+    mut on_subtree_closed: OnSubtreeClosed,
 ) -> io::Result<IncrementalEntityGraphsWalk>
 where
     LookupCached: FnMut(BlockId, bool) -> Option<CachedSubtreeSummary>,
@@ -2923,11 +2971,13 @@ where
     ReadBlock: FnMut(BlockId) -> io::Result<Vec<u8>>,
     VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
     VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+    OnSubtreeClosed: FnMut(usize, &BuiltSubtreeSummary) -> io::Result<()>,
 {
     let mut visits = EntityPageVisits::default();
     let mut walked_pages = 0_usize;
     let mut cross_epoch_skipped_pages = 0_u64;
     let mut built_subtrees: Vec<BuiltSubtreeSummary> = Vec::new();
+    let mut subtree_remaining: Vec<usize> = Vec::new();
     let mut internal_drafts: Vec<InternalNodeDraft> = Vec::new();
 
     for root in roots.iter().flatten() {
@@ -2940,9 +2990,11 @@ where
             &mut read_block,
             &mut visit_page,
             &mut visit_value,
+            &mut on_subtree_closed,
             &mut walked_pages,
             &mut cross_epoch_skipped_pages,
             &mut built_subtrees,
+            &mut subtree_remaining,
             &mut internal_drafts,
         )?;
     }
@@ -2956,12 +3008,15 @@ where
             &mut read_block,
             &mut visit_page,
             &mut visit_value,
+            &mut on_subtree_closed,
             &mut walked_pages,
             &mut cross_epoch_skipped_pages,
             &mut built_subtrees,
+            &mut subtree_remaining,
             &mut internal_drafts,
         )?;
     }
+    debug_assert!(subtree_remaining.iter().all(|&remaining| remaining == 0));
 
     // Deduplicate discovered roots on newly built leaf subtrees so summaries
     // stay compact across epochs.
@@ -3066,7 +3121,14 @@ fn check_cached_witness(node: &ReachabilityNode, cached: &CachedSubtreeSummary) 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_entity_page_graph_incremental<LookupCached, OnCachedHit, ReadBlock, VisitPage, VisitValue>(
+fn walk_entity_page_graph_incremental<
+    LookupCached,
+    OnCachedHit,
+    ReadBlock,
+    VisitPage,
+    VisitValue,
+    OnSubtreeClosed,
+>(
     start: ReachabilityNode,
     visits: &mut EntityPageVisits,
     batching: &mut LeafBatching<'_>,
@@ -3075,9 +3137,11 @@ fn walk_entity_page_graph_incremental<LookupCached, OnCachedHit, ReadBlock, Visi
     read_block: &mut ReadBlock,
     visit_page: &mut VisitPage,
     visit_value: &mut VisitValue,
+    on_subtree_closed: &mut OnSubtreeClosed,
     walked_pages: &mut usize,
     cross_epoch_skipped_pages: &mut u64,
     built_subtrees: &mut Vec<BuiltSubtreeSummary>,
+    subtree_remaining: &mut Vec<usize>,
     internal_drafts: &mut Vec<InternalNodeDraft>,
 ) -> io::Result<()>
 where
@@ -3086,6 +3150,7 @@ where
     ReadBlock: FnMut(BlockId) -> io::Result<Vec<u8>>,
     VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
     VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+    OnSubtreeClosed: FnMut(usize, &BuiltSubtreeSummary) -> io::Result<()>,
 {
     visits.walks += 1;
     let mut pending: Vec<(ReachabilityNode, Option<u32>, Option<usize>, Option<usize>)> =
@@ -3109,6 +3174,25 @@ where
 
     loop {
         visits.close_finished(pending.len(), tally)?;
+        if deferred.len() >= crate::backup_gc::IDS_PER_RUN {
+            expand_deferred_leaves_incremental(
+                &mut deferred,
+                &mut leaf_keys,
+                &path,
+                batching,
+                visits,
+                &mut deferred_tally,
+                &mut metrics,
+                &mut pending,
+                visit_page,
+                visit_value,
+                on_subtree_closed,
+                walked_pages,
+                built_subtrees,
+                subtree_remaining,
+            )?;
+            continue;
+        }
         let Some((node, parent, mut owner_subtree, parent_internal)) = pending.pop() else {
             if !deferred.is_empty() {
                 expand_deferred_leaves_incremental(
@@ -3122,8 +3206,10 @@ where
                     &mut pending,
                     visit_page,
                     visit_value,
+                    on_subtree_closed,
                     walked_pages,
                     built_subtrees,
+                    subtree_remaining,
                 )?;
                 continue;
             }
@@ -3142,19 +3228,29 @@ where
                 &mut pending,
                 visit_page,
                 visit_value,
+                on_subtree_closed,
                 walked_pages,
                 built_subtrees,
+                subtree_remaining,
             )?;
         }
 
         let first_walk = match visits.admit(&node, &mut tally)? {
             Some(first_walk) => first_walk,
             None => {
-                if let Some(sid) = owner_subtree {
-                    built_subtrees[sid].complete_for_cache = false;
-                }
                 if let Some(pid) = parent_internal {
                     internal_drafts[pid].complete_for_cache = false;
+                }
+                if let Some(sid) = owner_subtree {
+                    built_subtrees[sid].complete_for_cache = false;
+                    finish_subtree_unit(
+                        sid,
+                        1,
+                        0,
+                        built_subtrees,
+                        subtree_remaining,
+                        on_subtree_closed,
+                    )?;
                 }
                 continue;
             }
@@ -3215,6 +3311,7 @@ where
                     },
                     complete_for_cache: true,
                 });
+                subtree_remaining.push(1);
                 owner_subtree = Some(sid);
                 if let Some(pid) = parent_internal {
                     internal_drafts[pid]
@@ -3252,6 +3349,7 @@ where
         let discover = node.discover_persistent_roots;
         let mut child_internal: Option<usize> = None;
         let mut inline_leaf_sid: Option<usize> = None;
+        let mut started_subtree_here = false;
         if !encoded.starts_with(ROOT_DIRECTORY_MAGIC) {
             let (level, first_key, last_key) = decode_page_bounds(&encoded)?;
             if node.expected_level.is_none() {
@@ -3274,6 +3372,8 @@ where
                         },
                         complete_for_cache: true,
                     });
+                    subtree_remaining.push(0);
+                    started_subtree_here = true;
                     owner_subtree = Some(sid);
                     if level == 0 {
                         inline_leaf_sid = Some(sid);
@@ -3322,6 +3422,7 @@ where
             Some(index)
         };
         let mut node_tally = PinCatalogTally::default();
+        let mut pushed_page_children = 0_usize;
         expand_entity_graph_node(
             &node,
             &encoded,
@@ -3336,6 +3437,7 @@ where
             |reference| {
                 match reference {
                     EntityGraphReference::Page(child) => {
+                        pushed_page_children += 1;
                         pending.push((child, reached_from, owner_subtree, child_internal))
                     }
                     EntityGraphReference::Root(root) => {
@@ -3364,6 +3466,16 @@ where
             visit_page(owner_subtree, node.block_id, &encoded)?;
         }
         visits.walked(&node, frontier_below, tally_before);
+        if let Some(sid) = owner_subtree {
+            finish_subtree_unit(
+                sid,
+                usize::from(!started_subtree_here),
+                pushed_page_children,
+                built_subtrees,
+                subtree_remaining,
+                on_subtree_closed,
+            )?;
+        }
         note_reachability_page(&mut metrics, pending.len(), encoded.len())?;
     }
 
@@ -3373,7 +3485,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_deferred_leaves_incremental<VisitPage, VisitValue>(
+fn expand_deferred_leaves_incremental<VisitPage, VisitValue, OnSubtreeClosed>(
     deferred: &mut Vec<IncrementalDeferredLeaf>,
     leaf_keys: &mut LeafKeys,
     path: &[(BlockId, Option<u32>)],
@@ -3384,17 +3496,21 @@ fn expand_deferred_leaves_incremental<VisitPage, VisitValue>(
     pending: &mut Vec<(ReachabilityNode, Option<u32>, Option<usize>, Option<usize>)>,
     visit_page: &mut VisitPage,
     visit_value: &mut VisitValue,
+    on_subtree_closed: &mut OnSubtreeClosed,
     walked_pages: &mut usize,
     built_subtrees: &mut [BuiltSubtreeSummary],
+    subtree_remaining: &mut [usize],
 ) -> io::Result<()>
 where
     VisitPage: FnMut(Option<usize>, BlockId, &[u8]) -> io::Result<()>,
     VisitValue: FnMut(Option<usize>, &EntityKey, &[u8]) -> io::Result<()>,
+    OnSubtreeClosed: FnMut(usize, &BuiltSubtreeSummary) -> io::Result<()>,
 {
     let mut leaves = std::mem::take(deferred);
     leaves.sort_unstable_by_key(|leaf| leaf.block_id);
     let ids: Vec<BlockId> = leaves.iter().map(|leaf| leaf.block_id).collect();
     let mut expanded = vec![false; ids.len()];
+    let mut newly_closed: Vec<usize> = Vec::new();
     let keys: &LeafKeys = &*leaf_keys;
     (batching.read)(&ids, &mut |id, encoded| {
         let position = ids
@@ -3425,6 +3541,7 @@ where
             discover_persistent_roots: discover,
         };
         let mut leaf_tally = PinCatalogTally::default();
+        let mut pushed_page_children = 0_usize;
         expand_entity_graph_node(
             &node,
             &encoded,
@@ -3439,6 +3556,7 @@ where
             |reference| {
                 match reference {
                     EntityGraphReference::Page(child) => {
+                        pushed_page_children += 1;
                         pending.push((child, leaf.parent, owner_subtree, None))
                     }
                     EntityGraphReference::Root(root) => {
@@ -3461,6 +3579,14 @@ where
             if !leaf_tally.is_empty() {
                 built_subtrees[sid].summary.pin_tally.join(leaf_tally)?;
             }
+            let remaining = subtree_remaining[sid]
+                .checked_sub(1)
+                .and_then(|value| value.checked_add(pushed_page_children))
+                .ok_or_else(|| invalid_data("entity subtree closure count overflow"))?;
+            subtree_remaining[sid] = remaining;
+            if remaining == 0 {
+                newly_closed.push(sid);
+            }
         }
         deferred_tally.join(leaf_tally)?;
         let leaf_path = std::iter::successors(leaf.parent, |&index| path[index as usize].1)
@@ -3476,7 +3602,12 @@ where
         return Err(invalid_data("entity leaf batch skipped a block"));
     }
     leaf_keys.clear();
-    (batching.expanded)()
+    (batching.expanded)()?;
+    for sid in newly_closed {
+        dedup_discovered_roots(&mut built_subtrees[sid].summary.discovered_roots);
+        on_subtree_closed(sid, &built_subtrees[sid])?;
+    }
+    Ok(())
 }
 
 fn note_reachability_page(

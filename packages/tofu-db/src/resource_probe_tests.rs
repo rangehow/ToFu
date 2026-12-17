@@ -181,7 +181,9 @@ fn hot_data_cache_budgets_scale_with_headroom_and_floor_at_lean() {
     assert_eq!(moderate.block_cache_bytes, 512 * MIB as usize);
     assert_eq!(moderate.entity_page_cache_bytes, 256 * MIB as usize);
 
-    // Larger hosts keep scaling instead of plateauing at 2/1 GiB.
+    // Larger hosts clamp to the hardware-independent retention ceilings (1 GiB
+    // payload blocks, 512 MiB entity pages) instead of duplicating tens of GiB
+    // into anonymous heap instead of letting the OS page cache hold it.
     let roomy = probed(
         LaunchResourceSnapshot {
             logical_cpus: Some(64),
@@ -191,8 +193,8 @@ fn hot_data_cache_budgets_scale_with_headroom_and_floor_at_lean() {
         },
         None,
     );
-    assert_eq!(roomy.block_cache_bytes, 4096 * MIB as usize);
-    assert_eq!(roomy.entity_page_cache_bytes, 2048 * MIB as usize);
+    assert_eq!(roomy.block_cache_bytes, MAX_BLOCK_CACHE_BYTES);
+    assert_eq!(roomy.entity_page_cache_bytes, MAX_PAGE_CACHE_BYTES);
     let larger = probed(
         LaunchResourceSnapshot {
             memory_headroom_bytes: Some(128 * 1024 * MIB),
@@ -200,10 +202,72 @@ fn hot_data_cache_budgets_scale_with_headroom_and_floor_at_lean() {
         },
         None,
     );
-    assert_eq!(larger.block_cache_bytes, roomy.block_cache_bytes * 2);
+    assert_eq!(larger.block_cache_bytes, MAX_BLOCK_CACHE_BYTES);
+    assert_eq!(larger.entity_page_cache_bytes, MAX_PAGE_CACHE_BYTES);
+}
+
+#[test]
+fn one_terabyte_headroom_bounds_retention_ceilings_while_honoring_overrides() {
+    let one_tib = 1024 * 1024 * MIB;
+    let snapshot = LaunchResourceSnapshot {
+        logical_cpus: Some(128),
+        memory_capacity_bytes: Some(one_tib),
+        memory_headroom_bytes: Some(one_tib),
+        volume_free_bytes: Some(4 * one_tib),
+    };
+    let budget = probed(snapshot, Some(VolumeClass::Local));
+    assert!(!budget.used_lean_fallback);
+    assert_eq!(budget.block_cache_bytes, 1024 * MIB as usize);
+    assert_eq!(budget.entity_page_cache_bytes, 512 * MIB as usize);
+    assert_eq!(budget.payload_segment_cache_bytes, 512 * MIB as usize);
     assert_eq!(
-        larger.entity_page_cache_bytes,
-        roomy.entity_page_cache_bytes * 2
+        budget.overlay_budget_bytes,
+        crate::entity::OVERLAY_BUDGET_BYTES_MAX
+    );
+    let combined_retention = budget.block_cache_bytes
+        + budget.entity_page_cache_bytes
+        + budget.payload_segment_cache_bytes
+        + budget.overlay_budget_bytes
+        + budget.resident_projections_max_bytes;
+    assert_eq!(combined_retention, 2560 * MIB as usize);
+
+    // Explicit overrides may still raise evict-only caches above the probed
+    // ceiling, bounded by their documented headroom / structural clamps.
+    let raised = DaemonResourceBudget::derive(
+        snapshot,
+        Some(VolumeClass::Local),
+        &ResourceOverrides {
+            block_cache_mib: Some("4096".to_owned()),
+            page_cache_mib: Some("2048".to_owned()),
+            payload_segment_cache_bytes: Some((2048 * MIB).to_string()),
+            ..ResourceOverrides::default()
+        },
+    );
+    assert_eq!(raised.block_cache_bytes, 4096 * MIB as usize);
+    assert_eq!(raised.entity_page_cache_bytes, 2048 * MIB as usize);
+    assert_eq!(raised.payload_segment_cache_bytes, 2048 * MIB as usize);
+
+    let excessive = DaemonResourceBudget::derive(
+        snapshot,
+        Some(VolumeClass::Local),
+        &ResourceOverrides {
+            block_cache_mib: Some((one_tib / MIB).to_string()),
+            page_cache_mib: Some((one_tib / MIB).to_string()),
+            payload_segment_cache_bytes: Some(one_tib.to_string()),
+            ..ResourceOverrides::default()
+        },
+    );
+    assert_eq!(
+        excessive.block_cache_bytes,
+        (one_tib / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR) as usize
+    );
+    assert_eq!(
+        excessive.entity_page_cache_bytes,
+        (one_tib / HOT_CACHE_OVERRIDE_HEADROOM_DIVISOR) as usize
+    );
+    assert_eq!(
+        excessive.payload_segment_cache_bytes,
+        crate::payload_segment::MAX_SEGMENT_CACHE_BUDGET_BYTES
     );
 }
 
@@ -258,7 +322,10 @@ fn write_path_budgets_derive_from_probe_volume_class_and_floors() {
         crate::entity::OVERLAY_BUDGET_BYTES_MAX
     );
     assert_eq!(roomy.checkpoint_materialize_batch_bytes, 32 * MIB);
-    assert_eq!(roomy.payload_segment_cache_bytes, 1024 * MIB as usize);
+    assert_eq!(
+        roomy.payload_segment_cache_bytes,
+        MAX_PAYLOAD_SEGMENT_CACHE_PROBED_BYTES
+    );
 
     // The watermark derives from the WAL rotation geometry by
     // construction, clamped to keep ≥4 MiB under the hard ceiling.

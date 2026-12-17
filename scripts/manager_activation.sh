@@ -532,13 +532,34 @@ function census() {
   verdict.runningExe = image.procExePath || image.argvPath;
   verdict.evidence = evidence;
 
-  if (authoritative === published.sha256) {
+  const servingImage =
+    verdict.healthReachable
+    && verdict.servingPid === targetPid
+    && verdict.servingImage
+    && typeof verdict.servingImage === "object"
+    && verdict.servingImage.known === true
+      ? verdict.servingImage
+      : null;
+  const servingImagePublished = servingImage ? servingImage.published === true : true;
+  verdict.checks.servingImagePublished = servingImage ? servingImage.published === true : null;
+
+  if (authoritative === published.sha256 && servingImagePublished) {
     verdict.active = true;
     verdict.reason = "active";
     verdict.activation = "active";
     verdict.detail =
       `published manager ${published.sha256.slice(0, 12)} is executing as pid ${targetPid} `
       + `(evidence: ${evidence})`;
+  } else if (authoritative === published.sha256) {
+    const imageDesc = servingImage.path
+      ? `${servingImage.path} (${servingImage.pathClass || "unpublished"})`
+      : (servingImage.pathClass || "an unpublished image");
+    verdict.reason = "stale";
+    verdict.activation = "stale";
+    verdict.detail =
+      `pid ${targetPid} executes ${authoritative.slice(0, 12)} matching the published digest, `
+      + `but its serving image is not published (published=${String(servingImage.published)}, `
+      + `${imageDesc}; evidence: ${evidence}; ${argvNote})`;
   } else {
     verdict.reason = "stale";
     verdict.activation = "stale";

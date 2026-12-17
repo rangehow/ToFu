@@ -1630,6 +1630,73 @@ pub fn bib_keys(bib: &str) -> HashSet<String> {
     keys
 }
 
+pub struct OpeningFigure {
+    pub tex: String,
+    pub caption: String,
+    pub wide: bool,
+}
+
+/// Resolve the same visual at outline and render time. In particular, a
+/// malformed diagram must never leave a dangling label in the draft prompt.
+pub fn opening_figure(outline: &Value, brief: &Value) -> Result<Option<OpeningFigure>, String> {
+    use super::figures;
+    let spec = &outline["figure1_spec"];
+    if spec.is_null() {
+        return nonblank(outline, "opening_rationale")
+            .map(|_| None)
+            .ok_or_else(|| {
+                "Supply an opening visual or explain the text-first opening".to_string()
+            });
+    }
+    let caption =
+        nonblank(outline, "figure1_caption").ok_or("The opening visual needs a caption")?;
+    // Put adjacent array elements on separate lines so their separator is
+    // never consumed as a thousands separator by the prose number scanner.
+    let missing = unsourced_numbers(
+        &format!("{spec:#}\n{caption}"),
+        &[brief["sources_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()],
+    );
+    if !missing.is_empty() {
+        return Err(format!(
+            "Unsourced numbers in opening visual or caption: {missing:?}"
+        ));
+    }
+    let (tex, wide) = match spec["kind"].as_str() {
+        Some("paradigm_contrast" | "contrast") => {
+            let parsed = serde_json::from_value(spec.clone())
+                .map_err(|e| format!("Opening contrast: {e}"))?;
+            (figures::render_opening_contrast(&parsed)?, false)
+        }
+        Some("bar") => {
+            let chart: figures::BarChartSpec = serde_json::from_value(spec.clone())
+                .map_err(|e| format!("Opening bar chart: {e}"))?;
+            if chart.ylabel.trim().is_empty()
+                || chart.categories.is_empty()
+                || chart.series.is_empty()
+                || chart.categories.iter().any(|s| s.trim().is_empty())
+                || chart
+                    .series
+                    .iter()
+                    .any(|s| s.name.trim().is_empty() || s.values.len() != chart.categories.len())
+            {
+                return Err(
+                    "Opening bar chart needs named categories, axis and complete series".into(),
+                );
+            }
+            (figures::render_bar_chart_tex(&chart), true)
+        }
+        _ => return Err("Use paradigm_contrast, bar or an explicit text-first opening".into()),
+    };
+    Ok(Some(OpeningFigure {
+        tex,
+        caption: figures::tex_escape_math_aware(caption),
+        wide,
+    }))
+}
+
 /// Outline gate: required sections present in order, distinct takeaways.
 pub fn outline_errors(outline: &Value) -> Vec<String> {
     let mut errors = Vec::new();
@@ -1650,7 +1717,11 @@ pub fn outline_errors(outline: &Value) -> Vec<String> {
         }
     }
     let mut takeaways: HashSet<String> = HashSet::new();
+    let mut seen_ids = HashSet::new();
     for (index, section) in sections.iter().enumerate() {
+        if ids[index].trim().is_empty() || !seen_ids.insert(&ids[index]) {
+            errors.push(format!("section {index} needs a unique identifier"));
+        }
         let takeaway = section["takeaway"].as_str().unwrap_or("").trim();
         if takeaway.is_empty() {
             errors.push(format!("section {} has no reader takeaway", ids[index]));
@@ -1699,6 +1770,93 @@ fn complete_quote(source: &str, text: &str, numbers: &[std::ops::Range<usize>]) 
 
 fn nonblank<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
     row[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Reconstruct identities from the retrieval snapshot, never the model.
+/// A title-only hit can stay unknown. A survey quote must identify its work.
+pub fn ground_positions(neighbors: &[Value], survey: &str, reply: &Value) -> Value {
+    let mut errors = Vec::new();
+    let mut positions = BTreeMap::new();
+    let index = |value: &Value| value.as_u64().and_then(|i| usize::try_from(i).ok());
+    for row in reply["positions"].as_array().into_iter().flatten() {
+        let Some(i) = index(&row["neighbor"]).filter(|&i| i < neighbors.len()) else {
+            errors.push("position needs a valid zero-based neighbor index".into());
+            continue;
+        };
+        let paper = &neighbors[i];
+        if positions.contains_key(&i) {
+            errors.push(format!("duplicate neighbor {i}"));
+            continue;
+        }
+        let mut position = json!({"neighbor":i, "title":paper["title"],
+            "arxiv_id":paper["arxiv_id"],"bib_key":paper["bib_key"],"delta_clear":false});
+        let quote = nonblank(row, "quote");
+        if let Some(quote) = quote {
+            let mut content = quote.to_owned();
+            for key in ["title", "arxiv_id", "bib_key"] {
+                if let Some(id) = nonblank(paper, key) {
+                    content = content.replace(id, "");
+                }
+            }
+            if !content.contains(char::is_alphanumeric) {
+                errors.push(format!("neighbor {i} needs evidence beyond its identity"));
+                continue;
+            }
+            let source = if nonblank(paper, "summary").is_some_and(|s| s.contains(quote)) {
+                "summary"
+            } else if survey.contains(quote)
+                && ["arxiv_id", "bib_key", "title"]
+                    .iter()
+                    .filter_map(|k| nonblank(paper, k))
+                    .any(|id| {
+                        quote.match_indices(id).any(|(offset, _)| {
+                            let boundary = |c: char| c.is_alphanumeric() || c == '_';
+                            !quote[..offset].ends_with(boundary)
+                                && !quote[offset + id.len()..].starts_with(boundary)
+                        })
+                    })
+            {
+                "survey"
+            } else {
+                errors.push(format!("neighbor {i} needs a literal summary quote or a survey span identifying that work"));
+                continue;
+            };
+            position["source"] = json!(source);
+            position["quote"] = json!(quote);
+            for field in ["they_do", "shared_assumption", "we_add"] {
+                position[field] = json!(nonblank(row, field));
+            }
+        }
+        match row["delta_clear"].as_bool() {
+            Some(true)
+                if quote.is_some()
+                    && ["they_do", "shared_assumption", "we_add"]
+                        .iter()
+                        .all(|key| nonblank(row, key).is_some())
+                    && position["they_do"] != position["we_add"] =>
+            {
+                position["delta_clear"] = json!(true);
+            }
+            Some(false) => (),
+            _ => errors.push(format!(
+                "neighbor {i} needs an evidenced comparison or delta_clear=false"
+            )),
+        }
+        positions.insert(i, position);
+    }
+    for i in 0..neighbors.len() {
+        if !positions.contains_key(&i) {
+            errors.push(format!("missing neighbor {i}"));
+        }
+    }
+    let closest = index(&reply["closest"]);
+    if !closest
+        .and_then(|i| positions.get(&i))
+        .is_some_and(|p| p["delta_clear"] == true)
+    {
+        errors.push("no grounded mechanism difference for the closest neighbor".into());
+    }
+    json!({"positions":positions.into_values().collect::<Vec<_>>(),"closest":closest,"errors":errors})
 }
 
 /// Only literal source spans enter the dossier. A bibliography is metadata.
@@ -1944,6 +2102,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
     static RE_BIB_ERR: OnceLock<Regex> = OnceLock::new();
     static RE_BODY_END: OnceLock<Regex> = OnceLock::new();
+    static RE_OVERVIEW: OnceLock<Regex> = OnceLock::new();
     static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
     static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
@@ -2098,6 +2257,17 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
 
     let body_pages =
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
+    let overview_page = aux_text.and_then(|aux| {
+        RE_OVERVIEW
+            .get_or_init(|| {
+                Regex::new(r"(?m)^\\newlabel\{fig:overview\}\{\{[^}]*\}\{(\d+)\}").unwrap()
+            })
+            .captures(aux)?
+            .get(1)?
+            .as_str()
+            .parse::<u64>()
+            .ok()
+    });
 
     let clean = overfull.is_empty()
         && float_too_large.is_empty()
@@ -2122,6 +2292,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "undefined_citations": undef_cites,
         "bibtex_errors": bib_errors,
         "body_pages": body_pages,
+        "overview_page": overview_page,
     })
 }
 
@@ -2198,6 +2369,70 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opening_visual_checks_adjacent_array_measurements_individually() {
+        let mut plan = json!({"figure1_spec":{"kind":"bar","categories":["A","B"],
+            "series":[{"name":"Model","values":[71.5,83.9]}],"ylabel":"Accuracy (%)",
+            "title":"Performance (%)"},"figure1_caption":"Paired measurements."});
+        let brief = json!({"sources_text":"A scored 71.5% and B scored 83.9%."});
+        assert!(opening_figure(&plan, &brief).unwrap().unwrap().wide);
+        plan["figure1_spec"]["series"][0]["values"][1] = json!(92.7);
+        assert!(opening_figure(&plan, &brief)
+            .err()
+            .unwrap()
+            .contains("92.7"));
+    }
+
+    #[test]
+    fn novelty_requires_a_grounded_difference_from_the_actual_closest_neighbor() {
+        let neighbors = vec![
+            json!({"title":"Cache","summary":"Evict by recency."}),
+            json!({"title":"Pool","bib_key":"pool24"}),
+        ];
+        let survey = "pool24 pools tokens before retrieval.";
+        let mut reply = json!({"closest":0, "positions":[
+            {"neighbor":0,"quote":"Evict by recency.","they_do":"recency eviction","we_add":"merge by key","shared_assumption":"finite cache","delta_clear":true},
+            {"neighbor":1,"quote":survey,"they_do":"pool first","we_add":"merge on demand","shared_assumption":"bounded storage","delta_clear":true}
+        ]});
+        let audit = ground_positions(&neighbors, survey, &reply);
+        assert_eq!(audit["errors"], json!([]));
+        assert_eq!(audit["positions"][0]["title"], "Cache");
+        assert_eq!(audit["positions"][1]["source"], "survey");
+        for bad in [
+            json!({"delta_clear":true}),
+            json!({"closest":1,"positions":[]}),
+        ] {
+            assert_ne!(
+                ground_positions(&neighbors, survey, &bad)["errors"],
+                json!([])
+            );
+        }
+        for (key, value) in [
+            ("neighbor", json!(1)),
+            ("quote", json!(survey)),
+            ("delta_clear", json!(false)),
+            ("we_add", json!("")),
+        ] {
+            let mut bad = reply.clone();
+            bad["positions"][0][key] = value;
+            assert_ne!(
+                ground_positions(&neighbors, survey, &bad)["errors"],
+                json!([]),
+                "{key}"
+            );
+        }
+        reply["positions"][1]["quote"] = json!("pool24");
+        assert_ne!(
+            ground_positions(&neighbors, survey, &reply)["errors"],
+            json!([])
+        );
+        reply["positions"][1]["quote"] = json!("pools tokens");
+        assert_ne!(
+            ground_positions(&neighbors, survey, &reply)["errors"],
+            json!([])
+        );
+    }
+
     #[test]
     fn evidence_uses_only_linked_results_and_routes_gaps_to_experiments() {
         let facts = json!([
@@ -2433,7 +2668,7 @@ Latency is 12.3 ms.
                    )\n\
                    LaTeX Warning: Reference `fig:missing' on page 3 undefined.\n\
                    Package natbib Warning: Citation `ghost2025' on page 4 undefined.\n)";
-        let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{9}{Conclusion}{section.5}{}}\n";
+        let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{9}{Conclusion}{section.5}{}}\n\\newlabel{fig:overview}{{1}{2}{A}{figure.1}{}}";
         let parsed = parse_compile_logs(log, Some(aux), None);
         assert_eq!(parsed["clean"], false);
         assert_eq!(parsed["overfull_count"], 1);
@@ -2441,6 +2676,8 @@ Latency is 12.3 ms.
         assert_eq!(parsed["undefined_references"], json!(["fig:missing"]));
         assert_eq!(parsed["undefined_citations"], json!(["ghost2025"]));
         assert_eq!(parsed["body_pages"], 9);
+        assert_eq!(parsed["overview_page"], 2);
+        assert!(parse_compile_logs("", None, None)["overview_page"].is_null());
     }
 
     #[test]

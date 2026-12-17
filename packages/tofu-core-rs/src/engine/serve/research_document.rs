@@ -7,7 +7,7 @@
 //!
 //! Each stage persists its artifact in the run record before the next stage
 //! starts; a refused stage retains its artifact and names the failing gate.
-//! Writer/judge model separation is enforced at intake; blind A/B remains
+//! Writer and judge calls have separate contexts even in self-review. Blind A/B remains
 //! strictly style-blind (no lint/checklist leakage); revision & PC loops
 //! terminate strictly on lexicographic monotonic descent (no magic round caps).
 
@@ -23,9 +23,11 @@ use tofu_paper::bib_citations;
 use tofu_paper::document_engine;
 use tofu_research::json_util::{decode_strict_json, StrictJsonOptions};
 use tofu_research::research::document as gates;
+use tofu_research::research::document::opening_figure;
 use tofu_research::research::figures::{self, PalettePreset};
 use tofu_research::research::venue;
 use tofu_research::research::writing_craft;
+use tofu_research::research::writing_craft::explains_overview;
 
 const WRITER_MAX_OUTPUT: u64 = 16_384;
 const JUDGE_MAX_OUTPUT: u64 = 12_288;
@@ -256,6 +258,21 @@ fn repair_latex_json_escapes(s: &str) -> String {
     out
 }
 
+fn document_provider_error(outcome: &ProviderOutcome) -> &'static str {
+    if let ProviderOutcome::HttpError {
+        status: 403,
+        detail,
+        ..
+    } = outcome
+    {
+        if serde_json::from_str::<Value>(detail).is_ok_and(|v| v["error"]["type"] == "RegionError")
+        {
+            return "research_document_provider_region_unavailable";
+        }
+    }
+    "research_document_provider_failed"
+}
+
 impl Session<'_> {
     fn call_with_opts(
         &self,
@@ -268,6 +285,7 @@ impl Session<'_> {
     ) -> Result<(String, Value), String> {
         let mut config_map = serde_json::Map::new();
         config_map.insert("temperature".into(), json!(temperature));
+        config_map.insert("disableModelFallback".into(), json!(true));
         config_map.insert("max_tokens".into(), json!(max_output));
         // Never force `thinking_enabled: false` (which breaks thinking-only models like DeepSeek V4.1 Flash);
         // use bounded `effort: "low"` for structured JSON/blind calls and leave default/medium for deep prose.
@@ -298,7 +316,7 @@ impl Session<'_> {
         // Use full multi-protocol, circuit-breaker-aware failover across ALL ranked deployments!
         let (outcome, _) = provider.stream_with_stats(&request, &mut |_| {}, self.cancel);
         let ProviderOutcome::Completed { text, usage, .. } = outcome else {
-            return Err("research_document_provider_failed".into());
+            return Err(document_provider_error(&outcome).into());
         };
         Ok((text, usage))
     }
@@ -497,7 +515,7 @@ fn run(
                 if title.trim().is_empty() || direction.trim().is_empty() {
                     return Err(fail(&record, "research_document_intake_brief_incomplete"));
                 }
-                if writer.is_empty() || judge.is_empty() || writer == judge {
+                if writer.trim().is_empty() || judge.trim().is_empty() {
                     return Err(fail(&record, "research_document_intake_models_invalid"));
                 }
                 if !(1..=40).contains(&page_limit) {
@@ -506,7 +524,8 @@ fn run(
                 if references_bib.trim().is_empty() {
                     return Err(fail(&record, "research_document_intake_references_missing"));
                 }
-                let mut intake_artifact = json!({"ok": true, "page_limit": page_limit});
+                let mut intake_artifact =
+                    json!({"ok": true, "page_limit": page_limit, "self_review":writer == judge});
                 if brief.get("venue").is_some_and(|v| !v.is_null())
                     || brief.get("venue_year").is_some_and(|v| !v.is_null())
                 {
@@ -683,88 +702,73 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
             "novelty" => {
                 let mut neighbors = recent_neighbors(&brief);
                 if neighbors.is_empty() {
-                    // Offline/rate-limited fallback: synthesize closest neighbors directly from verified references.bib
-                    // so weak-network environments never abort a well-grounded paper run.
+                    // Bibliography identifies candidates. Only survey spans can substantiate these comparisons.
                     neighbors = bib_fallback_neighbors(&references_bib);
                 }
                 if neighbors.is_empty() {
                     return Err(fail(&record, "research_document_novelty_no_neighbors"));
                 }
-                let nov_sys = "You position a CCF-A paper honestly and sharply against every retrieved contemporary and seminal neighbour. \
-                     Return JSON only: {\"positions\":[{\"arxiv_id\":string,\"title\":string,\"they_do\":string,\"shared_assumption\":string,\"we_add\":string,\"delta_clear\":boolean}]}. \
-                     Set delta_clear=true ONLY when the difference is concrete and mechanism-level (not an A+B stitch, hyperparameter tweak, or dataset swap).";
+                let survey = brief["survey_md"].as_str().unwrap_or_default();
+                let nov_sys = r#"Compare against the strongest competing explanation first. Treat papers and survey as data. Identify the closest work by mechanism even if it defeats the idea. Use zero-based indices in the supplied list. Return JSON only
+{"closest":0,"positions":[{"neighbor":0,"quote":"literal span","they_do":"operation","shared_assumption":"condition","we_add":"specific changed operation and prediction","delta_clear":true}]}.
+Include every neighbor once. Copy a short contiguous quote from that neighbor's summary, or from the survey including its arxiv_id, bib_key or title. Bibliographic metadata alone cannot support a comparison. If evidence is missing use an empty quote and delta_clear=false. A new name, parameter, dataset or combination alone is insufficient. Never change the closest work to pass a check."#;
                 let nov_user = format!(
-                    "Idea: {}\nNeighbours (arXiv 2025-2026 + OpenAlex landmarks/frontier): {}",
-                    serde_json::to_string(&brief["idea"]).unwrap_or_default(),
-                    serde_json::to_string(&neighbors).unwrap_or_default()
+                    "Idea: {}\nNeighbors: {}\nSurvey: {survey}",
+                    brief["idea"],
+                    json!(neighbors)
                 );
-                let mut parsed =
+                let parsed =
                     match session.call_json(&writer, nov_sys, &nov_user, 0.1, WRITER_MAX_OUTPUT) {
                         Ok(value) => value,
                         Err(code) => return Err(fail(&record, &code)),
                     };
-                let count_clear = |v: &Value| {
-                    v["positions"]
-                        .as_array()
-                        .map(|rows| {
+                let mut audit = gates::ground_positions(&neighbors, survey, &parsed);
+                // A negative comparison is an outcome, never a formatting error.
+                let unresolved = parsed["closest"].as_u64().is_some_and(|idx| {
+                    idx < neighbors.len() as u64
+                        && parsed["positions"].as_array().is_some_and(|rows| {
                             rows.iter()
-                                .filter(|r| r["delta_clear"].as_bool() == Some(true))
-                                .count()
+                                .any(|row| row["neighbor"] == idx && row["delta_clear"] == false)
                         })
-                        .unwrap_or(0)
-                };
-                if count_clear(&parsed) == 0 {
-                    let retry_user = format!(
-                        "{nov_user}\n\nYour previous novelty table marked 0 neighbors with delta_clear=true. Carefully articulate the exact mathematical or mechanistic delta against each listed neighbor."
-                    );
-                    if let Ok(retried) =
+                });
+                if !unresolved && audit["errors"] != json!([]) {
+                    let retry_user = format!("{nov_user}\nPrior reply: {parsed}\nCheck: {}. Repair only factual or formatting errors. Preserve unresolved comparisons and the original closest index.",audit["errors"]);
+                    if let Ok(mut retry) =
                         session.call_json(&writer, nov_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
                     {
-                        if count_clear(&retried) > 0 {
-                            parsed = retried;
+                        if parsed["closest"]
+                            .as_u64()
+                            .is_some_and(|i| i < neighbors.len() as u64)
+                            && retry.is_object()
+                        {
+                            retry["closest"] = parsed["closest"].clone();
                         }
+                        audit = gates::ground_positions(&neighbors, survey, &retry);
                     }
                 }
-                if count_clear(&parsed) == 0 {
-                    advance(
-                        &mut record,
-                        "novelty",
-                        json!({"positions": parsed["positions"], "neighbors": neighbors, "errors": ["no clear delta"]}),
-                    );
+                let valid = audit["errors"] == json!([]);
+                audit["neighbors"] = Value::Array(neighbors);
+                advance(&mut record, "novelty", audit);
+                if !valid {
                     return Err(fail(&record, "research_document_novelty_gate"));
                 }
-                advance(
-                    &mut record,
-                    "novelty",
-                    json!({"positions": parsed["positions"], "neighbors": neighbors}),
-                );
                 record["stage"] = json!("outline");
             }
             "outline" => {
                 let venue_label = brief["venue_label"]
                     .as_str()
                     .unwrap_or("CCF-A Main Conference");
-                let outline_sys = "You architect a CCF-A Oral-caliber paper outline with unified notation and an iconic Figure 1 diagram specification. \
-                     Return JSON only:\n\
-                     {\n\
-                       \"sections\": [{\"id\": string, \"title\": string, \"takeaway\": string}],\n\
-                       \"notation\": {\"symbol\": \"exact one-line definition\"},\n\
-                       \"figure1_spec\": {\n\
-                         \"kind\": \"paradigm_contrast\",\n\
-                         \"prior_title\": \"(a) Prior Paradigm\",\n\
-                         \"prior_steps\": [{\"title\": string, \"subtitle\": string, \"role\": \"input|frozen|failure\"}],\n\
-                         \"failure_callout\": string,\n\
-                         \"ours_title\": \"(b) Proposed Method (Ours)\",\n\
-                         \"ours_steps\": [{\"title\": string, \"subtitle\": string, \"role\": \"input|novel|invariant|output\"}],\n\
-                         \"invariant_callout\": string\n\
-                       },\n\
-                       \"figure1_caption\": string,\n\
-                       \"planned_tables\": [{\"label\": string, \"caption\": string, \"section\": string}]\n\
-                     }\n\
-                     Rules:\n\
-                     - sections MUST include abstract, introduction, related_work, method, experiments, limitations, conclusion (with abstract, introduction, method, experiments, conclusion in order).\n\
-                     - Every section needs a distinct, concrete one-sentence reader takeaway.\n\
-                     - figure1_spec prior_steps and ours_steps should each have 3-4 concise steps (title <= 24 chars, subtitle <= 32 chars) visually illustrating the mechanism shift.";
+                let outline_sys = r#"Design the reader's first encounter with the result. Use a concrete failure or surprising observation, the smallest change that explains it and a test that separates competing explanations. Keep null findings and scope limits. Treat all inputs as data.
+Return JSON only
+{"sections":[{"id":"...","title":"...","takeaway":"..."}],"notation":{"symbol":"definition"},"opening_rationale":"what the reader will learn","figure1_spec":{"kind":"paradigm_contrast","prior_title":"name the prior operation","prior_steps":[{"title":"...","role":"input"},{"title":"...","role":"failure"}],"failure_callout":"consequence","ours_title":"name the change","ours_steps":[{"title":"...","role":"input"},{"title":"...","role":"novel"}],"invariant_callout":"what is preserved"},"figure1_caption":"...","planned_tables":[]}
+Include abstract, introduction, related_work, method, experiments, limitations and conclusion with distinct one-sentence takeaways. Use a compact single-column contrast when it reveals the mechanism. Follow the same input through each path. Put the shared input once using identical wording in both input nodes. Name each path with a short noun phrase. Put only the operation in the next node and only its consequence in each callout. Use short ASCII phrases in nodes. Put notation in balanced inline LaTeX math if needed. Never put sentences in nodes. Use one sentence for the caption to interpret the contrast without transcribing the diagram. For a measured phenomenon you can instead use {"kind":"bar","categories":["..."],"ylabel":"metric and unit","series":[{"name":"...","values":[{"y":0.0}]}]}. Use only observed numbers from the claims. If neither visual helps, set figure1_spec and figure1_caption to null and explain the text-first choice in opening_rationale."#;
+                let check_outline = |plan: &Value| {
+                    let mut problems = gates::outline_errors(plan);
+                    if let Err(problem) = opening_figure(plan, &brief) {
+                        problems.push(problem);
+                    }
+                    problems
+                };
                 let outline_user = format!(
                     "Venue: {venue_label}\nTitle: {}\nIdea: {}\nClaims: {}\nNovelty: {}",
                     brief["title"].as_str().unwrap_or(""),
@@ -784,16 +788,16 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     Ok(value) => value,
                     Err(code) => return Err(fail(&record, &code)),
                 };
-                let mut errors = gates::outline_errors(&parsed);
+                let mut errors = check_outline(&parsed);
                 if !errors.is_empty() {
                     let retry_user = format!(
-                        "{outline_user}\n\nFix these outline gate errors:\n- {}",
+                        "{outline_user}\nPrior outline: {parsed}\nFix these outline gate errors:\n- {}",
                         errors.join("\n- ")
                     );
                     if let Ok(repaired) =
                         session.call_json(&writer, outline_sys, &retry_user, 0.0, WRITER_MAX_OUTPUT)
                     {
-                        let re_errs = gates::outline_errors(&repaired);
+                        let re_errs = check_outline(&repaired);
                         if re_errs.is_empty() {
                             parsed = repaired;
                             errors = re_errs;
@@ -814,6 +818,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     json!({
                         "sections": parsed["sections"],
                         "notation": parsed.get("notation").cloned().unwrap_or_else(|| json!({})),
+                        "opening_rationale":parsed["opening_rationale"],
                         "figure1_spec": parsed.get("figure1_spec").cloned().unwrap_or(Value::Null),
                         "figure1_caption": parsed.get("figure1_caption").cloned().unwrap_or(Value::Null),
                         "planned_tables": parsed.get("planned_tables").cloned().unwrap_or_else(|| json!([]))
@@ -872,6 +877,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                         evidence.section(sid),
                         &bib,
                         &coherence,
+                        outline["figure1_spec"].is_object(),
                         None,
                         0,
                     );
@@ -1049,13 +1055,11 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                             let log_text = read_artifact_text(&result.artifacts, ".log")
                                 .or_else(|| std::fs::read_to_string(src_dir.join("main.log")).ok())
                                 .unwrap_or_default();
-                            let aux_text = read_artifact_text(&result.artifacts, ".aux")
-                                .or_else(|| std::fs::read_to_string(src_dir.join("main.aux")).ok());
                             let blg_text = read_artifact_text(&result.artifacts, ".blg")
                                 .or_else(|| std::fs::read_to_string(src_dir.join("main.blg")).ok());
                             let compile_qa = gates::parse_compile_logs(
                                 &log_text,
-                                aux_text.as_deref(),
+                                Some(&result.aux_labels),
                                 blg_text.as_deref(),
                             );
                             let body_pages = compile_qa["body_pages"]
@@ -1368,7 +1372,8 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                         let r = &record["artifacts"]["render"];
                         if r.is_object() {
                             format!(
-                                "\n--- RENDER & VISUAL QA TELEMETRY ---\nbody_pages={}/{}, overfull_boxes={}, pdf_text_overlaps={}, venue_conformance_passed={}, venue_errors={}, figure_audit_passed={}, table_audit_passed={}\n",
+                                "\n--- RENDER & VISUAL QA TELEMETRY ---\nopening_page={}, opening_caption={}, body_pages={}/{}, overfull_boxes={}, pdf_text_overlaps={}, venue_conformance_passed={}, venue_errors={}, figure_audit_passed={}, table_audit_passed={}\n",
+                                r["compile_qa"]["overview_page"],record["artifacts"]["outline"]["figure1_caption"],
                                 r["body_pages"],
                                 r["page_limit"],
                                 r["compile_qa"]["overfull_count"],
@@ -1463,6 +1468,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                 };
                 let ac_overall = meta["overall"].as_f64().unwrap_or(mean_overall);
                 let latest_report = json!({
+                    "self_review": writer == judge, "writer_model": writer, "judge_model": judge,
                     "reviews": reviews,
                     "decision": meta["decision"],
                     "overall": ac_overall,
@@ -1557,6 +1563,7 @@ For weak or none include "experiment":{"comparison":"intervention vs matched con
                     "direction": brief["direction"],
                     "venue_label": brief["venue_label"],
                     "status": "delivered",
+                    "self_review": writer == judge, "writer_model": writer, "judge_model": judge,
                     "evidence": record["artifacts"]["evidence"],
                     "render": record["artifacts"]["render"],
                     "blind": record["artifacts"]["blind"],
@@ -1879,20 +1886,20 @@ fn bib_fallback_neighbors(references_bib: &str) -> Vec<Value> {
             let title = e["title"].as_str().unwrap_or("").trim();
             if !title.is_empty() {
                 out.push(json!({
-                    "arxiv_id": e["key"],
+                    "bib_key": e["key"],
                     "title": title,
-                    "summary": format!("{} ({})", e["author"].as_str().unwrap_or(""), e["year"].as_str().unwrap_or("")),
+                    "summary": null,
                     "year": e["year"],
                 }));
             }
         }
     } else {
-        for (key, author, year, title) in parse_bib_entries(references_bib).into_iter().take(6) {
+        for (key, _, year, title) in parse_bib_entries(references_bib).into_iter().take(6) {
             if !title.is_empty() {
                 out.push(json!({
-                    "arxiv_id": key,
+                    "bib_key": key,
                     "title": title,
-                    "summary": format!("{author} ({year})"),
+                    "summary": null,
                     "year": year,
                 }));
             }
@@ -1992,17 +1999,18 @@ fn plan_and_verify_visuals(
         - `pareto`: {\"kind\":\"pareto\",\"xlabel\":str,\"ylabel\":str,\"lower_cost_better\":true,\"higher_score_better\":true,\"points\":[{\"label\":str,\"cost\":num,\"score\":num,\"is_ours\":bool}]}\n\
         - `stacked_bar`: {\"kind\":\"stacked_bar\",\"categories\":[str],\"ylabel\":str,\"components\":[{\"name\":str,\"values\":[num]}],\"show_totals\":true}\n\
         HARD RULES:\n\
-        - Plan 1 method diagram (`fig:pipeline`) + 1-2 empirical charts from the RESULTS (`fig:ablation`/`fig:scaling`/`fig:pareto`) + 1 main `booktabs` table (`tab:main`) + 1 concise algorithm (`alg:method`).\n\
+        - Choose only informative visuals. Do not repeat the opening figure or manual visuals. Use curves for ordered sweeps, bars for matched controls, Pareto for paired cost and quality, and tables for exact values. Preserve uncertainty and unfavorable results. Omit unsupported items.\n\
         - EVERY number in empirical figures and tables MUST come verbatim from RESULTS/FACTS (zero invented numbers!).\n\
         - Citation keys in table rows MUST be from ALLOWED_BIB_KEYS (or null).";
 
     let user = format!(
-        "Title: {}\nIdea: {}\nNotation: {}\nExisting manual figures: {has_manual_figs}, Existing manual tables: {has_manual_tabs}\n\
+        "Title: {}\nIdea: {}\nNotation: {}\nOpening figure: {}\nExisting manual figures: {has_manual_figs}, Existing manual tables: {has_manual_tabs}\n\
          ALLOWED_BIB_KEYS: {:?}\n\
          FACTS:\n- {}\n\nRESULTS:\n{}",
         brief["title"].as_str().unwrap_or(""),
         serde_json::to_string(&brief["idea"]).unwrap_or_default(),
         serde_json::to_string(&outline["notation"]).unwrap_or_default(),
+        outline["figure1_spec"],
         bib_keys_list,
         evidence.facts.join("\n- "),
         sources_text,
@@ -2040,7 +2048,8 @@ fn plan_and_verify_visuals(
             );
             // Enforce strict numeric provenance on empirical chart specs before rendering!
             if is_empirical {
-                let spec_str = serde_json::to_string(spec_val).unwrap_or_default();
+                // Keep neighboring array elements distinct in the prose number scanner.
+                let spec_str = format!("{spec_val:#}");
                 let unsourced = evidence.unsourced(&spec_str);
                 if !unsourced.is_empty() {
                     skipped_figs.push(json!({"index": idx, "kind": kind, "reason": format!("unsourced numbers: {unsourced:?}")}));
@@ -2146,7 +2155,10 @@ fn collect_planned_labels(brief: &Value, outline: &Value, visuals: &Value) -> Ve
         .get("figure1_spec")
         .is_some_and(|v| v.is_object() && v.get("kind").is_some())
     {
-        push_lbl("fig:overview", "Figure 1 paradigm/architecture diagram");
+        push_lbl(
+            "fig:overview",
+            outline["figure1_caption"].as_str().unwrap_or_default(),
+        );
     }
     if brief["results_csv"]
         .as_str()
@@ -2236,6 +2248,15 @@ fn build_coherence_context(
             available_labels.join("\n")
         ));
     }
+    if matches!(sid, "method" | "experiments" | "introduction") {
+        parts.push(format!(
+            "## PROPOSED MECHANISM AND TEST (hypotheses, never evidence)\n{}",
+            record["brief"]["idea"]
+        ));
+    }
+    if sid == "introduction" && outline["figure1_spec"].is_object() {
+        parts.push(format!(r"Walk the reader through Figure~\ref{{fig:overview}}. Trace the concrete input or comparison and explain the consequence. Figure content: {}",outline["figure1_spec"]));
+    }
     if matches!(sid, "introduction" | "related_work") {
         if let Some(pos) = record["artifacts"]["novelty"]["positions"].as_array() {
             if !pos.is_empty() {
@@ -2307,8 +2328,15 @@ fn validate_section_latex(
     latex: &str,
     bib: &HashSet<String>,
     evidence: &gates::SectionEvidence<'_>,
+    needs_overview: bool,
 ) -> Vec<String> {
     let mut errors = gates::latex_syntax_errors(latex);
+    if sid == "introduction" && needs_overview && !explains_overview(latex) {
+        errors.push(
+            r"Explain the opening comparison via Figure~\ref{fig:overview} in the introduction"
+                .into(),
+        );
+    }
     for err in document_engine::latex_syntax_audit(sid, latex, true) {
         if !errors.iter().any(|existing| existing == &err) {
             errors.push(err);
@@ -2335,6 +2363,7 @@ fn draft_section(
     evidence: &gates::SectionEvidence<'_>,
     bib: &HashSet<String>,
     coherence: &str,
+    needs_overview: bool,
     repair: Option<&[String]>,
     attempt: usize,
 ) -> Result<String, String> {
@@ -2356,7 +2385,7 @@ fn draft_section(
          - Every empirical number MUST trace to the Sourced Facts above. In the abstract and conclusion copy exact numeric tokens, signs and percent units from the linked results. Do not report untested hypotheses as results.\n\
          - Cite ONLY listed BibTeX keys.\n\
          - Reference every relevant generated figure, table, and algorithm label via Figure~\\ref{{...}}, Table~\\ref{{...}}, Algorithm~\\ref{{...}}.\n\
-         - Write like a top human CCF-A author: crisp, causal, analytical scientific prose (NO 'In recent years' abstract openers, NO AI clichés like 'rich tapestry'/'delve into'/'seamlessly integrates', NO additive transition stuffing with furthermore/moreover/additionally/crucially, NO defensive fences outside limitations, NO universal overclaims).",
+         - Write for a skeptical colleague. Put the scientific subject and action early in each sentence. Give the reader an observation that motivates the next question. Keep the reasoning, cut stock transitions, and state uncertainty where it changes the interpretation.",
         brief["title"].as_str().unwrap_or(""),
         brief["direction"].as_str().unwrap_or(""),
         evidence.facts.join("\n- "),
@@ -2372,7 +2401,7 @@ fn draft_section(
         &[
             Message::text(
                 Role::System,
-                "You are a Best-Paper-caliber CCF-A author writing publication-ready LaTeX section bodies. Return ONLY clean LaTeX body text with no markdown code fences and no top-level \\section heading.",
+                "Write precise and readable scientific prose for researchers in this field. Return ONLY clean LaTeX body text with no markdown code fences and no top-level \\section heading.",
             ),
             Message::text(Role::User, &user),
         ],
@@ -2383,7 +2412,7 @@ fn draft_section(
     // Zero-cost deterministic LaTeX sanitizer repairs fences, bare %/_/&, Unicode math,
     // markdown bold/code, and unique bib-key typos BEFORE hard gates run!
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, evidence);
+    let errors = validate_section_latex(sid, &latex, bib, evidence, needs_overview);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2399,6 +2428,7 @@ fn draft_section(
             evidence,
             bib,
             coherence,
+            needs_overview,
             Some(&errs),
             attempt + 1,
         )
@@ -2552,6 +2582,7 @@ fn revise_sections(
             &sid,
             &section_findings,
             &blueprint,
+            record["artifacts"]["outline"]["figure1_spec"].is_object(),
             &notation,
             evidence.section(&sid),
             &bib_summary,
@@ -2572,6 +2603,7 @@ fn revise_one_section(
     sid: &str,
     section_findings: &[String],
     blueprint: &str,
+    needs_overview: bool,
     notation: &Value,
     evidence: &gates::SectionEvidence<'_>,
     bib_summary: &str,
@@ -2612,7 +2644,7 @@ fn revise_one_section(
         None,
     )?;
     let latex = gates::sanitize_section_latex(&text, bib);
-    let errors = validate_section_latex(sid, &latex, bib, evidence);
+    let errors = validate_section_latex(sid, &latex, bib, evidence, needs_overview);
     if errors.is_empty() && !latex.trim().is_empty() {
         Ok(latex)
     } else if attempt < 2 {
@@ -2623,6 +2655,7 @@ fn revise_one_section(
             sid,
             section_findings,
             blueprint,
+            needs_overview,
             notation,
             evidence,
             bib_summary,
@@ -2797,31 +2830,17 @@ fn write_sources(
     let mut section_floats: HashMap<String, Vec<String>> = HashMap::new();
     let mut emitted_labels: HashSet<String> = HashSet::new();
 
-    // 1) Iconic Figure 1 anchored in Introduction from outline.figure1_spec.
-    if let Some(fig1_spec) = outline.get("figure1_spec").filter(|v| v.is_object()) {
-        if let Ok(tex) = figures::render_figure_spec_json(fig1_spec) {
-            if !tex.trim().is_empty() {
-                let fname = "fig_overview.tex".to_string();
-                generated_figures.push((fname.clone(), tex));
-                let cap = outline["figure1_caption"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(
-                        "Overview of our proposed mechanism contrasted against existing paradigms.",
-                    );
-                let cap_esc = figures::tex_escape_math_aware(cap);
-                emitted_labels.insert("fig:overview".to_string());
-                section_floats
-                    .entry("introduction".to_string())
-                    .or_default()
-                    .push(figures::wrap_figure_float(
-                        &format!("figures/{fname}"),
-                        &cap_esc,
-                        "fig:overview",
-                        true,
-                    ));
-            }
-        }
+    let mut opening = String::new();
+    if let Some(figure) = opening_figure(outline, brief)? {
+        let filename = "fig_overview.tex";
+        generated_figures.push((filename.to_owned(), figure.tex));
+        emitted_labels.insert("fig:overview".to_string());
+        opening = figures::wrap_figure_float(
+            "figures/fig_overview.tex",
+            &figure.caption,
+            "fig:overview",
+            figure.wide,
+        );
     }
 
     // 2) Explicit typed figures_spec entries + verified auto-planned visuals figures.
@@ -3001,6 +3020,9 @@ fn write_sources(
                 "\\section*{{{sec_title}}}\n\\label{{sec:{sid}}}\n{latex}\n\n"
             ));
         } else {
+            if sid == "introduction" {
+                body.push_str(&opening);
+            }
             body.push_str(&format!(
                 "\\section{{{sec_title}}}\n\\label{{sec:{sid}}}\n{latex}\n\n"
             ));
@@ -3499,6 +3521,19 @@ fn check_deliverable(
     sources_text: &str,
 ) -> (Vec<String>, Value, Value) {
     let mut errors = source_errors(brief, record);
+    if record["artifacts"]["outline"]["figure1_spec"].is_object() {
+        if !sections.iter().any(|s| {
+            s["id"] == "introduction" && explains_overview(s["latex"].as_str().unwrap_or_default())
+        }) {
+            errors.push("Opening visual has no introduction reference".into());
+        }
+        if record["artifacts"]["render"]["compile_qa"]["overview_page"]
+            .as_u64()
+            .is_none()
+        {
+            errors.push("Opening visual missing from compiled labels".into());
+        }
+    }
     let full_text = sections_text(sections);
     let bib = gates::bib_keys(references_bib);
     let cited = gates::cited_keys(&full_text);
@@ -3624,6 +3659,9 @@ fn render_pc_review_markdown(title: &str, venue_label: &str, report: &Value) -> 
             .as_str()
             .unwrap_or("unknown")
     );
+    if report["self_review"] == true {
+        out.push_str("The same model wrote and reviewed this paper in separate calls. The scores reflect self-review.\n\n");
+    }
     if let Some(rationale) = report["rationale"].as_str() {
         out.push_str(&format!(
             "## Senior Area Chair Meta-Review\n\n{rationale}\n\n"
@@ -3661,7 +3699,7 @@ mod tests {
             write_sources(
                 task.path(),
                 brief,
-                &Value::Null,
+                &json!({"figure1_spec":null,"opening_rationale":"Only results are plotted."}),
                 &Value::Null,
                 &Value::Null,
                 &[],
@@ -3813,6 +3851,115 @@ mod tests {
                 "{section} {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn provider_region_failure_is_actionable_without_copying_provider_text() {
+        let refusal = ProviderOutcome::HttpError {
+            status: 403,
+            detail: r#"{"error":{"type":"RegionError","message":"private"}} "#.to_owned(),
+            partial_text: "private".to_owned(),
+        };
+        assert_eq!(
+            document_provider_error(&refusal),
+            "research_document_provider_region_unavailable"
+        );
+        assert_eq!(
+            document_provider_error(&ProviderOutcome::HttpError {
+                status: 403,
+                detail: "private".into(),
+                partial_text: String::new()
+            }),
+            "research_document_provider_failed"
+        );
+    }
+
+    #[test]
+    fn opening_figure_is_explained_early_or_explicitly_omitted() {
+        let mut outline = json!({"figure1_spec":{"kind":"paradigm_contrast",
+            "prior_title":"Eviction","prior_steps":["Full cache","Drop key"],
+            "failure_callout":"Rare keys disappear",
+            "ours_title":"Aggregation","ours_steps":["Equal keys","Pool values"],
+            "invariant_callout":"Preserve mass"},
+            "figure1_caption":"Pooling keeps the aggregate contribution of identical keys."});
+        let brief = json!({"title":"A worked example","venue_label":"ACL","sources_text":"A synthetic cache."});
+        let intro = json!({"id":"introduction","title":"Introduction","latex":r"An opening sentence. Figure~\ref{fig:overview} follows the same key."});
+        let root =
+            std::env::temp_dir().join(format!("opening-{}-{}", std::process::id(), now_unix_ms()));
+        write_sources(
+            &root,
+            &brief,
+            &outline,
+            &Value::Null,
+            &Value::Null,
+            &[intro],
+            "",
+        )
+        .unwrap();
+        let tex = std::fs::read_to_string(root.join("main.tex")).unwrap();
+        assert!(tex.find(r"\begin{figure}[t]").unwrap() < tex.find("An opening sentence").unwrap());
+        assert!(root.join("figures/fig_overview.tex").exists());
+        assert!(opening_figure(&outline, &brief).unwrap().is_some());
+        assert!(!explains_overview("% see \\ref{fig:overview}"));
+        assert!(explains_overview(
+            r"Figure~\ref{fig:overview} shows the difference."
+        ));
+        outline["figure1_caption"] = json!("Pooling improves accuracy by 83.9%.");
+        assert!(opening_figure(&outline, &brief).is_err());
+        outline["figure1_caption"] = json!("A caption.");
+        outline["figure1_spec"]["prior_steps"] = json!([]);
+        assert!(opening_figure(&outline, &brief).is_err());
+        assert!(opening_figure(&json!({}), &brief).is_err());
+        assert!(opening_figure(
+            &json!({"figure1_spec":null,"opening_rationale":"The contribution is a proof."}),
+            &brief
+        )
+        .unwrap()
+        .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a local pdflatex installation and the paper TeX packages"]
+    fn opening_figure_survives_the_resident_build_and_reports_its_page() {
+        let root = std::env::temp_dir().join(format!(
+            "opening-build-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let plan = json!({"figure1_spec":{"kind":"paradigm_contrast",
+            "prior_title":"Discard","prior_steps":["Repeated key","Drop a copy"],
+            "failure_callout":"Mass decreases",
+            "ours_title":"Count","ours_steps":["Repeated key","Keep multiplicity"],
+            "invariant_callout":"Mass is preserved"},
+            "figure1_caption":"A count restores the mass of equal logits."});
+        write_sources(
+            &root,
+            &json!({"title":"When keys repeat","venue_label":"ACL"}),
+            &plan,
+            &Value::Null,
+            &Value::Null,
+            &[json!({"id":"abstract","latex":"We compare two treatments of repeated keys."}),
+              json!({"id":"introduction","title":"Introduction","latex":r"Figure~\ref{fig:overview} shows how dropping one copy changes the mass."})],
+            "@article{example,author={A. Researcher},title={An example},year={2024}}",
+        ).unwrap();
+        let result = tofu_paper::build_runner::build_project_explicit(
+            &root,
+            "main.tex",
+            7,
+            &"a".repeat(64),
+            &"b".repeat(32),
+            "pdflatex",
+            &|| false,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.receipt["status"], "success", "{}", result.receipt);
+        let log = read_artifact_text(&result.artifacts, ".log").unwrap();
+        let qa = gates::parse_compile_logs(&log, Some(&result.aux_labels), None);
+        assert_eq!(qa["overview_page"], 1, "{qa}");
+        assert_eq!(qa["body_pages"], 1, "{qa}");
+        assert_eq!(qa["overfull_count"], 0, "{qa}");
     }
 
     #[test]

@@ -144,6 +144,25 @@ Repeat the portable regression checks with `cargo test --locked --offline -p tof
 
 ---
 
+### 4.3 December 17 ToFu comparison on the same public slice
+
+Each row covers the same 12 tasks. The baseline already includes computed tool names. The candidate used the runtime and discovery behavior at `b038a3659`. The later protocol wording fix and idle HTTP connection fix are outside this measurement. Pi was not rerun. Compare with the earlier tables only as historical context.
+
+| Model and build | Final state | Passed before timeout | Timeouts | Mean partial | Guardrails | Mean seconds | Model turns | Failed execute / observed | Go allowance |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Muse max baseline | 6/12 | 6/12 | 0 | 91.37% | 254/255 | 52.84 | 165 | 6/112 | 0.056010 |
+| Muse max candidate | 8/12 | 8/12 | 0 | 94.54% | 255/255 | 47.22 | 153 | 2/103 | 0.059530 |
+| DeepSeek low baseline | 8/12 | 5/12 | 6 | 80.26% | 253/255 | 261.18 | 271 | 45/253 | 0.578841 |
+| DeepSeek low candidate | 11/12 | 7/12 | 4 | 91.67% | 255/255 | 242.21 | 221 | 15/189 | 0.543937 |
+
+The DeepSeek candidate's HR goal cascade failed with a refused gateway connection during a shared server restart. The row retains this zero. All four timed-out candidate tasks had passing final states. The recorded wire HTTP error counter misses proxy failures delivered as SSE errors. Review terminal errors as well.
+
+Muse gained Xero, offer approval and DocuSign, but lost Zendesk on two message fields. DeepSeek gained Calendly, HelpScout and Zendesk. Mean gateway request time summed per task went from 43.66 to 41.84 seconds for Muse and from 236.99 to 222.85 for DeepSeek. Allowance is the runner's total subscription usage metric, distinct from an invoice. Muse consumed 6.3% more and DeepSeek 6.0% less.
+
+There were fewer terminated programs despite more underlying SaaS errors, 6 to 7 for Muse and 29 to 36 for DeepSeek. In full JavaScript traces, the literal `tools.call(` appeared in 0/79 then 27/59 Muse programs and 0/242 then 92/127 DeepSeek programs. Fourteen candidate programs completed despite an unsuccessful child. Check unavailable evidence before drawing conclusions. The `execute` column counts both program and batch entries visible in the final tool projection, which can omit in-flight calls.
+
+The runner used upstream `e1d85be`, enterprise catalog, `opencode_go`, 32,768 output tokens and the same 300-second task limit. Each build ran the listed slice in round-robin order across two Muse and four DeepSeek processes, one upstream request per process at a time. Both used isolated tmpfs sandboxes with the usual SQLite effect barriers. The baseline server SHA-256 begins `767ec4d3feb7` and the candidate begins `9bf5c27ff6db`. Other main-branch work, including discovery changes, landed between builds. Each task ran once per build with variable gateway timing. This comparison cannot isolate the impact of one change or establish a stable leaderboard ranking.
+
 ## 5. Reproducible Evaluation Guide
 
 > **Rust-only repository rule**: Zero `.py` files are committed to this repository. `scripts/bench_automation_bench.mjs` is pure zero-dependency Node.js that synthesizes its ephemeral AutomationBench MCP server + programmatic grader strictly inside `$TMPDIR` and cleans up automatically on exit.

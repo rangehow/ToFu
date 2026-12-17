@@ -147,16 +147,6 @@ pub(crate) fn citation_keys(text: &str) -> impl Iterator<Item = (&str, usize)> {
     })
 }
 
-fn re_ref() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"\\(?:ref|eqref|autoref|cref|Cref|vref|vpageref|pageref|nameref)\s*(?:\[[^\]]{0,200}\])?\s*\{([^}]{1,512})\}",
-        )
-        .expect("static regex")
-    })
-}
-
 fn re_label() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\\label\s*\{([^}]{1,512})\}").expect("static regex"))
@@ -1512,18 +1502,16 @@ pub(crate) fn audit_citations_with_bibliography(
                 .entry(key.to_owned())
                 .or_insert_with(|| (path.clone(), line));
         }
-        for cap in re_ref().captures_iter(&text) {
-            let line = text[..cap.get_match().start()]
+        let (mut scanned, mut line) = (0, 1);
+        for (offset, key) in crate::tex_diagnostics::reference_targets(&text) {
+            line += text[scanned..offset]
                 .bytes()
                 .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            for part in cap[1].split(',') {
-                let k = part.trim();
-                if !k.is_empty() && k.chars().count() <= 256 && !re_macro_param().is_match(k) {
-                    refs.entry(k.to_owned())
-                        .or_insert_with(|| (path.clone(), line));
-                }
+                .count();
+            scanned = offset;
+            if key.chars().count() <= 256 && !re_macro_param().is_match(key) {
+                refs.entry(key.to_owned())
+                    .or_insert_with(|| (path.clone(), line));
             }
         }
         for cap in re_label().captures_iter(&text) {
@@ -3797,6 +3785,25 @@ mod deep_pass2_tests {
         assert_eq!(rows[0]["file"], "a.bib");
         assert_eq!(rows[0]["line"], 1);
         assert!(rows[0]["message"].as_str().unwrap().contains("b.bib:2"));
+    }
+
+    #[test]
+    fn grouped_cross_references_preserve_single_keys_and_locations() {
+        let rows = audit_citations_from_texts(
+            &[(
+                "main.tex".into(),
+                "\\label{sec:a,b} \\label{tab:b}\n\\ref{sec:a,b} \\Cref*{tab:b, tab:c}".into(),
+            )],
+            &[],
+            &[],
+        );
+        let refs: Vec<_> = rows
+            .iter()
+            .filter(|r| r["code"] == "undefined_reference")
+            .collect();
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert!(refs[0]["message"].as_str().unwrap().contains("tab:c"));
+        assert_eq!(refs[0]["line"], 2);
     }
 
     #[test]

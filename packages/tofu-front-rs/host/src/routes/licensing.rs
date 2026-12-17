@@ -100,24 +100,39 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(path)?;
-    let issuer_route = matches!(
-        route,
-        LicensingRoute::AdminOverview
-            | LicensingRoute::AdminInitKey
-            | LicensingRoute::AdminMint
-            | LicensingRoute::AdminFulfillment
-            | LicensingRoute::AdminRevoke
-            | LicensingRoute::AdminUnrevoke
-    );
-    if issuer_route && routes.license_store().is_commercial_enforced() {
-        return Some(v4_problem_with_code(
-            method,
-            StatusCode::FORBIDDEN,
-            "license_issuer_disabled",
-            "Issuer operations are disabled on verification-only installations.",
-            path,
-            request_id,
-        ));
+    // Keep unsupported methods on the normal 405 path before checking access.
+    let issuer_route = match route {
+        LicensingRoute::AdminOverview if !matches!(*method, Method::GET | Method::HEAD) => {
+            return None
+        }
+        LicensingRoute::AdminOverview => true,
+        LicensingRoute::AdminInitKey
+        | LicensingRoute::AdminMint
+        | LicensingRoute::AdminFulfillment
+        | LicensingRoute::AdminRevoke
+        | LicensingRoute::AdminUnrevoke => {
+            if *method != Method::POST {
+                return None;
+            }
+            true
+        }
+        LicensingRoute::Status
+        | LicensingRoute::Workflows
+        | LicensingRoute::Check
+        | LicensingRoute::Activate
+        | LicensingRoute::Devices
+        | LicensingRoute::ExportGate
+        | LicensingRoute::Ledger
+        | LicensingRoute::Certificate => false,
+    };
+    if issuer_route {
+        if let Some(mut denied) = require_admin_gate(routes, method, path, principal, request_id) {
+            denied.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("private, no-store"),
+            );
+            return Some(denied);
+        }
     }
     let mut response = match route {
         LicensingRoute::Workflows => {
@@ -187,61 +202,23 @@ pub(crate) async fn handle(
             Some(handle_certificate(routes, method, path, headers, principal, request_id).await)
         }
         LicensingRoute::AdminOverview => {
-            if !matches!(*method, Method::GET | Method::HEAD) {
-                return None;
-            }
-            Some(handle_admin_overview(routes, method, path, headers, principal, request_id).await)
+            Some(handle_admin_overview(routes, method, path, headers, request_id).await)
         }
         LicensingRoute::AdminInitKey => {
-            if *method != Method::POST {
-                return None;
-            }
-            Some(
-                handle_admin_init_key(routes, method, path, headers, body, principal, request_id)
-                    .await,
-            )
+            Some(handle_admin_init_key(routes, method, path, headers, body, request_id).await)
         }
         LicensingRoute::AdminFulfillment => {
-            if *method != Method::POST {
-                return None;
-            }
-            Some(
-                handle_admin_fulfillment(
-                    routes, method, path, headers, body, principal, request_id,
-                )
-                .await,
-            )
+            Some(handle_admin_fulfillment(routes, method, path, headers, body, request_id).await)
         }
         LicensingRoute::AdminMint => {
-            if *method != Method::POST {
-                return None;
-            }
-            Some(
-                handle_admin_mint(routes, method, path, headers, body, principal, request_id).await,
-            )
+            Some(handle_admin_mint(routes, method, path, headers, body, request_id).await)
         }
-        LicensingRoute::AdminRevoke => {
-            if *method != Method::POST {
-                return None;
-            }
-            Some(
-                handle_admin_set_revoked(
-                    routes, method, path, headers, body, principal, request_id, true,
-                )
-                .await,
-            )
-        }
-        LicensingRoute::AdminUnrevoke => {
-            if *method != Method::POST {
-                return None;
-            }
-            Some(
-                handle_admin_set_revoked(
-                    routes, method, path, headers, body, principal, request_id, false,
-                )
-                .await,
-            )
-        }
+        LicensingRoute::AdminRevoke => Some(
+            handle_admin_set_revoked(routes, method, path, headers, body, request_id, true).await,
+        ),
+        LicensingRoute::AdminUnrevoke => Some(
+            handle_admin_set_revoked(routes, method, path, headers, body, request_id, false).await,
+        ),
     }?;
     if issuer_route {
         response.headers_mut().insert(
@@ -263,7 +240,7 @@ fn plans_catalog() -> &'static Value {
     })
 }
 
-fn status_payload(snapshot: &OwnerLicenseSnapshot) -> Value {
+fn status_payload(snapshot: &OwnerLicenseSnapshot, verification: &str) -> Value {
     let mut data = serde_json::to_value(&snapshot.report).unwrap_or_else(|_| json!({}));
     if let Value::Object(ref mut map) = data {
         map.insert(
@@ -278,6 +255,7 @@ fn status_payload(snapshot: &OwnerLicenseSnapshot) -> Value {
             "commercial_enforced".to_owned(),
             Value::Bool(snapshot.commercial_enforced),
         );
+        map.insert("verification".to_owned(), json!(verification));
         map.insert("plans".to_owned(), plans_catalog().clone());
     }
     data
@@ -430,7 +408,7 @@ async fn handle_status(
     .await;
     match res {
         Ok(Ok(snapshot)) => {
-            let payload = status_payload(&snapshot);
+            let payload = status_payload(&snapshot, routes.license_store().verification());
             v4_conditional_read_response(method, headers, &payload, request_id)
         }
         Ok(Err(err)) => map_store_error(method, path, request_id, err),
@@ -536,7 +514,7 @@ async fn handle_activate(
     .await;
     match res {
         Ok(Ok(snapshot)) => {
-            let payload = status_payload(&snapshot);
+            let payload = status_payload(&snapshot, routes.license_store().verification());
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
         Ok(Err(err)) => map_store_error(method, path, request_id, err),
@@ -570,7 +548,7 @@ async fn handle_deactivate(
     .await;
     match res {
         Ok(Ok(snapshot)) => {
-            let payload = status_payload(&snapshot);
+            let payload = status_payload(&snapshot, routes.license_store().verification());
             v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
         Ok(Err(err)) => map_store_error(method, path, request_id, err),
@@ -859,6 +837,7 @@ async fn handle_certificate(
 // TODO(enterprise): scope commercial issuer admin access per tenant/organization role
 // instead of granting host-wide issuer control to any principal with the global "admin" scope.
 fn require_admin_gate(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
@@ -877,6 +856,33 @@ fn require_admin_gate(
             request_id,
         ));
     }
+    if routes.license_store().is_commercial_enforced() {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "license_issuer_disabled",
+            "Issuer operations are disabled on verification-only installations.",
+            path,
+            request_id,
+        ));
+    }
+    // A real credential on an open host still leaves other local callers
+    // privileged. Require both a private deployment and a human administrator.
+    if ctx.via_open_mode
+        || !ctx.is_authenticated()
+        || ctx.is_process_agent()
+        || ctx.owner_user_id.is_none_or(|id| id <= 0)
+        || routes.auth_mode_state().mode != crate::auth_mode::AuthMode::Private
+    {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::FORBIDDEN,
+            "license_private_issuer_required",
+            "Use a dedicated private signing host with authenticated administrator access.",
+            path,
+            request_id,
+        ));
+    }
     None
 }
 
@@ -891,6 +897,14 @@ fn map_admin_error(
             method,
             StatusCode::CONFLICT,
             "issuer_key_not_initialized",
+            &error.to_string(),
+            path,
+            request_id,
+        ),
+        AdminError::IssuerMismatch => v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "issuer_key_mismatch",
             &error.to_string(),
             path,
             request_id,
@@ -924,7 +938,13 @@ async fn admin_overview_response(
     request_id: &str,
 ) -> Response<BoxBody> {
     let mut payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
-    payload["afdian_configured"] = json!(afdian::configured(routes).await);
+    let (merchant, sku) = afdian::configuration(routes).await;
+    let (issuer, expected) = overview.verification_check();
+    payload["afdian_configured"] = json!(merchant && sku);
+    payload["preflight"] = json!({
+        "auth_mode":"private","issuer":issuer,"expected_verification":expected,
+        "merchant_configured":merchant,"sku_configured":sku
+    });
     v4_json_response(method, StatusCode::OK, &payload, request_id)
 }
 
@@ -933,12 +953,8 @@ async fn handle_admin_overview(
     method: &Method,
     path: &str,
     _headers: &HeaderMap,
-    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
-        return denied;
-    }
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
     let res = crate::spawn_blocking(move || store.admin_overview(now)).await;
@@ -955,12 +971,8 @@ async fn handle_admin_init_key(
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
-    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
-        return denied;
-    }
     let rotate = if body.is_empty() {
         false
     } else {
@@ -988,12 +1000,8 @@ async fn handle_admin_fulfillment(
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
-    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
-        return denied;
-    }
     let mut parsed =
         match parse_json_body(body, headers, true, true, Some(&["license_id", "action"])) {
             Ok(map) => map,
@@ -1021,12 +1029,8 @@ async fn handle_admin_mint(
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
-    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
-        return denied;
-    }
     let mut parsed = match parse_json_body(body, headers, true, true, None) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
@@ -1102,13 +1106,9 @@ async fn handle_admin_set_revoked(
     path: &str,
     headers: &HeaderMap,
     body: &[u8],
-    principal: Option<&AuthContext>,
     request_id: &str,
     revoked: bool,
 ) -> Response<BoxBody> {
-    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
-        return denied;
-    }
     let parsed = match parse_json_body(body, headers, true, true, Some(&["license_id"])) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
@@ -1122,10 +1122,7 @@ async fn handle_admin_set_revoked(
     let res =
         crate::spawn_blocking(move || store.admin_set_revoked(&license_id, revoked, now)).await;
     match res {
-        Ok(Ok(overview)) => {
-            let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
-            v4_json_response(method, StatusCode::OK, &payload, request_id)
-        }
+        Ok(Ok(overview)) => admin_overview_response(routes, method, overview, request_id).await,
         Ok(Err(err)) => map_admin_error(method, path, request_id, err),
         Err(_) => v4_internal_error(
             method,
@@ -1192,6 +1189,120 @@ mod tests {
     async fn read_json(resp: http::Response<crate::BoxBody>) -> Value {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn private_admin() -> AuthContext {
+        let mut ctx = owner_ctx(1);
+        ctx.key_id = "authenticated-test".to_owned();
+        ctx.via_open_mode = false;
+        ctx
+    }
+
+    fn issuer_fixture(
+        dir: &std::path::Path,
+        mode: crate::auth_mode::AuthMode,
+    ) -> Arc<NativeRoutes> {
+        NativeRoutes::with_store(Arc::new(NoopStorage))
+            .with_data_dir(dir)
+            .with_license_store(Arc::new(LicenseStore::new(dir, vec![])))
+            .with_auth_mode_provider(Arc::new(move || crate::auth_mode::AuthModeState {
+                mode,
+                since: 0.0,
+                set_by: String::new(),
+                source: "test",
+            }))
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_open_or_synthetic_issuers_before_any_data_access() {
+        use crate::auth_mode::AuthMode::{Open, Private};
+        for (mode, synthetic) in [
+            (Open, true),
+            (Open, false),
+            (Private, true),
+            (crate::auth_mode::AuthMode::MultiUser, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let routes = issuer_fixture(dir.path(), mode);
+            let mut caller = owner_ctx(1);
+            caller.via_open_mode = synthetic;
+            for _ in 0..2 {
+                for (method, path) in [
+                    (Method::GET, "/api/v4/licensing/admin/overview"),
+                    (Method::HEAD, "/api/v4/licensing/admin/overview"),
+                    (Method::POST, "/api/v4/licensing/admin/init-key"),
+                    (Method::POST, "/api/v4/licensing/admin/mint"),
+                    (Method::POST, "/api/v4/licensing/admin/fulfillment"),
+                    (Method::POST, "/api/v4/licensing/admin/revoke"),
+                    (Method::POST, "/api/v4/licensing/admin/unrevoke"),
+                ] {
+                    let res = routes
+                        .handle(
+                            &method,
+                            path,
+                            None,
+                            &HeaderMap::new(),
+                            Bytes::new(),
+                            Some(&caller),
+                            "open",
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(res.status(), StatusCode::FORBIDDEN, "{mode:?} {path}");
+                    assert_eq!(res.headers()["cache-control"], "private, no-store");
+                    if method != Method::HEAD {
+                        assert_eq!(
+                            read_json(res).await["code"],
+                            "license_private_issuer_required"
+                        );
+                    }
+                }
+            }
+            assert!(!dir.path().join("licensing/issuer_key.json").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_placeholder_config_without_returning_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = issuer_fixture(dir.path(), crate::auth_mode::AuthMode::Private);
+        let mut caller = owner_ctx(1);
+        caller.via_open_mode = false;
+        std::fs::create_dir_all(routes.config_dir()).unwrap();
+        for (sku, ok) in [
+            ("<early-bird-digital-item-sku-id>", false),
+            ("https://ifdian.net/item/demo", false),
+            ("", false),
+            ("fixture-sku", true),
+        ] {
+            let settings = json!({"afdian":{"user_id":"fixture-merchant","token":"test-secret","early_bird_sku":sku}});
+            std::fs::write(
+                routes.config_dir().join("payments.json"),
+                settings.to_string(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let res = routes
+                    .handle(
+                        &Method::GET,
+                        "/api/v4/licensing/admin/overview",
+                        None,
+                        &HeaderMap::new(),
+                        Bytes::new(),
+                        Some(&caller),
+                        "config",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let value = read_json(res).await;
+                assert!(!value.to_string().contains("test-secret"));
+                assert!(!value.to_string().contains("fixture-merchant"));
+                assert_eq!(value["data"]["afdian_configured"], ok);
+                assert_eq!(value["data"]["preflight"]["sku_configured"], ok);
+                assert_eq!(value["data"]["preflight"]["issuer"], "missing");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1736,9 +1847,8 @@ mod tests {
         assert_eq!(read_json(del).await["data"]["tier"], "community");
 
         // 9. Admin console routes enforce admin scope (403 for non-admin) and run full zero-code mint -> activate -> revoke flow
-        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
-            .with_data_dir(&dir)
-            .with_license_store(Arc::new(LicenseStore::new(&dir, vec![])));
+        let routes = issuer_fixture(&dir, crate::auth_mode::AuthMode::Private);
+        let p1 = private_admin();
         let mut non_admin = owner_ctx(9);
         non_admin.via_open_mode = false;
         non_admin.scopes.clear();
@@ -1971,15 +2081,13 @@ mod tests {
         let now = now_seconds().max(0.0) as u64;
         let issuer = Arc::new(LicenseStore::new(dir.path(), vec![]));
         let key = issuer.init_issuer_key(false, now).expect("init issuer");
-        let issuer_routes = NativeRoutes::with_store(Arc::new(NoopStorage))
-            .with_data_dir(dir.path())
-            .with_license_store(issuer);
+        let issuer_routes = issuer_fixture(dir.path(), crate::auth_mode::AuthMode::Private);
         let store = Arc::new(LicenseStore::new(dir.path(), vec![key.public_key_b64]));
         let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
             .with_data_dir(dir.path())
             .with_license_store(store);
 
-        let personal = owner_ctx(1);
+        let personal = private_admin();
         let mut tenant_a = owner_ctx(1);
         tenant_a.tenant_id = Some("tenant-a".to_owned());
         let mut tenant_b = owner_ctx(1);
@@ -2151,10 +2259,8 @@ mod tests {
         }))
         .expect("mint req");
         let minted = store.admin_mint(req, now).expect("mint").minted.remove(0);
-        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
-            .with_data_dir(dir.path())
-            .with_license_store(store);
-        let admin = owner_ctx(1);
+        let routes = issuer_fixture(dir.path(), crate::auth_mode::AuthMode::Private);
+        let admin = private_admin();
 
         let resp_false = routes
             .handle(
@@ -2191,6 +2297,27 @@ mod tests {
         )
         .expect("write payments.json");
 
+        for path in [
+            "/api/v4/licensing/admin/revoke",
+            "/api/v4/licensing/admin/unrevoke",
+        ] {
+            let res = routes
+                .handle(
+                    &Method::POST,
+                    path,
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::from(json!({"license_id": minted.license_id}).to_string()),
+                    Some(&admin),
+                    "req-check-state",
+                )
+                .await
+                .expect("handled");
+            assert_eq!(res.status(), StatusCode::OK);
+            let payload = read_json(res).await;
+            assert_eq!(payload["data"]["afdian_configured"], true);
+            assert_eq!(payload["data"]["preflight"]["issuer"], "ready");
+        }
         let resp_true = routes
             .handle(
                 &Method::POST,
@@ -2230,10 +2357,8 @@ mod tests {
             .expect("mint prior")
             .minted
             .remove(0);
-        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
-            .with_data_dir(dir.path())
-            .with_license_store(store);
-        let admin = owner_ctx(1);
+        let routes = issuer_fixture(dir.path(), crate::auth_mode::AuthMode::Private);
+        let admin = private_admin();
 
         let post_mint = |body: Value| {
             let routes = &routes;
@@ -2347,10 +2472,8 @@ mod tests {
         stored["private_pkcs8_b64"] = json!("!!!invalid-base64-marker!!!");
         std::fs::write(&key_path, serde_json::to_vec(&stored).expect("encode")).expect("write key");
 
-        let routes = NativeRoutes::with_store(Arc::new(NoopStorage))
-            .with_data_dir(dir.path())
-            .with_license_store(store);
-        let admin = owner_ctx(1);
+        let routes = issuer_fixture(dir.path(), crate::auth_mode::AuthMode::Private);
+        let admin = private_admin();
         let http_resp = routes
             .handle(
                 &Method::POST,

@@ -183,6 +183,41 @@ pub(super) fn resource_record_kind(
     if namespace == &storage["config"] || namespace == &storage["remote_access_config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
     }
+    if namespace == &storage["colab_authorization"] {
+        if key != Some(owner_key.as_str()) {
+            return None;
+        }
+        return match operation {
+            "record.get" => Some("query"),
+            "record.put" => {
+                let record = payload.get("value")?.as_object()?;
+                // Disconnect is a versioned write of two null slots. A plain
+                // delete could race a callback and reset the revision.
+                (record.len() == 2
+                    && ["pending", "grant"].iter().all(|field| {
+                        record
+                            .get(*field)
+                            .is_some_and(|slot| slot.is_null() || slot.is_object())
+                    })
+                    && payload.get("expected_version")?.as_u64().is_some())
+                .then_some("command")
+            }
+            _ => None,
+        };
+    }
+    if namespace == &storage["change"] {
+        // The Colab inventory reads settled allocations only in its owner's page.
+        return (operation == "record.list"
+            && payload.get("prefix")?.as_str()? == prefix
+            && ["after_key", "before_key"].iter().all(|field| {
+                payload.get(*field).is_none_or(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|cursor| cursor.is_empty() || cursor.starts_with(&prefix))
+                })
+            }))
+        .then_some("query");
+    }
     if namespace == &storage["workspace_write"] {
         let (workspace, alias) = key?.strip_prefix(&prefix)?.split_once(':')?;
         if !node_id(workspace) || !node_id(alias) || matches!(alias, "." | "..") {
@@ -366,6 +401,8 @@ impl SqlSession {
                 "remote_access_config",
                 "native_manifest",
                 "ssh_observation",
+                "colab_authorization",
+                "change",
                 "workspace_write",
             ]
             .iter()

@@ -1,6 +1,7 @@
 //! Owner-scoped Google Colab authorization and live runtime discovery.
 
-use super::database_panel::{read_regular_nofollow_bounded, BoundedReadError};
+mod inventory;
+mod oauth;
 use super::fernet::{open_bound_secret, seal_bound_secret};
 use super::{
     now_millis, parse_query_pairs, random_hex, require_owner_id, sha256_hex, v4_bad_request,
@@ -9,13 +10,16 @@ use super::{
 };
 use crate::auth::AuthContext;
 use crate::BoxBody;
+use colab::{ConfigError, CredentialSource, OAuthFailure};
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+use oauth::{config_problem, oauth_problem, problem, Clients};
 use serde_json::{json, Map, Value};
 use std::{future::Future, pin::Pin};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, ColabAllocation, ColabOutcome, Settlement,
     NAMESPACE as CHANGES_NAMESPACE,
 };
+pub use tofu_resource_fabric::colab::has_client;
 use tofu_resource_fabric::colab::{
     self, Authorization, Grant, GrantTokens, OAuthClient, OAuthClientConfig, Operation, Pending,
     Runtime, RuntimeRequirement, Tokens, AUTHORIZATION_NAMESPACE as NAMESPACE, CALLBACK_PATH,
@@ -93,20 +97,6 @@ async fn save(
     );
     routes.command("record.put", request, None).await?;
     Ok(())
-}
-
-async fn configured_client(routes: &NativeRoutes) -> Result<Option<OAuthClient>, &'static str> {
-    let path = routes.config_dir().join("colab-oauth.json");
-    let read = crate::spawn_blocking(move || {
-        read_regular_nofollow_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES)
-    })
-    .await
-    .map_err(|_| "Colab OAuth configuration could not be loaded.")?;
-    match read {
-        Ok(contents) => OAuthClient::from_json(&contents).map(Some),
-        Err(BoundedReadError::NotFound) => Ok(None),
-        Err(_) => Err("Colab OAuth configuration could not be loaded."),
-    }
 }
 
 fn apply_tokens(
@@ -213,7 +203,7 @@ pub(super) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if !(claims_mutation(method, path)
-        || (matches!(path, COLLECTION | CALLBACK_PATH)
+        || (matches!(path, COLLECTION | CONFIG_PATH | CALLBACK_PATH)
             && matches!(*method, Method::GET | Method::HEAD)))
     {
         return None;
@@ -304,6 +294,7 @@ async fn list_ready_allocations(routes: &NativeRoutes, owner: i64, grant_id: &st
         "namespace".to_owned(),
         Value::String(CHANGES_NAMESPACE.to_owned()),
     );
+    request.insert("user_id".to_owned(), Value::from(owner));
     request.insert("prefix".to_owned(), Value::String(prefix));
     request.insert("after_key".to_owned(), Value::String(String::new()));
     request.insert("limit".to_owned(), Value::from(200));
@@ -404,20 +395,20 @@ async fn serve(
     }
     let suggested = suggested_redirect_uri(headers);
     if method == Method::PUT && path == CONFIG_PATH {
-        let parsed: Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(_) => {
-                return v4_bad_request(
+        let cfg = match serde_json::from_slice(body)
+            .map_err(|_| ConfigError::Syntax)
+            .and_then(|parsed| OAuthClientConfig::from_input_value(&parsed, Some(&suggested)))
+        {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                return problem(
                     method,
-                    "Invalid JSON body for Colab OAuth configuration.",
                     path,
                     request_id,
+                    StatusCode::BAD_REQUEST,
+                    config_problem(&e, &suggested),
                 )
             }
-        };
-        let cfg = match OAuthClientConfig::from_input_value(&parsed, Some(&suggested)) {
-            Ok(cfg) => cfg,
-            Err(detail) => return v4_bad_request(method, detail, path, request_id),
         };
         if let Err(detail) = write_oauth_config_file(routes, &cfg).await {
             return fail(
@@ -426,12 +417,12 @@ async fn serve(
                 detail,
             );
         }
-        let client = OAuthClient::from_json(&serde_json::to_vec(&cfg).unwrap_or_default()).ok();
+        let client = cfg.client().expect("validated BYO credentials");
         routes.notify_devices_changed(owner);
         return ok(json!({
             "configured": true,
             "redirect_uri": cfg.redirect_uri,
-            "client_id_preview": client.map(|c| c.client_id_preview()).unwrap_or_default(),
+            "client_id_preview":client.client_id_preview(), "project_id":cfg.project_id, "client_type":cfg.client_type,
         }));
     }
     let (mut authorization, revision) = match load(routes, owner).await {
@@ -447,35 +438,73 @@ async fn serve(
         }
         return ok(json!({"connected": false}));
     }
-    let client = match configured_client(routes).await {
-        Ok(Some(client)) => client,
-        Ok(None) if path == COLLECTION => {
-            return ok(json!({
-                "configured": false,
-                "connected": false,
-                "suggested_redirect_uri": suggested,
-            }))
+    let clients = Clients::read(routes, &suggested).await;
+    if path == CALLBACK_PATH {
+        return oauth::callback(
+            routes,
+            owner,
+            &clients,
+            authorization,
+            revision,
+            query,
+            request_id,
+        )
+        .await;
+    }
+    let mut status = clients.status(&authorization, &suggested);
+    if path == CONFIG_PATH {
+        return ok(status);
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Start {
+        mode: Option<CredentialSource>,
+        #[serde(default)]
+        popup: bool,
+    }
+    let start = if path == AUTHORIZE && !body.iter().all(u8::is_ascii_whitespace) {
+        match serde_json::from_slice::<Start>(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return problem(
+                    method,
+                    path,
+                    request_id,
+                    StatusCode::BAD_REQUEST,
+                    config_problem(&ConfigError::Structure, &suggested),
+                )
+            }
         }
-        Err(detail) if path != CALLBACK_PATH => {
-            return fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "colab_configuration_invalid",
-                detail,
-            )
-        }
-        _ if path == CALLBACK_PATH => {
-            return redirect(method, request_id, "/#/devices/colab/authorization-failed");
-        }
-        _ => {
-            return fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "colab_configuration_missing",
-                "The Home needs a Google OAuth client for Colab.",
-            )
-        }
+    } else {
+        Start::default()
     };
-    let client_id_preview = client.client_id_preview();
-    let redirect_uri = client.redirect_uri().to_owned();
+    let selected = match start.mode {
+        Some(source) => clients.get(source),
+        None => clients.current(&authorization),
+    };
+    let Some(client) = selected else {
+        if let Some(e) = &clients.invalid_byo {
+            return problem(
+                method,
+                path,
+                request_id,
+                StatusCode::CONFLICT,
+                config_problem(e, &suggested),
+            );
+        }
+        if path == COLLECTION {
+            return ok(status);
+        }
+        return problem(
+            method,
+            path,
+            request_id,
+            StatusCode::CONFLICT,
+            oauth_problem(OAuthFailure::ConfigurationChanged, &suggested),
+        );
+    };
+    if path == COLLECTION && clients.active(&authorization).is_none() {
+        return ok(status);
+    }
     let Some(transport) = &routes.colab_transport else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -520,7 +549,7 @@ async fn serve(
         let conn = match renew(
             routes,
             owner,
-            &client,
+            client,
             transport.as_ref(),
             authorization,
             revision,
@@ -760,7 +789,12 @@ async fn serve(
             }
         };
         authorization.pending = Some(Pending {
-            state_digest,
+            state_digest: state_digest.clone(),
+            source: client.source,
+            project_id: client.project_id.clone(),
+            redirect_uri: Some(client.redirect_uri().into()),
+            popup: start.popup,
+            failure: None,
             verifier: Some(sealed),
             client_id: client.client_id.clone(),
             expires_at: now_millis().div_euclid(1000) + OAUTH_FLOW_TTL_SECONDS,
@@ -769,102 +803,13 @@ async fn serve(
             return storage(error);
         }
         return ok(
-            json!({"authorization_url": client.authorization_url(&state, &verifier).as_str()}),
+            json!({"flow_id":state_digest,"authorization_url": client.authorization_url(&state, &verifier).as_str()}),
         );
     }
-    if path == CALLBACK_PATH {
-        let resources_path = client.resources_path();
-        let failed_path = format!("{resources_path}/authorization-failed");
-        let callback_failed = || redirect(method, request_id, &failed_path);
-        let parameters = parse_query_pairs(query);
-        let parameter = |name: &str| {
-            let mut values = parameters
-                .iter()
-                .filter(|(key, _)| key == name)
-                .map(|(_, value)| value);
-            let value = values.next()?;
-            values.next().is_none().then_some(value)
-        };
-        let state_digest = parameter("state")
-            .filter(|value| value.len() == 64)
-            .map(|state| sha256_hex(state.as_bytes()));
-        let Some(digest) = state_digest else {
-            return callback_failed();
-        };
-        let Some(pending) = authorization.pending.as_mut().filter(|pending| {
-            pending.state_digest == digest
-                && pending.client_id == client.client_id
-                && pending.expires_at > now_millis().div_euclid(1000)
-        }) else {
-            return callback_failed();
-        };
-        let Some(verifier) = pending.verifier.take() else {
-            return callback_failed();
-        };
-        let Ok(verifier) = unseal(routes, owner, SECRET_PURPOSE, &digest, &verifier) else {
-            return callback_failed();
-        };
-        // A durable CAS consumes the verifier before a non-replayable code exchange.
-        if save(routes, owner, revision, &authorization).await.is_err() {
-            return callback_failed();
-        }
-        let Some(code) = parameter("code").filter(|code| !code.is_empty()) else {
-            return callback_failed();
-        };
-        let Ok(reply) = transport
-            .send(owner as u64, client.exchange(code, &verifier), None)
-            .await
-        else {
-            return callback_failed();
-        };
-        if !reply.status.is_success() {
-            return callback_failed();
-        }
-        let Ok(tokens) =
-            Tokens::from_google(reply.body, true).and_then(|tokens| apply_tokens(tokens, None))
-        else {
-            return callback_failed();
-        };
-        let mut grant = Grant {
-            id: digest.clone(),
-            client_id: client.client_id,
-            sealed_tokens: String::new(),
-        };
-        if grant.update(routes, owner, &tokens).is_err() {
-            return callback_failed();
-        }
-        // A newer authorize or disconnect supersedes this callback, even across
-        // API-host restarts. A token refresh can only update the older grant.
-        loop {
-            let Ok((mut current, revision)) = load(routes, owner).await else {
-                return callback_failed();
-            };
-            if !current
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.state_digest == digest && pending.verifier.is_none())
-            {
-                return callback_failed();
-            }
-            current.pending = None;
-            current.grant = Some(grant);
-            match save(routes, owner, revision, &current).await {
-                Ok(()) => return redirect(method, request_id, &resources_path),
-                Err(error) if error.code == "database_conflict" => {
-                    let Some(prev) = current.grant.take() else {
-                        return callback_failed();
-                    };
-                    grant = prev;
-                }
-                Err(_) => return callback_failed(),
-            }
-        }
-    }
-
     let access = match renew(
         routes,
         owner,
-        &client,
+        client,
         transport.as_ref(),
         authorization,
         revision,
@@ -873,52 +818,30 @@ async fn serve(
     .await
     {
         Ok(access) => access,
-        Err(AccessError::NotConnected) => {
-            return ok(json!({
-                "configured": true,
-                "connected": false,
-                "client_id_preview": client_id_preview,
-                "redirect_uri": redirect_uri,
-                "suggested_redirect_uri": suggested,
-            }))
-        }
         Err(AccessError::Reconnect) => {
-            return ok(json!({
-                "configured": true,
-                "connected": false,
-                "reconnect": true,
-                "client_id_preview": client_id_preview,
-                "redirect_uri": redirect_uri,
-                "suggested_redirect_uri": suggested,
-            }))
+            status["connected"] = json!(false);
+            status["reconnect"] = json!(true);
+            return ok(status);
         }
         Err(error) => return error.response(method, path, request_id),
     };
-    let (runtimes, specs, active_allocations) = tokio::join!(
-        access.runtimes(),
-        access.specs(),
+    let (inventory, allocations) = tokio::join!(
+        access.inventory(),
         list_ready_allocations(routes, owner, &access.grant_id)
     );
-    match (runtimes, specs) {
-        (Ok(runtimes), Ok(specs)) => ok(json!({
-            "configured": true,
-            "connected": true,
-            "client_id_preview": client_id_preview,
-            "redirect_uri": redirect_uri,
-            "suggested_redirect_uri": suggested,
-            "runtimes": runtimes,
-            "runtime_specs": specs,
-            "active_allocations": active_allocations,
-        })),
-        (Err(AccessError::Reconnect), _) | (_, Err(AccessError::Reconnect)) => ok(json!({
-            "configured": true,
-            "connected": false,
-            "reconnect": true,
-            "client_id_preview": client_id_preview,
-            "redirect_uri": redirect_uri,
-            "suggested_redirect_uri": suggested,
-        })),
-        (Err(error), _) | (_, Err(error)) => error.response(method, path, request_id),
+    match inventory {
+        Ok((runtimes, specs)) => {
+            status["runtimes"] = json!(runtimes);
+            status["runtime_specs"] = json!(specs);
+            status["active_allocations"] = json!(allocations);
+            ok(status)
+        }
+        Err(AccessError::Reconnect) => {
+            status["connected"] = json!(false);
+            status["reconnect"] = json!(true);
+            ok(status)
+        }
+        Err(error) => error.response(method, path, request_id),
     }
 }
 
@@ -927,6 +850,8 @@ pub(super) enum AccessError {
     NotConnected,
     Reconnect,
     StaleReview,
+    Disabled(String),
+    OAuth(OAuthFailure, String),
     Provider(StatusCode, &'static str, &'static str),
 }
 
@@ -938,11 +863,31 @@ impl AccessError {
         request_id: &str,
     ) -> Response<BoxBody> {
         let (status, code, detail) = match self {
-            Self::Storage(error) => return v4_storage_problem(method, &error, path, request_id, false),
-            Self::NotConnected | Self::Reconnect => (StatusCode::CONFLICT, "colab_connect_required",
-                "Connect your Google account in Resources to use Colab."),
-            Self::StaleReview => (StatusCode::CONFLICT, "colab_grant_changed",
-                "The Google connection changed after review. Start a new review with the current account."),
+            Self::Disabled(url) => {
+                let issue = json!({
+                    "code": "COLAB_API_DISABLED",
+                    "detail": "Enable the Colab API in the OAuth client project, then retry.",
+                    "action_url": url,
+                });
+                return problem(method, path, request_id, StatusCode::CONFLICT, issue);
+            }
+            Self::OAuth(error, uri) => {
+                let issue = oauth_problem(error, &uri);
+                return problem(method, path, request_id, StatusCode::CONFLICT, issue);
+            }
+            Self::Storage(error) => {
+                return v4_storage_problem(method, &error, path, request_id, false);
+            }
+            Self::NotConnected | Self::Reconnect => (
+                StatusCode::CONFLICT,
+                "colab_connect_required",
+                "Connect your Google account in Resources to use Colab.",
+            ),
+            Self::StaleReview => (
+                StatusCode::CONFLICT,
+                "colab_grant_changed",
+                "The Google connection changed after review. Start a new review with the current account.",
+            ),
             Self::Provider(status, code, detail) => (status, code, detail),
         };
         v4_problem_with_code(method, status, code, detail, path, request_id)
@@ -953,6 +898,8 @@ pub(super) struct Access<'a> {
     transport: &'a dyn ColabTransport,
     owner: u64,
     token: String,
+    source: CredentialSource,
+    project_id: Option<String>,
     pub(super) grant_id: String,
 }
 
@@ -977,9 +924,26 @@ impl Access<'_> {
 
     async fn get(&self, request: ColabRequest) -> Result<Value, AccessError> {
         let reply = self.send(request).await?;
-        if !reply.status.is_success() {
-            return Err(AccessError::Provider(StatusCode::BAD_GATEWAY, "colab_discovery_unavailable",
-                "Google did not return the Colab runtime inventory. Check that the Colab API is enabled for the OAuth client."));
+        if colab::api_disabled(&reply.body) {
+            let project = match self.source {
+                CredentialSource::BuiltIn => None,
+                CredentialSource::CustomByo => self.project_id.as_deref(),
+            };
+            return Err(AccessError::Disabled(colab::api_link(project)));
+        }
+        if reply.status == StatusCode::FORBIDDEN {
+            return Err(AccessError::Provider(
+                StatusCode::FORBIDDEN,
+                "colab_access_forbidden",
+                "Check whether this Google account has Colab access.",
+            ));
+        }
+        if !reply.status.is_success() || !reply.body["error"].is_null() {
+            return Err(AccessError::Provider(
+                StatusCode::BAD_GATEWAY,
+                "colab_discovery_unavailable",
+                "Check Colab network access and retry.",
+            ));
         }
         Ok(reply.body)
     }
@@ -1002,15 +966,10 @@ pub(super) async fn access<'a>(
     owner: i64,
     expected_grant: Option<&str>,
 ) -> Result<Access<'a>, AccessError> {
-    let client = configured_client(routes)
-        .await
-        .map_err(|detail| {
-            AccessError::Provider(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "colab_configuration_invalid",
-                detail,
-            )
-        })?
+    let (authorization, revision) = load(routes, owner).await.map_err(AccessError::Storage)?;
+    let clients = Clients::read(routes, &format!("http://localhost:15000{CALLBACK_PATH}")).await;
+    let client = clients
+        .current(&authorization)
         .ok_or(AccessError::NotConnected)?;
     let transport = routes
         .colab_transport
@@ -1020,11 +979,10 @@ pub(super) async fn access<'a>(
             "colab_transport_unavailable",
             "Colab network access is unavailable.",
         ))?;
-    let (authorization, revision) = load(routes, owner).await.map_err(AccessError::Storage)?;
     renew(
         routes,
         owner,
-        &client,
+        client,
         transport,
         authorization,
         revision,
@@ -1045,7 +1003,7 @@ async fn renew<'a>(
     let grant = authorization
         .grant
         .as_mut()
-        .filter(|grant| grant.client_id == client.client_id);
+        .filter(|grant| client.matches(grant));
     if expected_grant
         .is_some_and(|expected| grant.as_ref().is_none_or(|grant| grant.id != expected))
     {
@@ -1076,6 +1034,12 @@ async fn renew<'a>(
             return Err(AccessError::Reconnect);
         }
         if !reply.status.is_success() {
+            if let Some(code) = reply.body["error"].as_str() {
+                return Err(AccessError::OAuth(
+                    oauth::google_error(code),
+                    client.redirect_uri().into(),
+                ));
+            }
             return Err(unavailable());
         }
         tokens = Tokens::from_google(reply.body, false)
@@ -1098,6 +1062,8 @@ async fn renew<'a>(
         transport,
         owner: owner as u64,
         token: tokens.access,
+        source: client.source,
+        project_id: client.project_id.clone(),
         grant_id,
     })
 }
@@ -1118,15 +1084,19 @@ pub(super) async fn hub_summary(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<ColabHubSummary, RouteStorageError> {
-    let configured = configured_client(routes).await.ok().flatten().is_some();
+    let clients = Clients::read(routes, &format!("http://localhost:15000{CALLBACK_PATH}")).await;
     let (auth, _) = load(routes, owner).await?;
-    let connected = auth.grant.is_some();
-    let ready_allocations = match auth.grant.as_ref() {
+    let configured = clients.current(&auth).is_some();
+    let connected = clients.active(&auth).is_some();
+    let ready_allocations = match auth.grant.as_ref().filter(|_| connected) {
         Some(grant) => list_ready_allocations(routes, owner, &grant.id).await.len(),
         None => 0,
     };
     let now_s = now_millis().div_euclid(1000);
-    let pending = auth.pending.as_ref().is_some_and(|p| p.expires_at > now_s);
+    let pending = auth
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.failure.is_none() && p.expires_at > now_s);
     Ok(ColabHubSummary {
         configured,
         connected,
@@ -1147,6 +1117,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_dir = tmp.path().join("cfg");
         let cfg = OAuthClientConfig {
+            client_type: Default::default(),
+            project_id: None,
             client_id: "cid".to_owned(),
             client_secret: "csec".to_owned(),
             redirect_uri: "http://localhost:8000/cb".to_owned(),
@@ -1238,25 +1210,32 @@ mod tests {
         let cfg = routes.config_dir();
         std::fs::create_dir_all(&cfg).unwrap();
         let path = cfg.join("colab-oauth.json");
+        let suggested = format!("http://localhost:15000{CALLBACK_PATH}");
 
-        assert!(configured_client(&routes).await.unwrap().is_none());
+        let missing = Clients::read(&routes, &suggested).await;
+        assert!(missing.byo.is_none());
+        assert_eq!(missing.invalid_byo, None);
 
         let valid = serde_json::to_vec(&json!({
             "client_id": "cid.apps.googleusercontent.com",
             "client_secret": "csec",
-            "redirect_uri": format!("http://localhost:15000{CALLBACK_PATH}"),
+            "redirect_uri": suggested.clone(),
         }))
         .unwrap();
         std::fs::write(&path, &valid).unwrap();
-        assert!(configured_client(&routes).await.unwrap().is_some());
+        let loaded = Clients::read(&routes, &suggested).await;
+        assert!(loaded.byo.is_some());
+        assert_eq!(loaded.invalid_byo, None);
 
         let mut oversized = valid.clone();
         oversized.resize(crate::MAX_NATIVE_JSON_BODY_BYTES + 1, b' ');
         std::fs::write(&path, &oversized).unwrap();
+        let over = Clients::read(&routes, &suggested).await;
         assert!(
-            configured_client(&routes).await.is_err(),
+            over.byo.is_none(),
             "oversized colab-oauth.json must be rejected"
         );
+        assert_eq!(over.invalid_byo, Some(ConfigError::Structure));
         std::fs::remove_file(&path).unwrap();
 
         #[cfg(unix)]
@@ -1267,10 +1246,12 @@ mod tests {
             let outside = tmp.path().join("outside-colab.json");
             std::fs::write(&outside, &valid).unwrap();
             std::os::unix::fs::symlink(&outside, &path).unwrap();
+            let sym = Clients::read(&routes, &suggested).await;
             assert!(
-                configured_client(&routes).await.is_err(),
+                sym.byo.is_none(),
                 "symlink colab-oauth.json must be rejected"
             );
+            assert_eq!(sym.invalid_byo, Some(ConfigError::Structure));
             std::fs::remove_file(&path).unwrap();
 
             let status = std::process::Command::new("mkfifo")
@@ -1279,9 +1260,16 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             let routes_bg = std::sync::Arc::clone(&routes);
-            let task = tokio::spawn(async move { configured_client(&routes_bg).await.is_err() });
+            let suggested_bg = suggested.clone();
+            let task = tokio::spawn(async move {
+                let c = Clients::read(&routes_bg, &suggested_bg).await;
+                (c.byo.is_none(), c.invalid_byo)
+            });
             match tokio::time::timeout(Duration::from_secs(1), task).await {
-                Ok(Ok(is_err)) => assert!(is_err, "FIFO colab-oauth.json must be rejected"),
+                Ok(Ok((is_none, invalid))) => {
+                    assert!(is_none, "FIFO colab-oauth.json must be rejected");
+                    assert_eq!(invalid, Some(ConfigError::Structure));
+                }
                 Ok(Err(e)) => panic!("colab FIFO task panicked: {e}"),
                 Err(_) => {
                     let _ = open(
@@ -1289,7 +1277,7 @@ mod tests {
                         OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
                         Mode::empty(),
                     );
-                    panic!("configured_client blocked on FIFO");
+                    panic!("Clients::read blocked on FIFO");
                 }
             }
         }

@@ -287,3 +287,77 @@ test('painter caches binary-search text clips and renders all semantic emotes an
  }
  p.marquee(ctx,{x:10,y:20,width:120,height:80});
 });
+
+test('stage ignores zero-sized ResizeObserver entries without reading host layout, resizing, or waking the loop',()=>{
+ const prevResizeObserver=global.ResizeObserver;
+ const prevWindow=global.window,prevDocument=global.document;
+ const d=new JSDOM('<div id="host"></div>',{pretendToBeVisual:true});
+ const frames=new Map();let nextFrameId=1,rafCalls=0;
+ d.window.requestAnimationFrame=fn=>{rafCalls++;const id=nextFrameId++;frames.set(id,fn);return id;};
+ d.window.cancelAnimationFrame=id=>frames.delete(id);
+ const flushFrames=now=>{const batch=[...frames.values()];frames.clear();batch.forEach(fn=>fn(now));};
+ d.window.HTMLCanvasElement.prototype.getContext=()=>null;
+ const observers=[];
+ class FakeResizeObserver{
+  constructor(cb){this.cb=cb;this.targets=new Set();observers.push(this);}
+  observe(target){this.targets.add(target);}
+  unobserve(target){this.targets.delete(target);}
+  disconnect(){this.targets.clear();}
+ }
+ global.ResizeObserver=FakeResizeObserver;
+ d.window.ResizeObserver=FakeResizeObserver;
+ Object.assign(global,{window:d.window,document:d.window.document});
+ const host=document.getElementById('host');
+ let clientWidthReads=0,clientHeightReads=0,hostWidth=640,hostHeight=480;
+ Object.defineProperty(host,'clientWidth',{configurable:true,get:()=>{clientWidthReads++;return hostWidth;}});
+ Object.defineProperty(host,'clientHeight',{configurable:true,get:()=>{clientHeightReads++;return hostHeight;}});
+ let stage;
+ try{
+  stage=loadTree('engine/stage').mountStage(host,{label:'Stage',fontFamily:'sans-serif'});
+  const zooms=[];
+  stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},
+   targets:()=>[],onViewChange(z){zooms.push(z);}});
+  const hostObserver=observers.find(o=>o.targets.has(host));
+  assert.ok(hostObserver,'stage observes host with ResizeObserver');
+  const canvas=host.querySelector('canvas');
+  hostObserver.cb([{target:host,contentRect:{width:1280,height:720}}],hostObserver);
+  flushFrames(16);
+  assert.equal(canvas.width,1280);assert.equal(canvas.height,720);
+  assert.equal(stage.metrics().pending.frame,false);
+
+  const resizesBefore=stage.metrics().resizes;
+  const zoomsBefore=zooms.length;
+  clientWidthReads=0;clientHeightReads=0;rafCalls=0;
+  for(const [width,height] of [[0,0],[100,0],[0,100]]){
+   hostObserver.cb([{target:host,contentRect:{width,height}}],hostObserver);
+  }
+  assert.equal(clientWidthReads,0,'zero-sized RO entries do not read host.clientWidth');
+  assert.equal(clientHeightReads,0,'zero-sized RO entries do not read host.clientHeight');
+  assert.equal(canvas.width,1280);assert.equal(canvas.height,720);
+  assert.equal(stage.metrics().resizes,resizesBefore);
+  assert.equal(stage.metrics().pending.frame,false);
+  assert.equal(rafCalls,0,'zero-sized RO entries do not wake the loop');
+  assert.equal(zooms.length,zoomsBefore);
+
+  // Positive entries and empty-entry calls still resize and wake the loop.
+  hostObserver.cb([{target:host,contentRect:{width:800,height:600}}],hostObserver);
+  assert.equal(clientWidthReads,0);assert.equal(clientHeightReads,0);
+  assert.equal(canvas.width,800);assert.equal(canvas.height,600);
+  assert.equal(stage.metrics().resizes,resizesBefore+1);
+  assert.equal(rafCalls,1);
+  flushFrames(32);
+
+  hostWidth=720;hostHeight=540;
+  hostObserver.cb([],hostObserver);
+  assert.equal(clientWidthReads,1);assert.equal(clientHeightReads,1);
+  assert.equal(canvas.width,720);assert.equal(canvas.height,540);
+  assert.equal(stage.metrics().resizes,resizesBefore+2);
+  assert.equal(rafCalls,2);
+ }finally{
+  stage?.dispose();
+  if(prevResizeObserver===undefined)delete global.ResizeObserver;else global.ResizeObserver=prevResizeObserver;
+  if(prevWindow===undefined)delete global.window;else global.window=prevWindow;
+  if(prevDocument===undefined)delete global.document;else global.document=prevDocument;
+  d.window.close();
+ }
+});

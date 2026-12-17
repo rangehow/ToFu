@@ -1403,7 +1403,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   window.addEventListener('resize', onWindowResize);
   const resizeObserver = typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver(entries => {
-        const rect = entries[0]?.contentRect;
+        const rect = entries.length > 0 ? entries[0]?.contentRect : undefined;
+        if (rect && (rect.width <= 0 || rect.height <= 0)) return;
         applyResize(rect?.width || scene.element.clientWidth, rect?.height || scene.element.clientHeight);
       })
     : undefined;

@@ -169,7 +169,8 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   function onDprChange(){resize();watchDpr();}
   function resize(entries?: ResizeObserverEntry[]){
     if(disposed)return;
-    const rect=entries?.[0]?.contentRect;
+    const rect=entries&&entries.length>0?entries[0]?.contentRect:undefined;
+    if(rect&&(rect.width<=0||rect.height<=0))return;
     const width=(rect&&rect.width)||(host.isConnected?host.clientWidth:0)||960;
     const height=(rect&&rect.height)||(host.isConnected?host.clientHeight:0)||720;
     const nextDpr=window.devicePixelRatio||1;

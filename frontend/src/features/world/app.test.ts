@@ -9,11 +9,25 @@ import { mountWorld, type WorldShell } from './app';
 import { createWorldLive, type WorldLive } from './live';
 import { LEAD, PROJECT, RUNNER, memberRunning, teamPage } from './testing/recorded';
 
+const officeMock = vi.hoisted(() => ({
+  last: null as null | {
+    element: HTMLDivElement;
+    resize: ReturnType<typeof vi.fn>;
+    setInsets: ReturnType<typeof vi.fn>;
+  },
+}));
+
 vi.mock('./office', () => ({
-  createOffice: () => ({
-    element: document.createElement('div'), update: () => {}, walk: () => {}, select: () => {}, restoreFocus: () => {},
-    resize: () => {}, setInsets: () => {}, destroy: () => {}, documentCounts: () => ({ reports: 0, deliverables: 0 }),
-  }),
+  createOffice: () => {
+    const element = document.createElement('div');
+    const resize = vi.fn();
+    const setInsets = vi.fn();
+    officeMock.last = { element, resize, setInsets };
+    return {
+      element, update: () => {}, walk: () => {}, select: () => {}, restoreFocus: () => {},
+      resize, setInsets, destroy: () => {}, documentCounts: () => ({ reports: 0, deliverables: 0 }),
+    };
+  },
 }));
 
 /** Production's cold office baseline (2026-11-13: 20.2 s and 13.0 s). */
@@ -29,6 +43,7 @@ const SHELL: WorldShell = {
 beforeEach(() => {
   vi.useFakeTimers();
   frames.length = 0;
+  officeMock.last = null;
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
   vi.stubGlobal('cancelAnimationFrame', () => {});
   vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
@@ -223,5 +238,70 @@ it('shows Studio quick-start actions on a clean empty office and hides them on d
     expect(activateOffice).toHaveBeenCalledTimes(1);
     expect(openPaper).toHaveBeenCalledTimes(1);
     expect(openSubscriptions).toHaveBeenCalledTimes(1);
+  } finally { page.dispose(); }
+});
+
+it('ignores zero-sized ResizeObserver entries without reading layout geometry, resizing, or calling syncInsets', () => {
+  let callback: ResizeObserverCallback | null = null;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: ResizeObserverCallback) { callback = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect() { callback = null; }
+  });
+  const root = document.createElement('div');
+  document.body.append(root);
+  const page = mountWorld(root, SHELL);
+  try {
+    expect(callback).not.toBeNull();
+    const office = officeMock.last!;
+    const stage = root.querySelector<HTMLElement>('.w-stage')!;
+    const stageRectSpy = vi.spyOn(stage, 'getBoundingClientRect');
+    let clientWidthReads = 0;
+    let clientHeightReads = 0;
+    Object.defineProperty(office.element, 'clientWidth', {
+      configurable: true,
+      get: () => { clientWidthReads += 1; return 1024; },
+    });
+    Object.defineProperty(office.element, 'clientHeight', {
+      configurable: true,
+      get: () => { clientHeightReads += 1; return 768; },
+    });
+    const deliver = (width: number, height: number) => {
+      callback!([{ target: stage, contentRect: { width, height } } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    };
+
+    for (const paint of frames.splice(0)) paint(0);
+    office.resize.mockClear();
+    office.setInsets.mockClear();
+
+    deliver(1280, 720);
+    expect(clientWidthReads).toBe(0);
+    expect(clientHeightReads).toBe(0);
+    expect(office.resize).toHaveBeenCalledTimes(1);
+    expect(office.resize).toHaveBeenCalledWith(1280, 720);
+    expect(office.setInsets).toHaveBeenCalledTimes(1);
+    expect(frames.length).toBe(1);
+    for (const paint of frames.splice(0)) paint(0);
+
+    office.resize.mockClear();
+    office.setInsets.mockClear();
+    for (const [width, height] of [[0, 0], [100, 0], [0, 100]] as const) {
+      deliver(width, height);
+    }
+    expect(clientWidthReads).toBe(0);
+    expect(clientHeightReads).toBe(0);
+    expect(office.resize).not.toHaveBeenCalled();
+    expect(office.setInsets).not.toHaveBeenCalled();
+    expect(stageRectSpy).not.toHaveBeenCalled();
+    expect(frames.length).toBe(0);
+
+    deliver(800, 600);
+    expect(clientWidthReads).toBe(0);
+    expect(clientHeightReads).toBe(0);
+    expect(office.resize).toHaveBeenCalledTimes(1);
+    expect(office.resize).toHaveBeenCalledWith(800, 600);
+    expect(office.setInsets).toHaveBeenCalledTimes(1);
+    expect(frames.length).toBe(1);
   } finally { page.dispose(); }
 });

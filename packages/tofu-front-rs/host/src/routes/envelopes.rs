@@ -60,6 +60,10 @@ pub(crate) fn v4_envelope_json(data_json: &str, request_id: &str, server_time_ms
 
 /// Build a JSON response with `Content-Type: application/json`, exact
 /// `Content-Length`, and empty wire body for `HEAD`.
+///
+/// When `cache_control` is `None`, `4xx`/`5xx` responses default to
+/// `Cache-Control: private, no-store` unless `extra_headers` already sets
+/// `Cache-Control`; `1xx`/`2xx`/`3xx` responses omit the header when `None`.
 pub(crate) fn json_bytes_response(
     method: &Method,
     status: StatusCode,
@@ -86,6 +90,12 @@ pub(crate) fn json_bytes_response(
         if let Ok(value) = HeaderValue::from_str(cc) {
             response.headers_mut().insert(CACHE_CONTROL, value);
         }
+    } else if (status.is_client_error() || status.is_server_error())
+        && !extra_headers.iter().any(|(name, _)| *name == CACHE_CONTROL)
+    {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     }
     for (name, value) in extra_headers {
         response.headers_mut().insert(name.clone(), value.clone());
@@ -838,7 +848,7 @@ pub(crate) fn raw_json_response_sorted_nl(
     let sorted = sort_json_value(value);
     let mut bytes = serde_json::to_vec(&sorted).unwrap_or_else(|_| b"{}".to_vec());
     bytes.push(b'\n');
-    json_bytes_response(method, status, bytes, None, &[])
+    json_bytes_response(method, status, bytes, Some("no-store"), &[])
 }
 
 /// Emit an RFC 7807 `application/problem+json` response carrying domain-specific
@@ -1811,5 +1821,91 @@ mod tests {
             &[],
         );
         assert!(explicit_none.headers().get(CACHE_CONTROL).is_none());
+    }
+
+    #[test]
+    fn json_bytes_response_defaults_errors_to_private_no_store_and_sorted_nl_to_no_store() {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::CONFLICT,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let resp = json_bytes_response(
+                &Method::GET,
+                status,
+                Bytes::from_static(b"{\"ok\":false}\n"),
+                None,
+                &[],
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "status={status}"
+            );
+        }
+
+        let explicit_extra = json_bytes_response(
+            &Method::GET,
+            StatusCode::BAD_REQUEST,
+            Bytes::from_static(b"{}"),
+            None,
+            &[(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        );
+        assert_eq!(
+            explicit_extra
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let sorted_nl_ok = raw_json_response_sorted_nl(
+            &Method::POST,
+            StatusCode::OK,
+            &serde_json::json!({ "b": 1, "a": 2 }),
+        );
+        assert_eq!(
+            sorted_nl_ok
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let native_err =
+            native_error_response(&Method::GET, StatusCode::BAD_REQUEST, "bad", None, "req-1");
+        assert_eq!(
+            native_err
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        let storage_err = native_storage_error_response(
+            &Method::GET,
+            &RouteStorageError::new("database_unavailable", "busy", true, Some(500), None),
+            "op",
+            "req-2",
+        );
+        assert_eq!(
+            storage_err
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        let ok_none = v4_json_response_with_headers(
+            &Method::GET,
+            StatusCode::OK,
+            &serde_json::json!({ "ok": 1 }),
+            "req-ok-none",
+            None,
+            &[],
+        );
+        assert!(ok_none.headers().get(CACHE_CONTROL).is_none());
     }
 }

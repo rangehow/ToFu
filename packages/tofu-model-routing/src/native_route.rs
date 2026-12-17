@@ -13,6 +13,9 @@ use crate::domain::{ModelRef, NativeModelSelection, ProviderOfferingRef};
 use crate::envelope::decode_credential_secret;
 use crate::error::RoutingError;
 use crate::headers::{merge_header_layers, sanitise_extra_headers};
+use crate::health::{
+    GEMINI_WIRE_PROTOCOLS, OPENAI_COMPAT_WIRE_PROTOCOLS, SUPPORTED_NATIVE_WIRE_PROTOCOLS,
+};
 use crate::inference::candidate_inference_metadata;
 use crate::json_util::{
     as_exact_i64, as_plain_object, canonical_json_string, py_int_or, py_text_or_empty, sha256_hex,
@@ -21,29 +24,13 @@ use crate::locality::is_local_inference;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 
-const NATIVE_PROTOCOLS: &[&str] = &[
-    "openai",
-    "openai_chat",
-    "local",
-    "local_serve",
-    "anthropic",
-    "anthropic_messages",
-    "openai_responses",
-];
+const NATIVE_PROTOCOLS: &[&str] = SUPPORTED_NATIVE_WIRE_PROTOCOLS;
 const NATIVE_HEADER_NAME_MAX_BYTES: usize = (1 << 16) - 1;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Wire protocols that materialize a Chat completion (see `ProviderDialect`).
-const CHAT_PROTOCOLS: &[&str] = &[
-    "openai",
-    "openai_chat",
-    "openai_responses",
-    "anthropic",
-    "anthropic_messages",
-    "local",
-    "local_serve",
-];
-const OPENAI_OP_PROTOCOLS: &[&str] = &["openai", "openai_chat", "local"];
+const CHAT_PROTOCOLS: &[&str] = SUPPORTED_NATIVE_WIRE_PROTOCOLS;
+const OPENAI_OP_PROTOCOLS: &[&str] = OPENAI_COMPAT_WIRE_PROTOCOLS;
 
 fn native_err(kind: &str) -> RoutingError {
     RoutingError::native_route(kind)
@@ -333,6 +320,49 @@ fn anthropic_base_headers(api_key: &str) -> Map<String, Value> {
     hdrs
 }
 
+/// Mirror `tofu_core_rs::wire::gemini_stream_url` without a reverse crate edge.
+fn gemini_stream_url(base_url: &str, wire_model: &str) -> Option<String> {
+    let u = base_url.trim_end_matches('/');
+    if u.contains(":streamGenerateContent") {
+        return Some(if u.contains("alt=sse") {
+            u.to_owned()
+        } else if u.contains('?') {
+            format!("{u}&alt=sse")
+        } else {
+            format!("{u}?alt=sse")
+        });
+    }
+    if u.contains(":generateContent") {
+        return Some(u.to_owned());
+    }
+    let model_path = wire_model.trim();
+    let model_path = model_path.strip_prefix("models/").unwrap_or(model_path);
+    if model_path.is_empty() {
+        return None;
+    }
+    if u.ends_with("/v1beta") || u.ends_with("/v1") || u.ends_with("/v1alpha") {
+        Some(format!(
+            "{u}/models/{model_path}:streamGenerateContent?alt=sse"
+        ))
+    } else {
+        Some(format!(
+            "{u}/v1beta/models/{model_path}:streamGenerateContent?alt=sse"
+        ))
+    }
+}
+
+fn gemini_base_headers(api_key: &str) -> Map<String, Value> {
+    let mut hdrs = Map::new();
+    hdrs.insert(
+        "Content-Type".into(),
+        Value::String("application/json".into()),
+    );
+    if !api_key.is_empty() {
+        hdrs.insert("x-goog-api-key".into(), Value::String(api_key.to_owned()));
+    }
+    hdrs
+}
+
 /// Phase 2 of `compile_native_route`: decode secret, assemble private transport
 /// payload and complete secret-free route metadata.
 pub fn native_route_finalize(
@@ -380,6 +410,10 @@ pub fn native_route_finalize(
     let mut headers = headers_in.clone();
     let mut api_key = String::new();
 
+    let proto = py_text_or_empty(conn.get("protocol"));
+    let is_gemini = GEMINI_WIRE_PROTOCOLS.contains(&proto.as_str());
+    let wire_model = py_text_or_empty(dep.get("wire_model_id"));
+
     if !reference.is_empty() {
         let plaintext = secret_plaintext.unwrap_or("");
         let (decoded_key, oauth, secret_headers) = decode_credential_secret(plaintext, &cred_kind)?;
@@ -394,7 +428,7 @@ pub fn native_route_finalize(
         }
         api_key = decoded_key;
         let mut auth_layer = Map::new();
-        if !api_key.is_empty() {
+        if !api_key.is_empty() && !is_gemini {
             auth_layer.insert(
                 "Authorization".into(),
                 Value::String(format!("Bearer {api_key}")),
@@ -405,7 +439,6 @@ pub fn native_route_finalize(
         return Err(native_err("native_route_credential_missing"));
     }
 
-    let proto = py_text_or_empty(conn.get("protocol"));
     let mut private = Map::new();
     match proto.as_str() {
         "anthropic" | "anthropic_messages" => {
@@ -444,7 +477,18 @@ pub fn native_route_finalize(
                 Value::Bool(responses_reasoning_replay),
             );
         }
-        _ => {
+        p if GEMINI_WIRE_PROTOCOLS.contains(&p) => {
+            let endpoint = gemini_stream_url(base_url, &wire_model)
+                .ok_or_else(|| native_err("native_route_endpoint"))?;
+            let gem = gemini_base_headers(&api_key);
+            private.insert("endpoint".into(), Value::String(endpoint));
+            private.insert(
+                "headers".into(),
+                Value::Object(merge_header_layers(&[&gem, &headers])),
+            );
+            private.insert("provider_protocol".into(), Value::String("gemini".into()));
+        }
+        p if OPENAI_OP_PROTOCOLS.contains(&p) => {
             private.insert(
                 "endpoint".into(),
                 Value::String(format!(
@@ -454,6 +498,7 @@ pub fn native_route_finalize(
             );
             private.insert("headers".into(), Value::Object(headers));
         }
+        _ => return Err(native_err("native_route_protocol_unsupported")),
     }
 
     let mut metadata = metadata_in.clone();
@@ -497,7 +542,6 @@ pub fn native_route_finalize(
     let logical_model = model_obj
         .map(|m| py_text_or_empty(m.get("model_id")))
         .unwrap_or_else(|| py_text_or_empty(off.get("pending_model_id")));
-    let wire_model = py_text_or_empty(dep.get("wire_model_id"));
 
     metadata.insert("local_inference".into(), Value::Bool(local));
     metadata.insert("owner_user_id".into(), json!(owner_user_id));
@@ -957,5 +1001,148 @@ mod tests {
             capability_routes_for_authority(&authority, "vision", &protocols, 100.0).unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0]["offering_id"], "local");
+    }
+
+    #[test]
+    fn supported_native_wire_protocols_are_accepted_and_gemini_is_explicitly_routed() {
+        use crate::health::{GEMINI_WIRE_PROTOCOLS, SUPPORTED_NATIVE_WIRE_PROTOCOLS};
+
+        let make_candidate = |proto: &str, base_url: &str, wire_model: &str| {
+            let is_local = proto == "local" || proto == "local_serve";
+            json!({
+                "provider": {"provider_id": "p1", "name": "P1", "brand": if is_local { "local" } else { "" }},
+                "provider_access": {"provider_access_id": "pa1", "provider_id": "p1"},
+                "model": {"creator_id": "c1", "model_id": "m1"},
+                "offering": {"offering_id": "o1", "provider_access_id": "pa1", "actual_pricing": null},
+                "connection": {"connection_id": "cn1", "provider_access_id": "pa1", "base_url": base_url, "protocol": proto, "extra_headers": {}},
+                "deployment": {"deployment_id": "d1", "offering_id": "o1", "connection_id": "cn1", "wire_model_id": wire_model, "max_output_tokens": 1024, "extra_headers": {}},
+                "credential": if is_local {
+                    json!({"credential_id": "cr1", "kind": "local_identity", "secret_reference": ""})
+                } else {
+                    json!({"credential_id": "cr1", "kind": "api_key", "secret_reference": "sec1"})
+                },
+            })
+        };
+
+        for &proto in SUPPORTED_NATIVE_WIRE_PROTOCOLS {
+            assert!(
+                NATIVE_PROTOCOLS.contains(&proto),
+                "NATIVE_PROTOCOLS missing {proto}"
+            );
+            assert!(
+                CHAT_PROTOCOLS.contains(&proto),
+                "CHAT_PROTOCOLS missing {proto}"
+            );
+            let base = if GEMINI_WIRE_PROTOCOLS.contains(&proto) {
+                "https://generativelanguage.googleapis.com/v1beta"
+            } else {
+                "https://api.example.com/v1"
+            };
+            let cand = make_candidate(proto, base, "models/gemini-2.5-pro");
+            let prepared = native_route_prepare(std::slice::from_ref(&cand), 1, "", 1, false, None)
+                .unwrap_or_else(|e| panic!("prepare failed for {proto}: {e:?}"));
+            let secret = if proto == "local" || proto == "local_serve" {
+                None
+            } else {
+                Some("sk-test")
+            };
+            let finalized = native_route_finalize(
+                &cand,
+                prepared["base_url"].as_str().unwrap(),
+                prepared["headers"].as_object().unwrap(),
+                prepared["metadata"].as_object().unwrap(),
+                secret,
+                1,
+                "",
+                1,
+                &[],
+                false,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("finalize failed for {proto}: {e:?}"));
+            let endpoint = finalized["private"]["endpoint"].as_str().unwrap();
+            if GEMINI_WIRE_PROTOCOLS.contains(&proto) {
+                assert_eq!(finalized["private"]["provider_protocol"], "gemini");
+                assert!(
+                    !endpoint.ends_with("/chat/completions"),
+                    "{proto} fell through to /chat/completions: {endpoint}"
+                );
+                assert_eq!(
+                    endpoint,
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+                );
+                assert_eq!(finalized["private"]["headers"]["x-goog-api-key"], "sk-test");
+                assert!(finalized["private"]["headers"]
+                    .get("Authorization")
+                    .is_none());
+            } else if matches!(proto, "anthropic" | "anthropic_messages") {
+                assert_eq!(finalized["private"]["provider_protocol"], "anthropic");
+                assert!(endpoint.ends_with("/messages"), "{proto}: {endpoint}");
+            } else if proto == "openai_responses" {
+                assert_eq!(finalized["private"]["provider_protocol"], "responses");
+                assert!(endpoint.ends_with("/responses"), "{proto}: {endpoint}");
+            } else {
+                assert!(
+                    OPENAI_OP_PROTOCOLS.contains(&proto),
+                    "OPENAI_OP_PROTOCOLS missing {proto}"
+                );
+                assert!(
+                    endpoint.ends_with("/chat/completions"),
+                    "{proto}: {endpoint}"
+                );
+            }
+        }
+
+        // Unrecognized protocol fails closed in both prepare and finalize.
+        let bogus = make_candidate("bogus_proto", "https://api.example.com/v1", "m1");
+        assert_eq!(
+            native_route_prepare(std::slice::from_ref(&bogus), 1, "", 1, false, None)
+                .unwrap_err()
+                .kind,
+            "native_route_protocol_unsupported"
+        );
+        assert_eq!(
+            native_route_finalize(
+                &bogus,
+                "https://api.example.com/v1",
+                &Map::new(),
+                &Map::new(),
+                Some("sk-test"),
+                1,
+                "",
+                1,
+                &[],
+                false,
+                None,
+            )
+            .unwrap_err()
+            .kind,
+            "native_route_protocol_unsupported"
+        );
+
+        // Gemini without a wire model ID and without an explicit action suffix rejects cleanly.
+        let gem_empty_model = make_candidate(
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "",
+        );
+        assert_eq!(
+            native_route_finalize(
+                &gem_empty_model,
+                "https://generativelanguage.googleapis.com/v1beta",
+                &Map::new(),
+                &Map::new(),
+                Some("sk-test"),
+                1,
+                "",
+                1,
+                &[],
+                false,
+                None,
+            )
+            .unwrap_err()
+            .kind,
+            "native_route_endpoint"
+        );
     }
 }

@@ -70,6 +70,15 @@ random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
 while keeping exact BLAKE3/CRC32C verification and full backward compatibility
 with v1 loose blocks and v1 payload segments.
 
+Consecutive tree pages can point into interleaved regions of the same history
+source. Ordinary reads share decompressed v2 chunks under the existing block
+CLOCK byte budget. Each entry charges both the decoded chunk and the exact
+compressed bytes. A separate key space identifies the source, its witnessed
+length and chunk number. Every hit rereads and compares the compressed bytes
+before using a slice and verifies the requested block ID afterwards. A
+damaged source invalidates its handle and chunks. Traversal, deduplication
+and recovery probes leave this cache space for foreground reads.
+
 An authority's block store opens through `BlockStore::open_with_vfs`, which
 reads the O(1) durable two-slot format watermark `<data_dir>/store-format.v1`
 (one `Open` + one 1024-byte `Read`, never walking `blocks/`,

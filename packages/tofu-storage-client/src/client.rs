@@ -1,17 +1,7 @@
-//! The application-facing storage.v2 client (`packages/tofu-storage-client/src`).
-//!
-//! RPCs borrow demand-created authenticated sessions from [`SessionPool`];
-//! replay-safety classification, backoff and deadlines are the Python
-//! client's, constant for constant (`docs/STORAGE.md`, "Client retry
-//! contract"): reads replay freely, commands replay only with a pre-dispatch
-//! proof or a classified availability failure under their unchanged command
-//! identity, and a runtime-bound client waits transient failures out while
-//! its supervised authority is alive, within the live-authority retry budget;
-//! only another replay that would exceed that budget stops the call.
-//!
-//! The client is synchronous: every call runs on its caller's thread. An
-//! async caller runs it on a dedicated thread per call, never a capped or
-//! CPU-sized pool (`docs/RESOURCE_CONTROL.md`, "Hardware never limits work").
+//! Storage.v2 RPCs share one replay policy across the synchronous session
+//! pool and asynchronous multiplexer. A command keeps its receipt identity
+//! and encoded payload across retries, even when the authority restarts.
+//! See the client retry contract in docs/STORAGE.md.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -23,7 +13,7 @@ use crate::cancel::Cancellation;
 use crate::checkpoint::{now_seconds, CheckpointPort, CheckpointTransport};
 use crate::contract::contract;
 use crate::error::{from_wire, StorageError, StorageResult};
-use crate::policy::{self, StorageServiceObservations};
+use crate::policy::{self, AttemptKind as Kind, StorageServiceObservations};
 use crate::pool::{Acquire, PoolSnapshot, SessionPool};
 use crate::semantics::{
     application_notice, application_result, committed_result, request_payload,
@@ -237,14 +227,6 @@ impl ClientConfig {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Query,
-    Command,
-    Maintenance,
-    Metrics,
-}
-
 impl Kind {
     fn name(self) -> &'static str {
         match self {
@@ -252,6 +234,7 @@ impl Kind {
             Kind::Command => "command",
             Kind::Maintenance => "maintenance",
             Kind::Metrics => "metrics",
+            Kind::Health => "health",
         }
     }
 }
@@ -354,6 +337,374 @@ fn decode_response(response: WireResponse, operation: &str) -> Decoded<Value> {
     match response.json() {
         Ok(value) => Decoded::Value(value),
         Err(detail) => Decoded::Codec(detail),
+    }
+}
+
+impl<T> Decoded<T> {
+    /// Batch and mux responses have already been paired with an operation.
+    /// A single pooled exchange still handles Codec by retiring the socket.
+    fn into_result(self) -> StorageResult<T> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Failure(error) => Err(error),
+            Self::Codec(detail) => Err(StorageError::new(
+                "database_protocol_error",
+                format!("storage.v2 codec failure: {detail}"),
+            )),
+        }
+    }
+}
+
+enum ReadSlot {
+    Ready(StorageResult<Value>),
+    Pending(usize),
+}
+
+/// Slots follow caller order. Only locally valid requests have a wire index.
+/// Keep the original bytes for any individual replay.
+struct QueryBatch {
+    bodies: Vec<(String, Vec<u8>)>,
+    slots: Vec<ReadSlot>,
+}
+
+impl QueryBatch {
+    fn prepare(requests: &[(&str, Option<&Map<String, Value>>)], owner_id: u64) -> Self {
+        let mut bodies = Vec::with_capacity(requests.len());
+        let slots = requests
+            .iter()
+            .map(|&(op, payload)| {
+                match validate_operation(op)
+                    .and_then(|()| request_payload_bytes(op, payload, owner_id))
+                {
+                    Ok(body) => {
+                        let index = bodies.len();
+                        bodies.push((op.to_owned(), body));
+                        ReadSlot::Pending(index)
+                    }
+                    Err(err) => ReadSlot::Ready(Err(err)),
+                }
+            })
+            .collect();
+        Self { bodies, slots }
+    }
+
+    /// Pair the whole pipeline before starting any slower single-read retries.
+    fn settle(
+        &mut self,
+        client: &StorageV2Client,
+        started: Instant,
+        replies: impl IntoIterator<Item = Option<TransportResult<WireResponse>>>,
+    ) {
+        let observer = client.observer();
+        let mut replies = replies.into_iter();
+        for slot in &mut self.slots {
+            let ReadSlot::Pending(index) = slot else {
+                continue;
+            };
+            let Some(reply) = replies.next() else { break };
+            let Some(reply) = reply else { continue };
+            let op = self.bodies[*index].0.as_str();
+            let outcome = reply
+                .map_err(|err| classify_transport(err, op))
+                .and_then(|wire| decode_response(wire, op).into_result())
+                .and_then(|value| application_result(op, value));
+            let elapsed = started.elapsed();
+            match &outcome {
+                Ok(_) => {
+                    observer.rpc("query", op, elapsed, "success", "", None, 1);
+                    client
+                        .service_observations
+                        .observe("query", op, elapsed.as_secs_f64());
+                }
+                Err(err) if policy::transient_answer(&err.code, err.retryable) => continue,
+                Err(err) => observer.rpc("query", op, elapsed, "error", &err.code, None, 1),
+            }
+            *slot = ReadSlot::Ready(outcome);
+        }
+    }
+}
+
+/// One logical RPC. Replays keep the original caller's receipt, scope,
+/// observer and timeout. Only the connection and absolute deadline change.
+struct Rpc<'a> {
+    origin: &'a StorageV2Client,
+    active: Option<Arc<StorageV2Client>>,
+    kind: Kind,
+    operation: &'a str,
+    command_id: Option<Cow<'a, str>>,
+    cancellation: Option<&'a Cancellation>,
+    timeout: Duration,
+    observer: Arc<dyn StorageObserver>,
+    started: Instant,
+    attempts: u32,
+    wait_while_alive: bool,
+}
+
+struct Retry {
+    pause: Duration,
+    recovery: Option<Arc<dyn RuntimeRecovery>>,
+    cause: StorageError,
+}
+
+impl<'a> Rpc<'a> {
+    fn new(
+        origin: &'a StorageV2Client,
+        kind: Kind,
+        operation: &'a str,
+        deadline: Option<Duration>,
+        command_id: Option<&'a str>,
+        cancellation: Option<&'a Cancellation>,
+        wait_while_alive: bool,
+    ) -> Self {
+        let command_id = (kind != Kind::Query).then(|| match command_id {
+            Some(id) => Cow::Borrowed(id),
+            None => Cow::Owned(format!("{operation}:{}", uuid::Uuid::new_v4().simple())),
+        });
+        Self {
+            origin,
+            active: None,
+            kind,
+            operation,
+            command_id,
+            cancellation,
+            timeout: deadline_or(deadline, origin.timeout),
+            observer: origin.observer(),
+            started: Instant::now(),
+            attempts: 1,
+            wait_while_alive,
+        }
+    }
+
+    fn encode(&self, payload: Option<&Map<String, Value>>) -> StorageResult<Vec<u8>> {
+        request_payload_bytes(self.operation, payload, self.origin.owner_id)
+            .inspect_err(|err| self.report("error", &err.code))
+    }
+
+    fn report(&self, outcome: &str, code: &str) {
+        let elapsed = self.started.elapsed();
+        self.observer.rpc(
+            self.kind.name(),
+            self.operation,
+            elapsed,
+            outcome,
+            code,
+            self.command_id.as_deref(),
+            self.attempts,
+        );
+        if outcome == "success" {
+            self.origin.service_observations.observe(
+                self.kind.name(),
+                self.operation,
+                elapsed.as_secs_f64(),
+            );
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancellation.is_some_and(Cancellation::is_cancelled)
+    }
+
+    fn retry(&mut self, error: StorageError) -> StorageResult<Retry> {
+        if self.cancelled() {
+            self.report("cancelled", &error.code);
+            return Err(error);
+        }
+        let command = self.kind == Kind::Command;
+        let safe = self.kind.read_replay_safe()
+            || (command
+                && policy::command_replay_safe(
+                    &error.code,
+                    error.request_not_dispatched,
+                    error.connection_closed,
+                ));
+        if !safe || !policy::transient_answer(&error.code, error.retryable) {
+            self.report("error", &error.code);
+            return Err(error);
+        }
+
+        // A standalone call stays bounded even if a witness is installed
+        // during backoff. A bound call can follow a replacement witness.
+        let recovery = if self.wait_while_alive {
+            self.origin
+                .recovery
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        self.wait_while_alive = recovery.is_some();
+        let busy_command = command && error.code == "database_busy";
+        let attempt_cap = recovery
+            .is_none()
+            .then(|| policy::attempt_cap(busy_command, self.origin.read_attempts));
+        if attempt_cap.is_some_and(|cap| self.attempts >= cap) {
+            self.report("error", &error.code);
+            return Err(error);
+        }
+        let delay = policy::replay_delay_seconds(
+            self.attempts - 1,
+            busy_command,
+            error.request_not_dispatched,
+            error.retry_after_ms,
+        );
+        let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
+        let waited = self.started.elapsed();
+        if recovery.is_some()
+            && !policy::live_authority_retry_fits(waited.as_secs_f64(), pause.as_secs_f64())
+        {
+            self.report("error", &error.code);
+            return Err(self.budget_error(&error, waited));
+        }
+        self.observer.retry(&RetryNotice {
+            kind: self.kind.name(),
+            operation: self.operation,
+            next_attempt: self.attempts + 1,
+            attempt_cap,
+            pause,
+            error: &error,
+            waited,
+        });
+        if recovery.is_some() && waited >= SLOW_RPC_WARN {
+            self.observer.slow_wait(&error);
+        }
+        if self.cancelled() {
+            self.report("cancelled", &error.code);
+            return Err(error);
+        }
+        Ok(Retry {
+            pause,
+            recovery,
+            cause: error,
+        })
+    }
+
+    fn budget_error(&self, error: &StorageError, waited: Duration) -> StorageError {
+        let last: String = error.message.chars().take(160).collect();
+        let mut budget_error = StorageError::new(
+            "database_timeout",
+            format!(
+                "storage.v2 {} {} stopped after {:.1}s and {} attempt(s) because \
+                 another replay would exceed its {:.0}s retry budget; last failure \
+                 {}: {}. The authority is alive but has not completed this \
+                 operation; retry the operation, or inspect storage health and logs.",
+                self.kind.name(),
+                self.operation,
+                waited.as_secs_f64(),
+                self.attempts,
+                policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS,
+                error.code,
+                last,
+            ),
+        )
+        .with_operation(self.operation);
+        budget_error.retryable = true;
+        budget_error.wire_code = "retry_budget_exhausted".to_owned();
+        budget_error
+    }
+
+    fn resume(
+        &mut self,
+        cause: StorageError,
+        resolved: Option<StorageResult<Arc<StorageV2Client>>>,
+    ) -> StorageResult<()> {
+        if self.cancelled() {
+            self.report("cancelled", &cause.code);
+            return Err(cause);
+        }
+        if let Some(result) = resolved {
+            let next = result.inspect_err(|err| self.report("error", &err.code))?;
+            if (next.owner_id, next.tenant_id) != (self.origin.owner_id, self.origin.tenant_id) {
+                self.report("error", "database_integrity");
+                return Err(StorageError::new(
+                    "database_integrity",
+                    "Storage recovery changed the authenticated authority scope",
+                ));
+            }
+            self.active = Some(next);
+        }
+        self.attempts += 1;
+        Ok(())
+    }
+
+    fn execute(mut self, body: &[u8]) -> StorageResult<Value> {
+        loop {
+            let client = self.active.as_deref().unwrap_or(self.origin);
+            let result = client.request_once_bytes(
+                self.operation,
+                body,
+                self.timeout,
+                self.command_id.as_deref(),
+                unix_ms_after(self.timeout),
+                self.cancellation,
+            );
+            let retry = match result {
+                Ok(value) => {
+                    self.report("success", "");
+                    return Ok(value);
+                }
+                Err(err) => self.retry(err)?,
+            };
+            let resolved = if let Some(recovery) = retry.recovery {
+                Some(recovery.resolve(retry.pause))
+            } else {
+                match self.cancellation {
+                    Some(cancel) => cancel.wait_for_retry(retry.pause),
+                    None => std::thread::sleep(retry.pause),
+                }
+                None
+            };
+            self.resume(retry.cause, resolved)?;
+        }
+    }
+
+    #[cfg(feature = "async")]
+    async fn execute_async(mut self, body: &[u8]) -> StorageResult<Value> {
+        loop {
+            let client = self.active.as_deref().unwrap_or(self.origin);
+            let result = client
+                .request_once_bytes_async(
+                    self.operation,
+                    body,
+                    self.timeout,
+                    self.command_id.as_deref(),
+                    unix_ms_after(self.timeout),
+                    self.cancellation,
+                )
+                .await;
+            let retry = match result {
+                Ok(value) => {
+                    self.report("success", "");
+                    return Ok(value);
+                }
+                Err(err) => self.retry(err)?,
+            };
+            let resolved = if let Some(recovery) = retry.recovery {
+                Some(
+                    tokio::task::spawn_blocking(move || recovery.resolve(retry.pause))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(StorageError::retryable(
+                                "database_unavailable",
+                                "storage recovery task panicked",
+                                50,
+                            ))
+                        }),
+                )
+            } else {
+                if let Some(cancel) = self.cancellation {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {},
+                        _ = tokio::time::sleep(retry.pause) => {},
+                    }
+                } else {
+                    tokio::time::sleep(retry.pause).await;
+                }
+                None
+            };
+            self.resume(retry.cause, resolved)?;
+        }
     }
 }
 
@@ -759,36 +1110,6 @@ impl StorageV2Client {
         )
     }
 
-    fn attempt(
-        &self,
-        operation: &str,
-        payload: Option<&Map<String, Value>>,
-        timeout: Duration,
-        command_id: Option<&str>,
-        cancellation: Option<&Cancellation>,
-    ) -> StorageResult<Value> {
-        let body_bytes = request_payload_bytes(operation, payload, self.owner_id)?;
-        let deadline_unix_ms = unix_ms_after(timeout);
-        self.request_once_bytes(
-            operation,
-            &body_bytes,
-            timeout,
-            command_id,
-            deadline_unix_ms,
-            cancellation,
-        )
-    }
-
-    fn waits_while_alive(&self, kind: Kind) -> bool {
-        matches!(kind, Kind::Query | Kind::Command)
-            && self
-                .recovery
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn call(
         &self,
         kind: Kind,
@@ -797,230 +1118,20 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         command_id: Option<&str>,
         cancellation: Option<&Cancellation>,
-        wait_override: Option<bool>,
+        wait_while_alive: bool,
     ) -> StorageResult<Value> {
         validate_operation(operation)?;
-        let timeout = deadline_or(deadline, self.timeout);
-        let read_replay_safe = matches!(kind, Kind::Query | Kind::Metrics);
-        let attempts = if read_replay_safe || kind == Kind::Command {
-            self.read_attempts
-        } else {
-            1
-        };
-        // tofu-db rejects any state-mutating op that lacks a command_id, and
-        // maintenance-kind operations mutate. Only reads may omit it.
-        let generated;
-        let wire_command_id = if kind == Kind::Query {
-            None
-        } else {
-            Some(match command_id {
-                Some(command_id) => command_id,
-                None => {
-                    generated = format!("{operation}:{}", uuid::Uuid::new_v4().simple());
-                    generated.as_str()
-                }
-            })
-        };
-        let observer = self.observer();
-        let started = Instant::now();
-        let mut active: Option<Arc<StorageV2Client>> = None;
-        let mut waits_while_alive: Option<bool> = None;
-        let mut attempt: u32 = 0;
-        loop {
-            let client = active.as_deref().unwrap_or(self);
-            // Every replay gets the full wire deadline: no aggregate budget
-            // shrinks it, so a retry after a slow attempt is never born expired.
-            let error =
-                match client.attempt(operation, payload, timeout, wire_command_id, cancellation) {
-                    Ok(result) => {
-                        let elapsed = started.elapsed();
-                        observer.rpc(
-                            kind.name(),
-                            operation,
-                            elapsed,
-                            "success",
-                            "",
-                            wire_command_id,
-                            attempt + 1,
-                        );
-                        self.service_observations.observe(
-                            kind.name(),
-                            operation,
-                            elapsed.as_secs_f64(),
-                        );
-                        return Ok(result);
-                    }
-                    Err(error) => error,
-                };
-            if cancellation.is_some_and(Cancellation::is_cancelled) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "cancelled",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                return Err(error);
-            }
-            // `deadline_elapsed` arrives non-retryable because that single
-            // wire flag also gates command replay, but both server variants
-            // are replay-safe: admission rejects pre-dispatch, and an
-            // execution deadline aborts the transaction pre-commit.
-            let retry_classified = policy::transient_answer(&error.code, error.retryable);
-            let busy_command = kind == Kind::Command && error.code == "database_busy";
-            let command_replay_safe = kind == Kind::Command
-                && policy::command_replay_safe(
-                    &error.code,
-                    error.request_not_dispatched,
-                    error.connection_closed,
-                );
-            if !retry_classified || !(read_replay_safe || command_replay_safe) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                return Err(error);
-            }
-            let waits = *waits_while_alive.get_or_insert_with(|| {
-                wait_override.unwrap_or(true) && self.waits_while_alive(kind)
-            });
-            let mut attempt_cap = None;
-            if !waits {
-                let cap = policy::attempt_cap(busy_command, attempts);
-                attempt_cap = Some(cap);
-                if attempt + 1 >= cap {
-                    observer.rpc(
-                        kind.name(),
-                        operation,
-                        started.elapsed(),
-                        "error",
-                        &error.code,
-                        wire_command_id,
-                        attempt + 1,
-                    );
-                    return Err(error);
-                }
-            }
-            let delay = policy::replay_delay_seconds(
-                attempt,
-                busy_command,
-                error.request_not_dispatched,
-                error.retry_after_ms,
-            );
-            let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
-            let waited = started.elapsed();
-            if waits
-                && !policy::live_authority_retry_fits(waited.as_secs_f64(), pause.as_secs_f64())
-            {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                let last: String = error.message.chars().take(160).collect();
-                let mut budget_error = StorageError::new(
-                    "database_timeout",
-                    format!(
-                        "storage.v2 {} {} stopped after {:.1}s and {} attempt(s) because \
-                         another replay would exceed its {:.0}s retry budget; last failure \
-                         {}: {}. The authority is alive but has not completed this \
-                         operation; retry the operation, or inspect storage health and logs.",
-                        kind.name(),
-                        operation,
-                        waited.as_secs_f64(),
-                        attempt + 1,
-                        policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS,
-                        error.code,
-                        last,
-                    ),
-                )
-                .with_operation(operation);
-                budget_error.retryable = true;
-                budget_error.wire_code = "retry_budget_exhausted".to_owned();
-                return Err(budget_error);
-            }
-            observer.retry(&RetryNotice {
-                kind: kind.name(),
-                operation,
-                next_attempt: attempt + 2,
-                attempt_cap,
-                pause,
-                error: &error,
-                waited,
-            });
-            attempt += 1;
-            if !waits {
-                std::thread::sleep(pause);
-                continue;
-            }
-            // A slow call's wait belongs to its thread's owner, which presents
-            // it and may end it (Stop, shutdown).
-            if waited >= SLOW_RPC_WARN {
-                observer.slow_wait(&error);
-            }
-            let recovery = self
-                .recovery
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let Some(recovery) = recovery else {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt,
-                );
-                return Err(error);
-            };
-            // Transport loss does not prove whether a command committed;
-            // replaying its unchanged receipt identity on the live generation
-            // resolves the ambiguity.
-            let candidate = match recovery.resolve(pause) {
-                Ok(candidate) => candidate,
-                Err(failure) => {
-                    observer.rpc(
-                        kind.name(),
-                        operation,
-                        started.elapsed(),
-                        "error",
-                        &failure.code,
-                        wire_command_id,
-                        attempt,
-                    );
-                    return Err(failure);
-                }
-            };
-            if (candidate.owner_id, candidate.tenant_id) != (self.owner_id, self.tenant_id) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    "database_integrity",
-                    wire_command_id,
-                    attempt,
-                );
-                return Err(StorageError::new(
-                    "database_integrity",
-                    "Storage recovery changed the authenticated authority scope",
-                ));
-            }
-            active = Some(candidate);
-        }
+        let rpc = Rpc::new(
+            self,
+            kind,
+            operation,
+            deadline,
+            command_id,
+            cancellation,
+            wait_while_alive,
+        );
+        let body = rpc.encode(payload)?;
+        rpc.execute(&body)
     }
 
     pub fn query(
@@ -1035,10 +1146,7 @@ impl StorageV2Client {
 
     /// `query` with the caller's liveness-wait policy.
     ///
-    /// `wait_while_alive = false` keeps the attempt bound even when the client
-    /// has a runtime recovery witness: the Python boundary sets it for calls
-    /// made on an asyncio event-loop thread, where parking on storage would
-    /// stall the loop (`v2_client::_waits_while_alive`).
+    /// Passing false keeps the attempt bound even on a runtime-bound client.
     pub fn query_with_wait(
         &self,
         operation: &str,
@@ -1054,7 +1162,7 @@ impl StorageV2Client {
             deadline,
             None,
             cancellation,
-            Some(wait_while_alive),
+            wait_while_alive,
         )?;
         application_result(operation, result)
     }
@@ -1104,93 +1212,63 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         wait_while_alive: bool,
     ) -> Vec<StorageResult<Value>> {
-        let mut outcomes: Vec<Option<StorageResult<Value>>> = Vec::with_capacity(requests.len());
-        let mut first_invalid: Option<StorageError> = None;
-        for (operation, _) in requests {
-            if let Err(error) = validate_operation(operation) {
-                if first_invalid.is_none() {
-                    first_invalid = Some(error.clone());
-                }
-                outcomes.push(Some(Err(error)));
-            } else {
-                outcomes.push(None);
+        match requests {
+            [] => return Vec::new(),
+            &[(op, payload)] => {
+                return vec![self.query_with_wait(op, payload, deadline, None, wait_while_alive)]
             }
+            _ => {}
         }
-        if let Some(error) = first_invalid {
-            // validate_operation raises before any exchange in Python.
-            return requests.iter().map(|_| Err(error.clone())).collect();
-        }
-        let observer = self.observer();
-        if requests.len() > 1 {
-            let timeout = deadline_or(deadline, self.timeout);
+        self.query_batch(
+            QueryBatch::prepare(requests, self.owner_id),
+            deadline,
+            wait_while_alive,
+        )
+    }
+
+    fn query_batch(
+        &self,
+        mut batch: QueryBatch,
+        deadline: Option<Duration>,
+        wait_while_alive: bool,
+    ) -> Vec<StorageResult<Value>> {
+        let timeout = deadline_or(deadline, self.timeout);
+        if batch.bodies.len() > 1 {
             let started = Instant::now();
-            let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
-                .iter()
-                .map(|&(operation, payload)| {
-                    request_payload_bytes(operation, payload, self.owner_id)
-                        .map(|body| (operation.to_owned(), body))
-                })
-                .collect();
-            let bodies = match bodies {
-                Ok(bodies) => bodies,
-                Err(error) => return requests.iter().map(|_| Err(error.clone())).collect(),
-            };
             let deadline_unix_ms = unix_ms_after(timeout);
-            let responses = self
+            let replies = self
                 .exchange(
-                    requests[0].0,
+                    &batch.bodies[0].0,
                     timeout,
                     None,
-                    |session| session.request_many_bytes(&bodies, deadline_unix_ms),
+                    |session| session.request_many_bytes(&batch.bodies, deadline_unix_ms),
                     Decoded::Value,
                 )
                 .unwrap_or_default();
-            for (index, response) in responses.into_iter().enumerate() {
-                let Some(response) = response else { continue };
-                let operation = requests[index].0;
-                let outcome = match decode_response(response, operation) {
-                    Decoded::Value(value) => application_result(operation, value),
-                    Decoded::Failure(error) => Err(error),
-                    Decoded::Codec(detail) => Err(StorageError::new(
-                        "database_protocol_error",
-                        format!("storage.v2 codec failure: {detail}"),
-                    )),
-                };
-                match outcome {
-                    Ok(value) => {
-                        let elapsed = started.elapsed();
-                        observer.rpc("query", operation, elapsed, "success", "", None, 1);
-                        self.service_observations.observe(
-                            "query",
-                            operation,
-                            elapsed.as_secs_f64(),
-                        );
-                        outcomes[index] = Some(Ok(value));
-                    }
-                    Err(error) if policy::transient_answer(&error.code, error.retryable) => {}
-                    Err(error) => {
-                        observer.rpc(
-                            "query",
-                            operation,
-                            started.elapsed(),
-                            "error",
-                            &error.code,
-                            None,
-                            1,
-                        );
-                        outcomes[index] = Some(Err(error));
-                    }
-                }
-            }
+            batch.settle(
+                self,
+                started,
+                replies.into_iter().map(|reply| reply.map(Ok)),
+            );
         }
-        outcomes
+        batch
+            .slots
             .into_iter()
-            .enumerate()
-            .map(|(index, outcome)| {
-                outcome.unwrap_or_else(|| {
-                    let (operation, payload) = requests[index];
-                    self.query_with_wait(operation, payload, deadline, None, wait_while_alive)
-                })
+            .map(|slot| match slot {
+                ReadSlot::Ready(result) => result,
+                ReadSlot::Pending(index) => {
+                    let (op, body) = &batch.bodies[index];
+                    let rpc = Rpc::new(
+                        self,
+                        Kind::Query,
+                        op,
+                        deadline,
+                        None,
+                        None,
+                        wait_while_alive,
+                    );
+                    application_result(op, rpc.execute(body)?)
+                }
             })
             .collect()
     }
@@ -1335,7 +1413,7 @@ impl StorageV2Client {
             deadline,
             command_id,
             None,
-            Some(wait_while_alive),
+            wait_while_alive,
         )?;
         self.finish_committed(operation, result)
     }
@@ -1372,7 +1450,7 @@ impl StorageV2Client {
             deadline,
             None,
             None,
-            None,
+            false,
         )
     }
 
@@ -1388,7 +1466,7 @@ impl StorageV2Client {
                 deadline,
                 None,
                 None,
-                None,
+                false,
             )
             .ok();
         let mut metrics = match reported {
@@ -1754,38 +1832,9 @@ impl StorageV2Client {
             )
             .await
             .map_err(|err| classify_transport(err, operation))?;
-        match decode_response(wire, operation) {
-            Decoded::Value(value) => Ok(value),
-            Decoded::Failure(error) => Err(error),
-            Decoded::Codec(detail) => Err(StorageError::new(
-                "database_protocol_error",
-                format!("storage.v2 codec failure: {detail}"),
-            )),
-        }
+        decode_response(wire, operation).into_result()
     }
 
-    async fn attempt_async(
-        &self,
-        operation: &str,
-        payload: Option<&Map<String, Value>>,
-        timeout: Duration,
-        command_id: Option<&str>,
-        cancellation: Option<&Cancellation>,
-    ) -> StorageResult<Value> {
-        let body_bytes = request_payload_bytes(operation, payload, self.owner_id)?;
-        let deadline_unix_ms = unix_ms_after(timeout);
-        self.request_once_bytes_async(
-            operation,
-            &body_bytes,
-            timeout,
-            command_id,
-            deadline_unix_ms,
-            cancellation,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     async fn call_async(
         &self,
         kind: Kind,
@@ -1794,246 +1843,19 @@ impl StorageV2Client {
         deadline: Option<Duration>,
         command_id: Option<&str>,
         cancellation: Option<&Cancellation>,
-        wait_override: Option<bool>,
     ) -> StorageResult<Value> {
         validate_operation(operation)?;
-        let timeout = deadline_or(deadline, self.timeout);
-        let read_replay_safe = matches!(kind, Kind::Query | Kind::Metrics);
-        let attempts = if read_replay_safe || kind == Kind::Command {
-            self.read_attempts
-        } else {
-            1
-        };
-        let generated;
-        let wire_command_id = if kind == Kind::Query {
-            None
-        } else {
-            Some(match command_id {
-                Some(command_id) => command_id,
-                None => {
-                    generated = format!("{operation}:{}", uuid::Uuid::new_v4().simple());
-                    generated.as_str()
-                }
-            })
-        };
-        let observer = self.observer();
-        let started = Instant::now();
-        let mut active: Option<Arc<StorageV2Client>> = None;
-        let mut waits_while_alive: Option<bool> = None;
-        let mut attempt: u32 = 0;
-        loop {
-            let client = active.as_deref().unwrap_or(self);
-            let error = match client
-                .attempt_async(operation, payload, timeout, wire_command_id, cancellation)
-                .await
-            {
-                Ok(result) => {
-                    let elapsed = started.elapsed();
-                    observer.rpc(
-                        kind.name(),
-                        operation,
-                        elapsed,
-                        "success",
-                        "",
-                        wire_command_id,
-                        attempt + 1,
-                    );
-                    self.service_observations.observe(
-                        kind.name(),
-                        operation,
-                        elapsed.as_secs_f64(),
-                    );
-                    return Ok(result);
-                }
-                Err(error) => error,
-            };
-            if cancellation.is_some_and(Cancellation::is_cancelled) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "cancelled",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                return Err(error);
-            }
-            let retry_classified = policy::transient_answer(&error.code, error.retryable);
-            let busy_command = kind == Kind::Command && error.code == "database_busy";
-            let command_replay_safe = kind == Kind::Command
-                && policy::command_replay_safe(
-                    &error.code,
-                    error.request_not_dispatched,
-                    error.connection_closed,
-                );
-            if !retry_classified || !(read_replay_safe || command_replay_safe) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                return Err(error);
-            }
-            let waits = *waits_while_alive.get_or_insert_with(|| {
-                wait_override.unwrap_or(true) && self.waits_while_alive(kind)
-            });
-            let mut attempt_cap = None;
-            if !waits {
-                let cap = policy::attempt_cap(busy_command, attempts);
-                attempt_cap = Some(cap);
-                if attempt + 1 >= cap {
-                    observer.rpc(
-                        kind.name(),
-                        operation,
-                        started.elapsed(),
-                        "error",
-                        &error.code,
-                        wire_command_id,
-                        attempt + 1,
-                    );
-                    return Err(error);
-                }
-            }
-            let delay = policy::replay_delay_seconds(
-                attempt,
-                busy_command,
-                error.request_not_dispatched,
-                error.retry_after_ms,
-            );
-            let pause = Duration::from_secs_f64(policy::jittered_pause(delay, jitter_fraction()));
-            let waited = started.elapsed();
-            if waits
-                && !policy::live_authority_retry_fits(waited.as_secs_f64(), pause.as_secs_f64())
-            {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt + 1,
-                );
-                let last: String = error.message.chars().take(160).collect();
-                let mut budget_error = StorageError::new(
-                    "database_timeout",
-                    format!(
-                        "storage.v2 {} {} stopped after {:.1}s and {} attempt(s) because \
-                         another replay would exceed its {:.0}s retry budget; last failure \
-                         {}: {}. The authority is alive but has not completed this \
-                         operation; retry the operation, or inspect storage health and logs.",
-                        kind.name(),
-                        operation,
-                        waited.as_secs_f64(),
-                        attempt + 1,
-                        policy::LIVE_AUTHORITY_RETRY_BUDGET_SECONDS,
-                        error.code,
-                        last,
-                    ),
-                )
-                .with_operation(operation);
-                budget_error.retryable = true;
-                budget_error.wire_code = "retry_budget_exhausted".to_owned();
-                return Err(budget_error);
-            }
-            observer.retry(&RetryNotice {
-                kind: kind.name(),
-                operation,
-                next_attempt: attempt + 2,
-                attempt_cap,
-                pause,
-                error: &error,
-                waited,
-            });
-            attempt += 1;
-            if !waits {
-                if let Some(cancel) = cancellation {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            observer.rpc(
-                                kind.name(),
-                                operation,
-                                started.elapsed(),
-                                "cancelled",
-                                &error.code,
-                                wire_command_id,
-                                attempt,
-                            );
-                            return Err(error);
-                        }
-                        _ = tokio::time::sleep(pause) => {}
-                    }
-                } else {
-                    tokio::time::sleep(pause).await;
-                }
-                continue;
-            }
-            if waited >= SLOW_RPC_WARN {
-                observer.slow_wait(&error);
-            }
-            let recovery = self
-                .recovery
-                .read()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let Some(recovery) = recovery else {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    &error.code,
-                    wire_command_id,
-                    attempt,
-                );
-                return Err(error);
-            };
-            let resolved = tokio::task::spawn_blocking(move || recovery.resolve(pause)).await;
-            let candidate = match resolved {
-                Ok(Ok(candidate)) => candidate,
-                Ok(Err(failure)) => {
-                    observer.rpc(
-                        kind.name(),
-                        operation,
-                        started.elapsed(),
-                        "error",
-                        &failure.code,
-                        wire_command_id,
-                        attempt,
-                    );
-                    return Err(failure);
-                }
-                Err(_) => {
-                    return Err(StorageError::retryable(
-                        "database_unavailable",
-                        "storage recovery task panicked",
-                        50,
-                    ));
-                }
-            };
-            if (candidate.owner_id, candidate.tenant_id) != (self.owner_id, self.tenant_id) {
-                observer.rpc(
-                    kind.name(),
-                    operation,
-                    started.elapsed(),
-                    "error",
-                    "database_integrity",
-                    wire_command_id,
-                    attempt,
-                );
-                return Err(StorageError::new(
-                    "database_integrity",
-                    "Storage recovery changed the authenticated authority scope",
-                ));
-            }
-            active = Some(candidate);
-        }
+        let rpc = Rpc::new(
+            self,
+            kind,
+            operation,
+            deadline,
+            command_id,
+            cancellation,
+            true,
+        );
+        let body = rpc.encode(payload)?;
+        rpc.execute_async(&body).await
     }
 
     /// Async read over the multiplexed `storage.v2` transport (zero
@@ -2055,7 +1877,6 @@ impl StorageV2Client {
                     deadline,
                     None,
                     cancellation.map(Arc::as_ref),
-                    Some(true),
                 )
                 .await?;
             return application_result(operation, result);
@@ -2096,108 +1917,51 @@ impl StorageV2Client {
         requests: &[(&str, Option<&Map<String, Value>>)],
         deadline: Option<Duration>,
     ) -> Vec<StorageResult<Value>> {
+        match requests {
+            [] => return Vec::new(),
+            &[(op, payload)] => return vec![self.query_async(op, payload, deadline, None).await],
+            _ => {}
+        }
+        let mut batch = QueryBatch::prepare(requests, self.owner_id);
         let Some(ref mux) = self.mux else {
             let client = Arc::clone(self);
-            let owned: Vec<(String, Option<Map<String, Value>>)> = requests
-                .iter()
-                .map(|&(op, payload)| (op.to_owned(), payload.cloned()))
-                .collect();
-            return tokio::task::spawn_blocking(move || client.query_many(&owned, deadline))
+            return tokio::task::spawn_blocking(move || client.query_batch(batch, deadline, true))
                 .await
                 .unwrap_or_else(|_| {
-                    vec![Err(StorageError::retryable(
-                        "database_unavailable",
-                        "storage query_many worker panicked",
-                        50,
-                    ))]
+                    vec![
+                        Err(StorageError::retryable(
+                            "database_unavailable",
+                            "storage query_many worker panicked",
+                            50,
+                        ));
+                        requests.len()
+                    ]
                 });
         };
-        if requests.is_empty() {
-            return Vec::new();
-        }
-        if requests.len() == 1 {
-            let (op, payload) = requests[0];
-            return vec![self.query_async(op, payload, deadline, None).await];
-        }
-        for &(operation, _) in requests {
-            if let Err(error) = validate_operation(operation) {
-                return requests.iter().map(|_| Err(error.clone())).collect();
+        if batch.bodies.len() > 1 {
+            let timeout = deadline_or(deadline, self.timeout);
+            let started = Instant::now();
+            if let Ok(replies) = mux
+                .request_many_bytes(&batch.bodies, timeout, unix_ms_after(timeout))
+                .await
+            {
+                batch.settle(self, started, replies.into_iter().map(Some));
             }
         }
-        let bodies: StorageResult<Vec<(String, Vec<u8>)>> = requests
-            .iter()
-            .map(|&(operation, payload)| {
-                request_payload_bytes(operation, payload, self.owner_id)
-                    .map(|body| (operation.to_owned(), body))
-            })
-            .collect();
-        let bodies = match bodies {
-            Ok(bodies) => bodies,
-            Err(error) => return requests.iter().map(|_| Err(error.clone())).collect(),
-        };
-        let observer = self.observer();
-        let timeout = deadline_or(deadline, self.timeout);
-        let started = Instant::now();
-        let deadline_unix_ms = unix_ms_after(timeout);
-        let batch_outcomes = mux
-            .request_many_bytes(&bodies, timeout, deadline_unix_ms)
-            .await
-            .ok();
-
-        let mut outcomes: Vec<Option<StorageResult<Value>>> =
-            (0..requests.len()).map(|_| None).collect();
-        if let Some(responses) = batch_outcomes {
-            for (index, wire_res) in responses.into_iter().enumerate() {
-                let operation = requests[index].0;
-                let outcome = match wire_res {
-                    Ok(response) => match decode_response(response, operation) {
-                        Decoded::Value(value) => application_result(operation, value),
-                        Decoded::Failure(error) => Err(error),
-                        Decoded::Codec(detail) => Err(StorageError::new(
-                            "database_protocol_error",
-                            format!("storage.v2 codec failure: {detail}"),
-                        )),
-                    },
-                    Err(err) => Err(classify_transport(err, operation)),
-                };
-                match outcome {
-                    Ok(value) => {
-                        let elapsed = started.elapsed();
-                        observer.rpc("query", operation, elapsed, "success", "", None, 1);
-                        self.service_observations.observe(
-                            "query",
-                            operation,
-                            elapsed.as_secs_f64(),
-                        );
-                        outcomes[index] = Some(Ok(value));
-                    }
-                    Err(error) if policy::transient_answer(&error.code, error.retryable) => {}
-                    Err(error) => {
-                        observer.rpc(
-                            "query",
-                            operation,
-                            started.elapsed(),
-                            "error",
-                            &error.code,
-                            None,
-                            1,
-                        );
-                        outcomes[index] = Some(Err(error));
-                    }
+        let mut results = Vec::with_capacity(batch.slots.len());
+        for slot in batch.slots {
+            results.push(match slot {
+                ReadSlot::Ready(result) => result,
+                ReadSlot::Pending(index) => {
+                    let (op, body) = &batch.bodies[index];
+                    let rpc = Rpc::new(self, Kind::Query, op, deadline, None, None, true);
+                    rpc.execute_async(body)
+                        .await
+                        .and_then(|value| application_result(op, value))
                 }
-            }
+            });
         }
-        let mut final_results = Vec::with_capacity(requests.len());
-        for (index, outcome) in outcomes.into_iter().enumerate() {
-            match outcome {
-                Some(res) => final_results.push(res),
-                None => {
-                    let (operation, payload) = requests[index];
-                    final_results.push(self.query_async(operation, payload, deadline, None).await);
-                }
-            }
-        }
-        final_results
+        results
     }
 
     /// Async mutating command with write-time redaction and replay policy over
@@ -2219,7 +1983,6 @@ impl StorageV2Client {
                     deadline,
                     command_id,
                     None,
-                    Some(true),
                 )
                 .await?;
             return self.finish_committed(operation, result);

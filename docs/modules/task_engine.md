@@ -39,6 +39,36 @@ The public task wire is generated from `contracts/api_v1.yaml`. Event and
 Turn vocabulary is generated from `contracts/events_v1.json` and
 `contracts/conversation_sync_v3.yaml`; do not hand-write a second vocabulary.
 
+## Workspace checkpoint costs
+
+**Problem.** The first mutating tool and turn finalization staged every
+workspace file from scratch. Manifest readers waited behind the entire
+capture. A multi-file rewind started Git once per restored path while holding
+the file locks.
+
+**Decision.** `packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`
+keeps one disposable Git index and a 32-byte digest per shadow store.
+Capture probes the visible path set against an empty index and the effective
+Git attributes. The digest binds those inputs, the private Git config and the
+index bytes. A match lets Git reuse its stat cache in a private hard link
+that preserves the original index timestamp. Every capture still runs
+`git add -A` and `write-tree`. Changed inputs, external filters, embedded
+repositories, unavailable links and damaged caches use fresh staging.
+Published refs and the atomic manifest remain authoritative.
+
+The store mutex covers live staging, publication and rewind. Entries retire
+when the last holder or waiter exits. History reads use the atomic manifest
+and immutable trees. Rewind verifies a single binary-safe blob batch before
+taking path locks, overlaps independent regular-file writes with their
+durability barriers, and joins all writes before rolling back any failure.
+Symlinks and aliased destinations retain ordered writes.
+
+**Alternatives considered.** Reusing an index unconditionally would retain
+newly ignored files. Using only HEAD would miss untracked edits and plain
+directories. Removing sync barriers would weaken crash safety. Run
+`cargo test --locked --offline -p tofu-core-rs --lib bench_shadow_capture_and_rewind -- --ignored --nocapture`
+to measure unchanged captures, one-file edits and a 100-file rewind separately.
+
 ## Source navigation
 
 The engine's `tools/repo_map.rs` indexes documentation for every symbol in a

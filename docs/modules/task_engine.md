@@ -210,6 +210,12 @@ every local range would make the rest of a log unreachable.
   `packages/tofu-core-rs/src/engine/context.rs` accounts for text, images,
   videos, reasoning blocks, and tool schemas without per-call heap churn.
 - Stop withdraws new work but lets the entered owner drain accepted evidence.
+- During a planned restart, a resumable checkpoint protects the attempt from
+  forced cancellation. The worker still has to settle and release its guard.
+  `restart_drain` waits for turns yielding during quiesce and cancelled turns
+  to unregister within the existing unwind window. A checkpoint that predates
+  quiesce permits immediate handoff. The report retains yielded attempt IDs
+  and counts every guard still registered at the end of the wait.
 - A late callback from a retired worker cannot finish a new carrier that
   reuses its id.
 - Content-filter settlement stays the error authority; the parent receives the

@@ -10,21 +10,12 @@
 //! 1. **Quiesce** — the registry refuses new attempt admissions
 //!    (`ActiveTurnRegistry::begin_quiesce`), so the successor process, not this
 //!    dying one, accepts the work.
-//! 2. **Drain** — wait for the live set to reach an observable quiescent state:
-//!    either it is empty, or every attempt still registered has reported that its
-//!    committed work sits at a resumable boundary a successor resumes from
-//!    (`ActiveTurnRegistry::wait_until_drained`). The wait is signalled by the
-//!    registry itself, never by a wall clock: a Worker attempt runs for minutes,
-//!    so any seconds budget expires while the work is still perfectly resumable
-//!    and turns the drain into a scheduled kill.
-//! 3. **Force-settle** — only when a stop genuinely must proceed with work still
-//!    live (e.g. an attempt that reported no boundary). It is never
-//!    silent: the record names every attempt it settled by attempt id, says it was
-//!    force-settled, and states that the work is preserved because the attempt's
-//!    committed state is a checkpoint the successor continues from.
-//!
-//! There is no tuning knob here on purpose (owner decision 2026-10-28): the end of
-//! a drain is a state, not a duration.
+//! 2. **Drain** — give attempts the planned restart's cooperative window to
+//!    settle or report a resumable checkpoint. Only attempts still unmarked
+//!    at escalation are force-settled, each named in the record.
+//! 3. **Unwind** — wait for yielding and cancelled attempts to unregister.
+//!    The registry wakes both waits on state changes. At the unwind deadline
+//!    the report counts every remaining registration, including stuck yields.
 //!
 //! The drain runs for **every** stop, so the label it publishes must say which
 //! stop it served instead of calling all of them a planned restart:
@@ -33,9 +24,7 @@
 //! [`RestartDrainReport::settlement`] / [`RestartDrainReport::verdict`] publish the
 //! derived answer.
 //!
-//! Entry point: [`drain_for_stop`] (and [`drain_for_planned_restart`] for the
-//! planned-restart case), called by the graceful shutdown path in `engine::serve`
-//! and by tests.
+//! The graceful shutdown path in `engine::serve` calls [`drain_for_stop_with_grace`].
 
 use crate::engine::abort::PLANNED_RESTART;
 use crate::engine::resident::{ActiveTurnRegistry, LiveAttempt};
@@ -186,10 +175,8 @@ pub struct RestartDrainReport {
     /// `force_settled_attempts.len()`, kept so the record carries the count next to
     /// the names.
     pub force_settled: usize,
-    /// Every force-settled attempt had already checkpointed its committed work, so
-    /// the successor resumes it instead of losing it.
-    /// Attempts still registered when the record was written. Non-zero means the
-    /// process is about to exit with work whose fate it could not observe.
+    /// Attempts still registered at the end of the unwind wait, including any
+    /// resumable attempts that have yet to release their guards.
     pub still_running: usize,
     /// Wall clock the drain itself took (a measurement, never a bound).
     pub waited_ms: u64,
@@ -274,12 +261,9 @@ impl RestartDrainReport {
 /// Quiesce this process and drain its in-flight attempts to an observable
 /// quiescent state.
 ///
-/// The drain ends when the live set is empty or every attempt still registered has
-/// reported that its committed work is at a resumable boundary
-/// (`ActiveTurnRegistry::wait_until_drained`) — a state, never a duration. An
-/// attempt that runs for minutes is therefore drained, not killed at a budget's
-/// expiry, and the attempts it ended on are named in
-/// [`RestartDrainReport::resumable`].
+/// Escalate unmarked attempts immediately. A pre-existing resumable boundary
+/// permits handoff while still registered. Attempts yielding during quiesce
+/// have up to the supervisor stop contract to finish unwinding.
 ///
 /// The report is recorded on the registry (`ActiveTurnRegistry::last_drain_report`)
 /// so the settlement of the stop is coordinator-visible, and returned. `restart` is
@@ -308,7 +292,9 @@ pub fn drain_for_stop_with(
 ///    resumable boundary without cancelling them.
 /// 3. If unmarked attempts still remain, escalate **only** unmarked attempts
 ///    via [`ActiveTurnRegistry::cancel_unmarked_for_stop`] (marked-resumable
-///    attempts are never force-cancelled) and wait up to `unwind_wait`.
+///    attempts are never force-cancelled).
+/// 4. Wait up to `unwind_wait` for cancelled and cooperatively yielding attempts
+///    to unregister, even if no escalation was necessary.
 pub fn drain_for_stop_with_grace(
     registry: &Arc<ActiveTurnRegistry>,
     stop: StopKind,
@@ -340,7 +326,7 @@ pub fn drain_for_stop_with_grace(
     } else {
         Vec::new()
     };
-    let still_live = registry.wait_until_drained_for(unwind_wait);
+    let still_live = registry.wait_until_unwound_for(unwind_wait);
     let still_running = still_live.len();
 
     let forced_set: BTreeSet<&str> = settled_by_stop.iter().map(String::as_str).collect();

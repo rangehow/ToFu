@@ -576,6 +576,23 @@ input.settings-mono {
   gap: var(--space-3);
   margin-block-start: var(--space-3);
 }
+.stg-platforms label.ui-choice {
+  display: inline-flex;
+  gap: var(--space-1);
+  min-block-size: var(--space-8);
+  margin: 0;
+  color: var(--s-ink);
+  font-size: var(--font-size-sm);
+}
+.stg-platforms .ui-choice > input {
+  padding: 0;
+  border-color: var(--s-ink-soft);
+  box-shadow: none;
+}
+.stg-platforms .ui-choice > input:focus-visible {
+  outline: 2px solid var(--s-ink);
+  outline-offset: 2px;
+}
 #settingsDesktopRefresh { margin-inline-start: auto; }
 .stg-mobile-card [role="status"]:not(:empty),
 .stg-desktop-rows { margin-block-start: var(--space-2); }

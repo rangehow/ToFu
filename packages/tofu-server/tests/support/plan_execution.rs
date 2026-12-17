@@ -140,7 +140,7 @@ fn verify(sqlite: bool) {
         let settings = client
             .query(
                 "conversation.get",
-                json!({"conv_id":conversation,"user_id":1,"include_messages":false}).as_object(),
+                json!({"conv_id":conversation,"user_id":1,"derive_messages":false}).as_object(),
                 None,
                 None,
             )

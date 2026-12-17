@@ -357,8 +357,13 @@ export function createSceneRenderer(
       layers.drawFloorLayer(ctx, layout, '', devicePerUnit,
         target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, reveal, furniture));
     } else if (!atlas || furniture >= 1) {
-      layers.releaseFurnitureLayer();
       const floorContentKey = `${shapeKey}|${look}|${Boolean(atlas)}|${hour}|${teamColorsKey}`;
+      if (atlas) {
+        const floorBaseKey = `${shapeKey}|${look}|base:true|${teamColorsKey}`;
+        const furnitureKey = `${shapeKey}|${look}|${hour}`;
+        layers.promoteFurnitureIntoFloor(floorBaseKey, furnitureKey, floorContentKey);
+      }
+      layers.releaseFurnitureLayer();
       layers.drawFloorLayer(ctx, layout, floorContentKey, devicePerUnit,
         target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, 1, 1), reveal);
     } else {

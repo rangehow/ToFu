@@ -312,4 +312,18 @@ describe('office scene', () => {
     expect(statusOf(createActor(blockedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('blocked');
     expect(statusOf(createActor(queuedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('waiting');
   });
+
+  it('keeps layout identity unchanged across viewport resizes that resolve to identical fitOffice geometry', () => {
+    const scene = createWorldScene({ open() {}, wake() {}, camera: createCamera(1280, 200), fontFamily: 'sans-serif', text: TEXT, art: ART });
+    const office = officeWith(4);
+    scene.setViewport(1280, 200);
+    scene.update(office, false);
+    const before = scene.layout()!;
+    // In short-viewport compact fallback, trimming height from 200 to 180 yields the exact same floor plan.
+    scene.setViewport(1280, 180);
+    expect(scene.layout()).toBe(before);
+    // Changing to a meaningfully wider/taller viewport updates the layout object.
+    scene.setViewport(1920, 1200);
+    expect(scene.layout()).not.toBe(before);
+  });
 });

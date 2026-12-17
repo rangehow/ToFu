@@ -54,6 +54,7 @@ export function createWorldScene(ports: WorldScenePorts) {
   let moving: FloorChange | null = null;
   let shown: Blend | null = null;
   let shapeKey = '';
+  let layoutInputKey = '';
   const capacity = new Map<string, number>();
   const slots = new Map<string, Map<string, number>>();
   /** Spots in the line at the owner's door, kept like desks: a person waiting keeps their spot. */
@@ -102,13 +103,21 @@ export function createWorldScene(ports: WorldScenePorts) {
   }
 
   /** A new floor plan when the shapes or the window changed; data changes blend, window changes snap. */
-  function relayout(snap: boolean) {
-    if (!office || !viewport.width || !viewport.height) return;
+  function relayout(snap: boolean): boolean {
+    if (!office || !viewport.width || !viewport.height) return false;
     const shapes = teamShapes(office, capacity);
-    const key = `${viewport.width}x${viewport.height}|${shapes.map(shape => `${shape.key}:${shape.kind}:${Math.ceil(shape.seats / SEATS_PER_POD)}`).join(',')}`;
-    if (key === shapeKey) return;
-    shapeKey = key;
+    const shapesKey = shapes.map(shape => `${shape.key}:${shape.kind}:${Math.ceil(shape.seats / SEATS_PER_POD)}`).join(',');
+    const inputKey = `${viewport.width}x${viewport.height}|${shapesKey}`;
+    if (inputKey === layoutInputKey) return false;
+    layoutInputKey = inputKey;
     const next = fitOffice(viewport.width, viewport.height, shapes).layout;
+    const zonesKey = next.zones
+      .map(zone => `${zone.key}:${zone.x},${zone.y},${zone.w},${zone.h}:${zone.pods.map(pod => `${pod.x},${pod.y},${pod.w},${pod.h}`).join(';')}`)
+      .join(',');
+    const commonsKey = next.commons.map(area => `${area.x},${area.y},${area.w},${area.h}`).join(';');
+    const key = `${next.width}x${next.height}|${shapesKey}|${zonesKey}|${commonsKey}`;
+    if (key === shapeKey) return false;
+    shapeKey = key;
     const first = !shown;
     if (first || snap || still) {
       target = next; moving = null; shown = settledBlend(next);
@@ -117,6 +126,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     }
     applyWorld(first);
     targetsDirty = true;
+    return true;
   }
 
   function placePeople(previousTeams: ReadonlySet<string>, quiet: boolean) {
@@ -282,8 +292,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     setViewport(width: number, height: number) {
       if (!width || !height || (width === viewport.width && height === viewport.height)) return;
       viewport = { width, height };
-      relayout(true);
-      if (office) placePeople(new Set(office.teams.map(team => team.key)), true);
+      if (relayout(true) && office) placePeople(new Set(office.teams.map(team => team.key)), true);
       ports.wake();
     },
     setTheme(next: WorldTheme) {

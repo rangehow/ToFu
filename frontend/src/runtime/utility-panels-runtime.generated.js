@@ -6,6 +6,7 @@ import { escapeHtml } from '../html-safety';
 import { watchRestartPreparation } from '../features/settings/restart-preparation';
 import { dockRestartProgress, recordRestartDiagnostic, offerRestartReload } from '../features/settings/restart-progress-dock';
 import { projectRestartHealth, restartPhaseLabel, restartPhaseProgress, restartBindProgress, restartPreparationProgress, restartDrainProgress, restartWaitNotice, parseRestartManagerProgress, restartManagerStageProgress } from '../features/settings/restart-observation';
+import { ensureTemplateMounted } from '../application-shell/template-mount';
 
 const Api = runtimeScope.Api;
 if (!Api || typeof Api !== 'object') throw new Error('utility-panels runtime dependency is unavailable: Api');
@@ -165,6 +166,7 @@ async function openUpdateDialog() {
   const modal = document.getElementById('updateModal');
   if (!modal) return;
   if (_restartActive) return;
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   modal.classList.add('open');
   if (_updateBusy) {
     _ensureUpdateScaffold();
@@ -1236,6 +1238,7 @@ function _restartBeginExperience() {
   // preflight can take tens of seconds and owns the modal during that time.
   _updateCheckGeneration += 1;
   const modal = document.getElementById('updateModal');
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (modal) modal.classList.add('open');
   _renderRestartProgress();
   dockRestartProgress(document.getElementById('updRestartCard'), t('boot.details'));
@@ -1368,6 +1371,7 @@ function _restartCancelPreparation() {
   _restartEndAvailabilityScope(true);
   _restartSetControlsBusy(false);
   document.getElementById('restart-progress-dock')?.remove();
+  if (typeof ensureTemplateMounted === 'function') ensureTemplateMounted('updateModal');
   if (_updateDoneResult) {
     _ensureUpdateScaffold();
     _renderDoneCard(_updateDoneResult);

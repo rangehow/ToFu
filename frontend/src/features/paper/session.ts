@@ -1,4 +1,5 @@
 import { showWorkspace, releaseWorkspace } from '../../application-shell/page-host';
+import { ensureTemplateMounted } from '../../application-shell/template-mount';
 import { featureRegistry } from '../../feature-registry';
 import type { I18nKey } from '../../i18n';
 import { clearLitContainer, html, safeLitRender } from './lit-render';
@@ -46,7 +47,12 @@ function translate(key: I18nKey, fallback: string): string {
 }
 
 function setModeChrome(active: boolean): void {
-  if (active) showWorkspace('paper'); else releaseWorkspace('paper');
+  if (active) {
+    ensureTemplateMounted('paperModeContainer');
+    showWorkspace('paper');
+  } else {
+    releaseWorkspace('paper');
+  }
   const state = globals();
   const sidebar = document.getElementById('sidebar');
   if (active) {

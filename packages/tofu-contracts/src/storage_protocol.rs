@@ -29,6 +29,22 @@ pub const EVENT_FORMAT_VERSION: u32 = 1;
 /// (`contracts/tofudb_ir_v1.json` `logicalTables[turns].maximumTurnProjectionTextAppendBytes`).
 pub const MAX_TURN_PROJECTION_TEXT_APPEND_BYTES: usize = 65536;
 
+/// Maximum trimmed Unicode scalar value count accepted for a `storage.v2`
+/// `hybrid_index.search` text query (`query` / `text`).
+pub const HYBRID_INDEX_MAX_QUERY_CHARS: usize = 4096;
+
+/// Normalizes a caller-supplied text query for `storage.v2` `hybrid_index.search`
+/// by trimming surrounding whitespace and slicing cleanly to at most
+/// [`HYBRID_INDEX_MAX_QUERY_CHARS`] Unicode scalar values on a valid UTF-8
+/// boundary (trimming any trailing whitespace exposed by truncation).
+pub fn normalize_hybrid_index_query(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    match trimmed.char_indices().nth(HYBRID_INDEX_MAX_QUERY_CHARS) {
+        Some((byte_idx, _)) => trimmed[..byte_idx].trim_end(),
+        None => trimmed,
+    }
+}
+
 /// Catalog operations that are only implemented by the native TofuDB authority.
 ///
 /// The unified context ledger (`docs/CONTEXT_COMPACTION.md`) now runs through
@@ -2761,5 +2777,40 @@ mod tests {
             let decoded = read_frame(&mut borrowed_wire.as_slice()).unwrap();
             assert_eq!(decoded, Message::BlobChunk(chunk));
         }
+    }
+
+    #[test]
+    fn normalize_hybrid_index_query_trims_and_clamps_on_utf8_boundaries() {
+        assert_eq!(normalize_hybrid_index_query(""), "");
+        assert_eq!(normalize_hybrid_index_query("   \n\t  "), "");
+
+        let exact = "a".repeat(HYBRID_INDEX_MAX_QUERY_CHARS);
+        let padded = format!("  \n{exact}\t  ");
+        assert_eq!(normalize_hybrid_index_query(&padded), exact);
+
+        let cjk = format!("  {}  ", "中".repeat(10_000));
+        let normalized_cjk = normalize_hybrid_index_query(&cjk);
+        assert_eq!(normalized_cjk.chars().count(), HYBRID_INDEX_MAX_QUERY_CHARS);
+        assert_eq!(normalized_cjk, "中".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+
+        let emoji = "🦀".repeat(HYBRID_INDEX_MAX_QUERY_CHARS + 50);
+        let normalized_emoji = normalize_hybrid_index_query(&emoji);
+        assert_eq!(
+            normalized_emoji.chars().count(),
+            HYBRID_INDEX_MAX_QUERY_CHARS
+        );
+        assert_eq!(normalized_emoji, "🦀".repeat(HYBRID_INDEX_MAX_QUERY_CHARS));
+
+        let trailing_ws_at_cut = format!("{}   tail", "x".repeat(HYBRID_INDEX_MAX_QUERY_CHARS - 2));
+        let normalized_ws = normalize_hybrid_index_query(&trailing_ws_at_cut);
+        assert_eq!(normalized_ws, "x".repeat(HYBRID_INDEX_MAX_QUERY_CHARS - 2));
+
+        let mixed_cjk = format!("请帮我 {}", "文".repeat(5_000));
+        let normalized_mixed = normalize_hybrid_index_query(&mixed_cjk);
+        assert_eq!(
+            normalized_mixed.chars().count(),
+            HYBRID_INDEX_MAX_QUERY_CHARS
+        );
+        assert!(normalized_mixed.starts_with("请帮我 "));
     }
 }

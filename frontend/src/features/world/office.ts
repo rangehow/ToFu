@@ -31,7 +31,7 @@ export function createOffice(ports: OfficePorts) {
   const viewport = document.createElement('div');
   viewport.className = 'w-office';
   const fontFamily = getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim() || 'sans-serif';
-  const stage = mountStage(viewport, { label: t('world.stage'), fontFamily, gestures: 'camera', navigation: 'targets' });
+  const stage = mountStage(viewport, { label: t('world.stage'), fontFamily, gestures: 'camera', navigation: 'targets', opaque: true });
   viewport.setAttribute('role', 'region');
   stage.camera.fit = 'contain';
   stage.camera.fitTo = 'view';

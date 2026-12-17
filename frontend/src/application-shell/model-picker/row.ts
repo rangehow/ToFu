@@ -7,24 +7,87 @@ import {
   type ModelPickerPorts,
   type PickerGroupMode,
   type PickerModel,
+  type PickerPricing,
   type PickerSelection,
 } from './types';
-import { PROVIDER_ARROW } from './glyphs';
+import { CAP_THINKING, CAP_VISION, PROVIDER_ARROW, PROVIDER_CHECK } from './glyphs';
 import type { ModelPickerFilter, SearchRow } from './filter';
-export interface ModelRowView { model: PickerModel; element: HTMLElement; chipLabel?: HTMLElement; refresh(selection?: PickerSelection): void }
+
+export interface ModelRowView {
+  model: PickerModel;
+  element: HTMLElement;
+  choose: HTMLButtonElement;
+  chip?: HTMLButtonElement;
+  chipLabel?: HTMLElement;
+  refresh(selection?: PickerSelection): void;
+}
+
+export interface RowProviderHandlers {
+  toggle(chip: HTMLElement, model: PickerModel): void;
+  hover?(chip: HTMLElement, model: PickerModel): void;
+  leave?(chip: HTMLElement, event: PointerEvent): void;
+}
+
+export function formatContextWindow(tokens?: number): string {
+  if (typeof tokens !== 'number' || !Number.isFinite(tokens) || tokens <= 0) return '';
+  if (tokens >= 990_000) {
+    const millions = tokens % 1_048_576 === 0 ? tokens / 1_048_576 : tokens / 1_000_000;
+    const rounded = Math.round(millions);
+    if (millions >= 10 || Math.abs(millions - rounded) < 0.08) return `${rounded}M`;
+    return `${millions.toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (tokens >= 1_000) {
+    const thousands = tokens % 1_024 === 0 ? tokens / 1_024 : Math.round(tokens / 1_000);
+    return `${thousands}K`;
+  }
+  return String(Math.round(tokens));
+}
+
+function formatPriceNumber(value: number): string {
+  if (value === 0) return '0';
+  if (value >= 10) return value.toFixed(1).replace(/\.0$/, '');
+  if (value >= 1) return value.toFixed(2).replace(/\.?0+$/, '');
+  return value.toFixed(3).replace(/\.?0+$/, '');
+}
+
+export function formatPricing(pricing?: PickerPricing): string {
+  if (!pricing) return '';
+  const symbol = pricing.currency === 'CNY' ? '¥' : '$';
+  return `${symbol}${formatPriceNumber(pricing.input)}/${symbol}${formatPriceNumber(pricing.output)}`;
+}
+
+export function formatReasoningEfforts(efforts?: readonly string[]): string {
+  if (!efforts || efforts.length < 2) return '';
+  const visible = efforts.filter(item => item !== 'none' && item !== 'off');
+  if (visible.length < 2) return '';
+  return `${visible[0]}–${visible[visible.length - 1]}`;
+}
+
+function searchVariants(raw: string): string {
+  if (!raw) return '';
+  const spaced = raw.replace(/[-_/:]+/g, ' ');
+  const dotSpaced = raw.replace(/[-_./:]+/g, ' ');
+  const compact = raw.replace(/[-_./:\s]+/g, '');
+  return `${raw} ${spaced} ${dotSpaced} ${compact}`;
+}
+
 export function renderModelRow(
   model: PickerModel,
   section: string,
-  options: { sub?: boolean; rawId?: boolean; extraSearch?: string; groupMode?: PickerGroupMode },
+  options: { id?: string; sub?: boolean; rawId?: boolean; extraSearch?: string; groupMode?: PickerGroupMode },
   ports: ModelPickerPorts,
   filter: ModelPickerFilter,
   views: ModelRowView[],
   select: (model: PickerModel) => void,
-  provider: (chip: HTMLElement, model: PickerModel) => void,
+  provider: RowProviderHandlers | ((chip: HTMLElement, model: PickerModel) => void),
 ): SearchRow {
+  const handlers: RowProviderHandlers = typeof provider === 'function' ? { toggle: provider } : provider;
   const document = ports.document, row = document.createElement('div');
   const byProvider = options.groupMode === 'by_provider';
   row.className = 'preset-dropdown-item' + (options.sub ? ' ps-dd-sub-item' : '');
+  if (options.id) row.id = options.id;
+  row.setAttribute('role', 'option');
+  row.setAttribute('aria-selected', 'false');
   row.dataset.value = model.model_id; row.dataset.section = section;
   row.dataset.routeKey = [
     model.external_runtime
@@ -43,11 +106,18 @@ export function renderModelRow(
     : (declared || ports.shortName(model.model_id));
   const coordinatorCliBlocked = Boolean(ports.isCoordinatorConversation?.()) && isExternalCliOnlyModel(model);
   const disabled = model.availability === 'no_route' || coordinatorCliBlocked;
+  if (disabled) {
+    row.classList.add('is-disabled');
+    row.setAttribute('aria-disabled', 'true');
+  }
   const choose = createButton({ label: '', variant: 'ghost', size: 'sm', disabled }, document);
   choose.classList.add('ps-dd-model-choice'); choose.removeAttribute('role'); choose.tabIndex = 0;
-  const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.innerHTML = ports.icon(ports.brand(model), 14) || '✦';
-  const name = document.createElement('span'); name.className = 'ps-dd-label'; name.textContent = label; name.title = model.model_id;
+  const icon = document.createElement('span'); icon.className = 'ps-dd-icon'; icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = ports.icon(ports.brand(model), 15) || '✦';
+  const name = document.createElement('span'); name.className = 'ps-dd-label'; name.textContent = label;
+  name.title = declared && declared !== model.model_id ? `${label} (${model.model_id})` : model.model_id;
   choose.append(icon, name);
+
   const translated = (key: string, params?: Record<string, unknown>) => {
     const value = ports.text(key, params);
     return value && value !== key ? value : '';
@@ -70,6 +140,25 @@ export function renderModelRow(
       addBadge('ps-dd-model-badge--unreg', unregLabel);
     }
   }
+
+  const opts = model.provider_options || [];
+  const caps = model.capabilities || [];
+  const hasThinking = Boolean(model.thinking_default || caps.includes('thinking'));
+  const hasVision = caps.includes('vision');
+  const hasAudio = caps.includes('audio_chat') || caps.includes('audio');
+  const hasVideo = caps.includes('video');
+  const hasFree = Boolean(model.free_tier || model.has_free_option || opts.some(o => o.free_tier));
+  const hasDirect = Boolean(
+    model.has_direct_option !== undefined
+      ? model.has_direct_option
+      : (opts.length > 0 ? opts.some(o => !o.is_local_cli) : (!model.is_local_cli && !model.external_runtime)),
+  );
+  const hasPaid = Boolean(
+    model.service_tier === 'paid'
+    || model.service_tier === 'subscription'
+    || opts.some(o => o.service_tier === 'paid' || o.service_tier === 'subscription' || !o.free_tier),
+  );
+
   if (model.availability === 'no_route') {
     const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
     // External runtimes report no_route when the resident engine predates
@@ -84,34 +173,60 @@ export function renderModelRow(
     notice.textContent = badgeText('modelPicker.coordinatorNativeOnly', 'Standard chat only');
     choose.title = badgeText('modelPicker.coordinatorCliNotice', notice.textContent);
     choose.append(notice);
+  } else {
+    const ctxText = formatContextWindow(model.context_window);
+    if (hasThinking || hasVision || ctxText) {
+      const meta = document.createElement('span');
+      meta.className = 'ps-dd-meta';
+      if (hasThinking) {
+        const tip = badgeText('modelCapability.thinking', 'Thinking');
+        const cap = document.createElement('span');
+        cap.className = 'ps-dd-cap-icon';
+        cap.title = tip;
+        cap.setAttribute('aria-hidden', 'true');
+        cap.innerHTML = CAP_THINKING;
+        meta.append(cap);
+      }
+      if (hasVision) {
+        const tip = badgeText('modelCapability.vision', 'Vision');
+        const cap = document.createElement('span');
+        cap.className = 'ps-dd-cap-icon';
+        cap.title = tip;
+        cap.setAttribute('aria-hidden', 'true');
+        cap.innerHTML = CAP_VISION;
+        meta.append(cap);
+      }
+      if (ctxText) {
+        const ctx = document.createElement('span');
+        ctx.className = 'ps-dd-ctx';
+        ctx.textContent = ctxText;
+        ctx.title = `${model.context_window?.toLocaleString()} tokens`;
+        meta.append(ctx);
+      }
+      choose.append(meta);
+    }
   }
+
   row.append(choose);
-  if (!disabled) row.onclick = () => select(model);
-  const opts = model.provider_options || [];
-  const caps = model.capabilities || [];
-  const hasThinking = Boolean(model.thinking_default || caps.includes('thinking'));
-  const hasFree = Boolean(model.free_tier || model.has_free_option || opts.some(o => o.free_tier));
-  const hasDirect = Boolean(
-    model.has_direct_option !== undefined
-      ? model.has_direct_option
-      : (opts.length > 0 ? opts.some(o => !o.is_local_cli) : (!model.is_local_cli && !model.external_runtime)),
-  );
-  const hasPaid = Boolean(
-    model.service_tier === 'paid'
-    || model.service_tier === 'subscription'
-    || opts.some(o => o.service_tier === 'paid' || o.service_tier === 'subscription' || !o.free_tier),
-  );
+  row.onclick = event => {
+    event.stopPropagation();
+    if (!disabled) select(model);
+  };
+
   const haystack = [
-    label,
-    model.model_id,
-    model.creator_id || '',
-    model.creator_name || '',
-    model.provider_id || '',
-    model.provider_name || '',
-    model.external_runtime?.subscription || '',
-    ...(model.wire_model_ids || []),
+    searchVariants(label),
+    searchVariants(model.model_id),
+    searchVariants(model.creator_id || ''),
+    searchVariants(model.creator_name || ''),
+    searchVariants(model.provider_id || ''),
+    searchVariants(model.provider_name || ''),
+    searchVariants(model.external_runtime?.subscription || ''),
+    ...(model.wire_model_ids || []).map(searchVariants),
     ...caps,
     hasThinking ? 'thinking reasoning 推理 思考' : '',
+    hasVision ? 'vision image multimodal 视觉 图片 多模态' : '',
+    hasAudio ? 'audio voice 音频 语音' : '',
+    hasVideo ? 'video 视频' : '',
     hasFree ? `free 免费 ${freeLabel}` : '',
     hasPaid ? 'paid 付费 subscription 订阅' : '',
     hasDirect ? 'api direct 直连' : '',
@@ -120,42 +235,65 @@ export function renderModelRow(
       ? `unregistered 未注册 pending 待补全 upstream 上游元数据 ${upstreamLabel} ${unregLabel}`
       : '',
     ...opts.flatMap(option => [
-      option.provider_name,
-      option.provider_id,
+      searchVariants(option.provider_name),
+      searchVariants(option.provider_id),
       option.service_tier || '',
       option.channel_kind || '',
-      ...(option.wire_model_ids || []),
+      ...(option.wire_model_ids || []).map(searchVariants),
     ]),
     options.extraSearch || '',
   ].join(' ').toLowerCase();
   row.dataset.search = haystack;
+
   const distinctProviders = [...new Map((model.provider_options || []).map(option => [option.provider_id, option])).values()];
-  const view: ModelRowView = { model, element: row, refresh(selection = ports.selection()) {
-    const active = isCurrentModel(model, selection);
-    row.classList.toggle('active', active); choose.setAttribute('aria-pressed', String(active));
-    if (view.chipLabel) {
-      const matchedOpt = model.provider_options?.find(option => option.provider_id === preferredProvider(model, selection));
-      let chipText: string;
-      let chipTitle: string;
-      if (matchedOpt) {
-        chipText = matchedOpt.free_tier && !model.free_tier
-          ? `${matchedOpt.provider_name} · ${freeLabel}`
-          : matchedOpt.provider_name;
-        chipTitle = chipText;
-      } else {
-        const primary = distinctProviders[0];
-        const more = Math.max(0, distinctProviders.length - 1);
-        const autoSummary = primary && more > 0
-          ? translated('modelPicker.autoProviderSummary', { provider: primary.provider_name, more })
-          : '';
-        chipText = autoSummary || translated('modelPicker.autoProvider') || '自动服务商';
-        chipTitle = distinctProviders.length > 1
-          ? `${chipText} (${distinctProviders.map(o => o.provider_name).join(' / ')})`
-          : chipText;
+  const rowCheck = document.createElement('span');
+  rowCheck.className = 'ps-dd-row-check';
+  rowCheck.setAttribute('aria-hidden', 'true');
+  let lastActive: boolean | null = null;
+
+  const view: ModelRowView = {
+    model,
+    element: row,
+    choose,
+    refresh(selection = ports.selection()) {
+      const active = isCurrentModel(model, selection);
+      row.classList.toggle('active', active);
+      row.setAttribute('aria-selected', String(active));
+      choose.setAttribute('aria-pressed', String(active));
+      if (lastActive !== active) {
+        lastActive = active;
+        rowCheck.innerHTML = active ? PROVIDER_CHECK : '';
       }
-      view.chipLabel.textContent = chipText; view.chipLabel.title = chipTitle;
-    }
-  } };
+      if (view.chipLabel) {
+        const pinnedId = preferredProvider(model, selection);
+        const matchedOpt = model.provider_options?.find(option => option.provider_id === pinnedId);
+        let chipText: string;
+        let chipTitle: string;
+        if (matchedOpt) {
+          chipText = matchedOpt.free_tier && !model.free_tier
+            ? `${matchedOpt.provider_name} · ${freeLabel}`
+            : matchedOpt.provider_name;
+          chipTitle = chipText;
+          view.chip?.setAttribute('data-pinned', 'true');
+        } else {
+          const primary = distinctProviders[0];
+          const more = Math.max(0, distinctProviders.length - 1);
+          const autoSummary = primary && more > 0
+            ? translated('modelPicker.autoProviderSummary', { provider: primary.provider_name, more })
+            : '';
+          chipText = autoSummary || translated('modelPicker.autoProvider') || '自动服务商';
+          chipTitle = distinctProviders.length > 1
+            ? `${chipText} (${distinctProviders.map(o => o.provider_name).join(' / ')})`
+            : chipText;
+          view.chip?.removeAttribute('data-pinned');
+        }
+        view.chipLabel.textContent = chipText;
+        if (view.chip) view.chip.title = chipTitle;
+        view.chipLabel.title = chipTitle;
+      }
+    },
+  };
+
   /* One source surface for every route kind. In By-Creator mode, multi-Provider
    * Models show an informative Auto summary (`自动 · OpenCode Go +1`) on the
    * clickable preference chip; in By-Provider mode the group header names the
@@ -178,9 +316,30 @@ export function renderModelRow(
     chip.setAttribute('aria-label', label + ' 服务商偏好'); chip.title = '服务商偏好；自动模式会在同一模型的可用服务商间轮转';
     const chipLabel = document.createElement('span'); chipLabel.className = 'ps-dd-provider-chip-label';
     const arrow = document.createElement('span'); arrow.className = 'ps-dd-provider-chip-arrow'; arrow.innerHTML = PROVIDER_ARROW; arrow.setAttribute('aria-hidden', 'true');
-    chip.append(chipLabel, arrow); chip.onclick = event => { event.stopPropagation(); provider(chip, model); };
-    chip.onkeydown = event => { if (event.key !== 'Escape') event.stopPropagation(); };
-    view.chipLabel = chipLabel; row.append(chip);
+    chip.append(chipLabel, arrow);
+    chip.onclick = event => { event.stopPropagation(); handlers.toggle(chip, model); };
+    if (handlers.hover) {
+      chip.addEventListener('pointerenter', event => {
+        if (event.pointerType === 'mouse') handlers.hover!(chip, model);
+      });
+    }
+    if (handlers.leave) {
+      chip.addEventListener('pointerleave', event => {
+        if (event.pointerType === 'mouse') handlers.leave!(chip, event);
+      });
+    }
+    chip.onkeydown = event => {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        event.stopPropagation();
+        choose.focus();
+      } else if (event.key !== 'Escape' && event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') {
+        event.stopPropagation();
+      }
+    };
+    view.chip = chip;
+    view.chipLabel = chipLabel;
+    row.append(chip);
   } else {
     const source = model.external_runtime
       ? (model.provider_name || model.external_runtime.subscription)
@@ -196,7 +355,10 @@ export function renderModelRow(
       chip.append(chipLabel); row.append(chip);
     }
   }
-  view.refresh(); views.push(view);
+
+  row.append(rowCheck);
+  view.refresh();
+  views.push(view);
   const searchRow: SearchRow = {
     element: row,
     haystack,
@@ -205,6 +367,7 @@ export function renderModelRow(
     direct: hasDirect,
     free: hasFree,
     thinking: hasThinking,
+    vision: hasVision,
   };
   filter.addRow(searchRow);
   return searchRow;

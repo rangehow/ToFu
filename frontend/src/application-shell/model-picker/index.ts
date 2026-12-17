@@ -1,14 +1,17 @@
-/** Composer model-picker composition. One DOM scope, render-local indices and provider popup; actions delegate to existing model/persistence authority. */
+/** Composer model-picker composition. One DOM scope, render-local indices, viewport-clamped popover and one provider popup; actions delegate to existing model/persistence authority. */
 import type { ModelRoutingDocument } from '../../api/api-v1-model-routing.generated';
 import { createLifecycleScope } from '../../lifecycle';
 import { createButton, createMenuItem } from '../../ui';
 import { projectDisabledProviderSummaries } from './catalog';
 import { createModelPickerFilter } from './filter';
+import { SEARCH_CLEAR } from './glyphs';
 import { planModelPicker } from './plan';
+import { computePopoverPlacement, type BoxRect } from './position';
 import { createProviderMenu } from './provider-menu';
-import { renderModelRow, type ModelRowView } from './row';
+import { renderModelRow, type ModelRowView, type RowProviderHandlers } from './row';
 import { renderModelUnit } from './unit';
 import {
+  isCurrentModel,
   isExternalCliOnlyModel,
   type DisabledProviderSummary,
   type ModelPickerPorts,
@@ -29,6 +32,7 @@ export type {
   ModelPickerPorts,
   PickerGroupMode,
   PickerModel,
+  PickerPricing,
   PickerQuickFilter,
   PickerSelection,
   ServiceTier,
@@ -41,6 +45,9 @@ export interface PopulateModelPickerOptions {
 }
 
 const GROUP_MODE_STORAGE_KEY = 'tofu_model_picker_group_mode';
+const PREFERRED_POPOVER_WIDTH = 448;
+const PREFERRED_POPOVER_MAX_HEIGHT = 580;
+const MIN_POPOVER_ABOVE_HEIGHT = 260;
 
 function readStoredGroupMode(win: Window): PickerGroupMode {
   try {
@@ -75,13 +82,41 @@ function setInlineBoldContent(target: HTMLElement, raw: string, ownerDocument: D
   }
 }
 
+function toBoxRect(rect: DOMRect | DOMRectReadOnly): BoxRect {
+  return {
+    top: rect.top,
+    left: rect.left,
+    right: rect.right,
+    bottom: rect.bottom,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
 export function createModelPicker(ports: ModelPickerPorts) {
   const document = ports.document, scope = createLifecycleScope(ports.window);
   const wrapper = document.getElementById('presetWrapper');
   const trigger = document.getElementById('presetToggle');
+  const dropdown = document.getElementById('presetDropdown');
   const root = ports.list;
   const search = document.getElementById('presetDropdownSearchInput') as HTMLInputElement | null;
+
+  if (trigger && !trigger.getAttribute('aria-haspopup')) {
+    trigger.setAttribute('aria-haspopup', 'listbox');
+  }
+  if (root) {
+    root.setAttribute('role', 'listbox');
+    if (!root.getAttribute('aria-label')) {
+      root.setAttribute('aria-label', trigger?.getAttribute('title') || 'Select model');
+    }
+  }
+  if (search) {
+    search.setAttribute('aria-autocomplete', 'list');
+    if (root?.id) search.setAttribute('aria-controls', root.id);
+  }
+
   let filter = createModelPickerFilter(), views: ModelRowView[] = [], generation = 0, selectionKey: string | null = null;
+  let rowViewByElement = new WeakMap<HTMLElement, ModelRowView>();
 
   let catalog: PickerModel[] | null = null, recentKey: string | null = null, coordinatorMode: boolean | null = null;
   let lastOptions: PopulateModelPickerOptions = {};
@@ -89,11 +124,246 @@ export function createModelPicker(ports: ModelPickerPorts) {
   let activeFilter: PickerQuickFilter = 'all';
   let controlsEl: HTMLElement | null = null;
   let filterEmptyEl: HTMLElement | null = null;
+  let searchCountEl: HTMLElement | null = null;
+  let searchClearBtn: HTMLButtonElement | null = null;
+  let triggerProviderBadge: HTMLElement | null = null;
+  let highlightedRow: HTMLElement | null = null;
+  let openScope: ReturnType<typeof createLifecycleScope> | null = null;
+  let repositionRaf: number | null = null;
+  let lastPointerX = Number.NaN;
+  let lastPointerY = Number.NaN;
+  let closingInternally = false;
 
   const labelText = (key: string, fallback: string, params?: Record<string, unknown>): string => {
     const value = ports.text(key, params);
     return value && value !== key ? value : fallback;
   };
+
+  function isFineHoverPointer(): boolean {
+    try {
+      return Boolean(ports.window.matchMedia?.('(hover: hover) and (pointer: fine)').matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function isBottomSheetViewport(): boolean {
+    const w = ports.window.innerWidth;
+    if (w <= 768) return true;
+    try {
+      return w <= 1024 && Boolean(ports.window.matchMedia?.('(pointer: coarse)').matches);
+    } catch {
+      return false;
+    }
+  }
+
+  function setInputModality(mode: 'keyboard' | 'pointer'): void {
+    dropdown?.classList.toggle('is-keyboard-nav', mode === 'keyboard');
+  }
+
+  function setHighlightedRow(row: HTMLElement | null): void {
+    if (highlightedRow === row) return;
+    highlightedRow?.classList.remove('is-highlighted');
+    highlightedRow = row;
+    if (row) {
+      row.classList.add('is-highlighted');
+      if (row.id) {
+        root?.setAttribute('aria-activedescendant', row.id);
+        search?.setAttribute('aria-activedescendant', row.id);
+      }
+    } else {
+      root?.removeAttribute('aria-activedescendant');
+      search?.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function clearDropdownGeometry(): void {
+    if (!dropdown) return;
+    dropdown.style.top = '';
+    dropdown.style.bottom = '';
+    dropdown.style.left = '';
+    dropdown.style.width = '';
+    dropdown.style.maxHeight = '';
+    delete dropdown.dataset.placement;
+  }
+
+  function positionDropdown(): void {
+    if (!dropdown || !trigger || !wrapper?.classList.contains('open')) return;
+    if (isBottomSheetViewport()) {
+      clearDropdownGeometry();
+      return;
+    }
+    const anchor = toBoxRect(trigger.getBoundingClientRect());
+    const vw = ports.window.visualViewport?.width || ports.window.innerWidth;
+    const vh = ports.window.visualViewport?.height || ports.window.innerHeight;
+    if (!vw || !vh) return;
+    // Skip writing pixel coordinates in zero-layout environments (e.g. jsdom without mocked rects).
+    if (anchor.width === 0 && anchor.height === 0 && anchor.top === 0 && anchor.left === 0) return;
+
+    const tokens = ports.window.getComputedStyle(document.documentElement);
+    const gap = parseFloat(tokens.getPropertyValue('--space-1-5')) || 6;
+    const edge = parseFloat(tokens.getPropertyValue('--space-2')) || 8;
+    const topbar = document.querySelector<HTMLElement>('.topbar');
+    const topbarRect = topbar ? topbar.getBoundingClientRect() : null;
+    const safeTop = topbarRect && topbarRect.height > 0 && topbarRect.bottom > 0 && topbarRect.bottom < vh * 0.5
+      ? topbarRect.bottom + edge
+      : edge;
+
+    const placed = computePopoverPlacement({
+      anchor,
+      viewport: { width: vw, height: vh },
+      preferredWidth: PREFERRED_POPOVER_WIDTH,
+      preferredMaxHeight: Math.min(PREFERRED_POPOVER_MAX_HEIGHT, Math.floor(vh * 0.78)),
+      minHeight: MIN_POPOVER_ABOVE_HEIGHT,
+      gap,
+      edge,
+      safeTop,
+    });
+
+    dropdown.dataset.placement = placed.placement;
+    dropdown.style.width = `${placed.width}px`;
+    dropdown.style.maxHeight = `${placed.maxHeight}px`;
+    dropdown.style.left = `${placed.left}px`;
+    if (placed.placement === 'below') {
+      dropdown.style.top = `${placed.top ?? edge}px`;
+      dropdown.style.bottom = 'auto';
+    } else {
+      dropdown.style.top = 'auto';
+      dropdown.style.bottom = `${placed.bottom ?? edge}px`;
+    }
+
+    // Compensate if an ancestor transform/filter creates a non-viewport fixed containing block.
+    const actual = dropdown.getBoundingClientRect();
+    if (actual.width > 0) {
+      const dx = actual.left - placed.left;
+      if (Math.abs(dx) > 1) dropdown.style.left = `${Math.round(placed.left - dx)}px`;
+      if (placed.placement === 'below' && placed.top !== undefined) {
+        const dy = actual.top - placed.top;
+        if (Math.abs(dy) > 1) dropdown.style.top = `${Math.round(placed.top - dy)}px`;
+      } else if (placed.placement === 'above' && placed.bottom !== undefined) {
+        const expectedBottom = vh - placed.bottom;
+        const dy = actual.bottom - expectedBottom;
+        if (Math.abs(dy) > 1) dropdown.style.bottom = `${Math.round(placed.bottom + dy)}px`;
+      }
+    }
+  }
+
+  function scheduleReposition(): void {
+    if (repositionRaf !== null) return;
+    if (typeof ports.window.requestAnimationFrame === 'function') {
+      repositionRaf = ports.window.requestAnimationFrame(() => {
+        repositionRaf = null;
+        positionDropdown();
+      });
+    } else {
+      positionDropdown();
+    }
+  }
+
+  function detachOpenLifecycle(): void {
+    if (repositionRaf !== null && typeof ports.window.cancelAnimationFrame === 'function') {
+      ports.window.cancelAnimationFrame(repositionRaf);
+      repositionRaf = null;
+    }
+    openScope?.destroy();
+    openScope = null;
+    clearDropdownGeometry();
+    setHighlightedRow(null);
+    setInputModality('pointer');
+  }
+
+  function attachOpenLifecycle(): void {
+    detachOpenLifecycle();
+    const s = createLifecycleScope(ports.window);
+    openScope = s;
+    positionDropdown();
+    s.listen(ports.window, 'resize', scheduleReposition, { passive: true });
+    if (ports.window.visualViewport) {
+      s.listen(ports.window.visualViewport as unknown as EventTarget, 'resize', scheduleReposition, { passive: true });
+    }
+    s.listen(document, 'scroll', event => {
+      const target = event.target as Node | null;
+      if (target && dropdown?.contains(target)) return;
+      if (target && document.getElementById('psProviderMenu')?.contains(target)) return;
+      scheduleReposition();
+    }, { capture: true, passive: true });
+    // Reposition if async content above the composer (e.g. project showcase) shifts the trigger while open.
+    const RO = (ports.window as Window & typeof globalThis).ResizeObserver;
+    if (RO && trigger) {
+      const ro = new RO(() => scheduleReposition());
+      ro.observe(trigger);
+      const area = trigger.closest<HTMLElement>('.chat-inner, .chat-area, .main-content');
+      if (area) ro.observe(area);
+      const welcome = document.querySelector<HTMLElement>('.welcome-screen, #welcomeScreen, .paper-project-showcase');
+      if (welcome) ro.observe(welcome);
+      s.add(() => ro.disconnect());
+    }
+  }
+
+  function scrollActiveRowIntoView(): void {
+    if (!root || !root.clientHeight) return;
+    if ((search?.value || '').trim() || activeFilter !== 'all') return;
+    const activeRow = root.querySelector<HTMLElement>('.preset-dropdown-item.active');
+    if (!activeRow || activeRow.style.display === 'none') {
+      root.scrollTop = 0;
+      return;
+    }
+    const rootRect = root.getBoundingClientRect();
+    const rowRect = activeRow.getBoundingClientRect();
+    const relativeTop = rowRect.height > 0 && rootRect.height > 0
+      ? (rowRect.top - rootRect.top) + root.scrollTop
+      : activeRow.offsetTop;
+    const rowHeight = rowRect.height || activeRow.offsetHeight;
+    const targetTop = relativeTop - Math.round((root.clientHeight - rowHeight) / 2);
+    root.scrollTop = Math.max(0, targetTop);
+  }
+
+  function ensureSearchChrome(): void {
+    const searchWrap = document.getElementById('presetDropdownSearch');
+    if (!searchWrap || !search) return;
+    if (!searchCountEl) {
+      const count = document.createElement('span');
+      count.className = 'ps-dd-search-count';
+      count.setAttribute('aria-live', 'polite');
+      count.hidden = true;
+      searchWrap.append(count);
+      searchCountEl = count;
+    }
+    if (!searchClearBtn) {
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.className = 'ps-dd-search-clear';
+      clear.hidden = true;
+      clear.innerHTML = SEARCH_CLEAR;
+      clear.onclick = event => {
+        event.stopPropagation();
+        if (!search) return;
+        search.value = '';
+        applyCurrentFilter('');
+        search.focus();
+      };
+      searchWrap.append(clear);
+      searchClearBtn = clear;
+    }
+    const clearLabel = labelText('pm.clear', labelText('common.close', 'Clear'));
+    searchClearBtn.setAttribute('aria-label', clearLabel);
+    searchClearBtn.title = clearLabel;
+  }
+
+  function updateSearchChrome(): void {
+    const hasQuery = Boolean(search?.value);
+    if (searchClearBtn) searchClearBtn.hidden = !hasQuery;
+    if (searchCountEl) {
+      const total = filter.totalCount();
+      if (filter.isFiltering() && total > 0) {
+        searchCountEl.textContent = `${filter.visibleCount()}/${total}`;
+        searchCountEl.hidden = false;
+      } else {
+        searchCountEl.textContent = '';
+        searchCountEl.hidden = true;
+      }
+    }
+  }
 
   function isSearchVisible(): boolean {
     const searchWrap = document.getElementById('presetDropdownSearch');
@@ -115,26 +385,31 @@ export function createModelPicker(ports: ModelPickerPorts) {
   function visibleFocusables(): HTMLElement[] {
     if (!root) return [];
     const candidates = Array.from(
-      root.querySelectorAll<HTMLElement>('.ps-dd-model-choice:not(:disabled), .ps-dd-hint, .ps-dd-empty button'),
+      root.querySelectorAll<HTMLElement>(
+        '.ps-dd-model-choice:not(:disabled), button.ps-dd-hint, .ps-dd-disabled-notice, .ps-dd-filter-reset, .ps-dd-empty button',
+      ),
     );
-    return candidates.filter((el) => isElementVisible(el));
+    return candidates.filter(el => isElementVisible(el));
   }
 
   function focusIndex(list: HTMLElement[], idx: number): void {
     if (!list.length) return;
+    setInputModality('keyboard');
     const bounded = (idx + list.length) % list.length;
     const target = list[bounded];
     target?.focus();
+    const row = target?.closest<HTMLElement>('.preset-dropdown-item') || null;
+    setHighlightedRow(row);
     target?.scrollIntoView?.({ block: 'nearest' });
   }
 
   function focusOnOpen(): void {
     if (isSearchVisible() && search) {
-      search.focus();
+      search.focus({ preventScroll: true });
       return;
     }
     const items = visibleFocusables();
-    items[0]?.focus();
+    items[0]?.focus({ preventScroll: true });
   }
 
   function updateFilterEmptyBanner(): void {
@@ -147,10 +422,17 @@ export function createModelPicker(ports: ModelPickerPorts) {
     if (scope.signal.aborted) return 0;
     const visits = filter.apply(query, activeFilter);
     updateFilterEmptyBanner();
+    updateSearchChrome();
+    if (providers.isOpen()) {
+      const chip = providers.openChip();
+      const row = chip?.closest<HTMLElement>('.preset-dropdown-item');
+      if (!row || !isElementVisible(row)) providers.close();
+    }
     return visits;
   }
 
   function syncControlsBar(visibleCount: number): void {
+    ensureSearchChrome();
     const searchWrap = document.getElementById('presetDropdownSearch');
     if (!searchWrap || !searchWrap.parentElement) return;
     if (visibleCount <= 0) {
@@ -182,6 +464,15 @@ export function createModelPicker(ports: ModelPickerPorts) {
         };
         modeGroup.append(btn);
       }
+      modeGroup.onkeydown = event => {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+          event.preventDefault();
+          event.stopPropagation();
+          const next: PickerGroupMode = groupMode === 'by_creator' ? 'by_provider' : 'by_creator';
+          setGroupMode(next);
+          modeGroup.querySelector<HTMLButtonElement>(`.ps-dd-mode-btn[data-group-mode="${next}"]`)?.focus();
+        }
+      };
 
       const pillGroup = document.createElement('div');
       pillGroup.className = 'ps-dd-filter-pills';
@@ -190,6 +481,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
         { id: 'direct', key: 'modelPicker.filterDirect', fallback: 'Direct API · Plan' },
         { id: 'free', key: 'modelPicker.filterFree', fallback: 'Free' },
         { id: 'thinking', key: 'modelPicker.filterThinking', fallback: 'Reasoning' },
+        { id: 'vision', key: 'modelCapability.vision', fallback: 'Vision' },
       ];
       for (const pill of pills) {
         const btn = document.createElement('button');
@@ -199,7 +491,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
         btn.textContent = labelText(pill.key, pill.fallback);
         btn.onclick = event => {
           event.stopPropagation();
-          setQuickFilter(pill.id);
+          setQuickFilter(pill.id !== 'all' && activeFilter === pill.id ? 'all' : pill.id);
         };
         pillGroup.append(btn);
       }
@@ -213,6 +505,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
       const isActive = btn.dataset.groupMode === groupMode;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', String(isActive));
+      btn.tabIndex = isActive ? 0 : -1;
       const key = btn.dataset.groupMode === 'by_provider'
         ? 'modelPicker.groupByProvider' : 'modelPicker.groupByCreator';
       btn.textContent = labelText(key, btn.dataset.groupMode === 'by_provider' ? 'By Provider' : 'By Creator');
@@ -226,6 +519,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
       else if (id === 'direct') btn.textContent = labelText('modelPicker.filterDirect', 'Direct API · Plan');
       else if (id === 'free') btn.textContent = labelText('modelPicker.filterFree', 'Free');
       else if (id === 'thinking') btn.textContent = labelText('modelPicker.filterThinking', 'Reasoning');
+      else if (id === 'vision') btn.textContent = labelText('modelCapability.vision', 'Vision');
     }
   }
 
@@ -235,11 +529,8 @@ export function createModelPicker(ports: ModelPickerPorts) {
     groupMode = nextMode;
     writeStoredGroupMode(ports.window, nextMode);
     if (catalog) {
-      populate(catalog, lastOptions);
-      if (savedQuery && search) {
-        search.value = savedQuery;
-        applyCurrentFilter(savedQuery);
-      }
+      populateInternal(catalog, lastOptions, savedQuery);
+      if (wrapper?.classList.contains('open')) scheduleReposition();
     }
   }
 
@@ -248,44 +539,154 @@ export function createModelPicker(ports: ModelPickerPorts) {
     activeFilter = nextFilter;
     syncControlsBar(filter.totalCount());
     applyCurrentFilter(search?.value || '');
+    if (root) root.scrollTop = 0;
+  }
+
+  function syncTriggerChrome(selection: ReturnType<ModelPickerPorts['selection']>): void {
+    if (!trigger) return;
+    const activeView = views.find(v => isCurrentModel(v.model, selection));
+    const model = activeView?.model;
+    const pinnedId = selection.preferredProviderId || '';
+    const pinnedOpt = pinnedId ? model?.provider_options?.find(o => o.provider_id === pinnedId) : undefined;
+    const providerLabel = pinnedOpt?.provider_name
+      || (model?.external_runtime ? model.provider_name : '')
+      || '';
+    if (model) {
+      const declared = model.display_name && model.display_name !== model.model_id ? model.display_name : '';
+      const modelLabel = declared || ports.shortName(model.model_id);
+      trigger.title = providerLabel ? `${modelLabel} · ${providerLabel}` : modelLabel;
+    }
+    const labelEl = trigger.querySelector<HTMLElement>('.ps-label');
+    const arrowEl = trigger.querySelector<HTMLElement>('.ps-arrow');
+    if (pinnedOpt && labelEl && arrowEl) {
+      if (!triggerProviderBadge) {
+        const badge = document.createElement('span');
+        badge.className = 'ps-provider';
+        const anchor = trigger.querySelector('#presetEffortBadge') || arrowEl;
+        trigger.insertBefore(badge, anchor);
+        triggerProviderBadge = badge;
+      }
+      triggerProviderBadge.textContent = pinnedOpt.provider_name;
+      triggerProviderBadge.hidden = false;
+      // Yield immediately to the model name if showing the pinned provider truncates the label.
+      if (labelEl.clientWidth > 0 && labelEl.scrollWidth > labelEl.clientWidth + 1) {
+        triggerProviderBadge.hidden = true;
+      }
+      trigger.dataset.providerPinned = 'true';
+    } else {
+      if (triggerProviderBadge) triggerProviderBadge.hidden = true;
+      delete trigger.dataset.providerPinned;
+    }
   }
 
   function refreshOnOpen() {
     const nextCoordinatorMode = Boolean(ports.isCoordinatorConversation?.());
     if (catalog && (JSON.stringify(ports.recentIds()) !== recentKey || nextCoordinatorMode !== coordinatorMode)) {
-      populate(catalog, lastOptions);
+      populateInternal(catalog, lastOptions, '');
     }
     refreshSelection();
   }
+
   function refreshSelection() {
     if (scope.signal.aborted) return;
     const selection = ports.selection(), key = JSON.stringify(selection);
     if (key === selectionKey) return;
-    selectionKey = key; for (const view of views) view.refresh(selection);
+    selectionKey = key;
+    for (const view of views) view.refresh(selection);
+    syncTriggerChrome(selection);
   }
-  function select(model: PickerModel) { if (!scope.signal.aborted) { ports.select(model); refreshSelection(); } }
-  const providers = createProviderMenu(ports, select); scope.add(providers.close);
+
+  function select(model: PickerModel) {
+    if (!scope.signal.aborted) {
+      ports.select(model);
+      refreshSelection();
+    }
+  }
+
+  const providers = createProviderMenu(ports, select, { getPanel: () => dropdown });
+  scope.add(() => providers.close());
+
   function close() {
-    wrapper?.classList.remove('open');
-    trigger?.setAttribute('aria-expanded', 'false');
-    providers.close();
+    closingInternally = true;
+    try {
+      wrapper?.classList.remove('open');
+      trigger?.setAttribute('aria-expanded', 'false');
+      providers.close();
+      detachOpenLifecycle();
+    } finally {
+      closingInternally = false;
+    }
   }
+
   function closeFromKeyboard() {
     close();
     trigger?.focus();
   }
+
+  // Sync cleanup if retained shell code removes `.open` directly (e.g. `_applyModelUI`).
+  const Observer = (ports.window as Window & typeof globalThis).MutationObserver;
+  const openObserver = wrapper && Observer
+    ? new Observer(() => {
+      if (closingInternally || scope.signal.aborted) return;
+      if (!wrapper.classList.contains('open')) {
+        trigger?.setAttribute('aria-expanded', 'false');
+        providers.close();
+        detachOpenLifecycle();
+      }
+    })
+    : null;
+  openObserver?.observe(wrapper!, { attributes: true, attributeFilter: ['class'] });
+
   scope.add(() => {
-    generation++; close(); views = []; catalog = null; filter = createModelPickerFilter();
-    controlsEl?.remove(); controlsEl = null; filterEmptyEl = null;
+    openObserver?.disconnect();
+    generation++;
+    close();
+    views = [];
+    rowViewByElement = new WeakMap();
+    catalog = null;
+    filter = createModelPickerFilter();
+    controlsEl?.remove(); controlsEl = null;
+    filterEmptyEl = null;
+    searchCountEl?.remove(); searchCountEl = null;
+    searchClearBtn?.remove(); searchClearBtn = null;
+    triggerProviderBadge?.remove(); triggerProviderBadge = null;
   });
+
   try {
-    scope.listen(document, 'click', event => { if (wrapper?.classList.contains('open') && !wrapper.contains(event.target as Node)) close(); });
+    scope.listen(document, 'click', event => {
+      const target = event.target as Node | null;
+      if (!wrapper?.classList.contains('open') || !target) return;
+      if (wrapper.contains(target)) return;
+      if (document.getElementById('psProviderMenu')?.contains(target)) return;
+      close();
+    });
+    if (dropdown) {
+      // Clicking whitespace, section headers or the scrollbar inside the popover must not dismiss it.
+      scope.listen(dropdown, 'click', event => event.stopPropagation());
+      scope.listen(dropdown, 'pointermove', event => {
+        const pointer = event as PointerEvent;
+        if (!Number.isFinite(lastPointerX) || !Number.isFinite(lastPointerY)) {
+          lastPointerX = pointer.clientX;
+          lastPointerY = pointer.clientY;
+        } else if (Math.abs(pointer.clientX - lastPointerX) > 1 || Math.abs(pointer.clientY - lastPointerY) > 1) {
+          lastPointerX = pointer.clientX;
+          lastPointerY = pointer.clientY;
+          setInputModality('pointer');
+        }
+      }, { passive: true });
+    }
     scope.listen(document, 'keydown', event => {
       const key = event as KeyboardEvent;
-      if (key.key === 'Escape' && !key.defaultPrevented && wrapper?.classList.contains('open')) { key.preventDefault(); closeFromKeyboard(); }
+      if (key.key === 'Escape' && !key.defaultPrevented && wrapper?.classList.contains('open')) {
+        key.preventDefault();
+        closeFromKeyboard();
+      }
     });
     if (search) {
-      scope.listen(search, 'input', () => applyCurrentFilter(search.value));
+      scope.listen(search, 'input', () => {
+        const visits = applyCurrentFilter(search.value);
+        if (visits > 0 && root) root.scrollTop = 0;
+      });
       scope.listen(search, 'click', event => event.stopPropagation());
       scope.listen(search, 'keydown', event => {
         const key = event as KeyboardEvent; key.stopPropagation();
@@ -302,32 +703,74 @@ export function createModelPicker(ports: ModelPickerPorts) {
           filter.firstVisible()?.click();
         } else if (key.key === 'Escape') {
           key.preventDefault();
-          if (search.value || activeFilter !== 'all') {
+          if (providers.isOpen()) {
+            providers.close();
+          } else if (search.value || activeFilter !== 'all') {
             search.value = '';
             activeFilter = 'all';
             syncControlsBar(filter.totalCount());
             applyCurrentFilter('');
-          } else closeFromKeyboard();
+          } else {
+            closeFromKeyboard();
+          }
         }
       });
     }
     if (root) {
+      scope.listen(root, 'focusin', event => {
+        const target = event.target as HTMLElement | null;
+        const row = target?.closest<HTMLElement>('.preset-dropdown-item') || null;
+        setHighlightedRow(row);
+      });
+      scope.listen(root, 'focusout', event => {
+        const next = (event as FocusEvent).relatedTarget as Node | null;
+        if (!next || !root.contains(next)) setHighlightedRow(null);
+      });
       scope.listen(root, 'keydown', event => {
         const key = event as KeyboardEvent;
         if (!wrapper?.classList.contains('open')) return;
+        const active = document.activeElement as HTMLElement | null;
+        const activeRow = active?.closest<HTMLElement>('.preset-dropdown-item') || null;
+
+        if (key.key === 'ArrowRight' && activeRow) {
+          const view = rowViewByElement.get(activeRow);
+          if (view?.chip && active !== view.chip) {
+            key.preventDefault();
+            key.stopPropagation();
+            providers.open(view.chip, view.model, 'keyboard', view.choose);
+            return;
+          }
+        }
+        if (key.key === 'Escape') {
+          key.preventDefault();
+          key.stopPropagation();
+          closeFromKeyboard();
+          return;
+        }
         const items = visibleFocusables();
         if (!items.length) return;
-        const active = document.activeElement as HTMLElement | null;
-        const idx = active ? items.indexOf(active) : -1;
+        const idx = active
+          ? (items.indexOf(active) !== -1
+            ? items.indexOf(active)
+            : (activeRow ? items.indexOf(rowViewByElement.get(activeRow)?.choose as HTMLElement) : -1))
+          : -1;
         if (key.key === 'ArrowDown') {
           key.preventDefault();
           key.stopPropagation();
-          if (idx === items.length - 1 && isSearchVisible() && search) { search.focus(); return; }
+          if (idx === items.length - 1 && isSearchVisible() && search) {
+            setHighlightedRow(null);
+            search.focus();
+            return;
+          }
           focusIndex(items, idx + 1);
         } else if (key.key === 'ArrowUp') {
           key.preventDefault();
           key.stopPropagation();
-          if (idx <= 0 && isSearchVisible() && search) { search.focus(); return; }
+          if (idx <= 0 && isSearchVisible() && search) {
+            setHighlightedRow(null);
+            search.focus();
+            return;
+          }
           focusIndex(items, idx > 0 ? idx - 1 : items.length - 1);
         } else if (key.key === 'Home') {
           key.preventDefault();
@@ -337,28 +780,27 @@ export function createModelPicker(ports: ModelPickerPorts) {
           key.preventDefault();
           key.stopPropagation();
           focusIndex(items, items.length - 1);
-        } else if (key.key === 'Escape') {
-          key.preventDefault();
-          key.stopPropagation();
-          closeFromKeyboard();
+        } else if (key.key === 'Backspace' && isSearchVisible() && search && active !== search) {
+          setHighlightedRow(null);
+          search.focus();
         } else if (
           key.key.length === 1 && !key.ctrlKey && !key.metaKey && !key.altKey
           && isSearchVisible() && search
         ) {
+          setHighlightedRow(null);
           search.focus();
         }
       });
     }
   } catch (error) { scope.destroy(); throw error; }
 
-  function renderEmptyState(version: number, loading: boolean) {
-    if (!root) return;
+  function renderEmptyState(target: ParentNode, version: number, loading: boolean) {
     if (loading) {
       const el = document.createElement('div');
       el.className = 'ps-dd-loading';
       el.dataset.i18n = 'toolbar.loadingModels';
       el.textContent = ports.text('toolbar.loadingModels');
-      root.append(el);
+      target.append(el);
       return;
     }
     const empty = document.createElement('div');
@@ -383,10 +825,14 @@ export function createModelPicker(ports: ModelPickerPorts) {
       }
     };
     empty.append(title, desc, cta);
-    root.append(empty);
+    target.append(empty);
   }
 
-  function populate(models: PickerModel[], options: PopulateModelPickerOptions = {}) {
+  function populateInternal(
+    models: PickerModel[],
+    options: PopulateModelPickerOptions,
+    initialQuery: string,
+  ) {
     if (scope.signal.aborted || !root || !Array.isArray(models)) return;
 
     lastOptions = options;
@@ -397,28 +843,76 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
     catalog = models.slice(); recentKey = JSON.stringify(ports.recentIds());
     coordinatorMode = Boolean(ports.isCoordinatorConversation?.());
-    providers.close(); generation++; selectionKey = null; views = []; filter = createModelPickerFilter(); filterEmptyEl = null; root.replaceChildren();
-    const version = generation, plan = planModelPicker(models, ports, groupMode);
-    const row = (model: PickerModel, section: string, rowOpts: { sub?: boolean; rawId?: boolean; extraSearch?: string } = {}) =>
-      renderModelRow(
+    providers.close();
+    setHighlightedRow(null);
+    generation++;
+    selectionKey = null;
+    views = [];
+    rowViewByElement = new WeakMap();
+    filter = createModelPickerFilter();
+    filterEmptyEl = null;
+
+    const version = generation;
+    const plan = planModelPicker(models, ports, groupMode);
+    const frag = document.createDocumentFragment();
+    let rowSeq = 0;
+
+    const providerHandlers: RowProviderHandlers = {
+      toggle: (chip, value) => {
+        if (!scope.signal.aborted && version === generation) providers.toggle(chip, value, 'click');
+      },
+      hover: (chip, value) => {
+        if (!scope.signal.aborted && version === generation && isFineHoverPointer() && !dropdown?.classList.contains('is-keyboard-nav')) {
+          providers.open(chip, value, 'hover');
+        }
+      },
+      leave: (chip, event) => {
+        if (!scope.signal.aborted && version === generation) providers.handleChipLeave(chip, event);
+      },
+    };
+
+    const row = (model: PickerModel, section: string, rowOpts: { sub?: boolean; rawId?: boolean; extraSearch?: string } = {}) => {
+      const id = `ps-dd-opt-${version}-${rowSeq++}`;
+      const before = views.length;
+      const searchRow = renderModelRow(
         model,
         section,
-        { ...rowOpts, groupMode },
+        { ...rowOpts, id, groupMode },
         ports,
         filter,
         views,
         value => { if (version === generation) select(value); },
-        (chip, value) => { if (!scope.signal.aborted && version === generation) providers.toggle(chip, value); },
+        providerHandlers,
       );
-    const label = (name: string, section: string, meta?: { count?: number; disabledCount?: number }) => {
+      if (views.length > before) {
+        rowViewByElement.set(searchRow.element, views[views.length - 1]);
+      }
+      return searchRow;
+    };
+
+    const label = (
+      container: ParentNode,
+      name: string,
+      section: string,
+      meta?: { count?: number; disabledCount?: number },
+    ) => {
       const element = document.createElement('div');
       element.className = 'ps-dd-section-label';
+      element.setAttribute('role', 'presentation');
       element.dataset.section = section;
+      let counter: { element: HTMLElement; total: number } | undefined;
       if (meta && (meta.count !== undefined || meta.disabledCount)) {
         element.classList.add('ps-dd-section-label--rich');
         const title = document.createElement('span');
         title.className = 'ps-dd-section-title';
-        title.textContent = meta.count !== undefined ? `${name} (${meta.count})` : name;
+        title.append(document.createTextNode(name));
+        if (meta.count !== undefined) {
+          const countEl = document.createElement('span');
+          countEl.className = 'ps-dd-section-count';
+          countEl.textContent = ` (${meta.count})`;
+          title.append(countEl);
+          counter = { element: countEl, total: meta.count };
+        }
         element.append(title);
         if (meta.disabledCount && meta.disabledCount > 0) {
           const disabledBtn = document.createElement('button');
@@ -441,16 +935,25 @@ export function createModelPicker(ports: ModelPickerPorts) {
       } else {
         element.textContent = name;
       }
-      root.append(element);
-      filter.addLabel(section, element);
+      container.append(element);
+      filter.addLabel(section, element, counter);
     };
+
+    const appendGroup = (build: (groupEl: HTMLElement) => void) => {
+      const groupEl = document.createElement('div');
+      groupEl.className = 'ps-dd-group';
+      groupEl.setAttribute('role', 'group');
+      build(groupEl);
+      frag.append(groupEl);
+    };
+
     if (!models.length || !plan.visible.length) {
-      renderEmptyState(version, loading);
+      renderEmptyState(frag, version, loading);
     }
     // A CLI runtime the resident engine predates is disabled row-by-row;
     // one banner with the fix beats N identical dead rows.
     if (models.some(model => model.external_runtime && model.availability === 'no_route')) {
-      const banner = document.createElement('div'); banner.className = 'ps-dd-hint';
+      const banner = document.createElement('div'); banner.className = 'ps-dd-hint ps-dd-banner';
       const text = document.createElement('span');
       text.textContent = ports.text('modelPicker.runtimeOutdated');
       const update = createButton({ label: ports.text('modelPicker.runtimeUpdateAction'), variant: 'primary', size: 'sm', wrap: true }, document);
@@ -458,32 +961,36 @@ export function createModelPicker(ports: ModelPickerPorts) {
         event.stopPropagation();
         if (!scope.signal.aborted && version === generation) { close(); ports.restartRuntime?.(); }
       };
-      banner.append(text, update); root.append(banner);
+      banner.append(text, update); frag.append(banner);
     }
     if (coordinatorMode && models.some(isExternalCliOnlyModel)) {
-      const banner = document.createElement('div'); banner.className = 'ps-dd-hint';
+      const banner = document.createElement('div'); banner.className = 'ps-dd-hint ps-dd-banner';
       const rawNotice = ports.text('modelPicker.coordinatorCliNotice');
       banner.textContent = rawNotice && rawNotice !== 'modelPicker.coordinatorCliNotice'
         ? rawNotice
         : 'Local CLI models (OpenCode / Antigravity) cannot run in Coordinator conversations; pick a native model.';
-      root.append(banner);
+      frag.append(banner);
     }
     if (plan.recents.length && groupMode === 'by_creator') {
-      label(ports.text('toolbar.recentModels'), JSON.stringify(['recent']));
-      for (const model of plan.recents) root.append(row(model, JSON.stringify(['recent'])).element);
+      const recentSection = JSON.stringify(['recent']);
+      appendGroup(groupEl => {
+        label(groupEl, ports.text('toolbar.recentModels'), recentSection, { count: plan.recents.length });
+        for (const model of plan.recents) groupEl.append(row(model, recentSection).element);
+      });
     }
     for (const group of plan.groups) {
-      if (plan.groups.length > 1 || groupMode === 'by_provider') {
-        const provDisabled = group.providerId ? disabledByProvider.get(group.providerId)?.disabled_count : undefined;
-        label(
-          group.name,
-          group.key,
-          groupMode === 'by_provider'
-            ? { count: group.models.length, disabledCount: provDisabled }
-            : undefined,
-        );
-      }
-      for (const unit of group.units) renderModelUnit(unit, group.key, root, ports, filter, row);
+      appendGroup(groupEl => {
+        if (plan.groups.length > 1 || groupMode === 'by_provider') {
+          const provDisabled = group.providerId ? disabledByProvider.get(group.providerId)?.disabled_count : undefined;
+          label(
+            groupEl,
+            group.name,
+            group.key,
+            { count: group.models.length, disabledCount: groupMode === 'by_provider' ? provDisabled : undefined },
+          );
+        }
+        for (const unit of group.units) renderModelUnit(unit, group.key, groupEl, ports, filter, row);
+      });
     }
 
     if (plan.visible.length > 0) {
@@ -494,7 +1001,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
       msg.textContent = labelText('modelPicker.filterEmpty', 'No models match the active filter');
       const reset = createButton({
         label: labelText('modelPicker.filterReset', 'Show all'),
-        variant: 'ghost',
+        variant: 'secondary',
         size: 'sm',
       }, document);
       reset.classList.add('ps-dd-filter-reset');
@@ -504,23 +1011,22 @@ export function createModelPicker(ports: ModelPickerPorts) {
         activeFilter = 'all';
         syncControlsBar(plan.visible.length);
         applyCurrentFilter('');
+        search?.focus();
       };
       emptyFilter.append(msg, reset);
-      root.append(emptyFilter);
+      frag.append(emptyFilter);
       filterEmptyEl = emptyFilter;
     }
 
-    // Principle 5: no magic >10 threshold — show search, mode toggle, filter pills & settings link whenever models exist.
-    const searchWrap = document.getElementById('presetDropdownSearch');
-    if (searchWrap) searchWrap.style.display = plan.visible.length > 0 ? '' : 'none';
-    if (search) search.value = '';
-    syncControlsBar(plan.visible.length);
-    applyCurrentFilter(''); refreshSelection();
     if (plan.visible.length > 0) {
       const hint = createMenuItem({ id: 'settings', label: '' }, document);
       setInlineBoldContent(hint, ports.text('msg.tooManyModels'), document);
       hint.classList.add('ps-dd-hint'); hint.removeAttribute('role'); hint.tabIndex = 0;
-      hint.onclick = event => { event.stopPropagation(); if (!scope.signal.aborted && version === generation) { close(); ports.openSettings('selection'); } }; root.append(hint);
+      hint.onclick = event => {
+        event.stopPropagation();
+        if (!scope.signal.aborted && version === generation) { close(); ports.openSettings('selection'); }
+      };
+      frag.append(hint);
     }
     if (disabledProviders.length > 0) {
       const totalDisabled = disabledProviders.reduce((sum, item) => sum + item.disabled_count, 0);
@@ -546,9 +1052,24 @@ export function createModelPicker(ports: ModelPickerPorts) {
           ports.openSettings('providers');
         }
       };
-      root.append(notice);
+      frag.append(notice);
     }
+
+    root.replaceChildren(frag);
+
+    // Principle 5: no magic >10 threshold — show search, mode toggle, filter pills & settings link whenever models exist.
+    const searchWrap = document.getElementById('presetDropdownSearch');
+    if (searchWrap) searchWrap.style.display = plan.visible.length > 0 ? '' : 'none';
+    if (search) search.value = initialQuery;
+    syncControlsBar(plan.visible.length);
+    applyCurrentFilter(initialQuery);
+    refreshSelection();
   }
+
+  function populate(models: PickerModel[], options: PopulateModelPickerOptions = {}) {
+    populateInternal(models, options, '');
+  }
+
   return {
     populate,
     refreshSelection,
@@ -556,7 +1077,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
     groupMode: () => groupMode,
     setGroupMode,
     setQuickFilter,
-    closeProvider: providers.close,
+    closeProvider: () => providers.close(),
     close,
     toggle(event: Event) {
       event.stopPropagation();
@@ -567,6 +1088,8 @@ export function createModelPicker(ports: ModelPickerPorts) {
         refreshOnOpen();
         wrapper.classList.add('open');
         trigger?.setAttribute('aria-expanded', 'true');
+        attachOpenLifecycle();
+        scrollActiveRowIntoView();
         focusOnOpen();
       }
     },

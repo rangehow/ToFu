@@ -28,6 +28,7 @@
  *   node scripts/bench_headless_vs_pi.mjs --arms pi,tofu-baseline,tofu-minimal \
  *     --pi-bin /path/to/pi --upstream http://127.0.0.1:15000 --model deepseek-v4.1-flash
  */
+import { completionFrames, extractSystemText, sha256, stableStringify } from "./bench_wire.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -114,17 +115,6 @@ function parseArgs(argv) {
 }
 
 // ── Utilities ────────────────────────────────────────────────────────────────
-
-function sha256(input) {
-  return crypto.createHash("sha256").update(input).digest("hex");
-}
-
-function stableStringify(val) {
-  if (val === null || typeof val !== "object") return JSON.stringify(val);
-  if (Array.isArray(val)) return "[" + val.map(stableStringify).join(",") + "]";
-  const keys = Object.keys(val).sort();
-  return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify(val[k])).join(",") + "}";
-}
 
 function writeFiles(root, files) {
   for (const [rel, content] of Object.entries(files)) {
@@ -2007,31 +1997,6 @@ console.log("MANIFEST_VERIFY_OK");
 
 // ── Transparent Wire-Audit Proxy (Built-In) ──────────────────────────────────
 
-function extractSystemText(body) {
-  const parts = [];
-  if (typeof body.system === "string") parts.push(body.system);
-  else if (Array.isArray(body.system)) {
-    for (const b of body.system) {
-      if (typeof b === "string") parts.push(b);
-      else if (b && typeof b.text === "string") parts.push(b.text);
-    }
-  }
-  if (Array.isArray(body.messages)) {
-    for (const m of body.messages) {
-      if (m && (m.role === "system" || m.role === "developer")) {
-        if (typeof m.content === "string") parts.push(m.content);
-        else if (Array.isArray(m.content)) {
-          for (const p of m.content) {
-            if (typeof p === "string") parts.push(p);
-            else if (p && typeof p.text === "string") parts.push(p.text);
-          }
-        }
-      }
-    }
-  }
-  return parts.join("\n\n");
-}
-
 function inspectToolResults(messages) {
   const results = [];
   if (!Array.isArray(messages)) return results;
@@ -2052,44 +2017,7 @@ function inspectToolResults(messages) {
 }
 
 export function completionJsonToSse(obj, fallbackModel = "deepseek-v4.1-flash") {
-  const id = obj.id || `chatcmpl-${crypto.randomBytes(6).toString("hex")}`;
-  const created = obj.created || Math.floor(Date.now() / 1000);
-  const model = obj.model || fallbackModel;
-  const ch = Array.isArray(obj.choices) ? obj.choices[0] : null;
-  const msg = ch?.message || {};
-  const finishReason = ch?.finish_reason || "stop";
-  const frames = [];
-  const emit = (choices, usage = undefined) => {
-    const chunk = { id, object: "chat.completion.chunk", created, model, choices };
-    if (usage !== undefined) chunk.usage = usage;
-    frames.push(`data: ${JSON.stringify(chunk)}\n\n`);
-  };
-  emit([{ index: 0, delta: { role: "assistant" }, finish_reason: null }]);
-  if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
-    emit([{ index: 0, delta: { reasoning_content: msg.reasoning_content }, finish_reason: null }]);
-  }
-  if (typeof msg.content === "string" && msg.content.length > 0) {
-    emit([{ index: 0, delta: { content: msg.content }, finish_reason: null }]);
-  }
-  if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-    const mapped = msg.tool_calls.map((tc, idx) => ({
-      index: idx,
-      id: tc.id || `call_${idx}`,
-      type: "function",
-      function: {
-        name: tc.function?.name || "",
-        arguments:
-          typeof tc.function?.arguments === "string"
-            ? tc.function.arguments
-            : JSON.stringify(tc.function?.arguments ?? {}),
-      },
-    }));
-    emit([{ index: 0, delta: { tool_calls: mapped }, finish_reason: null }]);
-  }
-  emit([{ index: 0, delta: {}, finish_reason: finishReason }]);
-  if (obj.usage) emit([], obj.usage);
-  frames.push("data: [DONE]\n\n");
-  return frames.join("");
+  return completionFrames(obj, fallbackModel);
 }
 
 function postUpstream(upstreamUrl, method, headers, bodyBuf) {

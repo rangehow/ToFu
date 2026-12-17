@@ -65,14 +65,16 @@ fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
     }
     let artifacts = &record["artifacts"];
     let stage = record["stage"].as_str()?;
-    Some(
-        json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
+    let mut view = json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
         "self_review":artifacts["intake"].get("self_review").cloned().unwrap_or_else(|| json!(record["brief"]["writer_model"] == record["brief"]["judge_model"])),
         "overview_page":artifacts["render"]["compile_qa"]["overview_page"],
         "error":record["error"],"errors":artifacts[stage]["errors"],
         "claims":artifacts["evidence"]["claims"],"experiment_requests":artifacts["evidence"]["experiment_requests"],
-        "delivery":artifacts["deliver"]["dir"]}),
-    )
+        "delivery":artifacts["deliver"]["dir"]});
+    if record["error"] == "research_document_provider_region_unavailable" {
+        view["provider_hint"] = json!("The provider declined this model in the current region. Check model availability with the provider before restarting. Do not retry other credentials.");
+    }
+    Some(view)
 }
 
 pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -> ToolRun {
@@ -227,6 +229,16 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_region_failure_explains_availability_without_revealing_the_brief() {
+        let record = json!({"owner_user_id":5,"task_id":"t","stage":"outline",
+            "status":"stage_failed","error":"research_document_provider_region_unavailable",
+            "brief":{"writer_model":"muse-ember-1.1","sources_text":"private"}});
+        let view = progress(&record, 5, "t").unwrap();
+        assert!(view["provider_hint"].as_str().unwrap().contains("region"));
+        assert!(!view.to_string().contains("private"));
+    }
 
     #[test]
     fn paper_review_defaults_to_the_current_route_and_identifies_self_review() {

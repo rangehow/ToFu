@@ -194,24 +194,45 @@ fn ensure_shadow_repo(canonical_ws: &Path, store_dir: &Path) -> Result<PathBuf, 
     if !git_dir.join("HEAD").is_file() {
         fs::create_dir_all(&git_dir)
             .map_err(|err| format!("failed creating shadow store dir: {err}"))?;
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["init", "--bare", "--quiet"])
-            .arg(&git_dir)
-            .output()
-            .map_err(|err| format!("failed initializing shadow git repo: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git init --bare failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        // The sidecar and the bare repo live in disjoint paths. Overlap
+        // their durable writes only on cold creation. Both must complete
+        // before staging a single workspace file.
+        std::thread::scope(|scope| {
+            let meta = std::thread::Builder::new()
+                .spawn_scoped(scope, || record_workspace_metadata(canonical_ws, store_dir));
+            init_shadow_repo(&git_dir)?;
+            sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
+            match meta {
+                Ok(handle) => handle
+                    .join()
+                    .map_err(|_| "checkpoint metadata writer panicked")?,
+                Err(_) => record_workspace_metadata(canonical_ws, store_dir),
+            }
+        })?;
+    } else {
+        sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
+        record_workspace_metadata(canonical_ws, store_dir)?;
     }
-    sync_shadow_excludes(canonical_ws, store_dir, &git_dir)?;
-    record_workspace_metadata(canonical_ws, store_dir)?;
     Ok(git_dir)
+}
+
+fn init_shadow_repo(git_dir: &Path) -> Result<(), String> {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // No template hooks or sample files in a private object store.
+        .args(["init", "--bare", "--quiet", "--template="])
+        .arg(git_dir)
+        .output()
+        .map_err(|err| format!("failed initializing shadow git repo: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn record_workspace_metadata(canonical_ws: &Path, store_dir: &Path) -> Result<(), String> {
@@ -373,41 +394,31 @@ fn list_tree_entries(
     Ok(map)
 }
 
-fn parse_name_status_z(raw: &[u8]) -> BTreeMap<String, String> {
-    let mut statuses = BTreeMap::new();
-    let parts: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
-    let mut i = 0;
-    while i + 1 < parts.len() {
-        let code = String::from_utf8_lossy(parts[i]);
-        let status = match code.chars().next().unwrap_or('M') {
-            'A' => "added",
-            'D' => "deleted",
-            'R' | 'C' => {
-                // Rename/copy emits status, old_path, new_path.
-                if i + 2 < parts.len() {
-                    let path = String::from_utf8_lossy(parts[i + 2]).into_owned();
-                    statuses.insert(path, "modified".to_owned());
-                    i += 3;
-                    continue;
-                }
-                "modified"
-            }
-            _ => "modified",
-        };
-        let path = String::from_utf8_lossy(parts[i + 1]).into_owned();
-        statuses.insert(path, status.to_owned());
-        i += 2;
-    }
-    statuses
+#[derive(Debug, Default)]
+struct TreeStats {
+    file_count: usize,
+    files: Vec<CheckpointFileStat>,
+    insertions: usize,
+    deletions: usize,
 }
 
 fn compute_tree_diff_stats(
     git_dir: &Path,
-    prev_tree: Option<&str>,
+    previous: Option<&CheckpointRecord>,
     to_tree: &str,
-) -> (Vec<CheckpointFileStat>, usize, usize) {
-    let from_tree = prev_tree.unwrap_or(EMPTY_TREE_OID);
-    let statuses = run_shadow_git(
+) -> Result<TreeStats, String> {
+    let from_tree = previous.map_or(EMPTY_TREE_OID, |r| r.tree_oid.as_str());
+    let count = previous.map_or(0, |r| r.file_count);
+    if from_tree == to_tree {
+        return Ok(TreeStats {
+            file_count: count,
+            ..TreeStats::default()
+        });
+    }
+    // With rename detection off, each --raw record has one NUL-terminated
+    // path. Git emits the --numstat records after the raw records. Use
+    // raw path bytes as keys (tabs, newlines and non-UTF8 are legal).
+    let diff = run_shadow_git(
         git_dir,
         None,
         None,
@@ -416,68 +427,88 @@ fn compute_tree_diff_stats(
             "-r",
             "-z",
             "--no-renames",
-            "--name-status",
-            from_tree,
-            to_tree,
-        ],
-    )
-    .map(|raw| parse_name_status_z(&raw))
-    .unwrap_or_default();
-
-    let Ok(numstat_raw) = run_shadow_git(
-        git_dir,
-        None,
-        None,
-        &[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
+            "--raw",
             "--numstat",
             from_tree,
             to_tree,
         ],
-    ) else {
-        return (Vec::new(), 0, 0);
-    };
+    )?;
+    parse_tree_stats(&diff, count)
+}
 
-    let mut files = Vec::new();
-    let mut total_insertions = 0usize;
-    let mut total_deletions = 0usize;
-    for rec in numstat_raw.split(|&b| b == 0) {
-        if rec.is_empty() {
+fn parse_tree_stats(diff: &[u8], prior_count: usize) -> Result<TreeStats, String> {
+    let mut stats = TreeStats {
+        file_count: prior_count,
+        ..TreeStats::default()
+    };
+    let mut changes = HashMap::new();
+    let mut records = diff.split(|&b| b == 0).filter(|part| !part.is_empty());
+    let malformed = "incomplete shadow git diff-tree output";
+    while let Some(record) = records.next() {
+        if let Some(header) = record.strip_prefix(b":") {
+            let mut fields = header.split(|&b| b == b' ');
+            let old = fields.next().ok_or(malformed)?;
+            let new = fields.next().ok_or(malformed)?;
+            let status = match fields.nth(2).ok_or(malformed)? {
+                b"A" => "added",
+                b"D" => "deleted",
+                b"M" | b"T" => "modified",
+                _ => return Err(malformed.into()),
+            };
+            let name = records
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or(malformed)?;
+            if path_touches_dot_git(&String::from_utf8_lossy(name)) {
+                continue;
+            }
+            // Like ls-tree -r, count regular files and symlinks, excluding
+            // gitlinks. A type change may cross that boundary in either direction.
+            let blob = |mode: &[u8]| matches!(mode, b"100644" | b"100755" | b"120000");
+            if blob(old) != blob(new) {
+                stats.file_count = if blob(old) {
+                    stats.file_count.checked_sub(1)
+                } else {
+                    stats.file_count.checked_add(1)
+                }
+                .ok_or("inconsistent checkpoint file count")?;
+            }
+            if changes.insert(name, status).is_some() {
+                return Err(malformed.into());
+            }
             continue;
         }
-        let line = String::from_utf8_lossy(rec);
-        let mut cols = line.splitn(3, '\t');
-        let Some(add_s) = cols.next() else {
-            continue;
+        let mut cols = record.splitn(3, |&b| b == b'\t');
+        let lines = |raw: &[u8]| -> Result<usize, &'static str> {
+            if raw == b"-" {
+                return Ok(0);
+            } // binary
+            std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or(malformed)
         };
-        let Some(del_s) = cols.next() else {
-            continue;
-        };
-        let Some(path) = cols.next() else {
-            continue;
-        };
-        if path.is_empty() || path_touches_dot_git(path) {
+        let insertions = lines(cols.next().ok_or(malformed)?)?;
+        let deletions = lines(cols.next().ok_or(malformed)?)?;
+        let name = cols.next().ok_or(malformed)?;
+        let path = String::from_utf8_lossy(name);
+        if path_touches_dot_git(&path) {
             continue;
         }
-        let insertions = add_s.parse::<usize>().unwrap_or(0);
-        let deletions = del_s.parse::<usize>().unwrap_or(0);
-        total_insertions = total_insertions.saturating_add(insertions);
-        total_deletions = total_deletions.saturating_add(deletions);
-        let status = statuses
-            .get(path)
-            .cloned()
-            .unwrap_or_else(|| "modified".to_owned());
-        files.push(CheckpointFileStat {
-            path: path.to_owned(),
-            status,
+        let status = changes.remove(name).ok_or(malformed)?;
+        stats.insertions = stats.insertions.saturating_add(insertions);
+        stats.deletions = stats.deletions.saturating_add(deletions);
+        stats.files.push(CheckpointFileStat {
+            path: path.into_owned(),
+            status: status.to_owned(),
             insertions,
             deletions,
         });
     }
-    (files, total_insertions, total_deletions)
+    if !changes.is_empty() {
+        return Err(malformed.into());
+    }
+    Ok(stats)
 }
 
 fn load_manifest(store_dir: &Path) -> Vec<CheckpointRecord> {
@@ -1693,21 +1724,22 @@ fn capture_checkpoint_locked(
         .map(str::to_owned);
     let prev_id = records.last().map(|r| r.id.clone());
     let prev_commit = records.last().map(|r| r.commit_oid.as_str());
-    let prev_tree = records.last().map(|r| r.tree_oid.as_str());
+    let TreeStats {
+        file_count,
+        files,
+        insertions,
+        deletions,
+    } = compute_tree_diff_stats(&git_dir, records.last(), &tree_oid)?;
     let commit_oid = create_shadow_commit(&git_dir, &tree_oid, prev_commit, &effective_label)?;
     let short = &tree_oid[..8.min(tree_oid.len())];
     let id = format!("cp-{seq:04}-{short}");
     let ref_name = format!("refs/tofu/checkpoints/{id}");
-    let _ = run_shadow_git(
+    run_shadow_git(
         &git_dir,
         None,
         None,
         &["update-ref", &ref_name, &commit_oid],
-    );
-
-    let entries = list_tree_entries(&git_dir, &tree_oid)?;
-    let file_count = entries.len();
-    let (files, insertions, deletions) = compute_tree_diff_stats(&git_dir, prev_tree, &tree_oid);
+    )?;
     let changed_files = files.len();
     let record = CheckpointRecord {
         id,
@@ -2096,6 +2128,93 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn checkpoint_stats_distinguish_raw_names_and_gitlinks_and_reject_partial_diffs() {
+        // A gitlink becomes a symlink, another file becomes a gitlink.
+        // The two names have the same lossy Unicode display.
+        let raw = b":160000 120000 abc def T\0a\xff\0:100644 160000 abc def T\0a\xfe\0";
+        let rows = b"1\t2\ta\xfe\0-\t-\ta\xff\0";
+        let stats = parse_tree_stats(&[raw.as_slice(), rows].concat(), 1).unwrap();
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(stats.files.len(), 2);
+        assert_eq!((stats.insertions, stats.deletions), (1, 2));
+        assert!(parse_tree_stats(raw, 1).is_err());
+        assert!(parse_tree_stats(rows, 1).is_err());
+        assert!(parse_tree_stats(b":100644 000000 abc def D\0a\x000\t1\ta\0", 0).is_err());
+        let link = parse_tree_stats(b":000000 160000 000 abc A\0mod\x001\t0\tmod\0", 0).unwrap();
+        assert_eq!(link.file_count, 0);
+    }
+
+    #[test]
+    fn checkpoint_stats_follow_blob_changes_without_losing_unusual_paths() {
+        let ws = make_temp_dir("checkpoint-delta");
+        let store = make_temp_dir("checkpoint-store");
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        let save = || {
+            service
+                .capture_checkpoint(&ws, "round", None, false)
+                .unwrap()
+        };
+        let key = if cfg!(windows) {
+            "with spaces"
+        } else {
+            "with\ttab\nand newline"
+        };
+        fs::write(ws.join(key), "original\n").unwrap();
+        fs::write(ws.join("deleted"), "one\ntwo\n").unwrap();
+        fs::write(ws.join("unchanged"), "stay\n").unwrap();
+        let first = save();
+        assert_eq!(
+            (first.file_count, first.changed_files, first.insertions),
+            (3, 3, 4)
+        );
+        fs::remove_file(ws.join("deleted")).unwrap();
+        fs::write(ws.join(key), "replaced\n").unwrap();
+        let binary = if cfg!(windows) { "binary" } else { ":binary" };
+        fs::write(ws.join(binary), b"\x00\x01").unwrap();
+        fs::write(ws.join("added"), "more\n").unwrap();
+        let second = save();
+        assert_eq!((second.file_count, second.changed_files), (4, 4));
+        assert_eq!((second.insertions, second.deletions), (2, 3));
+        for (name, status) in [
+            (key, "modified"),
+            (binary, "added"),
+            ("added", "added"),
+            ("deleted", "deleted"),
+        ] {
+            assert!(second
+                .files
+                .iter()
+                .any(|f| f.path == name && f.status == status));
+        }
+        let repeat = save();
+        assert_eq!((repeat.file_count, repeat.changed_files), (4, 0));
+        assert_eq!(repeat.parent_id.as_ref(), Some(&second.id));
+        assert_eq!(repeat.tree_oid, second.tree_oid);
+        let _ = fs::remove_dir_all(ws);
+        let _ = fs::remove_dir_all(store);
+    }
+
+    #[test]
+    fn checkpoint_does_not_publish_a_manifest_entry_if_the_ref_cannot_be_created() {
+        let ws = make_temp_dir("checkpoint-ref-failure");
+        let store = make_temp_dir("checkpoint-ref-store");
+        let service = ShadowGitCheckpointService::new(Some(store.clone()));
+        let canonical = fs::canonicalize(&ws).unwrap();
+        let dir = shadow_store_dir(&canonical, Some(&store));
+        let git = ensure_shadow_repo(&canonical, &dir).unwrap();
+        fs::write(git.join("refs/tofu"), "blocked").unwrap();
+        fs::write(ws.join("hello"), "world\n").unwrap();
+        let outcome = service.capture_checkpoint(&ws, "test", None, false);
+        assert!(
+            outcome.is_err(),
+            "a missing ref must not appear recoverable"
+        );
+        assert!(load_manifest(&dir).is_empty());
+        let _ = fs::remove_dir_all(ws);
+        let _ = fs::remove_dir_all(store);
     }
 
     #[test]

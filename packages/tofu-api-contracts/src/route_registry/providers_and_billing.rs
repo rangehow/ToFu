@@ -289,6 +289,14 @@ pub(super) const ROUTES: &[RouteRegistration] = &[
     .operation("licensing_status")
     .describe(&["licensing"], "Read the current license")
     .handler(LICENSING, "handle_status"),
+    v4(
+        "GET",
+        "/api/v4/licensing/workflows",
+        Require(&["capabilities"]),
+    )
+    .operation("licensing_workflows")
+    .describe(&["licensing"], "Read the current subscriber workflows")
+    .handler(LICENSING, "handle_workflows"),
     v4("GET", "/api/v4/model-routing", Require(&["providers"]))
         .operation("api_v1_providers_v4_get_model_routing_0_get")
         .describe(&["providers"], "Get the owner model-routing v2 authority")

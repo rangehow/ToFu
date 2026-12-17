@@ -1003,7 +1003,7 @@ mod tests {
 
         // Dual-written shared-1 confirm reaches BOTH TaskControl AND inner store.
         adapter
-            .confirm_steers(&[shared.clone()])
+            .confirm_steers(std::slice::from_ref(&shared))
             .expect("confirm dual-written");
         assert!(!control.live_block_ids().contains(&"shared-1".to_owned()));
         assert_eq!(
@@ -1045,7 +1045,7 @@ mod tests {
 
         // Requeuing a dual-written steer must requeue in BOTH control and inner store.
         adapter
-            .requeue_steers(&[dual.clone()])
+            .requeue_steers(std::slice::from_ref(&dual))
             .expect("requeue dual steer");
         assert_eq!(control.queued_steers(), 1);
         assert!(control.live_block_ids().contains(&"dual-1".to_owned()));
@@ -1057,7 +1057,7 @@ mod tests {
         assert_eq!(taken_again[0]["blockId"], "dual-1");
 
         adapter
-            .confirm_steers(&[dual.clone()])
+            .confirm_steers(std::slice::from_ref(&dual))
             .expect("confirm dual steer");
         assert!(!control.live_block_ids().contains(&"dual-1".to_owned()));
         assert_eq!(store.snapshot()["confirmedSteers"], json!([dual]));

@@ -8049,6 +8049,27 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/licensing/workflows",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the current subscriber workflows",
+      "tags": [
+        "licensing"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/licensing.rs",
+      "handler": "handle_workflows",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/licensing.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/local-serve/deployments",
       "transport": "http",
       "responseContract": "tofu.api/v4",

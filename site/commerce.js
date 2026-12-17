@@ -57,6 +57,7 @@
     <div class="order-total"><strong id="orderPrice"></strong><span id="orderTerm"></span></div>
     <p id="fulfillment"></p>
     <a class="btn btn-primary" id="pay" hidden target="_blank" rel="noopener noreferrer"></a>
+    <a class="btn btn-dark" id="creatorProfile" hidden target="_blank" rel="noopener noreferrer"></a>
     <label id="textLabel" for="requestText"></label>
     <textarea id="requestText" rows="5" readonly></textarea>
     <div class="order-actions">
@@ -94,7 +95,9 @@
       const link = checkoutLinks[id]?.[currency];
       if (link && URL.canParse(link)) {
         const url = new URL(link);
-        if (url.protocol === 'https:' && !url.username && !url.password) {
+        const profilePage = /(^|\.)(?:ifdian\.net|afdian\.net|afdian\.com)\.?$/i.test(url.hostname)
+          && /^\/a(?:\/|$)/i.test(url.pathname);
+        if (url.protocol === 'https:' && !url.username && !url.password && !profilePage) {
           pay.href = url.href;
           pay.textContent = tr('前往店铺付款', 'Continue to checkout') + ' ↗ ' + url.hostname;
           pay.hidden = false;
@@ -104,8 +107,20 @@
     byId('fulfillment').textContent = isLab || id === 'team'
       ? tr('这是预算参考。试用无自动续费，部署范围和采购条件由双方确认。', 'Budget estimate only. Pilots do not renew automatically. Confirm scope before purchase.')
       : tr('自备模型或订阅。请先核对系统与商业发行版。核款后发送离线授权码，有效期从签发日算起。', 'Bring your own model. Check your commercial build before purchase. License time starts at issuance after payment verification.');
+    const profile = byId('creatorProfile');
+    profile.hidden = true;
+    profile.removeAttribute('href');
+    if (pay.hidden && currency === 'CNY' && id === 'early' && typeof afdianProfile === 'string'
+        && /^https:\/\/ifdian\.net\/a\/[A-Za-z0-9_-]+$/.test(afdianProfile)) {
+      profile.href = afdianProfile;
+      profile.textContent = tr('去爱发电查看', 'View creator on Afdian') + ' ↗';
+      profile.hidden = false;
+      byId('fulfillment').textContent += tr(
+        ' 仅购买明确标注上述名称、价格与期限的商品。普通赞助不会开通 Pro。若未上架，请先邮件咨询。',
+        ' Only buy a listing matching this product, price and term. General donations do not activate Pro. If unlisted, email us first.');
+    }
     byId('requestMail').href = 'mailto:' + offers.contact + '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(text.value);
-    byId('copyStatus').textContent = tr('打开邮件后由你发送，请勿附带密钥或论文。', 'Review and send in your mail app. Omit keys and manuscripts.');
+    byId('copyStatus').textContent = tr('打开邮件后由你发送，请勿附带密钥或客户资料。', 'Review and send in your mail app. Omit keys and confidential files.');
   }
 
   function openOrder(id) {
@@ -138,7 +153,7 @@
     root.lang = lang === 'zh' ? 'zh-CN' : 'en';
     root.dataset.lang = lang;
     root.dataset.currency = currency.toLowerCase();
-    document.title = byId('brief') ? tr('ToFu · 从论文到组会', 'ToFu · From paper to presentation') : tr('ToFu · 课题组预算说明', 'ToFu · Lab budget brief');
+    document.title = byId('brief') ? tr('ToFu · 从资料到客户汇报', 'ToFu · From sources to client presentations') : tr('ToFu · 课题组预算说明', 'ToFu · Lab budget brief');
     mark(byId('langZh'), lang === 'zh');
     mark(byId('langEn'), lang === 'en');
     mark(byId('curCny'), currency === 'CNY');

@@ -114,7 +114,7 @@ export interface StudioConsolePorts {
   unrevoke(licenseId: string): Promise<AdminOverview>;
 }
 
-const CHECKLIST_STORAGE_KEY = 'tofu.studio.launch_checklist.v1';
+const CHECKLIST_STORAGE_KEY = 'tofu.studio.launch_checklist.v2';
 
 interface MintPreset {
   id: string;
@@ -197,28 +197,28 @@ const MINT_PRESETS: readonly MintPreset[] = [
 const LAUNCH_STEPS = [
   {
     id: 'key',
-    title: '1. 初始化并冷备份 Ed25519 商业签名密钥',
-    detail: '在左侧「发码台」点击一键初始化，仅在对外商业发行包中注入 TOFU_LICENSE_PUBLIC_KEYS；你本机源码自建环境始终保持「自建完整版」不受限。私钥 data/licensing/issuer_key.json 务必离线加密备份。',
+    title: '1. 隔离签发机，备份密钥',
+    detail: '只在私有签发机初始化密钥。加密备份 licensing 目录。用下方配置在编译商业发行版时固定公钥，检查删除运行时配置后仍需激活。客户安装包和会员服务均不得包含私钥。',
   },
   {
     id: 'site',
-    title: '2. 上线双语产品页与 1 页高校采购说明书（$0/月）',
-    detail: '通过 GitHub Pages 或 Cloudflare Pages（国内访问快）部署 site/index.html 与课题组采购页 site/lab-brief.html，清晰承接个人 ToC 与高校/企业 ToB 流量。',
+    title: '2. 先演示一次客户汇报',
+    detail: '在 site/index.html 核对示例中的准确率差值，下载任务书。用发行版生成一页可编辑的 PPT，检查图表、出处和备注能否复用。',
   },
   {
     id: 'checkout',
-    title: '3. 上架 Pro 早鸟年卡',
-    detail: '配置爱发电商品、商家查单凭据和官网商品链接。先用测试订单复核商品与金额，核款后发码，有效期从签发时起算。',
+    title: '3. 上架个人 Pro 早鸟年卡',
+    detail: '爱发电主页用于了解商品。普通赞助不发码。上架单件数字商品后，在私有签发机配置商品型号和查单凭据，核验商品链接、金额和交付条件后启用官网付款入口。',
   },
   {
-    id: 'video',
-    title: '4. 发布强对比实测视频（小红书 / B站 / 知乎 / X）',
-    detail: '重点打两条高转化内容：1）微信遥控 2D 虚拟办公室本地干活（破圈引流）；2）裸模型编造引文 vs ToFu 引文核验与答辩 PPT 交付（精准转化硕博与课题组）。',
+    id: 'delivery',
+    title: '4. 确认首单交付',
+    detail: '从原订单渠道确认买家，向平台查单并签发。按需协助安装、连接模型与首次导出。单独核对退款和支持工时。会员更新须另行绑定已核实的服务账号。',
   },
   {
-    id: 'pilot',
-    title: '5. 发出 3 份高校课题组 14 天内网试用包（首笔 ¥19,800 ToB 年单）',
-    detail: '选「课题组 14 天试用」一键签发 25 席离线试用码，连同 site/lab-brief.html 打印的 1 页科研经费采购说明书发给高校导师/博士生，按校方流程确认预算与验收。',
+    id: 'renewal',
+    title: '5. 复查使用情况与续费意愿',
+    detail: '了解买家下一次汇报是否继续用 ToFu。仅在客户主动提出多人或内网需求后，确认预算、负责人和验收任务，再安排团队试用。',
   },
 ] as const;
 
@@ -580,10 +580,10 @@ export function mountStudioAdminConsole(
       initBtn.addEventListener('click', () => { void handleInitKey(false); });
       keyActions.append(initBtn);
     } else {
-      const copyPub = el('button', 'btn btn-secondary btn-sm', '复制发行包公钥配置');
+      const copyPub = el('button', 'btn btn-secondary btn-sm', '复制编译时公钥配置');
       copyPub.type = 'button';
       copyPub.addEventListener('click', () => {
-        const envLine = `TOFU_LICENSE_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`;
+        const envLine = `TOFU_DISTRIBUTION_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`;
         void copyText(envLine).then(copied);
       });
       const rotateBtn = el('button', 'btn btn-secondary btn-sm', '安全轮换密钥');
@@ -595,7 +595,7 @@ export function mountStudioAdminConsole(
     keyHead.append(keyCopy, keyActions);
     keyCard.append(keyHead);
     if (data.issuer) {
-      const pubBox = el('code', 'sc-key-preview', `TOFU_LICENSE_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`);
+      const pubBox = el('code', 'sc-key-preview', `TOFU_DISTRIBUTION_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`);
       keyCard.append(pubBox);
     }
     parent.append(keyCard);
@@ -851,8 +851,8 @@ export function mountStudioAdminConsole(
 
     const checkCard = el('section', 'sc-card sc-card--brass');
     checkCard.append(
-      el('h3', 'sc-card-title', '零代码 5 步上线清单（点完即可开卖）'),
-      el('p', 'sc-card-desc', '全程不需要写一行代码，每做完一步打勾即可，进度保存在本机浏览器。'),
+      el('h3', 'sc-card-title', '个人版发布与首单检查'),
+      el('p', 'sc-card-desc', '勾选进度仅保存在本机浏览器。收款与交付结果以平台和授权台账为准。'),
     );
     const list = el('div', 'sc-checklist');
     for (const step of LAUNCH_STEPS) {
@@ -875,9 +875,10 @@ export function mountStudioAdminConsole(
 
     const envCard = el('section', 'sc-card');
     const envHead = el('div', 'sc-card-head');
-    envHead.append(el('h3', 'sc-card-title', '一键部署配置（已自动填入你的真实公钥）'));
+    envHead.append(el('h3', 'sc-card-title', '受控服务器的运行时配置'));
     const envContent = [
-      '# 写入 deploy/.env 后运行：docker compose -f deploy/docker-compose.commercial.yml up -d',
+      '# 仅用于商家管理的验签服务器。商业安装包需在构建时固定公钥。',
+      '# 写入 deploy/.env 后运行 docker compose -f deploy/docker-compose.commercial.yml up -d',
       `TOFU_LICENSE_PUBLIC_KEYS=${pubKeys}`,
       'TOFU_DOMAIN=studio.yourdomain.com',
       'PORT=15000',
@@ -902,10 +903,10 @@ export function mountStudioAdminConsole(
     const titleWrap = el('div');
     titleWrap.append(
       el('span', 'sc-eyebrow', 'TOFU STUDIO · OWNER COMMERCIAL CONSOLE'),
-      el('h2', 'sc-title', 'ToFu Studio 零代码发码与上线控制台'),
+      el('h2', 'sc-title', 'ToFu Studio 授权与收款管理'),
     );
     const tabs = el('div', 'sc-subtabs');
-    for (const [id, label] of [['issuer', '发码与客户台'], ['deploy', '零代码上线与部署']] as const) {
+    for (const [id, label] of [['issuer', '发码与客户台'], ['deploy', '发布与部署']] as const) {
       const btn = el('button', 'btn btn-sm', label);
       btn.type = 'button';
       btn.dataset.active = String(activeSubTab === id);

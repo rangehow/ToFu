@@ -10,12 +10,24 @@
 ## 0. API v4 release boundary
 
 The read-only licensing status, check, device list, export ledger, certificate,
-and export-gate operations under `/api/v4/licensing` require the `capabilities`
-scope; activation and device mutations (`POST`/`DELETE` on `activate` and
-`devices`) and the issuer operations under `/api/v4/licensing/admin` require
-the `admin` scope before entering the Rust licensing handlers. The OpenAPI
-operation records in `contracts/api_v1.yaml` supply this policy to the front
-host.
+workflows, and export-gate operations under `/api/v4/licensing` require the
+`capabilities` scope; activation and device mutations (`POST`/`DELETE` on
+`activate` and `devices`) and the issuer operations under
+`/api/v4/licensing/admin` require the `admin` scope before entering the Rust
+licensing handlers. The OpenAPI operation records in `contracts/api_v1.yaml`
+supply this policy to the front host. Hosts with pinned verification keys deny
+issuer operations even for admins. The export gate derives the feature from the
+kind and rejects a conflicting feature.
+
+`GET /api/v4/licensing/workflows` is the merchant's private, no-store catalog
+(requiring `capabilities` at the route gate, matching `GET /api/v4/licensing/status`).
+It accepts no client-supplied identity, payment proof, key or time. The
+handler verifies the authenticated owner, tenant and account against an
+operator binding, paid order, active issuer signature and revocations.
+Open mode and process agents are denied. Unauthenticated requests return 401,
+ineligible accounts 403, disabled installations 404 and an unreadable
+configured catalog or revocation list 503. The only response data is a
+revision and workflow titles and prompts.
 
 The native historical trading replay reads are
 `GET /api/v4/trading/replays/{run_id}` and

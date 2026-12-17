@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
+use tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS;
 use tofu_harness_index::{
     HybridDoc, HybridHit, HybridIndex, HybridQuery, HybridReadCache, IndexError, IndexScope,
     KvEntry, KvRead, KvScanVisitor, KvValueVisitor, KvWrite, MemKv, TemporalBoost, DEFAULT_RRF_K,
@@ -33,13 +34,37 @@ pub const KNOWLEDGE_CHUNKS_NAMESPACE: &str = "knowledge_chunks_v1";
 
 const SCAN_PAGE_SIZE: usize = crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS;
 
-/// Internal transactional generation witness key under [`HARNESS_INDEX_NAMESPACE`].
+/// Legacy pre-namespacing generation witness key under [`HARNESS_INDEX_NAMESPACE`].
+///
+/// New mutations never write this key; they write [`HYBRID_INDEX_GEN_KEY_PREFIX`]
+/// plus the logical namespace instead. [`committed_snapshot_fingerprint`] still
+/// consults this key read-only when a namespace has not yet received its first
+/// post-upgrade write, preserving cache hits and invalidation across upgrade.
+const LEGACY_HYBRID_INDEX_GEN_KEY: &[u8] = b"\0gen";
+
+/// Prefix for per-namespace transactional generation witness keys
+/// (`b"\0gen:" + logical_namespace`) under [`HARNESS_INDEX_NAMESPACE`].
 ///
 /// The leading NUL byte (`0x00`) is forbidden in every `tofu_harness_index::IndexScope`
-/// prefix, making this key structurally disjoint from all BM25/HNSW index keys while
-/// participating atomically in the exact same COW B+Tree transaction (commit, abort,
-/// MVCC read snapshots, replicas, and persistent snapshot restores).
-const HYBRID_INDEX_GEN_KEY: &[u8] = b"\0gen";
+/// prefix, making these keys structurally disjoint from all BM25/HNSW index keys
+/// while scoping generation stamps strictly to `(tenant_id, owner_user_id, logical_namespace)`
+/// so writes to one namespace never evict caches or create OCC conflicts in another.
+const HYBRID_INDEX_GEN_KEY_PREFIX: &[u8] = b"\0gen:";
+
+fn generation_key_for_namespace(logical_namespace: &str) -> Result<Vec<u8>, IndexError> {
+    if logical_namespace.is_empty()
+        || logical_namespace.contains('/')
+        || logical_namespace.contains('\0')
+    {
+        return Err(IndexError::InvalidArgument(
+            "hybrid index logical_namespace must be non-empty and free of '/' or NUL".into(),
+        ));
+    }
+    let mut key = Vec::with_capacity(HYBRID_INDEX_GEN_KEY_PREFIX.len() + logical_namespace.len());
+    key.extend_from_slice(HYBRID_INDEX_GEN_KEY_PREFIX);
+    key.extend_from_slice(logical_namespace.as_bytes());
+    Ok(key)
+}
 
 fn next_generation_token() -> [u8; 24] {
     static PROCESS_NONCE: OnceLock<[u8; 16]> = OnceLock::new();
@@ -59,23 +84,26 @@ fn shared_hybrid_read_cache() -> &'static HybridReadCache {
 
 /// Scoped transactional KV view implementing `tofu_harness_index::{KvRead, KvWrite}`
 /// directly on top of a live TofuDB `AuthorityTransaction`.
-pub struct TofuDbIndexKv<'db, 'tx> {
+pub struct TofuDbIndexKv<'db, 'tx, 'ns> {
     db: &'db AuthorityDatabase,
     tx: RefCell<&'tx mut AuthorityTransaction>,
     owner_user_id: u64,
+    logical_namespace: &'ns str,
     gen_stamped: Cell<bool>,
 }
 
-impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
+impl<'db, 'tx, 'ns> TofuDbIndexKv<'db, 'tx, 'ns> {
     pub fn new(
         db: &'db AuthorityDatabase,
         tx: &'tx mut AuthorityTransaction,
         owner_user_id: u64,
+        logical_namespace: &'ns str,
     ) -> Self {
         Self {
             db,
             tx: RefCell::new(tx),
             owner_user_id,
+            logical_namespace,
             gen_stamped: Cell::new(false),
         }
     }
@@ -103,7 +131,8 @@ impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
         if self.gen_stamped.get() {
             return Ok(());
         }
-        let gen_key = self.make_key(tenant_id, HYBRID_INDEX_GEN_KEY)?;
+        let raw_gen_key = generation_key_for_namespace(self.logical_namespace)?;
+        let gen_key = self.make_key(tenant_id, &raw_gen_key)?;
         self.db
             .entity_put(tx, gen_key, next_generation_token().to_vec())
             .map_err(|err| {
@@ -114,7 +143,7 @@ impl<'db, 'tx> TofuDbIndexKv<'db, 'tx> {
     }
 }
 
-impl KvRead for TofuDbIndexKv<'_, '_> {
+impl KvRead for TofuDbIndexKv<'_, '_, '_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
         let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
@@ -209,7 +238,7 @@ impl KvRead for TofuDbIndexKv<'_, '_> {
     }
 }
 
-impl KvWrite for TofuDbIndexKv<'_, '_> {
+impl KvWrite for TofuDbIndexKv<'_, '_, '_> {
     fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), IndexError> {
         let mut tx = self.borrow_transaction()?;
         let tenant_id = tx.tenant_id();
@@ -254,7 +283,7 @@ pub fn upsert_document(
     doc: HybridDoc,
 ) -> Result<(), IndexError> {
     let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
-    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
     index.upsert(&mut kv, doc)
 }
 
@@ -269,7 +298,7 @@ pub fn upsert_documents_batch(
     docs: &[HybridDoc],
 ) -> Result<(), IndexError> {
     let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
-    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
     index.upsert_batch(&mut kv, docs)
 }
 
@@ -282,24 +311,31 @@ pub fn delete_document(
     doc_id: &str,
 ) -> Result<bool, IndexError> {
     let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
-    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    let mut kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
     index.delete(&mut kv, doc_id)
 }
 
 /// Computes an exact cryptographic cache witness for a clean committed read transaction
-/// (`tx.reads_committed_snapshot() == true`) from the authority UUID, tenant/owner scope,
-/// and the COW B+Tree's transactional generation key (`HYBRID_INDEX_GEN_KEY`) or root `BlockId`.
+/// (`tx.reads_committed_snapshot() == true`) from the authority UUID, tenant/owner/namespace
+/// scope, and the COW B+Tree's per-namespace generation witness (`b"\0gen:<ns>"`), falling
+/// back read-only to the legacy shared witness (`b"\0gen"`) or `tx`'s own pinned snapshot.
+///
+/// Returns `Ok(None)` when neither generation witness exists and `tx` does not expose its
+/// pinned snapshot (historical persistent-snapshot reads), signaling callers to bypass the
+/// shared cache rather than tagging an older view with the database's live head.
 fn committed_snapshot_fingerprint(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     owner_user_id: u64,
-) -> Result<[u8; 32], IndexError> {
+    logical_namespace: &str,
+) -> Result<Option<[u8; 32]>, IndexError> {
     let tenant_id = tx.tenant_id();
+    let raw_gen_key = generation_key_for_namespace(logical_namespace)?;
     let gen_key = EntityKey::new(
         tenant_id,
         owner_user_id,
         HARNESS_INDEX_NAMESPACE,
-        HYBRID_INDEX_GEN_KEY,
+        &raw_gen_key,
     )
     .map_err(|err| IndexError::Storage(format!("invalid index generation key: {err}")))?;
     let gen_bytes = db
@@ -307,31 +343,53 @@ fn committed_snapshot_fingerprint(
         .map_err(|err| IndexError::Storage(format!("tofu-db entity_get gen failed: {err}")))?;
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"tofu-db:hybrid-index:v1:");
+    hasher.update(b"tofu-db:hybrid-index:v2:");
     hasher.update(db.authority_uuid().as_bytes());
     hasher.update(&tenant_id.to_le_bytes());
     hasher.update(&owner_user_id.to_le_bytes());
-    match gen_bytes {
-        Some(bytes) => {
+    hasher.update(&(logical_namespace.len() as u64).to_le_bytes());
+    hasher.update(logical_namespace.as_bytes());
+    if let Some(bytes) = gen_bytes {
+        hasher.update(&[2u8]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        return Ok(Some(*hasher.finalize().as_bytes()));
+    }
+
+    let legacy_key = EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        HARNESS_INDEX_NAMESPACE,
+        LEGACY_HYBRID_INDEX_GEN_KEY,
+    )
+    .map_err(|err| IndexError::Storage(format!("invalid legacy index generation key: {err}")))?;
+    if let Some(bytes) = db.entity_get(tx, &legacy_key).map_err(|err| {
+        IndexError::Storage(format!("tofu-db entity_get legacy gen failed: {err}"))
+    })? {
+        hasher.update(&[1u8]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        return Ok(Some(*hasher.finalize().as_bytes()));
+    }
+
+    // Pre-witness or empty snapshot: bind strictly to `tx`'s own pinned committed snapshot
+    // (both sequence and root BlockId, because plain overlay commits advance `sequence`
+    // before flushing `root`), never the database's live head.
+    let Some(snapshot) = tx.pinned_snapshot() else {
+        return Ok(None);
+    };
+    hasher.update(&[0u8]);
+    hasher.update(&snapshot.sequence.to_le_bytes());
+    match snapshot.root {
+        Some(root) => {
             hasher.update(&[1u8]);
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
+            hasher.update(&root.0);
         }
         None => {
-            // Pre-witness or empty snapshot: bind directly to the COW B+Tree root BlockId.
             hasher.update(&[0u8]);
-            match db.query_snapshot().root {
-                Some(root) => {
-                    hasher.update(&[1u8]);
-                    hasher.update(&root.0);
-                }
-                None => {
-                    hasher.update(&[0u8]);
-                }
-            }
         }
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok(Some(*hasher.finalize().as_bytes()))
 }
 
 /// Run hybrid BM25 + HNSW + RRF + TemporalBoost retrieval inside a TofuDB transaction,
@@ -351,11 +409,15 @@ pub fn search_documents_with_cache(
 ) -> Result<Vec<HybridHit>, IndexError> {
     let index = owner_hybrid_index(tx.tenant_id(), owner_user_id, logical_namespace)?;
     if !tx.reads_committed_snapshot() {
-        let kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+        let kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
         return index.search(&kv, query);
     }
-    let root_fp = committed_snapshot_fingerprint(db, tx, owner_user_id)?;
-    let kv = TofuDbIndexKv::new(db, tx, owner_user_id);
+    let Some(root_fp) = committed_snapshot_fingerprint(db, tx, owner_user_id, logical_namespace)?
+    else {
+        let kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
+        return index.search(&kv, query);
+    };
+    let kv = TofuDbIndexKv::new(db, tx, owner_user_id, logical_namespace);
     index.search_cached(&kv, cache, root_fp, query)
 }
 
@@ -658,7 +720,7 @@ impl HybridSearchRequest {
         }
         let mut bytes = self.namespace.len();
         if let Some(query) = &self.query {
-            if query.chars().count() > 4096 {
+            if query.trim().chars().count() > HYBRID_INDEX_MAX_QUERY_CHARS {
                 return Err(invalid("hybrid_index.search query exceeds character bound"));
             }
             bytes = bytes.saturating_add(query.len());
@@ -698,6 +760,27 @@ impl HybridSearchRequest {
     }
 }
 
+fn has_any_indexed_entry(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    tenant_id: u64,
+    owner_user_id: u64,
+    logical_namespace: &str,
+) -> io::Result<bool> {
+    let scope = IndexScope::for_owner(
+        &format!("t{tenant_id}"),
+        &format!("u{owner_user_id}"),
+        logical_namespace,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut prefix = Vec::with_capacity(scope.as_bytes().len() + 1);
+    prefix.extend_from_slice(scope.as_bytes());
+    prefix.push(b'/');
+    let (start, end) =
+        EntityKey::prefix_range(tenant_id, owner_user_id, HARNESS_INDEX_NAMESPACE, &prefix)?;
+    Ok(!db.entity_scan(tx, &start, &end, 1)?.is_empty())
+}
+
 fn fallback_search_unindexed_owner_memories(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -705,13 +788,21 @@ fn fallback_search_unindexed_owner_memories(
     query: &HybridQuery,
 ) -> io::Result<(Vec<HybridHit>, bool)> {
     let tenant_id = tx.tenant_id();
+    // Never consult the legacy cross-namespace `b"\0gen"` key here: a pre-upgrade
+    // knowledge chunk ingest wrote `b"\0gen"` without indexing `owner_memory_v1`.
+    // Skip fallback only when `owner_memory_v1` has its own generation witness or
+    // already holds at least one indexed KV entry under its `IndexScope` prefix.
+    let raw_gen_key = generation_key_for_namespace(OWNER_MEMORY_NAMESPACE)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     let gen_key = EntityKey::new(
         tenant_id,
         owner_user_id,
         HARNESS_INDEX_NAMESPACE,
-        HYBRID_INDEX_GEN_KEY,
+        &raw_gen_key,
     )?;
-    if db.entity_get(tx, &gen_key)?.is_some() {
+    if db.entity_get(tx, &gen_key)?.is_some()
+        || has_any_indexed_entry(db, tx, tenant_id, owner_user_id, OWNER_MEMORY_NAMESPACE)?
+    {
         return Ok((Vec::new(), query.embedding.is_some()));
     }
     let composite_prefix =
@@ -1064,7 +1155,7 @@ mod tests {
         );
 
         // 4. Verify `KvRead::scan_prefix_each` streams identical entries in exact order.
-        let kv = TofuDbIndexKv::new(&reopened, &mut rtx, owner);
+        let kv = TofuDbIndexKv::new(&reopened, &mut rtx, owner, "owner_memory_v1");
         let materialized = kv.scan_prefix(b"to/").unwrap();
         let mut streamed = Vec::new();
         kv.scan_prefix_each(b"to/", &mut |k, v| {
@@ -1629,5 +1720,618 @@ mod tests {
             "BENCH_HYBRID_MEMORY_500 old_record_list_rebuild_ms={old_ms:.3} new_rpc_cold_ms={cold_ms:.3} new_rpc_warm_ms={warm_ms:.3} speedup_warm={:.1}x",
             old_ms / warm_ms.max(0.001)
         );
+    }
+
+    #[test]
+    fn hybrid_index_legacy_unindexed_memory_survives_knowledge_chunk_upsert() {
+        let dir = tempdir().unwrap();
+        let tenant = 1u64;
+        let owner = 31u64;
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        // Insert a legacy owner_memory_v1 record bypassing `sync_owner_memory_put`.
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            let raw = serde_json::to_vec(&json!({
+                "id": "mem-legacy",
+                "owner_user_id": owner,
+                "name": "Legacy Pre-Index Memory",
+                "body": "ObsidianQuasar legacy memory token",
+                "scope": "global",
+                "enabled": true,
+                "status": "active",
+                "updated_at_ms": 1_760_000_000_000_u64,
+            }))
+            .unwrap();
+            let ek = crate::versioned_document::record_key(
+                tenant,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                "31:mem-legacy",
+            )
+            .unwrap();
+            crate::versioned_document::put(
+                &db,
+                &mut tx,
+                crate::versioned_document::PutRequest {
+                    key: ek,
+                    namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+                    logical_key: "31:mem-legacy".to_owned(),
+                    value_json: raw,
+                    expected_version: None,
+                    updated_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+
+        // Upsert a knowledge_chunks_v1 document for the same owner.
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            sync_knowledge_chunks_upsert(
+                &db,
+                &mut tx,
+                owner,
+                &[HybridDoc {
+                    id: knowledge_chunk_doc_id("doc-1", 0),
+                    text: "Unrelated knowledge chunk body".into(),
+                    embedding: None,
+                    namespace: "library".into(),
+                    metadata: json!({"document_id": "doc-1"}),
+                    created_at_ms: 1_760_000_001_000,
+                }],
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+
+        let req = HybridSearchRequest {
+            namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+            query: Some("ObsidianQuasar".to_owned()),
+            embedding: None,
+            scope: Some("global".to_owned()),
+            metadata_eq: BTreeMap::new(),
+            limit: 5,
+            rrf_k: DEFAULT_RRF_K,
+            temporal_boost: None,
+            include_records: true,
+        };
+        let mut rtx = db.begin(tenant, owner).unwrap();
+        let bytes = execute_search_rpc(&db, &mut rtx, owner, &req).unwrap();
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            resp["count"], 1,
+            "legacy memory must remain searchable: {resp}"
+        );
+        assert_eq!(resp["hits"][0]["doc_id"], "mem-legacy");
+
+        // Also stamp the legacy shared `b"\0gen"` key (simulating pre-upgrade knowledge ingest).
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            let legacy_key = EntityKey::new(
+                tenant,
+                owner,
+                HARNESS_INDEX_NAMESPACE,
+                LEGACY_HYBRID_INDEX_GEN_KEY,
+            )
+            .unwrap();
+            db.entity_put(&mut tx, legacy_key, next_generation_token().to_vec())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let mut rtx_legacy = db.begin(tenant, owner).unwrap();
+        let bytes_legacy = execute_search_rpc(&db, &mut rtx_legacy, owner, &req).unwrap();
+        let resp_legacy: Value = serde_json::from_slice(&bytes_legacy).unwrap();
+        assert_eq!(
+            resp_legacy["count"], 1,
+            "legacy shared \\0gen key must not blind unindexed owner memories: {resp_legacy}"
+        );
+
+        // Pre-upgrade DB that *did* index `owner_memory_v1` (entries under its scope + legacy
+        // `b"\0gen"`, without `b"\0gen:owner_memory_v1"`) must still skip fallback on zero hits
+        // and preserve its fingerprint when `knowledge_chunks_v1` mutates.
+        let indexed_owner = 32u64;
+        {
+            let mut tx = db.begin(tenant, indexed_owner).unwrap();
+            let mut mem_kv = MemKv::new();
+            let idx = owner_hybrid_index(tenant, indexed_owner, OWNER_MEMORY_NAMESPACE).unwrap();
+            idx.upsert(
+                &mut mem_kv,
+                HybridDoc {
+                    id: "mem-indexed".into(),
+                    text: "AlreadyIndexedToken memory".into(),
+                    embedding: None,
+                    namespace: "global".into(),
+                    metadata: json!({"key": "32:mem-indexed"}),
+                    created_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            for (k, v) in mem_kv.scan_prefix(b"to/").unwrap() {
+                let ek =
+                    EntityKey::new(tenant, indexed_owner, HARNESS_INDEX_NAMESPACE, &k).unwrap();
+                db.entity_put(&mut tx, ek, v).unwrap();
+            }
+            let legacy_key = EntityKey::new(
+                tenant,
+                indexed_owner,
+                HARNESS_INDEX_NAMESPACE,
+                LEGACY_HYBRID_INDEX_GEN_KEY,
+            )
+            .unwrap();
+            db.entity_put(&mut tx, legacy_key, next_generation_token().to_vec())
+                .unwrap();
+            let decoy_raw = serde_json::to_vec(&json!({
+                "id": "mem-decoy",
+                "owner_user_id": indexed_owner,
+                "name": "Unindexed Decoy",
+                "body": "ObsidianQuasar should stay skipped when index exists",
+                "scope": "global",
+                "enabled": true,
+                "status": "active",
+            }))
+            .unwrap();
+            let decoy_ek = crate::versioned_document::record_key(
+                tenant,
+                indexed_owner,
+                OWNER_MEMORY_NAMESPACE,
+                "32:mem-decoy",
+            )
+            .unwrap();
+            crate::versioned_document::put(
+                &db,
+                &mut tx,
+                crate::versioned_document::PutRequest {
+                    key: decoy_ek,
+                    namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+                    logical_key: "32:mem-decoy".to_owned(),
+                    value_json: decoy_raw,
+                    expected_version: None,
+                    updated_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let mut r_idx = db.begin(tenant, indexed_owner).unwrap();
+        let decoy_resp: Value = serde_json::from_slice(
+            &execute_search_rpc(&db, &mut r_idx, indexed_owner, &req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            decoy_resp["count"], 0,
+            "legacy indexed owner_memory_v1 must skip full-table fallback on zero hits"
+        );
+        let fp_legacy_before =
+            committed_snapshot_fingerprint(&db, &mut r_idx, indexed_owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap();
+        {
+            let mut tx = db.begin(tenant, indexed_owner).unwrap();
+            sync_knowledge_chunks_upsert(
+                &db,
+                &mut tx,
+                indexed_owner,
+                &[HybridDoc {
+                    id: knowledge_chunk_doc_id("doc-9", 0),
+                    text: "Post-upgrade knowledge chunk".into(),
+                    embedding: None,
+                    namespace: "library".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_002_000,
+                }],
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let mut r_idx2 = db.begin(tenant, indexed_owner).unwrap();
+        let fp_legacy_after =
+            committed_snapshot_fingerprint(&db, &mut r_idx2, indexed_owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap();
+        assert_eq!(fp_legacy_after, fp_legacy_before);
+    }
+
+    #[test]
+    fn hybrid_index_cross_namespace_writes_preserve_cache_hits() {
+        let dir = tempdir().unwrap();
+        let tenant = 2u64;
+        let owner = 41u64;
+        let cache = HybridReadCache::new();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            upsert_document(
+                &db,
+                &mut tx,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                HybridDoc {
+                    id: "mem-1".into(),
+                    text: "AmberFalcon memory entry".into(),
+                    embedding: None,
+                    namespace: "global".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            upsert_document(
+                &db,
+                &mut tx,
+                owner,
+                KNOWLEDGE_CHUNKS_NAMESPACE,
+                HybridDoc {
+                    id: "doc-1:0".into(),
+                    text: "CobaltHeron knowledge entry".into(),
+                    embedding: None,
+                    namespace: "library".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+
+        let q_mem = HybridQuery::text("AmberFalcon", 5);
+        let q_kn = HybridQuery::text("CobaltHeron", 5);
+
+        let mut r_mem = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            search_documents_with_cache(
+                &db,
+                &mut r_mem,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                &q_mem,
+                &cache,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let mut r_kn = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            search_documents_with_cache(
+                &db,
+                &mut r_kn,
+                owner,
+                KNOWLEDGE_CHUNKS_NAMESPACE,
+                &q_kn,
+                &cache,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(cache.misses(), 2);
+        assert_eq!(cache.hits(), 0);
+
+        // Mutate knowledge_chunks_v1 -> owner_memory_v1 must remain a cache hit.
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            upsert_document(
+                &db,
+                &mut tx,
+                owner,
+                KNOWLEDGE_CHUNKS_NAMESPACE,
+                HybridDoc {
+                    id: "doc-2:0".into(),
+                    text: "CobaltHeron second chunk".into(),
+                    embedding: None,
+                    namespace: "library".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_001_000,
+                },
+            )
+            .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let mut r_mem2 = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            search_documents_with_cache(
+                &db,
+                &mut r_mem2,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                &q_mem,
+                &cache,
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            cache.misses(),
+            2,
+            "knowledge upsert must not evict cached owner_memory_v1 snapshot"
+        );
+        assert_eq!(cache.hits(), 1);
+        let fp_mem_before_kn_rewarm =
+            committed_snapshot_fingerprint(&db, &mut r_mem2, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap();
+        assert_eq!(
+            committed_snapshot_fingerprint(&db, &mut r_mem, owner, OWNER_MEMORY_NAMESPACE).unwrap(),
+            fp_mem_before_kn_rewarm
+        );
+        assert_ne!(
+            committed_snapshot_fingerprint(&db, &mut r_kn, owner, KNOWLEDGE_CHUNKS_NAMESPACE)
+                .unwrap(),
+            committed_snapshot_fingerprint(&db, &mut r_mem2, owner, KNOWLEDGE_CHUNKS_NAMESPACE)
+                .unwrap()
+        );
+
+        // Re-warm knowledge_chunks_v1, then mutate owner_memory_v1 -> knowledge stays a hit.
+        let mut r_kn2 = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            search_documents_with_cache(
+                &db,
+                &mut r_kn2,
+                owner,
+                KNOWLEDGE_CHUNKS_NAMESPACE,
+                &q_kn,
+                &cache,
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(cache.misses(), 3);
+        let fp_kn_before_mem_write =
+            committed_snapshot_fingerprint(&db, &mut r_kn2, owner, KNOWLEDGE_CHUNKS_NAMESPACE)
+                .unwrap();
+        {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            upsert_document(
+                &db,
+                &mut tx,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                HybridDoc {
+                    id: "mem-2".into(),
+                    text: "AmberFalcon second memory".into(),
+                    embedding: None,
+                    namespace: "global".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_002_000,
+                },
+            )
+            .unwrap();
+            assert!(delete_document(&db, &mut tx, owner, OWNER_MEMORY_NAMESPACE, "mem-1").unwrap());
+            db.commit(tx).unwrap();
+        }
+        let mut r_kn3 = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            search_documents_with_cache(
+                &db,
+                &mut r_kn3,
+                owner,
+                KNOWLEDGE_CHUNKS_NAMESPACE,
+                &q_kn,
+                &cache,
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            cache.misses(),
+            3,
+            "owner_memory_v1 mutation must not evict cached knowledge_chunks_v1 snapshot"
+        );
+        assert_eq!(cache.hits(), 2);
+        assert_eq!(
+            committed_snapshot_fingerprint(&db, &mut r_kn3, owner, KNOWLEDGE_CHUNKS_NAMESPACE)
+                .unwrap(),
+            fp_kn_before_mem_write
+        );
+        assert_ne!(
+            committed_snapshot_fingerprint(&db, &mut r_kn3, owner, OWNER_MEMORY_NAMESPACE).unwrap(),
+            fp_mem_before_kn_rewarm
+        );
+
+        // Concurrent transactions mutating different namespaces commit without OCC conflict.
+        let mut tx_mem = db.begin(tenant, owner).unwrap();
+        let mut tx_kn = db.begin(tenant, owner).unwrap();
+        upsert_document(
+            &db,
+            &mut tx_mem,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            HybridDoc {
+                id: "mem-concurrent".into(),
+                text: "Concurrent memory write".into(),
+                embedding: None,
+                namespace: "global".into(),
+                metadata: json!({}),
+                created_at_ms: 1_760_000_003_000,
+            },
+        )
+        .unwrap();
+        upsert_document(
+            &db,
+            &mut tx_kn,
+            owner,
+            KNOWLEDGE_CHUNKS_NAMESPACE,
+            HybridDoc {
+                id: "doc-3:0".into(),
+                text: "Concurrent knowledge write".into(),
+                embedding: None,
+                namespace: "library".into(),
+                metadata: json!({}),
+                created_at_ms: 1_760_000_003_000,
+            },
+        )
+        .unwrap();
+        db.commit(tx_mem).unwrap();
+        db.commit(tx_kn).unwrap();
+
+        // Multi-tenant isolation: writing owner_memory_v1 in another tenant preserves witness.
+        let mut r_t2 = db.begin(tenant, owner).unwrap();
+        let fp_t2_before =
+            committed_snapshot_fingerprint(&db, &mut r_t2, owner, OWNER_MEMORY_NAMESPACE).unwrap();
+        {
+            let mut tx_other_tenant = db.begin(tenant + 1, owner).unwrap();
+            upsert_document(
+                &db,
+                &mut tx_other_tenant,
+                owner,
+                OWNER_MEMORY_NAMESPACE,
+                HybridDoc {
+                    id: "mem-other-tenant".into(),
+                    text: "Other tenant write".into(),
+                    embedding: None,
+                    namespace: "global".into(),
+                    metadata: json!({}),
+                    created_at_ms: 1_760_000_004_000,
+                },
+            )
+            .unwrap();
+            db.commit(tx_other_tenant).unwrap();
+        }
+        let mut r_t2_after = db.begin(tenant, owner).unwrap();
+        assert_eq!(
+            committed_snapshot_fingerprint(&db, &mut r_t2_after, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap(),
+            fp_t2_before
+        );
+    }
+
+    #[test]
+    fn hybrid_index_pre_witness_fingerprint_uses_pinned_snapshot_root() {
+        let dir = tempdir().unwrap();
+        let tenant = 1u64;
+        let owner = 51u64;
+        let cache = HybridReadCache::new();
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        let mut tx1 = db.begin(tenant, owner).unwrap();
+        let snap1 = tx1.pinned_snapshot().unwrap();
+        let fp1_before =
+            committed_snapshot_fingerprint(&db, &mut tx1, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap()
+                .unwrap();
+
+        // Write a raw pre-witness entry directly under `harness_index_v1` (no `\0gen` key)
+        // in `tx2` so both sequence-only overlay commits and post-checkpoint root advances
+        // are exercised against `tx1`'s pinned snapshot.
+        let mut tx2 = db.begin(tenant, owner).unwrap();
+        let mut mem_kv = MemKv::new();
+        let idx = owner_hybrid_index(tenant, owner, OWNER_MEMORY_NAMESPACE).unwrap();
+        idx.upsert(
+            &mut mem_kv,
+            HybridDoc {
+                id: "raw-prewitness".into(),
+                text: "PreWitnessIsolationToken".into(),
+                embedding: None,
+                namespace: "global".into(),
+                metadata: json!({}),
+                created_at_ms: 1_760_000_000_000,
+            },
+        )
+        .unwrap();
+        for (k, v) in mem_kv.scan_prefix(b"to/").unwrap() {
+            let ek = EntityKey::new(tenant, owner, HARNESS_INDEX_NAMESPACE, &k).unwrap();
+            db.entity_put(&mut tx2, ek, v).unwrap();
+        }
+        db.commit(tx2).unwrap();
+
+        let fp1_overlay =
+            committed_snapshot_fingerprint(&db, &mut tx1, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap()
+                .unwrap();
+        assert_eq!(fp1_overlay, fp1_before);
+        let mut tx_mid = db.begin(tenant, owner).unwrap();
+        let fp_mid =
+            committed_snapshot_fingerprint(&db, &mut tx_mid, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap()
+                .unwrap();
+        assert_ne!(
+            fp_mid, fp1_before,
+            "overlay-only sequence advance must produce a distinct pre-witness fingerprint"
+        );
+
+        db.checkpoint_for_test().unwrap();
+        assert_ne!(Some(db.query_snapshot()), Some(snap1));
+        assert_eq!(tx1.pinned_snapshot(), Some(snap1));
+
+        let fp1_after =
+            committed_snapshot_fingerprint(&db, &mut tx1, owner, OWNER_MEMORY_NAMESPACE)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            fp1_after, fp1_before,
+            "pre-witness fingerprint must track tx1's pinned snapshot, not db head"
+        );
+
+        let mut tx3 = db.begin(tenant, owner).unwrap();
+        let fp3 = committed_snapshot_fingerprint(&db, &mut tx3, owner, OWNER_MEMORY_NAMESPACE)
+            .unwrap()
+            .unwrap();
+        assert_ne!(fp3, fp1_before);
+
+        // Cached searches across `tx1` (older) and `tx3` (newer) must never poison each other.
+        let q = HybridQuery::text("PreWitnessIsolationToken", 5);
+        assert!(search_documents_with_cache(
+            &db,
+            &mut tx1,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q,
+            &cache,
+        )
+        .unwrap()
+        .is_empty());
+        let newer_hits =
+            search_documents_with_cache(&db, &mut tx3, owner, OWNER_MEMORY_NAMESPACE, &q, &cache)
+                .unwrap();
+        assert_eq!(newer_hits.len(), 1);
+        assert_eq!(newer_hits[0].doc_id, "raw-prewitness");
+        assert!(search_documents_with_cache(
+            &db,
+            &mut tx1,
+            owner,
+            OWNER_MEMORY_NAMESPACE,
+            &q,
+            &cache,
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn hybrid_index_request_validate_checks_query_bound_after_trim() {
+        let make_req = |query: &str| HybridSearchRequest {
+            namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+            query: Some(query.to_owned()),
+            embedding: None,
+            scope: None,
+            metadata_eq: BTreeMap::new(),
+            limit: 5,
+            rrf_k: DEFAULT_RRF_K,
+            temporal_boost: None,
+            include_records: false,
+        };
+        let padded_4097 = format!(
+            " {} ",
+            "a".repeat(tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS - 1)
+        );
+        assert_eq!(
+            padded_4097.chars().count(),
+            tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS + 1
+        );
+        assert!(make_req(&padded_4097).validate().is_ok());
+
+        let exact_padded = format!(
+            "  {}  ",
+            "中".repeat(tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS)
+        );
+        assert!(make_req(&exact_padded).validate().is_ok());
+
+        let too_long =
+            "a".repeat(tofu_contracts::storage_protocol::HYBRID_INDEX_MAX_QUERY_CHARS + 1);
+        let err = make_req(&too_long).validate().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -42,7 +42,7 @@ use super::provider_routing::{
     StorageProviderResolver,
 };
 use super::provider_wire::{
-    build_engine_route_service, HttpStreamingTransport, ProviderCircuitBreaker,
+    HttpStreamingTransport, OwnerProviderNetwork, ProviderCircuitBreaker,
     ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
 };
 use super::recovery::{
@@ -856,22 +856,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     } else {
         config.data_root.clone()
     };
-    let mut transport = HttpStreamingTransport::new()
-        .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?;
-    let engine_route_service = if let Some(ref proxy_url) = config.proxy_url {
-        transport = transport
-            .with_http_proxy(proxy_url)
-            .map_err(|err| format!("invalid --proxy-url {proxy_url:?}: {err:?}"))?;
-        None
-    } else if authority.owner_user_id > 0 {
-        let svc = build_engine_route_service(authority.owner_user_id, config_dir.clone())
-            .map_err(|err| format!("failed initializing outbound route authority: {err:?}"))?;
-        transport = transport.with_route_service(authority.owner_user_id, Arc::clone(&svc));
-        Some(svc)
-    } else {
-        None
-    };
-    let transport = Arc::new(transport);
+    let (transport, engine_route_service) =
+        if config.proxy_url.is_none() && authority.owner_user_id > 0 {
+            let network = OwnerProviderNetwork::new(authority.owner_user_id, config_dir.clone())
+                .map_err(|err| format!("failed initializing outbound route authority: {err:?}"))?;
+            (network.transport, Some(network.routes))
+        } else {
+            let mut transport = HttpStreamingTransport::new()
+                .map_err(|err| format!("failed initializing TLS transport: {err:?}"))?;
+            if let Some(ref proxy_url) = config.proxy_url {
+                transport = transport
+                    .with_http_proxy(proxy_url)
+                    .map_err(|_| "invalid --proxy-url".to_owned())?;
+            }
+            (Arc::new(transport), None)
+        };
     let circuit_breaker = ProviderCircuitBreaker::new(3, Duration::from_secs(30));
     if authority.owner_user_id > 0 {
         // Hydrate any active exact-reset quota exhaustions persisted before restart.

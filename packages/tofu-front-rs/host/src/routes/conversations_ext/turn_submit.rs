@@ -731,6 +731,14 @@ pub(super) fn ordinary_config(
             ordinary.insert(key.into(), value.clone());
         }
     }
+    if let Some(profile) = setting("toolProfile").filter(|v| !v.is_null()) {
+        ordinary.insert(
+            "toolProfile".into(),
+            Value::String(
+                crate::routes::conversations::normalize_tool_profile(Some(profile)).to_owned(),
+            ),
+        );
+    }
     if principal.has_scope("admin") {
         if let Some(enabled) = setting("schedulerEnabled").and_then(Value::as_bool) {
             ordinary.insert("schedulerEnabled".into(), Value::Bool(enabled));
@@ -1574,6 +1582,7 @@ pub(super) async fn submit(
         "browserEnabled",
         "memoryEnabled",
         "disabledTools",
+        "toolProfile",
         "autoApply",
         "langCorrectionEnabled",
         "humanGuidanceEnabled",

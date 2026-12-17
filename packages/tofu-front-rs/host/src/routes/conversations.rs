@@ -118,7 +118,9 @@ use settings_resolution::resolve_conv_config_map;
 use settings_resolution::{
     handle_patch_resolved_settings, handle_resolve_config, handle_resolve_settings,
 };
-pub(super) use settings_resolution::{normalize_model_ref, resolve_conv_settings_map};
+pub(super) use settings_resolution::{
+    normalize_model_ref, normalize_tool_profile, resolve_conv_settings_map,
+};
 use sync_projection::handle_sync_snapshot;
 use turn_artifacts::{handle_turn_image, handle_turn_tool_effect, handle_turn_tool_result};
 use turn_mutations::{

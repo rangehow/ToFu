@@ -7,9 +7,10 @@
 //! generation in [`crate::runtime_binaries`] before the manager stops the
 //! current worker, so the server, engine and SQL authority share one revision.
 
-use crate::envpolicy::Env;
+use crate::envpolicy::{self, Env};
 use crate::fingerprint::{BinaryFingerprints, BINARY_FINGERPRINTS_FILE};
 use std::fs;
+use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -300,30 +301,49 @@ pub fn serve_argv(listen: &str, legacy_args: &[String]) -> Result<Vec<String>, S
     Ok(argv)
 }
 
-/// Build the managed worker command for both restart admission and spawn.
-pub(crate) fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<String>, String> {
-    // Mirror tofu-server config::validate_no_tls before committing to a drain.
-    // The server checks its environment even with the legacy --no-tls flag.
-    if env.get("TOFU_TLS").is_some_and(|value| {
+/// tofu-server loads ServerConfig::from_env before applying --listen. A valid
+/// command cannot rescue a configuration error in that first step.
+fn validate_front_environment(env: &Env) -> Result<(), String> {
+    let setting = |name: &str| env.get(name).map(|v| v.trim()).filter(|v| !v.is_empty());
+    if setting("TOFU_FRONT_UPSTREAM").is_some_and(|value| {
+        !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("standalone")
+    }) {
+        return Err("TOFU_FRONT_UPSTREAM must be unset, none or standalone".into());
+    }
+    // The server checks TLS even with the legacy --no-tls flag.
+    if setting("TOFU_TLS").is_some_and(|value| {
         matches!(
-            value.trim().to_ascii_lowercase().as_str(),
+            value.to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on" | "tls" | "https"
         )
     }) {
         return Err("TOFU_TLS requests HTTPS/HTTP2, unsupported by tofu-server".into());
     }
     for name in ["TLS_CERTFILE", "TLS_KEYFILE"] {
-        if env.get(name).is_some_and(|value| !value.trim().is_empty()) {
+        if setting(name).is_some() {
             return Err(format!("{name} requests TLS, unsupported by tofu-server"));
         }
     }
+    if let Some(front) = setting("TOFU_FRONT_LISTEN") {
+        front
+            .parse::<SocketAddr>()
+            .map_err(|_| "TOFU_FRONT_LISTEN requires a socket address")?;
+    } else if setting("PORT").is_some_and(|value| envpolicy::valid_port(value).is_none()) {
+        return Err("PORT must be a TCP port from 1 to 65535".into());
+    }
+    Ok(())
+}
+
+/// Build the managed worker command for both restart admission and spawn.
+pub(crate) fn worker_argv(env: &Env, port: u16, args: &[String]) -> Result<Vec<String>, String> {
+    validate_front_environment(env)?;
     let address = listen(env.get("BIND_HOST").map(String::as_str), port, args);
     let argv = serve_argv(&address, args)?;
     // tofu-server's parse_cli parses the final --listen value as a SocketAddr.
     // Check after the native override, without resolving or binding a listener.
     argv[2]
         .trim()
-        .parse::<std::net::SocketAddr>()
+        .parse::<SocketAddr>()
         .map_err(|_| "--listen requires a socket address".to_owned())?;
     Ok(argv)
 }
@@ -539,6 +559,32 @@ chmod 700 "$2/release/tofu-sql-authority"
             listen(None, 15000, &["--port=17000".into()]),
             "0.0.0.0:17000"
         );
+    }
+
+    #[test]
+    fn worker_argv_checks_the_front_environment_before_the_listener_override() {
+        let args = ["--listen".into(), "127.0.0.1:18765".into()];
+        for (name, value) in [
+            ("PORT", "not-a-port"),
+            ("PORT", "65536"),
+            ("TOFU_FRONT_LISTEN", "bad-address"),
+            ("TOFU_FRONT_UPSTREAM", "http://legacy.invalid"),
+        ] {
+            let env = Env::from([(name.into(), value.into())]);
+            let error = worker_argv(&env, 18765, &args).unwrap_err();
+            assert!(error.contains(name), "{error}");
+            assert!(!error.contains(value), "{error}");
+        }
+
+        // A valid environment listener bypasses PORT, then the CLI wins.
+        for upstream in ["", " None ", "STANDALONE"] {
+            let env = Env::from([
+                ("TOFU_FRONT_UPSTREAM".into(), upstream.into()),
+                ("TOFU_FRONT_LISTEN".into(), " [::1]:0 ".into()),
+                ("PORT".into(), "0".into()),
+            ]);
+            assert_eq!(worker_argv(&env, 18765, &args).unwrap()[2], args[1]);
+        }
     }
 
     #[test]

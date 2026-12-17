@@ -486,7 +486,8 @@ mod tests {
         std::fs::write(
             fx.dir.join(".env"),
             format!(
-                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}/missing-server\n",
+                "TOFU_DATA_LAYOUT=intree\nTOFU_SERVER_BINARY={}/missing-server\n\
+                 TOFU_FRONT_LISTEN=\nTOFU_FRONT_UPSTREAM=standalone\n",
                 fx.dir.display()
             ),
         )
@@ -518,6 +519,7 @@ mod tests {
         }
 
         for (name, value) in [
+            ("PORT", "0"),
             ("TOFU_TLS", " HtTpS "),
             ("TLS_CERTFILE", "cert.pem"),
             ("TLS_KEYFILE", "key.pem"),
@@ -529,6 +531,7 @@ mod tests {
             assert!(result.str_of("message").contains(name), "{result:?}");
             assert_eq!(state["lastRestart"]["stage"], "validation");
             assert_eq!(state["observed"], "running");
+            assert!(state["serverEnv"].get(name).is_none());
             assert_eq!(state["consecutiveFailures"], 2);
             assert!(!state.truthy("replacementRetry"));
         }

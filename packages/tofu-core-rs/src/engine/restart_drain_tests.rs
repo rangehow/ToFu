@@ -367,3 +367,127 @@ fn the_drain_records_what_it_measured_not_a_budget_it_obeyed() {
 fn some_signal() -> Option<i32> {
     Some(15)
 }
+
+#[test]
+fn drain_report_records_still_running_attempts_and_phase_durations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Cooperative settlement does not invoke `on_escalate`.
+    let coop_registry = ActiveTurnRegistry::new();
+    let coop_cancel = CancelToken::new();
+    let coop_guard = coop_registry
+        .register(registration("task-coop", &coop_cancel))
+        .unwrap();
+    let coop_reg_ref = Arc::clone(&coop_registry);
+    let coop_thread = std::thread::spawn(move || {
+        while !coop_reg_ref.is_quiescing() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(coop_reg_ref.mark_resumable_boundary("task-coop", "attempt-task-coop"));
+        drop(coop_guard);
+    });
+    let coop_escalations = AtomicUsize::new(0);
+    let coop_report = drain_for_stop_with_grace_and_hook(
+        &coop_registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+        || {
+            coop_escalations.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    coop_thread.join().unwrap();
+    assert_eq!(coop_escalations.load(Ordering::SeqCst), 0);
+    assert_eq!(coop_report.still_running, 0);
+    assert!(coop_report.still_running_attempts.is_empty());
+    assert_eq!(coop_report.force_settled, 0);
+    let coop_durable = coop_report.to_json();
+    assert_eq!(coop_durable["stillRunningAttempts"], json!([]));
+    assert_eq!(
+        coop_durable["cooperativeMs"],
+        json!(coop_report.cooperative_ms)
+    );
+    assert_eq!(coop_durable["unwindMs"], json!(coop_report.unwind_ms));
+
+    // 2. Escalation fires `on_escalate` after cancelling unmarked attempts and before `unwind_wait`,
+    //    allowing an attempt blocked on an auxiliary subsystem to unwind cleanly.
+    let subsys_registry = ActiveTurnRegistry::new();
+    let subsys_cancel = CancelToken::new();
+    let subsys_guard = subsys_registry
+        .register(registration("task-subsys", &subsys_cancel))
+        .unwrap();
+    let (escalate_tx, escalate_rx) = std::sync::mpsc::channel();
+    let subsys_thread = std::thread::spawn(move || {
+        let _ = escalate_rx.recv_timeout(Duration::from_secs(5));
+        drop(subsys_guard);
+    });
+    let subsys_escalations = Arc::new(AtomicUsize::new(0));
+    let subsys_escalations_hook = Arc::clone(&subsys_escalations);
+    let cancel_in_hook = subsys_cancel.clone();
+    let subsys_report = drain_for_stop_with_grace_and_hook(
+        &subsys_registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_millis(25),
+        Duration::from_secs(2),
+        move || {
+            assert_eq!(
+                cancel_in_hook.reason().as_deref(),
+                Some(PLANNED_RESTART),
+                "unmarked attempt token must be stamped before subsystem escalation"
+            );
+            subsys_escalations_hook.fetch_add(1, Ordering::SeqCst);
+            let _ = escalate_tx.send(());
+        },
+    );
+    subsys_thread.join().unwrap();
+    assert_eq!(subsys_escalations.load(Ordering::SeqCst), 1);
+    assert_eq!(subsys_report.still_running, 0, "{subsys_report:?}");
+    assert!(subsys_report.still_running_attempts.is_empty());
+    assert_eq!(
+        subsys_report.force_settled_attempts,
+        vec!["attempt-task-subsys".to_owned()]
+    );
+    assert!(subsys_report.cooperative_ms >= 15, "{subsys_report:?}");
+    assert!(subsys_report.unwind_ms < 1000, "{subsys_report:?}");
+
+    // 3. Wedged attempts past `unwind_wait` populate sorted `still_running_attempts` and phase timings.
+    let registry = ActiveTurnRegistry::new();
+    let cancel_z = CancelToken::new();
+    let cancel_a = CancelToken::new();
+    let _guard_z = registry
+        .register(registration("task-z", &cancel_z))
+        .unwrap();
+    let _guard_a = registry
+        .register(registration("task-a", &cancel_a))
+        .unwrap();
+    let wedged_escalations = AtomicUsize::new(0);
+
+    let report = drain_for_stop_with_grace_and_hook(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_millis(25),
+        Duration::from_millis(35),
+        || {
+            wedged_escalations.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(wedged_escalations.load(Ordering::SeqCst), 1);
+    assert_eq!(report.still_running, 2);
+    assert_eq!(
+        report.still_running_attempts,
+        vec!["attempt-task-a".to_owned(), "attempt-task-z".to_owned()]
+    );
+    assert!(report.cooperative_ms >= 15, "{report:?}");
+    assert!(report.unwind_ms >= 20, "{report:?}");
+    let durable = report.to_json();
+    assert_eq!(
+        durable["stillRunningAttempts"],
+        json!(["attempt-task-a", "attempt-task-z"]),
+        "{durable}"
+    );
+    assert_eq!(durable["cooperativeMs"], json!(report.cooperative_ms));
+    assert_eq!(durable["unwindMs"], json!(report.unwind_ms));
+}

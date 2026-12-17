@@ -2083,10 +2083,9 @@ mod tests {
             fail_mode: Mutex::new(None),
         });
 
-        let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-        let events_bg = Arc::clone(&events);
-        let event_hook: CompactionEventHook = Arc::new(move |kind, payload| {
-            events_bg.lock().unwrap().push((kind.to_owned(), payload));
+        let (event_tx, event_rx) = mpsc::channel();
+        let event_hook: CompactionEventHook = Arc::new(move |kind, _| {
+            let _ = event_tx.send(kind.to_owned());
         });
 
         let pool = ResidentCompactionWorker::new_shared(
@@ -2154,8 +2153,24 @@ mod tests {
         assert_eq!(era_calls[0].1["fallback_deterministic"], json!(true));
         drop(era_calls);
 
-        // Events hook observed both `compaction` and `compaction_done` pairs.
-        assert_eq!(events.lock().unwrap().len(), 6);
+        // The storage completion precedes the event hook. Observe the hook
+        // itself before asserting delivery of all three pairs.
+        let mut events: Vec<_> = (0..6)
+            .map(|_| event_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+            .collect();
+        events.sort();
+        assert_eq!(
+            events,
+            [
+                "compaction",
+                "compaction",
+                "compaction",
+                "compaction_done",
+                "compaction_done",
+                "compaction_done"
+            ]
+        );
+        assert!(event_rx.try_recv().is_err());
         assert_eq!(pool.last_error(), None);
 
         // StaleCasRejected is dropped cleanly without populating `last_error`.

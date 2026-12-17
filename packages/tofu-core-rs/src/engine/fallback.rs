@@ -580,6 +580,19 @@ impl FallbackState {
                     };
                 }
                 let kind = http_error_kind(*status, detail);
+                // Payload-level 400/422 rejections (e.g. `INVALID_ARGUMENT`) are
+                // not model-availability faults: fail cleanly instead of blindly
+                // hopping to another model, except regional geo-blocks after
+                // same-model sibling failover is exhausted.
+                if kind == "bad_request"
+                    && !super::provider_wire::is_geo_blocked_http_error(*status, detail)
+                {
+                    return FallbackDecision::Fail {
+                        kind: FailureKind::ProviderError {
+                            kind: kind.to_string(),
+                        },
+                    };
+                }
                 let dispatched = self.model_at_dispatch();
                 let on_fallback = dispatched != self.primary && !self.fallback.is_empty();
                 let next_selected =
@@ -883,9 +896,35 @@ pub(super) fn http_error_kind(status: u16, detail: &str) -> &'static str {
     if super::provider_wire::is_quota_exhausted_http_error(status, detail) {
         return "quota";
     }
+    let env = tofu_model_routing::health::extract_provider_error_envelope(detail);
+    if (400..=499).contains(&status)
+        && env.as_ref().is_some_and(|e| {
+            e.has_any_code(&[
+                "model_not_found",
+                "not_found",
+                "deployment_not_found",
+                "upstream_model_not_found",
+            ])
+        })
+    {
+        return "not_found";
+    }
     match status {
         402 => "quota",
         429 => "ratelimit",
+        401 => {
+            if env
+                .as_ref()
+                .is_some_and(|e| e.has_any_code(&["invalid_api_key", "api_key_invalid"]))
+            {
+                "permission"
+            } else {
+                "oauth_reauth"
+            }
+        }
+        403 | 451 => "permission",
+        404 => "not_found",
+        400 | 422 => "bad_request",
         408 | 504 => "timeout",
         500..=599 => "upstream_error",
         _ => "generic",
@@ -1560,5 +1599,102 @@ mod refusal_skip_tests {
             "{notice}"
         );
         assert!(!notice.contains("content_filter"), "{notice}");
+    }
+
+    #[test]
+    fn http_error_kind_classifies_4xx_envelopes_accurately_and_avoids_blind_bad_request_hops() {
+        assert_eq!(
+            http_error_kind(
+                400,
+                r#"{"error":{"code":"model_not_found","message":"The model does not exist"}}"#
+            ),
+            "not_found"
+        );
+        assert_eq!(
+            http_error_kind(
+                404,
+                r#"[{"error":{"code":404,"status":"NOT_FOUND","message":"models/missing not found"}}]"#
+            ),
+            "not_found"
+        );
+        assert_eq!(
+            http_error_kind(401, r#"{"error":{"message":"unauthorized"}}"#),
+            "oauth_reauth"
+        );
+        assert_eq!(
+            http_error_kind(
+                401,
+                r#"{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}"#
+            ),
+            "permission"
+        );
+        assert_eq!(
+            http_error_kind(403, r#"{"error":{"message":"forbidden"}}"#),
+            "permission"
+        );
+        assert_eq!(http_error_kind(451, "legal restriction"), "permission");
+        assert_eq!(
+            http_error_kind(403, r#"{"error":{"code":"Arrearage"}}"#),
+            "quota"
+        );
+        assert_eq!(
+            http_error_kind(
+                400,
+                r#"[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Invalid field"}}]"#
+            ),
+            "bad_request"
+        );
+        assert_eq!(http_error_kind(422, "unprocessable"), "bad_request");
+        assert_eq!(
+            http_error_kind(
+                429,
+                r#"[{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}]"#
+            ),
+            "quota"
+        );
+        assert_eq!(http_error_kind(429, "rate limit"), "ratelimit");
+        assert_eq!(http_error_kind(408, "timeout"), "timeout");
+        assert_eq!(http_error_kind(504, "gateway timeout"), "timeout");
+        assert_eq!(http_error_kind(502, "bad gateway"), "upstream_error");
+
+        // 400 INVALID_ARGUMENT must NOT blindly hop to the fallback model.
+        let mut state = FallbackState::new("primary-model", "fallback-model");
+        state.begin_request(false);
+        let bad = ProviderOutcome::HttpError {
+            status: 400,
+            partial_text: String::new(),
+            detail: r#"[{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad arg"}}]"#
+                .into(),
+        };
+        assert_eq!(
+            state.on_outcome(0, &bad),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "bad_request".into()
+                }
+            }
+        );
+
+        // Codex 400 model_not_found classifies as "not_found" and still honors disableModelFallback.
+        let mut disabled =
+            FallbackState::with_config("primary-model", "fallback-model", true, None);
+        disabled.begin_request(false);
+        let mnf = ProviderOutcome::HttpError {
+            status: 400,
+            partial_text: String::new(),
+            detail: r#"{"error":{"code":"model_not_found","message":"missing"}}"#.into(),
+        };
+        assert_eq!(
+            disabled.on_outcome(0, &mnf),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "not_found".into()
+                }
+            }
+        );
+        assert!(auto_retry_turn("bad_request", 0, false, false).is_none());
+        assert!(auto_retry_turn("not_found", 0, false, false).is_none());
+        assert!(auto_retry_turn("oauth_reauth", 0, false, false).is_none());
+        assert!(auto_retry_turn("permission", 0, false, false).is_none());
     }
 }

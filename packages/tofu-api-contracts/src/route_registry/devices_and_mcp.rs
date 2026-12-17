@@ -1,2439 +1,614 @@
 //! Desktop/mobile devices, MCP servers, resource fabric, browser, and skills routes.
 
-use super::RouteRegistration;
-use crate::generated_api_v1::Transport;
+use super::{
+    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
+};
+
+const BROWSER_EXTENSION_PACKAGE: Owner = owner!("routes/browser/extension_package");
+const BROWSER_WITH_EXTENSION_PACKAGE: Owner =
+    owner!("routes/browser", "routes/browser/extension_package");
+const BROWSER_WS: Owner = owner!("routes/browser/ws");
+const DEVICES_WITH_DESKTOP_WORKSPACE: Owner =
+    owner!("routes/devices/mod", "routes/desktop_workspace");
+const DEVICES_FABRIC_PUBLIC_PAGE: Owner = owner!("routes/devices/fabric/public_page");
+const DEVICES_FABRIC_TCP: Owner = owner!("routes/devices/fabric/tcp");
+const DESKTOP_WORKSPACE: Owner = owner!("routes/desktop_workspace");
+const BROWSER_WITH_WS: Owner = owner!("routes/browser", "routes/browser/ws");
+const DEVICES: Owner = owner!("routes/devices/mod");
+const DEVICES_FABRIC: Owner = owner!("routes/devices/fabric");
+const MCP: Owner = owner!("routes/mcp", "routes/mcp_media_ext");
+const MOBILE: Owner = owner!("routes/mobile");
+const CLIENT_SUPPORT: Owner = owner!("routes/client_support");
+const DEVICES_FABRIC_CHANGES_API: Owner = owner!("routes/devices/fabric/changes_api");
+const COLAB: Owner = owner!("routes/colab");
+const GDRIVE: Owner = owner!("routes/gdrive");
+const RESOURCES_HUB: Owner = owner!("routes/resources_hub/mod");
+const PUBLIC_PAGES: Owner = owner!("routes/public_pages");
+const REMOTE_ACCESS: Owner = owner!("routes/remote_access");
+const SKILLS: Owner = owner!("routes/skills");
+const MCP_SERVER: Owner = owner!("routes/mcp_server");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/browser/download"),
-        rule: "/api/browser/download",
-        operation_id: Some("browser_browser_download_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Download the paired browser extension",
-        tags: &["legacy"],
-        scope: Some("chat"),
-        public: Some(false),
-        required_scopes: Some(&["chat"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs",
-        handler: "browser_download",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/browser/file-transfers/{transfer_id}"),
-        rule: "/api/browser/file-transfers/<transfer_id>",
-        operation_id: Some("browser_browser_file_transfer_abort_delete"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "browser.browser_file_transfer_abort",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_file_transfer_abort",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/browser/file-transfers/{transfer_id}/chunks/{sequence}"),
-        rule: "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>",
-        operation_id: Some("browser_browser_file_transfer_chunk_put"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "browser.browser_file_transfer_chunk",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_file_transfer_chunk",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/browser/file-transfers/{transfer_id}/complete"),
-        rule: "/api/browser/file-transfers/<transfer_id>/complete",
-        operation_id: Some("browser_browser_file_transfer_complete_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "browser.browser_file_transfer_complete",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_file_transfer_complete",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/browser/file-transfers/{transfer_id}/start"),
-        rule: "/api/browser/file-transfers/<transfer_id>/start",
-        operation_id: Some("browser_browser_file_transfer_start_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "browser.browser_file_transfer_start",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_file_transfer_start",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/browser/poll"),
-        rule: "/api/browser/poll",
-        operation_id: Some("browser_browser_poll_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "browser.browser_poll",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_poll",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/browser/ws"),
-        rule: "/api/browser/ws",
-        operation_id: Some("browser_ws_get"),
-        transport: Transport::Websocket,
-        response_contract: None,
-        raw_success: false,
-        summary: "Browser extension bridge WebSocket",
-        tags: &["browser"],
-        scope: Some("agents:bridge"),
-        public: Some(false),
-        required_scopes: Some(&["agents:bridge"]),
-        bridge: true,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser/ws.rs",
-        handler: "handle_upgrade",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/desktop/pair"),
-        rule: "/api/desktop/pair",
-        operation_id: Some("api_v1_desktop_v4_desktop_pair_15_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Exchange a pairing code for a bridge token",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(true),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_pair",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/desktop/poll"),
-        rule: "/api/desktop/poll",
-        operation_id: Some("desktop_desktop_poll_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "desktop.desktop_poll",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: true,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_poll",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/desktop/public-page"),
-        rule: "/api/desktop/public-page",
-        operation_id: Some("desktop_borrow_public_page"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Read a web resource through an approved paired node",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["agents:bridge"]),
-        bridge: true,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs",
-        handler: "peer_public_page",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/desktop/tcp-forward"),
-        rule: "/api/desktop/tcp-forward",
-        operation_id: Some("desktop_open_tcp_forward"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Open an approved paired TCP service",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["agents:bridge"]),
-        bridge: true,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs",
-        handler: "open",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/desktop/workspace-stream/{transfer_id}"),
-        rule: "/api/desktop/workspace-stream/<transfer_id>",
-        operation_id: Some("desktop_receive_workspace_stream"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "Stream an approved workspace to the paired node",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["agents:bridge"]),
-        bridge: true,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
-        handler: "stream",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/desktop/workspace-stream/{transfer_id}"),
-        rule: "/api/desktop/workspace-stream/<transfer_id>",
-        operation_id: Some("desktop_send_workspace_stream"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "Receive an approved workspace from the paired node",
-        tags: &[],
-        scope: None,
-        public: Some(false),
-        required_scopes: Some(&["agents:bridge"]),
-        bridge: true,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs",
-        handler: "stream",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/access"),
-        rule: "/api/v4/browser/access",
-        operation_id: Some("api_v1_browser_v4_browser_access_get_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get browser domain access policy",
-        tags: &["browser"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_access_get",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/browser/access"),
-        rule: "/api/v4/browser/access",
-        operation_id: Some("api_v1_browser_v4_browser_access_put_4_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update browser domain access policy",
-        tags: &["browser"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_access_put",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/adapters"),
-        rule: "/api/v4/browser/adapters",
-        operation_id: Some("api_v1_browser_v4_browser_adapters_5_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List browser site adapters and health",
-        tags: &["browser"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_adapters",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/clients"),
-        rule: "/api/v4/browser/clients",
-        operation_id: Some("api_v1_browser_v4_browser_clients_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List connected browser extension clients",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_clients",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/credit-hub-quota"),
-        rule: "/api/v4/browser/credit-hub-quota",
-        operation_id: Some("api_v1_browser_v4_browser_credit_hub_quota_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Latest CatPaw Credit-Hub quota snapshot",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_credit_hub_quota",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/browser/open-extensions"),
-        rule: "/api/v4/browser/open-extensions",
-        operation_id: Some("api_v1_browser_v4_browser_open_extensions_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Open the local Chromium-family browser at its extensions page",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_open_extensions",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/status"),
-        rule: "/api/v4/browser/status",
-        operation_id: Some("api_v1_browser_v4_browser_status_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Browser-extension connection status",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_status",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/browser/test"),
-        rule: "/api/v4/browser/test",
-        operation_id: Some("api_v1_browser_v4_browser_test_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Browser bridge round-trip probe",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/browser.rs",
-        handler: "browser_test",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/browser.rs", "packages/tofu-front-rs/host/src/routes/browser/ws.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/build"),
-        rule: "/api/v4/desktop/build",
-        operation_id: Some("api_v1_desktop_v4_desktop_build_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect (GET) or kick (POST) an on-server desktop build",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_build",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/build"),
-        rule: "/api/v4/desktop/build",
-        operation_id: Some("api_v1_desktop_v4_desktop_build_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect (GET) or kick (POST) an on-server desktop build",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_build",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/client-diag"),
-        rule: "/api/v4/desktop/client-diag",
-        operation_id: Some("api_v1_desktop_v4_desktop_client_diag_list_9_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List recent pasted agent-diagnostics bundles",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_client_diag_list",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/client-diag"),
-        rule: "/api/v4/desktop/client-diag",
-        operation_id: Some("api_v1_desktop_v4_desktop_client_diag_submit_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Store a pasted agent-diagnostics bundle",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_client_diag_submit",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/device-waits"),
-        rule: "/api/v4/desktop/device-waits",
-        operation_id: Some("api_v1_desktop_v4_desktop_device_waits_12_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Conversations waiting for one of the caller's devices to reconnect",
-        tags: &["capabilities"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_device_waits",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/device-waits/{wait_id}/cancel"),
-        rule: "/api/v4/desktop/device-waits/<wait_id>/cancel",
-        operation_id: Some("api_v1_desktop_v4_desktop_device_wait_cancel_13_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Cancel one of the caller's device waits",
-        tags: &["capabilities"],
-        scope: Some("conversations"),
-        public: Some(false),
-        required_scopes: Some(&["conversations"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_device_wait_cancel",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/devices"),
-        rule: "/api/v4/desktop/devices",
-        operation_id: Some("api_v1_desktop_v4_desktop_devices_11_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Devices page: the caller's agents + their bridge tokens",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_devices",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/download/{filename}"),
-        rule: "/api/v4/desktop/download/<path:filename>",
-        operation_id: Some("api_v1_desktop_v4_desktop_download_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Download a server-hosted desktop installer",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_download",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/nodes"),
-        rule: "/api/v4/desktop/nodes",
-        operation_id: Some("api_v1_desktop_v4_desktop_nodes_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List the caller's nodes (this machine and other machines)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_nodes",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/desktop/nodes/{node_id}"),
-        rule: "/api/v4/desktop/nodes/<node_id>",
-        operation_id: Some("api_v1_desktop_v4_desktop_node_remove_5_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove one of the caller's nodes",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_node_remove",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/desktop/nodes/{node_id}"),
-        rule: "/api/v4/desktop/nodes/<node_id>",
-        operation_id: Some("api_v1_desktop_v4_desktop_node_rename_4_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Rename one of the caller's nodes",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_node_rename",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/nodes/{node_id}/confirm"),
-        rule: "/api/v4/desktop/nodes/<node_id>/confirm",
-        operation_id: Some("api_v1_desktop_v4_desktop_node_confirm_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Confirm a node that redeemed a pairing",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_node_confirm",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/nodes/{node_id}/reject"),
-        rule: "/api/v4/desktop/nodes/<node_id>/reject",
-        operation_id: Some("api_v1_desktop_v4_desktop_node_reject_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Reject a node that redeemed a pairing",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_node_reject",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/pair-code"),
-        rule: "/api/v4/desktop/pair-code",
-        operation_id: Some("api_v1_desktop_v4_desktop_pair_code_mint_14_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Mint a one-time pairing link (and its 6-digit code)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_pair_code_mint",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/status"),
-        rule: "/api/v4/desktop/status",
-        operation_id: Some("api_v1_desktop_v4_desktop_status_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Node presence and setup status for the Local Control panel",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_status",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/desktop/streams/{cmd_id}"),
-        rule: "/api/v4/desktop/streams/<cmd_id>",
-        operation_id: Some("api_v1_desktop_v4_desktop_stream_10_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_desktop_v4.desktop_stream_10",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_stream",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/desktop/token"),
-        rule: "/api/v4/desktop/token",
-        operation_id: Some("api_v1_desktop_v4_desktop_token_mint_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Mint a per-user bridge token (scope agents:bridge)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_token_mint",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/desktop/token/{key_id}"),
-        rule: "/api/v4/desktop/token/<key_id>",
-        operation_id: Some("api_v1_desktop_v4_desktop_token_revoke_17_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Revoke one of the caller's OWN bridge tokens",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "desktop_token_revoke",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs", "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/devices/{node_id}/ceiling"),
-        rule: "/api/v4/devices/<node_id>/ceiling",
-        operation_id: Some("api_v1_devices_v4_device_ceiling_1_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Set the Home permission ceiling of one of the caller's devices",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "device_ceiling",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/devices/defaults"),
-        rule: "/api/v4/devices/defaults",
-        operation_id: Some("api_v1_devices_v4_device_defaults_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "The caller's default device per kind",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "device_defaults",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/devices/defaults"),
-        rule: "/api/v4/devices/defaults",
-        operation_id: Some("api_v1_devices_v4_update_device_defaults_3_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Mark or clear the caller's default device per kind",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "update_device_defaults",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/devices/fabric"),
-        rule: "/api/v4/devices/fabric",
-        operation_id: Some("api_v1_devices_v4_device_fabric_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "get",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/devices/fabric/config"),
-        rule: "/api/v4/devices/fabric/config",
-        operation_id: Some("api_v1_devices_v4_update_device_fabric_config_5_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants, services, network exports)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "put",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/devices/fabric/ssh-hosts/{node_id}/discover"),
-        rule: "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover",
-        operation_id: Some("api_v1_devices_v4_discover_ssh_host_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Run basic read-only discovery on an owner-registered SSH host without installing ToFu",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "discover_ssh_host",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/devices/permissions"),
-        rule: "/api/v4/devices/permissions",
-        operation_id: Some("api_v1_devices_v4_device_permissions_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "The Home ceiling, device switch and effective permissions of the caller's devices",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
-        handler: "device_permissions",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mcp/catalog"),
-        rule: "/api/v4/mcp/catalog",
-        operation_id: Some("api_v1_mcp_v4_get_catalog_v1_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Curated MCP server catalog",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "get_catalog_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/catalog/install"),
-        rule: "/api/v4/mcp/catalog/install",
-        operation_id: Some("api_v1_mcp_v4_install_from_catalog_v1_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "One-click install + connect",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "install_from_catalog_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mcp/catalog/install/status"),
-        rule: "/api/v4/mcp/catalog/install/status",
-        operation_id: Some("api_v1_mcp_v4_install_status_v1_9_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll an async catalog install",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "install_status_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/catalog/uninstall"),
-        rule: "/api/v4/mcp/catalog/uninstall",
-        operation_id: Some("api_v1_mcp_v4_uninstall_from_catalog_v1_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Uninstall (soft by default)",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "uninstall_from_catalog_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/connect"),
-        rule: "/api/v4/mcp/connect",
-        operation_id: Some("api_v1_mcp_v4_connect_servers_v1_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Connect MCP server(s)",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "connect_servers_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/disconnect"),
-        rule: "/api/v4/mcp/disconnect",
-        operation_id: Some("api_v1_mcp_v4_disconnect_servers_v1_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Disconnect MCP server(s)",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "disconnect_servers_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mcp/servers"),
-        rule: "/api/v4/mcp/servers",
-        operation_id: Some("api_v1_mcp_v4_list_servers_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List configured MCP servers",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "list_servers_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/servers"),
-        rule: "/api/v4/mcp/servers",
-        operation_id: Some("api_v1_mcp_v4_upsert_server_v1_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Add or update a server config",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "upsert_server_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/mcp/servers/{name}"),
-        rule: "/api/v4/mcp/servers/<name>",
-        operation_id: Some("api_v1_mcp_v4_delete_server_v1_2_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove a server config (disconnects first)",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "delete_server_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/mcp/servers/{name}/tools"),
-        rule: "/api/v4/mcp/servers/<name>/tools",
-        operation_id: Some("api_v1_mcp_v4_set_server_tools_v1_6_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Set per-tool enable/disable on a server",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "set_server_tools_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mcp/tools"),
-        rule: "/api/v4/mcp/tools",
-        operation_id: Some("api_v1_mcp_v4_list_tools_v1_5_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List discovered MCP tools",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "list_tools_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mcp/updates"),
-        rule: "/api/v4/mcp/updates",
-        operation_id: Some("api_v1_mcp_v4_check_updates_v1_11_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check installed servers for upstream updates",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "check_updates_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mcp/updates/apply"),
-        rule: "/api/v4/mcp/updates/apply",
-        operation_id: Some("api_v1_mcp_v4_apply_update_v1_12_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Pin a server to the latest upstream release and reconnect",
-        tags: &["mcp"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp.rs",
-        handler: "apply_update_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp.rs", "packages/tofu-front-rs/host/src/routes/mcp_media_ext.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/android"),
-        rule: "/api/v4/mobile/android",
-        operation_id: Some("api_v1_mobile_v4_mobile_android_page_v1_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Scan-to-install page for the local Android APK",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
-        handler: "mobile_android_page_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/android/apk"),
-        rule: "/api/v4/mobile/android/apk",
-        operation_id: Some("api_v1_mobile_v4_mobile_android_apk_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Download the locally built Android APK",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
-        handler: "mobile_android_apk_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/android/link"),
-        rule: "/api/v4/mobile/android/link",
-        operation_id: Some("api_v1_mobile_v4_mobile_android_link_v1_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Absolute download URL + QR for the local Android APK",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
-        handler: "mobile_android_link_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/client-report"),
-        rule: "/api/v4/mobile/client-report",
-        operation_id: Some("api_v1_client_support_v4_mobile_client_report_list_v1_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List recent native client support reports",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
-        handler: "mobile_client_report_list_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/mobile/client-report"),
-        rule: "/api/v4/mobile/client-report",
-        operation_id: Some("api_v1_client_support_v4_mobile_client_report_post_v1_0_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Ingest a native client support report",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/client_support.rs",
-        handler: "mobile_client_report_post_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/client_support.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/connect"),
-        rule: "/api/v4/mobile/connect",
-        operation_id: Some("api_v1_mobile_v4_mobile_connect_page_v1_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: true,
-        summary: "Scan-to-connect page for this Tofu server",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
-        handler: "mobile_connect_page_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/mobile/connect/link"),
-        rule: "/api/v4/mobile/connect/link",
-        operation_id: Some("api_v1_mobile_v4_mobile_connect_link_v1_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Build a Tofu connect deep link and QR for a server address",
-        tags: &["mobile"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mobile.rs",
-        handler: "mobile_connect_link_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mobile.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources"),
-        rule: "/api/v4/resources",
-        operation_id: Some("resources_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "get",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/changes"),
-        rule: "/api/v4/resources/changes",
-        operation_id: Some("resources_create_change"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Prepare an owner-scoped resource registration",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
-        handler: "create",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/changes/{change_id}"),
-        rule: "/api/v4/resources/changes/<change_id>",
-        operation_id: Some("resources_read_change"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Review a resource change and its settlement status",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
-        handler: "view",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/changes/{change_id}/confirm"),
-        rule: "/api/v4/resources/changes/<change_id>/confirm",
-        operation_id: Some("resources_confirm_change"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Confirm or reconcile a resource change",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
-        handler: "confirm",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/changes/{change_id}/prepare"),
-        rule: "/api/v4/resources/changes/<change_id>/prepare",
-        operation_id: Some("resources_prepare_change"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Find reusable Colab compute or prepare a creation offer",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs",
-        handler: "prepare",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/resources/colab"),
-        rule: "/api/v4/resources/colab",
-        operation_id: Some("resources_colab_disconnect"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove the owner’s Colab authorization from Tofu",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/colab"),
-        rule: "/api/v4/resources/colab",
-        operation_id: Some("resources_colab_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List the owner’s Colab runtimes and available specifications",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/colab/allocate"),
-        rule: "/api/v4/resources/colab/allocate",
-        operation_id: Some("resources_colab_allocate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Directly allocate or reuse a Google Colab runtime in one step",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/resources/colab/config"),
-        rule: "/api/v4/resources/colab/config",
-        operation_id: Some("resources_colab_configure"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Configure Google Colab OAuth client directly from the UI",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/colab/oauth/authorize"),
-        rule: "/api/v4/resources/colab/oauth/authorize",
-        operation_id: Some("resources_colab_authorize"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Begin Google authorization for Colab",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/colab/oauth/callback"),
-        rule: "/api/v4/resources/colab/oauth/callback",
-        operation_id: Some("resources_colab_authorize_callback"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Return from Google authorization for Colab",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/colab.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/colab.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/resources/gdrive"),
-        rule: "/api/v4/resources/gdrive",
-        operation_id: Some("resources_gdrive_disconnect"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove the owner's Google Drive authorization from Tofu",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/gdrive"),
-        rule: "/api/v4/resources/gdrive",
-        operation_id: Some("resources_gdrive_status"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect Google Drive OAuth status and storage quota",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/resources/gdrive/config"),
-        rule: "/api/v4/resources/gdrive/config",
-        operation_id: Some("resources_gdrive_configure"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Configure Google Drive OAuth client directly from the UI",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/gdrive/files"),
-        rule: "/api/v4/resources/gdrive/files",
-        operation_id: Some("resources_gdrive_files_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List or search files in connected Google Drive",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/gdrive/files/read"),
-        rule: "/api/v4/resources/gdrive/files/read",
-        operation_id: Some("resources_gdrive_file_read"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Preview or export a file from connected Google Drive",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/gdrive/oauth/authorize"),
-        rule: "/api/v4/resources/gdrive/oauth/authorize",
-        operation_id: Some("resources_gdrive_authorize"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Begin Google authorization for Google Drive",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/gdrive/oauth/callback"),
-        rule: "/api/v4/resources/gdrive/oauth/callback",
-        operation_id: Some("resources_gdrive_authorize_callback"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Return from Google authorization for Google Drive",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/gdrive.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/gdrive.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/hub"),
-        rule: "/api/v4/resources/hub",
-        operation_id: Some("resources_hub_snapshot"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/hub/items"),
-        rule: "/api/v4/resources/hub/items",
-        operation_id: Some("resources_hub_items_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List owner-registered custom resources (cloud drives, cloud compute, custom network endpoints)",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/items"),
-        rule: "/api/v4/resources/hub/items",
-        operation_id: Some("resources_hub_items_create"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Register a custom cloud drive, compute endpoint, or network resource",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/resources/hub/items/{item_id}"),
-        rule: "/api/v4/resources/hub/items/<item_id>",
-        operation_id: Some("resources_hub_items_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete a custom resource item",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/hub/items/{item_id}"),
-        rule: "/api/v4/resources/hub/items/<item_id>",
-        operation_id: Some("resources_hub_items_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read one custom resource item",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/resources/hub/items/{item_id}"),
-        rule: "/api/v4/resources/hub/items/<item_id>",
-        operation_id: Some("resources_hub_items_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update a custom resource item",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/hub/discover"),
-        rule: "/api/v4/resources/hub/discover",
-        operation_id: Some("resources_hub_discover"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Discover locally available runtimes, inference servers, AList/rclone remotes, and cloud-drive sync folders",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/probe-all"),
-        rule: "/api/v4/resources/hub/probe-all",
-        operation_id: Some("resources_hub_probe_all"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Concurrently probe connectivity, account health, and storage quotas across all enabled custom resources",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/items/{item_id}/probe"),
-        rule: "/api/v4/resources/hub/items/<item_id>/probe",
-        operation_id: Some("resources_hub_items_probe"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Probe connectivity or local mount reachability for a custom resource item",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/hub/items/{item_id}/files"),
-        rule: "/api/v4/resources/hub/items/<item_id>/files",
-        operation_id: Some("resources_hub_items_files_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List or search files inside a connected native cloud drive (Baidu, Quark, Aliyun, 123Pan, AList, WebDAV, S3/OSS, OneDrive, Dropbox) or mounted directory",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/items/{item_id}/files/read"),
-        rule: "/api/v4/resources/hub/items/<item_id>/files/read",
-        operation_id: Some("resources_hub_items_files_read"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read or preview a file inside a connected cloud drive or mounted storage resource",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/items/{item_id}/files/write"),
-        rule: "/api/v4/resources/hub/items/<item_id>/files/write",
-        operation_id: Some("resources_hub_items_files_write"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Write a file or create a folder inside a writable cloud drive or mounted storage resource",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/hub/items/{item_id}/files/import-knowledge"),
-        rule: "/api/v4/resources/hub/items/<item_id>/files/import-knowledge",
-        operation_id: Some("resources_hub_items_files_import_knowledge"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/public-pages"),
-        rule: "/api/v4/resources/public-pages",
-        operation_id: Some("resources_public_pages_list"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List active revocable public deliverable share links (network/public_page) for the authenticated owner",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/public_pages.rs",
-        handler: "handle_api",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/public_pages.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/public-pages"),
-        rule: "/api/v4/resources/public-pages",
-        operation_id: Some("resources_public_pages_create"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/public_pages.rs",
-        handler: "handle_api",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/public_pages.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/resources/public-pages/{token}"),
-        rule: "/api/v4/resources/public-pages/<token>",
-        operation_id: Some("resources_public_pages_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Revoke a published public deliverable share link",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/public_pages.rs",
-        handler: "handle_api",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/public_pages.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/charter"),
-        rule: "/api/v4/resources/charter",
-        operation_id: Some("resources_charter_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/resources/charter"),
-        rule: "/api/v4/resources/charter",
-        operation_id: Some("resources_charter_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/supply/reset-health"),
-        rule: "/api/v4/resources/supply/reset-health",
-        operation_id: Some("resources_supply_reset_health"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
-        handler: "handle",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/network-route"),
-        rule: "/api/v4/resources/network-route",
-        operation_id: Some("resource_network_route_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check access to a shared network address from Home or a workspace",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "get_network_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/observations"),
-        rule: "/api/v4/resources/observations",
-        operation_id: Some("resource_observations_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read compute, storage, runtime and network observations for one resource binding",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "get_observations",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/remote-access"),
-        rule: "/api/v4/resources/remote-access",
-        operation_id: Some("resources_remote_access_status"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect public tunnel status, Tailscale state, and mobile QR info",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/resources/remote-access/config"),
-        rule: "/api/v4/resources/remote-access/config",
-        operation_id: Some("resources_remote_access_configure"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Save public tunnel provider and credentials configuration",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/remote-access/install"),
-        rule: "/api/v4/resources/remote-access/install",
-        operation_id: Some("resources_remote_access_install"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Download and install official cloudflared binary for public tunnels",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/remote-access/mobile-link"),
-        rule: "/api/v4/resources/remote-access/mobile-link",
-        operation_id: Some("resources_remote_access_mobile_link"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Mint a revocable mobile login link and QR code for the public URL",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/remote-access/start"),
-        rule: "/api/v4/resources/remote-access/start",
-        operation_id: Some("resources_remote_access_start"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start the configured outbound public tunnel",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/remote-access/stop"),
-        rule: "/api/v4/resources/remote-access/stop",
-        operation_id: Some("resources_remote_access_stop"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Stop the active outbound public tunnel",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/remote_access.rs",
-        handler: "serve",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/remote_access.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/resources/workspace-move"),
-        rule: "/api/v4/resources/workspace-move",
-        operation_id: Some("resource_workspace_move_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check a workspace move against its saved dependencies",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "workspace_move_preflight",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/resources/workspace-move"),
-        rule: "/api/v4/resources/workspace-move",
-        operation_id: Some("resource_workspace_move_recheck"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Recheck a pinned workspace move",
-        tags: &["capabilities"],
-        scope: Some("capabilities"),
-        public: Some(false),
-        required_scopes: Some(&["capabilities"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "workspace_move_preflight",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/devices/fabric.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/skills"),
-        rule: "/api/v4/skills",
-        operation_id: Some("api_v1_skills_v4_list_skills_v1_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List installed skill packages",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "list_skills_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/skills/{skill_id}"),
-        rule: "/api/v4/skills/<skill_id>",
-        operation_id: Some("api_v1_skills_v4_uninstall_skill_v1_1_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Uninstall a skill package",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "uninstall_skill_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/skills/{skill_id}/env"),
-        rule: "/api/v4/skills/<skill_id>/env",
-        operation_id: Some("api_v1_skills_v4_skill_env_status_v1_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Skill env bindings status (redacted)",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_env_status_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/skills/{skill_id}/env"),
-        rule: "/api/v4/skills/<skill_id>/env",
-        operation_id: Some("api_v1_skills_v4_skill_env_set_v1_5_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Set a skill env binding (vault-backed)",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_env_set_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/skills/{skill_id}/env/{env_name}"),
-        rule: "/api/v4/skills/<skill_id>/env/<env_name>",
-        operation_id: Some("api_v1_skills_v4_skill_env_delete_v1_6_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete a skill env binding",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_env_delete_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/skills/{skill_id}/files"),
-        rule: "/api/v4/skills/<skill_id>/files",
-        operation_id: Some("api_v1_skills_v4_skill_files_v1_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List files inside an installed skill package",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_files_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/skills/{skill_id}/scope"),
-        rule: "/api/v4/skills/<skill_id>/scope",
-        operation_id: Some("api_v1_skills_v4_skill_scope_v1_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Move skill files to an explicit destination",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_scope_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/skills/{skill_id}/toggle"),
-        rule: "/api/v4/skills/<skill_id>/toggle",
-        operation_id: Some("api_v1_skills_v4_toggle_skill_v1_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Enable / disable a skill package",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "toggle_skill_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/skills/catalog"),
-        rule: "/api/v4/skills/catalog",
-        operation_id: Some("api_v1_skills_v4_skill_catalog_v1_9_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Curated skill catalog",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_catalog_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/skills/catalog/install"),
-        rule: "/api/v4/skills/catalog/install",
-        operation_id: Some("api_v1_skills_v4_skill_catalog_install_v1_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Install or update a skill package from a verified catalog",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_catalog_install_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/skills/catalog/search"),
-        rule: "/api/v4/skills/catalog/search",
-        operation_id: Some("api_v1_skills_v4_skill_catalog_search_v1_10_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Search the online skill catalog on demand",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "skill_catalog_search_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/skills/install"),
-        rule: "/api/v4/skills/install",
-        operation_id: Some("api_v1_skills_v4_install_skill_package_v1_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Install a skill package",
-        tags: &["skills"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/skills.rs",
-        handler: "install_skill_package_v1",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/skills.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/mcp"),
-        rule: "/mcp",
-        operation_id: Some("mcp_streamable_http_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "MCP Streamable HTTP JSON-RPC endpoint",
-        tags: &["mcp"],
-        scope: Some("mcp:serve"),
-        public: Some(false),
-        required_scopes: Some(&["mcp:serve"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
-        handler: "mcp_streamable_post",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp_server.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/mcp"),
-        rule: "/mcp",
-        operation_id: Some("mcp_streamable_http_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "MCP Streamable HTTP SSE event stream",
-        tags: &["mcp"],
-        scope: Some("mcp:serve"),
-        public: Some(false),
-        required_scopes: Some(&["mcp:serve"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
-        handler: "mcp_streamable_get",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp_server.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/mcp"),
-        rule: "/mcp",
-        operation_id: Some("mcp_streamable_http_delete"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: true,
-        summary: "Terminate an MCP Streamable HTTP session",
-        tags: &["mcp"],
-        scope: Some("mcp:serve"),
-        public: Some(false),
-        required_scopes: Some(&["mcp:serve"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
-        handler: "mcp_streamable_delete",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/mcp_server.rs"],
-    },
+    route("GET", "/api/browser/download", Require(&["chat"]))
+        .operation("browser_browser_download_get")
+        .describe(&["legacy"], "Download the paired browser extension")
+        .raw_success()
+        .handler(BROWSER_EXTENSION_PACKAGE, "browser_download"),
+    route("DELETE", "/api/browser/file-transfers/<transfer_id>", Authenticated)
+        .operation("browser_browser_file_transfer_abort_delete")
+        .openapi_path("/api/browser/file-transfers/{transfer_id}")
+        .describe(&["legacy"], "browser.browser_file_transfer_abort")
+        .undocumented()
+        .bridge()
+        .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_abort"),
+    route("PUT", "/api/browser/file-transfers/<transfer_id>/chunks/<int:sequence>", Authenticated)
+        .operation("browser_browser_file_transfer_chunk_put")
+        .openapi_path("/api/browser/file-transfers/{transfer_id}/chunks/{sequence}")
+        .describe(&["legacy"], "browser.browser_file_transfer_chunk")
+        .undocumented()
+        .bridge()
+        .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_chunk"),
+    route("POST", "/api/browser/file-transfers/<transfer_id>/complete", Authenticated)
+        .operation("browser_browser_file_transfer_complete_post")
+        .openapi_path("/api/browser/file-transfers/{transfer_id}/complete")
+        .describe(&["legacy"], "browser.browser_file_transfer_complete")
+        .undocumented()
+        .bridge()
+        .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_complete"),
+    route("POST", "/api/browser/file-transfers/<transfer_id>/start", Authenticated)
+        .operation("browser_browser_file_transfer_start_post")
+        .openapi_path("/api/browser/file-transfers/{transfer_id}/start")
+        .describe(&["legacy"], "browser.browser_file_transfer_start")
+        .undocumented()
+        .bridge()
+        .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_file_transfer_start"),
+    route("POST", "/api/browser/poll", Authenticated)
+        .operation("browser_browser_poll_post")
+        .describe(&["legacy"], "browser.browser_poll")
+        .undocumented()
+        .bridge()
+        .handler(BROWSER_WITH_EXTENSION_PACKAGE, "browser_poll"),
+    route("GET", "/api/browser/ws", Require(&["agents:bridge"]))
+        .operation("browser_ws_get")
+        .describe(&["browser"], "Browser extension bridge WebSocket")
+        .websocket()
+        .bridge()
+        .handler(BROWSER_WS, "handle_upgrade"),
+    v4("POST", "/api/desktop/pair", Public)
+        .operation("api_v1_desktop_v4_desktop_pair_15_post")
+        .describe(&["capabilities"], "Exchange a pairing code for a bridge token")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_pair"),
+    route("POST", "/api/desktop/poll", Authenticated)
+        .operation("desktop_desktop_poll_post")
+        .describe(&["legacy"], "desktop.desktop_poll")
+        .undocumented()
+        .bridge()
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_poll"),
+    route("POST", "/api/desktop/public-page", Require(&["agents:bridge"]))
+        .operation("desktop_borrow_public_page")
+        .describe(&[], "Read a web resource through an approved paired node")
+        .scope(None)
+        .raw_success()
+        .bridge()
+        .handler(DEVICES_FABRIC_PUBLIC_PAGE, "peer_public_page"),
+    route("POST", "/api/desktop/tcp-forward", Require(&["agents:bridge"]))
+        .operation("desktop_open_tcp_forward")
+        .describe(&[], "Open an approved paired TCP service")
+        .scope(None)
+        .raw_success()
+        .bridge()
+        .handler(DEVICES_FABRIC_TCP, "open"),
+    route("GET", "/api/desktop/workspace-stream/<transfer_id>", Require(&["agents:bridge"]))
+        .operation("desktop_receive_workspace_stream")
+        .openapi_path("/api/desktop/workspace-stream/{transfer_id}")
+        .describe(&[], "Stream an approved workspace to the paired node")
+        .scope(None)
+        .bridge()
+        .handler(DESKTOP_WORKSPACE, "stream"),
+    route("PUT", "/api/desktop/workspace-stream/<transfer_id>", Require(&["agents:bridge"]))
+        .operation("desktop_send_workspace_stream")
+        .openapi_path("/api/desktop/workspace-stream/{transfer_id}")
+        .describe(&[], "Receive an approved workspace from the paired node")
+        .scope(None)
+        .bridge()
+        .handler(DESKTOP_WORKSPACE, "stream"),
+    v4("GET", "/api/v4/browser/access", Authenticated)
+        .operation("api_v1_browser_v4_browser_access_get_3_get")
+        .describe(&["browser"], "Get browser domain access policy")
+        .handler(BROWSER_WITH_WS, "browser_access_get"),
+    v4("PUT", "/api/v4/browser/access", Authenticated)
+        .operation("api_v1_browser_v4_browser_access_put_4_put")
+        .describe(&["browser"], "Update browser domain access policy")
+        .handler(BROWSER_WITH_WS, "browser_access_put"),
+    v4("GET", "/api/v4/browser/adapters", Authenticated)
+        .operation("api_v1_browser_v4_browser_adapters_5_get")
+        .describe(&["browser"], "List browser site adapters and health")
+        .handler(BROWSER_WITH_WS, "browser_adapters"),
+    v4("GET", "/api/v4/browser/clients", Authenticated)
+        .operation("api_v1_browser_v4_browser_clients_1_get")
+        .describe(&["capabilities"], "List connected browser extension clients")
+        .handler(BROWSER_WITH_WS, "browser_clients"),
+    v4("GET", "/api/v4/browser/credit-hub-quota", Authenticated)
+        .operation("api_v1_browser_v4_browser_credit_hub_quota_2_get")
+        .describe(&["capabilities"], "Latest CatPaw Credit-Hub quota snapshot")
+        .handler(BROWSER_WITH_WS, "browser_credit_hub_quota"),
+    v4("POST", "/api/v4/browser/open-extensions", Authenticated)
+        .operation("api_v1_browser_v4_browser_open_extensions_7_post")
+        .describe(&["capabilities"], "Open the local Chromium-family browser at its extensions page")
+        .handler(BROWSER_WITH_WS, "browser_open_extensions"),
+    v4("GET", "/api/v4/browser/status", Authenticated)
+        .operation("api_v1_browser_v4_browser_status_0_get")
+        .describe(&["capabilities"], "Browser-extension connection status")
+        .handler(BROWSER_WITH_WS, "browser_status"),
+    v4("GET", "/api/v4/browser/test", Authenticated)
+        .operation("api_v1_browser_v4_browser_test_6_get")
+        .describe(&["capabilities"], "Browser bridge round-trip probe")
+        .handler(BROWSER_WITH_WS, "browser_test"),
+    v4("GET", "/api/v4/desktop/build", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_build_6_get")
+        .describe(&["capabilities"], "Inspect (GET) or kick (POST) an on-server desktop build")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_build"),
+    v4("POST", "/api/v4/desktop/build", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_build_6_post")
+        .describe(&["capabilities"], "Inspect (GET) or kick (POST) an on-server desktop build")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_build"),
+    v4("GET", "/api/v4/desktop/client-diag", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_client_diag_list_9_get")
+        .describe(&["capabilities"], "List recent pasted agent-diagnostics bundles")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_client_diag_list"),
+    v4("POST", "/api/v4/desktop/client-diag", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_client_diag_submit_8_post")
+        .describe(&["capabilities"], "Store a pasted agent-diagnostics bundle")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_client_diag_submit"),
+    v4("GET", "/api/v4/desktop/device-waits", Require(&["conversations"]))
+        .operation("api_v1_desktop_v4_desktop_device_waits_12_get")
+        .describe(&["capabilities"], "Conversations waiting for one of the caller's devices to reconnect")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_device_waits"),
+    v4("POST", "/api/v4/desktop/device-waits/<wait_id>/cancel", Require(&["conversations"]))
+        .operation("api_v1_desktop_v4_desktop_device_wait_cancel_13_post")
+        .openapi_path("/api/v4/desktop/device-waits/{wait_id}/cancel")
+        .describe(&["capabilities"], "Cancel one of the caller's device waits")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_device_wait_cancel"),
+    v4("GET", "/api/v4/desktop/devices", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_devices_11_get")
+        .describe(&["capabilities"], "Devices page: the caller's agents + their bridge tokens")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_devices"),
+    v4("GET", "/api/v4/desktop/download/<path:filename>", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_download_7_get")
+        .openapi_path("/api/v4/desktop/download/{filename}")
+        .describe(&["capabilities"], "Download a server-hosted desktop installer")
+        .raw_success()
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_download"),
+    v4("GET", "/api/v4/desktop/nodes", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_nodes_1_get")
+        .describe(&["capabilities"], "List the caller's nodes (this machine and other machines)")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_nodes"),
+    v4("DELETE", "/api/v4/desktop/nodes/<node_id>", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_node_remove_5_delete")
+        .openapi_path("/api/v4/desktop/nodes/{node_id}")
+        .describe(&["capabilities"], "Remove one of the caller's nodes")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_remove"),
+    v4("PATCH", "/api/v4/desktop/nodes/<node_id>", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_node_rename_4_patch")
+        .openapi_path("/api/v4/desktop/nodes/{node_id}")
+        .describe(&["capabilities"], "Rename one of the caller's nodes")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_rename"),
+    v4("POST", "/api/v4/desktop/nodes/<node_id>/confirm", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_node_confirm_2_post")
+        .openapi_path("/api/v4/desktop/nodes/{node_id}/confirm")
+        .describe(&["capabilities"], "Confirm a node that redeemed a pairing")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_confirm"),
+    v4("POST", "/api/v4/desktop/nodes/<node_id>/reject", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_node_reject_3_post")
+        .openapi_path("/api/v4/desktop/nodes/{node_id}/reject")
+        .describe(&["capabilities"], "Reject a node that redeemed a pairing")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_node_reject"),
+    v4("POST", "/api/v4/desktop/pair-code", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_pair_code_mint_14_post")
+        .describe(&["capabilities"], "Mint a one-time pairing link (and its 6-digit code)")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_pair_code_mint"),
+    v4("GET", "/api/v4/desktop/status", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_status_0_get")
+        .describe(&["capabilities"], "Node presence and setup status for the Local Control panel")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_status"),
+    v4("GET", "/api/v4/desktop/streams/<cmd_id>", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_stream_10_get")
+        .openapi_path("/api/v4/desktop/streams/{cmd_id}")
+        .describe(&["v4"], "api_v1_desktop_v4.desktop_stream_10")
+        .undocumented()
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_stream"),
+    v4("POST", "/api/v4/desktop/token", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_token_mint_16_post")
+        .describe(&["capabilities"], "Mint a per-user bridge token (scope agents:bridge)")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_token_mint"),
+    v4("DELETE", "/api/v4/desktop/token/<key_id>", Authenticated)
+        .operation("api_v1_desktop_v4_desktop_token_revoke_17_delete")
+        .openapi_path("/api/v4/desktop/token/{key_id}")
+        .describe(&["capabilities"], "Revoke one of the caller's OWN bridge tokens")
+        .handler(DEVICES_WITH_DESKTOP_WORKSPACE, "desktop_token_revoke"),
+    v4("PUT", "/api/v4/devices/<node_id>/ceiling", Authenticated)
+        .operation("api_v1_devices_v4_device_ceiling_1_put")
+        .openapi_path("/api/v4/devices/{node_id}/ceiling")
+        .describe(&["capabilities"], "Set the Home permission ceiling of one of the caller's devices")
+        .handler(DEVICES, "device_ceiling"),
+    v4("GET", "/api/v4/devices/defaults", Authenticated)
+        .operation("api_v1_devices_v4_device_defaults_2_get")
+        .describe(&["capabilities"], "The caller's default device per kind")
+        .handler(DEVICES, "device_defaults"),
+    v4("PUT", "/api/v4/devices/defaults", Authenticated)
+        .operation("api_v1_devices_v4_update_device_defaults_3_put")
+        .describe(&["capabilities"], "Mark or clear the caller's default device per kind")
+        .handler(DEVICES, "update_device_defaults"),
+    v4("GET", "/api/v4/devices/fabric", Authenticated)
+        .operation("api_v1_devices_v4_device_fabric_4_get")
+        .describe(&["capabilities"], "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)")
+        .handler(DEVICES_FABRIC, "get"),
+    v4("PUT", "/api/v4/devices/fabric/config", Authenticated)
+        .operation("api_v1_devices_v4_update_device_fabric_config_5_put")
+        .describe(&["capabilities"], "Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants, services, network exports)")
+        .handler(DEVICES_FABRIC, "put"),
+    v4("POST", "/api/v4/devices/fabric/ssh-hosts/<node_id>/discover", Authenticated)
+        .operation("api_v1_devices_v4_discover_ssh_host_6_post")
+        .openapi_path("/api/v4/devices/fabric/ssh-hosts/{node_id}/discover")
+        .describe(&["capabilities"], "Run basic read-only discovery on an owner-registered SSH host without installing ToFu")
+        .handler(DEVICES_FABRIC, "discover_ssh_host"),
+    v4("GET", "/api/v4/devices/permissions", Authenticated)
+        .operation("api_v1_devices_v4_device_permissions_0_get")
+        .describe(&["capabilities"], "The Home ceiling, device switch and effective permissions of the caller's devices")
+        .handler(DEVICES, "device_permissions"),
+    v4("GET", "/api/v4/mcp/catalog", Authenticated)
+        .operation("api_v1_mcp_v4_get_catalog_v1_7_get")
+        .describe(&["mcp"], "Curated MCP server catalog")
+        .handler(MCP, "get_catalog_v1"),
+    v4("POST", "/api/v4/mcp/catalog/install", Authenticated)
+        .operation("api_v1_mcp_v4_install_from_catalog_v1_8_post")
+        .describe(&["mcp"], "One-click install + connect")
+        .handler(MCP, "install_from_catalog_v1"),
+    v4("GET", "/api/v4/mcp/catalog/install/status", Authenticated)
+        .operation("api_v1_mcp_v4_install_status_v1_9_get")
+        .describe(&["mcp"], "Poll an async catalog install")
+        .handler(MCP, "install_status_v1"),
+    v4("POST", "/api/v4/mcp/catalog/uninstall", Authenticated)
+        .operation("api_v1_mcp_v4_uninstall_from_catalog_v1_10_post")
+        .describe(&["mcp"], "Uninstall (soft by default)")
+        .handler(MCP, "uninstall_from_catalog_v1"),
+    v4("POST", "/api/v4/mcp/connect", Authenticated)
+        .operation("api_v1_mcp_v4_connect_servers_v1_3_post")
+        .describe(&["mcp"], "Connect MCP server(s)")
+        .handler(MCP, "connect_servers_v1"),
+    v4("POST", "/api/v4/mcp/disconnect", Authenticated)
+        .operation("api_v1_mcp_v4_disconnect_servers_v1_4_post")
+        .describe(&["mcp"], "Disconnect MCP server(s)")
+        .handler(MCP, "disconnect_servers_v1"),
+    v4("GET", "/api/v4/mcp/servers", Authenticated)
+        .operation("api_v1_mcp_v4_list_servers_v1_0_get")
+        .describe(&["mcp"], "List configured MCP servers")
+        .handler(MCP, "list_servers_v1"),
+    v4("POST", "/api/v4/mcp/servers", Authenticated)
+        .operation("api_v1_mcp_v4_upsert_server_v1_1_post")
+        .describe(&["mcp"], "Add or update a server config")
+        .handler(MCP, "upsert_server_v1"),
+    v4("DELETE", "/api/v4/mcp/servers/<name>", Authenticated)
+        .operation("api_v1_mcp_v4_delete_server_v1_2_delete")
+        .openapi_path("/api/v4/mcp/servers/{name}")
+        .describe(&["mcp"], "Remove a server config (disconnects first)")
+        .handler(MCP, "delete_server_v1"),
+    v4("PUT", "/api/v4/mcp/servers/<name>/tools", Authenticated)
+        .operation("api_v1_mcp_v4_set_server_tools_v1_6_put")
+        .openapi_path("/api/v4/mcp/servers/{name}/tools")
+        .describe(&["mcp"], "Set per-tool enable/disable on a server")
+        .handler(MCP, "set_server_tools_v1"),
+    v4("GET", "/api/v4/mcp/tools", Authenticated)
+        .operation("api_v1_mcp_v4_list_tools_v1_5_get")
+        .describe(&["mcp"], "List discovered MCP tools")
+        .handler(MCP, "list_tools_v1"),
+    v4("GET", "/api/v4/mcp/updates", Authenticated)
+        .operation("api_v1_mcp_v4_check_updates_v1_11_get")
+        .describe(&["mcp"], "Check installed servers for upstream updates")
+        .handler(MCP, "check_updates_v1"),
+    v4("POST", "/api/v4/mcp/updates/apply", Authenticated)
+        .operation("api_v1_mcp_v4_apply_update_v1_12_post")
+        .describe(&["mcp"], "Pin a server to the latest upstream release and reconnect")
+        .handler(MCP, "apply_update_v1"),
+    v4("GET", "/api/v4/mobile/android", Authenticated)
+        .operation("api_v1_mobile_v4_mobile_android_page_v1_2_get")
+        .describe(&["mobile"], "Scan-to-install page for the local Android APK")
+        .raw_success()
+        .handler(MOBILE, "mobile_android_page_v1"),
+    v4("GET", "/api/v4/mobile/android/apk", Authenticated)
+        .operation("api_v1_mobile_v4_mobile_android_apk_v1_0_get")
+        .describe(&["mobile"], "Download the locally built Android APK")
+        .raw_success()
+        .handler(MOBILE, "mobile_android_apk_v1"),
+    v4("GET", "/api/v4/mobile/android/link", Authenticated)
+        .operation("api_v1_mobile_v4_mobile_android_link_v1_1_get")
+        .describe(&["mobile"], "Absolute download URL + QR for the local Android APK")
+        .handler(MOBILE, "mobile_android_link_v1"),
+    v4("GET", "/api/v4/mobile/client-report", Authenticated)
+        .operation("api_v1_client_support_v4_mobile_client_report_list_v1_1_get")
+        .describe(&["mobile"], "List recent native client support reports")
+        .handler(CLIENT_SUPPORT, "mobile_client_report_list_v1"),
+    v4("POST", "/api/v4/mobile/client-report", Authenticated)
+        .operation("api_v1_client_support_v4_mobile_client_report_post_v1_0_post")
+        .describe(&["mobile"], "Ingest a native client support report")
+        .handler(CLIENT_SUPPORT, "mobile_client_report_post_v1"),
+    v4("GET", "/api/v4/mobile/connect", Authenticated)
+        .operation("api_v1_mobile_v4_mobile_connect_page_v1_4_get")
+        .describe(&["mobile"], "Scan-to-connect page for this Tofu server")
+        .raw_success()
+        .handler(MOBILE, "mobile_connect_page_v1"),
+    v4("GET", "/api/v4/mobile/connect/link", Authenticated)
+        .operation("api_v1_mobile_v4_mobile_connect_link_v1_3_get")
+        .describe(&["mobile"], "Build a Tofu connect deep link and QR for a server address")
+        .handler(MOBILE, "mobile_connect_link_v1"),
+    v4("GET", "/api/v4/resources", Require(&["capabilities"]))
+        .operation("resources_list")
+        .describe(&["capabilities"], "The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services, graph)")
+        .handler(DEVICES_FABRIC, "get"),
+    v4("POST", "/api/v4/resources/changes", Require(&["capabilities"]))
+        .operation("resources_create_change")
+        .describe(&["capabilities"], "Prepare an owner-scoped resource registration")
+        .handler(DEVICES_FABRIC_CHANGES_API, "create"),
+    v4("GET", "/api/v4/resources/changes/<change_id>", Require(&["capabilities"]))
+        .operation("resources_read_change")
+        .openapi_path("/api/v4/resources/changes/{change_id}")
+        .describe(&["capabilities"], "Review a resource change and its settlement status")
+        .handler(DEVICES_FABRIC_CHANGES_API, "view"),
+    v4("POST", "/api/v4/resources/changes/<change_id>/confirm", Require(&["admin"]))
+        .operation("resources_confirm_change")
+        .openapi_path("/api/v4/resources/changes/{change_id}/confirm")
+        .describe(&["capabilities"], "Confirm or reconcile a resource change")
+        .handler(DEVICES_FABRIC_CHANGES_API, "confirm"),
+    v4("POST", "/api/v4/resources/changes/<change_id>/prepare", Require(&["admin"]))
+        .operation("resources_prepare_change")
+        .openapi_path("/api/v4/resources/changes/{change_id}/prepare")
+        .describe(&["capabilities"], "Find reusable Colab compute or prepare a creation offer")
+        .handler(DEVICES_FABRIC_CHANGES_API, "prepare"),
+    v4("DELETE", "/api/v4/resources/colab", Require(&["admin"]))
+        .operation("resources_colab_disconnect")
+        .describe(&["capabilities"], "Remove the owner’s Colab authorization from Tofu")
+        .handler(COLAB, "serve"),
+    v4("GET", "/api/v4/resources/colab", Require(&["admin"]))
+        .operation("resources_colab_list")
+        .describe(&["capabilities"], "List the owner’s Colab runtimes and available specifications")
+        .handler(COLAB, "serve"),
+    v4("POST", "/api/v4/resources/colab/allocate", Require(&["admin"]))
+        .operation("resources_colab_allocate")
+        .describe(&["capabilities"], "Directly allocate or reuse a Google Colab runtime in one step")
+        .handler(COLAB, "serve"),
+    v4("PUT", "/api/v4/resources/colab/config", Require(&["admin"]))
+        .operation("resources_colab_configure")
+        .describe(&["capabilities"], "Configure Google Colab OAuth client directly from the UI")
+        .handler(COLAB, "serve"),
+    v4("POST", "/api/v4/resources/colab/oauth/authorize", Require(&["admin"]))
+        .operation("resources_colab_authorize")
+        .describe(&["capabilities"], "Begin Google authorization for Colab")
+        .handler(COLAB, "serve"),
+    v4("GET", "/api/v4/resources/colab/oauth/callback", Require(&["admin"]))
+        .operation("resources_colab_authorize_callback")
+        .describe(&["capabilities"], "Return from Google authorization for Colab")
+        .handler(COLAB, "serve"),
+    v4("DELETE", "/api/v4/resources/gdrive", Require(&["admin"]))
+        .operation("resources_gdrive_disconnect")
+        .describe(&["capabilities"], "Remove the owner's Google Drive authorization from Tofu")
+        .handler(GDRIVE, "serve"),
+    v4("GET", "/api/v4/resources/gdrive", Require(&["admin"]))
+        .operation("resources_gdrive_status")
+        .describe(&["capabilities"], "Inspect Google Drive OAuth status and storage quota")
+        .handler(GDRIVE, "serve"),
+    v4("PUT", "/api/v4/resources/gdrive/config", Require(&["admin"]))
+        .operation("resources_gdrive_configure")
+        .describe(&["capabilities"], "Configure Google Drive OAuth client directly from the UI")
+        .handler(GDRIVE, "serve"),
+    v4("GET", "/api/v4/resources/gdrive/files", Require(&["admin"]))
+        .operation("resources_gdrive_files_list")
+        .describe(&["capabilities"], "List or search files in connected Google Drive")
+        .handler(GDRIVE, "serve"),
+    v4("POST", "/api/v4/resources/gdrive/files/read", Require(&["admin"]))
+        .operation("resources_gdrive_file_read")
+        .describe(&["capabilities"], "Preview or export a file from connected Google Drive")
+        .handler(GDRIVE, "serve"),
+    v4("POST", "/api/v4/resources/gdrive/oauth/authorize", Require(&["admin"]))
+        .operation("resources_gdrive_authorize")
+        .describe(&["capabilities"], "Begin Google authorization for Google Drive")
+        .handler(GDRIVE, "serve"),
+    v4("GET", "/api/v4/resources/gdrive/oauth/callback", Require(&["admin"]))
+        .operation("resources_gdrive_authorize_callback")
+        .describe(&["capabilities"], "Return from Google authorization for Google Drive")
+        .handler(GDRIVE, "serve"),
+    v4("GET", "/api/v4/resources/hub", Require(&["capabilities"]))
+        .operation("resources_hub_snapshot")
+        .describe(&["capabilities"], "Unified Resource Hub snapshot aggregating nodes, compute/Colab, network, cloud drives, workspaces, subscriptions and connectors")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/hub/items", Require(&["capabilities"]))
+        .operation("resources_hub_items_list")
+        .describe(&["capabilities"], "List owner-registered custom resources (cloud drives, cloud compute, custom network endpoints)")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/items", Require(&["admin"]))
+        .operation("resources_hub_items_create")
+        .describe(&["capabilities"], "Register a custom cloud drive, compute endpoint, or network resource")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("DELETE", "/api/v4/resources/hub/items/<item_id>", Require(&["admin"]))
+        .operation("resources_hub_items_delete")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}")
+        .describe(&["capabilities"], "Delete a custom resource item")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/hub/items/<item_id>", Require(&["capabilities"]))
+        .operation("resources_hub_items_get")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}")
+        .describe(&["capabilities"], "Read one custom resource item")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("PATCH", "/api/v4/resources/hub/items/<item_id>", Require(&["admin"]))
+        .operation("resources_hub_items_patch")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}")
+        .describe(&["capabilities"], "Update a custom resource item")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/hub/discover", Require(&["capabilities"]))
+        .operation("resources_hub_discover")
+        .describe(&["capabilities"], "Discover locally available runtimes, inference servers, AList/rclone remotes, and cloud-drive sync folders")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/probe-all", Require(&["admin"]))
+        .operation("resources_hub_probe_all")
+        .describe(&["capabilities"], "Concurrently probe connectivity, account health, and storage quotas across all enabled custom resources")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/items/<item_id>/probe", Require(&["admin"]))
+        .operation("resources_hub_items_probe")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}/probe")
+        .describe(&["capabilities"], "Probe connectivity or local mount reachability for a custom resource item")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/hub/items/<item_id>/files", Require(&["admin"]))
+        .operation("resources_hub_items_files_list")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}/files")
+        .describe(&["capabilities"], "List or search files inside a connected native cloud drive (Baidu, Quark, Aliyun, 123Pan, AList, WebDAV, S3/OSS, OneDrive, Dropbox) or mounted directory")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/items/<item_id>/files/read", Require(&["admin"]))
+        .operation("resources_hub_items_files_read")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}/files/read")
+        .describe(&["capabilities"], "Read or preview a file inside a connected cloud drive or mounted storage resource")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/items/<item_id>/files/write", Require(&["admin"]))
+        .operation("resources_hub_items_files_write")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}/files/write")
+        .describe(&["capabilities"], "Write a file or create a folder inside a writable cloud drive or mounted storage resource")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/hub/items/<item_id>/files/import-knowledge", Require(&["admin"]))
+        .operation("resources_hub_items_files_import_knowledge")
+        .openapi_path("/api/v4/resources/hub/items/{item_id}/files/import-knowledge")
+        .describe(&["capabilities"], "Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/public-pages", Require(&["capabilities"]))
+        .operation("resources_public_pages_list")
+        .describe(&["capabilities"], "List active revocable public deliverable share links (network/public_page) for the authenticated owner")
+        .handler(PUBLIC_PAGES, "handle_api"),
+    v4("POST", "/api/v4/resources/public-pages", Require(&["capabilities"]))
+        .operation("resources_public_pages_create")
+        .describe(&["capabilities"], "Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)")
+        .handler(PUBLIC_PAGES, "handle_api"),
+    v4("DELETE", "/api/v4/resources/public-pages/<token>", Require(&["capabilities"]))
+        .operation("resources_public_pages_delete")
+        .openapi_path("/api/v4/resources/public-pages/{token}")
+        .describe(&["capabilities"], "Revoke a published public deliverable share link")
+        .handler(PUBLIC_PAGES, "handle_api"),
+    v4("GET", "/api/v4/resources/charter", Require(&["capabilities"]))
+        .operation("resources_charter_get")
+        .describe(&["capabilities"], "Read the effective global or project-scoped Resource Charter governing Lead and Worker resource utilization and free-supply failover")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("PUT", "/api/v4/resources/charter", Require(&["admin"]))
+        .operation("resources_charter_put")
+        .describe(&["capabilities"], "Update the global or project-scoped Resource Charter for Lead and Worker resource grants and free-supply routing strategy")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("POST", "/api/v4/resources/supply/reset-health", Require(&["admin"]))
+        .operation("resources_supply_reset_health")
+        .describe(&["capabilities"], "Clear tripped circuit-breaker cooldowns on free or external intelligence supply entries")
+        .handler(RESOURCES_HUB, "handle"),
+    v4("GET", "/api/v4/resources/network-route", Require(&["capabilities"]))
+        .operation("resource_network_route_get")
+        .describe(&["capabilities"], "Check access to a shared network address from Home or a workspace")
+        .handler(DEVICES_FABRIC, "get_network_route"),
+    v4("GET", "/api/v4/resources/observations", Require(&["capabilities"]))
+        .operation("resource_observations_get")
+        .describe(&["capabilities"], "Read compute, storage, runtime and network observations for one resource binding")
+        .handler(DEVICES_FABRIC, "get_observations"),
+    v4("GET", "/api/v4/resources/remote-access", Require(&["admin"]))
+        .operation("resources_remote_access_status")
+        .describe(&["capabilities"], "Inspect public tunnel status, Tailscale state, and mobile QR info")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("PUT", "/api/v4/resources/remote-access/config", Require(&["admin"]))
+        .operation("resources_remote_access_configure")
+        .describe(&["capabilities"], "Save public tunnel provider and credentials configuration")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("POST", "/api/v4/resources/remote-access/install", Require(&["admin"]))
+        .operation("resources_remote_access_install")
+        .describe(&["capabilities"], "Download and install official cloudflared binary for public tunnels")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("POST", "/api/v4/resources/remote-access/mobile-link", Require(&["admin"]))
+        .operation("resources_remote_access_mobile_link")
+        .describe(&["capabilities"], "Mint a revocable mobile login link and QR code for the public URL")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("POST", "/api/v4/resources/remote-access/start", Require(&["admin"]))
+        .operation("resources_remote_access_start")
+        .describe(&["capabilities"], "Start the configured outbound public tunnel")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("POST", "/api/v4/resources/remote-access/stop", Require(&["admin"]))
+        .operation("resources_remote_access_stop")
+        .describe(&["capabilities"], "Stop the active outbound public tunnel")
+        .handler(REMOTE_ACCESS, "serve"),
+    v4("GET", "/api/v4/resources/workspace-move", Require(&["capabilities"]))
+        .operation("resource_workspace_move_get")
+        .describe(&["capabilities"], "Check a workspace move against its saved dependencies")
+        .handler(DEVICES_FABRIC, "workspace_move_preflight"),
+    v4("POST", "/api/v4/resources/workspace-move", Require(&["capabilities"]))
+        .operation("resource_workspace_move_recheck")
+        .describe(&["capabilities"], "Recheck a pinned workspace move")
+        .handler(DEVICES_FABRIC, "workspace_move_preflight"),
+    v4("GET", "/api/v4/skills", Authenticated)
+        .operation("api_v1_skills_v4_list_skills_v1_0_get")
+        .describe(&["skills"], "List installed skill packages")
+        .handler(SKILLS, "list_skills_v1"),
+    v4("DELETE", "/api/v4/skills/<skill_id>", Authenticated)
+        .operation("api_v1_skills_v4_uninstall_skill_v1_1_delete")
+        .openapi_path("/api/v4/skills/{skill_id}")
+        .describe(&["skills"], "Uninstall a skill package")
+        .handler(SKILLS, "uninstall_skill_v1"),
+    v4("GET", "/api/v4/skills/<skill_id>/env", Authenticated)
+        .operation("api_v1_skills_v4_skill_env_status_v1_4_get")
+        .openapi_path("/api/v4/skills/{skill_id}/env")
+        .describe(&["skills"], "Skill env bindings status (redacted)")
+        .handler(SKILLS, "skill_env_status_v1"),
+    v4("PUT", "/api/v4/skills/<skill_id>/env", Authenticated)
+        .operation("api_v1_skills_v4_skill_env_set_v1_5_put")
+        .openapi_path("/api/v4/skills/{skill_id}/env")
+        .describe(&["skills"], "Set a skill env binding (vault-backed)")
+        .handler(SKILLS, "skill_env_set_v1"),
+    v4("DELETE", "/api/v4/skills/<skill_id>/env/<env_name>", Authenticated)
+        .operation("api_v1_skills_v4_skill_env_delete_v1_6_delete")
+        .openapi_path("/api/v4/skills/{skill_id}/env/{env_name}")
+        .describe(&["skills"], "Delete a skill env binding")
+        .handler(SKILLS, "skill_env_delete_v1"),
+    v4("GET", "/api/v4/skills/<skill_id>/files", Authenticated)
+        .operation("api_v1_skills_v4_skill_files_v1_3_get")
+        .openapi_path("/api/v4/skills/{skill_id}/files")
+        .describe(&["skills"], "List files inside an installed skill package")
+        .handler(SKILLS, "skill_files_v1"),
+    v4("POST", "/api/v4/skills/<skill_id>/scope", Authenticated)
+        .operation("api_v1_skills_v4_skill_scope_v1_7_post")
+        .openapi_path("/api/v4/skills/{skill_id}/scope")
+        .describe(&["skills"], "Move skill files to an explicit destination")
+        .handler(SKILLS, "skill_scope_v1"),
+    v4("POST", "/api/v4/skills/<skill_id>/toggle", Authenticated)
+        .operation("api_v1_skills_v4_toggle_skill_v1_2_post")
+        .openapi_path("/api/v4/skills/{skill_id}/toggle")
+        .describe(&["skills"], "Enable / disable a skill package")
+        .handler(SKILLS, "toggle_skill_v1"),
+    v4("GET", "/api/v4/skills/catalog", Authenticated)
+        .operation("api_v1_skills_v4_skill_catalog_v1_9_get")
+        .describe(&["skills"], "Curated skill catalog")
+        .handler(SKILLS, "skill_catalog_v1"),
+    v4("POST", "/api/v4/skills/catalog/install", Authenticated)
+        .operation("api_v1_skills_v4_skill_catalog_install_v1_11_post")
+        .describe(&["skills"], "Install or update a skill package from a verified catalog")
+        .handler(SKILLS, "skill_catalog_install_v1"),
+    v4("GET", "/api/v4/skills/catalog/search", Authenticated)
+        .operation("api_v1_skills_v4_skill_catalog_search_v1_10_get")
+        .describe(&["skills"], "Search the online skill catalog on demand")
+        .handler(SKILLS, "skill_catalog_search_v1"),
+    v4("POST", "/api/v4/skills/install", Authenticated)
+        .operation("api_v1_skills_v4_install_skill_package_v1_8_post")
+        .describe(&["skills"], "Install a skill package")
+        .handler(SKILLS, "install_skill_package_v1"),
+    route("POST", "/mcp", Require(&["mcp:serve"]))
+        .operation("mcp_streamable_http_post")
+        .describe(&["mcp"], "MCP Streamable HTTP JSON-RPC endpoint")
+        .raw_success()
+        .handler(MCP_SERVER, "mcp_streamable_post"),
+    route("GET", "/mcp", Require(&["mcp:serve"]))
+        .operation("mcp_streamable_http_get")
+        .describe(&["mcp"], "MCP Streamable HTTP SSE event stream")
+        .raw_success()
+        .handler(MCP_SERVER, "mcp_streamable_get"),
+    route("DELETE", "/mcp", Require(&["mcp:serve"]))
+        .operation("mcp_streamable_http_delete")
+        .describe(&["mcp"], "Terminate an MCP Streamable HTTP session")
+        .raw_success()
+        .handler(MCP_SERVER, "mcp_streamable_delete"),
 ];

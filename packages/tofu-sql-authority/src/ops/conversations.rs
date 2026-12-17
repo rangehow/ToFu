@@ -21,7 +21,6 @@ mod diagnostic;
 pub(crate) mod legacy;
 mod portable_import;
 mod search;
-mod segments;
 pub(crate) mod support;
 mod usage;
 

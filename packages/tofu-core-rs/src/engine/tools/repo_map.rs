@@ -24,7 +24,7 @@ use tofu_project::read_tools_core::{gitignore_match, load_gitignore_patterns};
 use tofu_resource_fabric::workspace_directory::ignored_directory;
 
 use super::ast_parser::{
-    extract_doc_comment, parse_file, ImportEdge, Language, ParsedFile, SymbolKind, SymbolNode,
+    doc_comment_from_lines, parse_file, ImportEdge, Language, ParsedFile, SymbolKind, SymbolNode,
 };
 use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
 use super::search::glob_matches;
@@ -218,6 +218,11 @@ impl WorkspaceAstCache {
     }
 
     fn index_file_symbols(&mut self, entry: &IndexedSourceFile) -> Vec<String> {
+        if entry.parsed.symbols.is_empty() {
+            return Vec::new();
+        }
+        let lines: Vec<_> = entry.source.lines().collect();
+        let safe_rel = entry.rel.replace('\0', "_");
         let mut import_tokens: Vec<&str> = Vec::new();
         let mut seen_imports: HashSet<&str> = HashSet::new();
         for imp in &entry.parsed.imports {
@@ -236,10 +241,8 @@ impl WorkspaceAstCache {
         let mut doc_ids = Vec::with_capacity(entry.parsed.symbols.len());
         let mut docs = Vec::with_capacity(entry.parsed.symbols.len());
         for (sym_idx, sym) in entry.parsed.symbols.iter().enumerate() {
-            let safe_rel = entry.rel.replace('\0', "_");
             let doc_id = format!("{safe_rel}#{}#{sym_idx}", sym.start_line);
-            let doc_comment =
-                extract_doc_comment(&entry.source, sym.start_line, entry.parsed.language);
+            let doc_comment = doc_comment_from_lines(&lines, sym.start_line, entry.parsed.language);
             let doc_preview = doc_comment.as_deref().and_then(clean_doc_preview);
 
             let mut text = String::new();
@@ -285,7 +288,7 @@ impl WorkspaceAstCache {
             });
         }
 
-        if !docs.is_empty() && self.symbol_index.upsert_batch(&mut self.kv, &docs).is_ok() {
+        if self.symbol_index.upsert_batch(&mut self.kv, &docs).is_ok() {
             self.symbol_doc_count = self.symbol_doc_count.saturating_add(docs.len());
             return doc_ids;
         }

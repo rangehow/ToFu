@@ -1199,81 +1199,80 @@ pub(super) async fn submit(
                 && video_ids.is_empty();
             let explicit_cli_provider =
                 tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
-            if explicit_external.is_some() || allow_cli_auto || explicit_cli_provider {
-                if let Some(Ok(routing_row)) = prefetched_routing.as_ref() {
-                    if let Some((revision, doc_map)) =
-                        super::super::model_routing::validate_stored_document(routing_row)
+            let resolve_cli_route =
+                explicit_external.is_some() || allow_cli_auto || explicit_cli_provider;
+            if let Some(Ok(routing_row)) = prefetched_routing.as_ref() {
+                if let Some((revision, doc_map)) =
+                    super::super::model_routing::validate_stored_document(routing_row)
+                {
+                    if let Some(authority) =
+                        compiled_routing_authority(routes, owner, revision, doc_map)
                     {
-                        if let Some(authority) =
-                            compiled_routing_authority(routes, owner, revision, doc_map)
-                        {
-                            let effective_pref = if let Some(ref ext) = explicit_external {
-                                ext.get("subscription")
-                                    .and_then(Value::as_str)
-                                    .map(tofu_model_routing::cli_catalog::local_cli_provider_id)
-                                    .unwrap_or_else(|| eff_provider.clone())
+                        let effective_pref = if let Some(ref ext) = explicit_external {
+                            ext.get("subscription")
+                                .and_then(Value::as_str)
+                                .map(tofu_model_routing::cli_catalog::local_cli_provider_id)
+                                .unwrap_or_else(|| eff_provider.clone())
+                        } else {
+                            eff_provider.clone()
+                        };
+                        let sel_opt = if let Some(ref mref) = eff_model_ref {
+                            if let (Some(cid), Some(mid)) = (
+                                mref.get("creator_id").and_then(Value::as_str),
+                                mref.get("model_id").and_then(Value::as_str),
+                            ) {
+                                Some(tofu_model_routing::domain::NativeModelSelection {
+                                    model: Some(tofu_model_routing::domain::ModelRef {
+                                        creator_id: cid.to_owned(),
+                                        model_id: mid.to_owned(),
+                                    }),
+                                    provider_offering: None,
+                                    preferred_provider_id: effective_pref.clone(),
+                                })
+                            } else if let (Some(pid), Some(oid)) = (
+                                mref.get("provider_id").and_then(Value::as_str),
+                                mref.get("offering_id").and_then(Value::as_str),
+                            ) {
+                                Some(tofu_model_routing::domain::NativeModelSelection {
+                                    model: None,
+                                    provider_offering: Some(
+                                        tofu_model_routing::domain::ProviderOfferingRef {
+                                            provider_id: pid.to_owned(),
+                                            offering_id: oid.to_owned(),
+                                        },
+                                    ),
+                                    preferred_provider_id: pid.to_owned(),
+                                })
                             } else {
-                                eff_provider.clone()
+                                None
+                            }
+                        } else {
+                            authority
+                                .resolve_compatible_model(&eff_model, "", &effective_pref)
+                                .ok()
+                        };
+                        if let Some(sel) = sel_opt {
+                            let protocols: Vec<String> =
+                                tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS
+                                    .iter()
+                                    .copied()
+                                    .chain(std::iter::once("local_cli"))
+                                    .map(str::to_owned)
+                                    .collect();
+                            let compile_opts = tofu_model_routing::traversal::CompileOptions {
+                                required_capabilities: vec!["text".into()],
+                                required_context: 1,
+                                required_protocols: protocols,
+                                now: crate::routes::now_seconds(),
+                                ..Default::default()
                             };
-                            let sel_opt = if let Some(ref mref) = eff_model_ref {
-                                if let (Some(cid), Some(mid)) = (
-                                    mref.get("creator_id").and_then(Value::as_str),
-                                    mref.get("model_id").and_then(Value::as_str),
-                                ) {
-                                    Some(tofu_model_routing::domain::NativeModelSelection {
-                                        model: Some(tofu_model_routing::domain::ModelRef {
-                                            creator_id: cid.to_owned(),
-                                            model_id: mid.to_owned(),
-                                        }),
-                                        provider_offering: None,
-                                        preferred_provider_id: effective_pref.clone(),
-                                    })
-                                } else if let (Some(pid), Some(oid)) = (
-                                    mref.get("provider_id").and_then(Value::as_str),
-                                    mref.get("offering_id").and_then(Value::as_str),
-                                ) {
-                                    Some(tofu_model_routing::domain::NativeModelSelection {
-                                        model: None,
-                                        provider_offering: Some(
-                                            tofu_model_routing::domain::ProviderOfferingRef {
-                                                provider_id: pid.to_owned(),
-                                                offering_id: oid.to_owned(),
-                                            },
-                                        ),
-                                        preferred_provider_id: pid.to_owned(),
-                                    })
-                                } else {
-                                    None
-                                }
-                            } else {
-                                authority
-                                    .resolve_compatible_model(&eff_model, "", &effective_pref)
-                                    .ok()
-                            };
-                            if let Some(sel) = sel_opt {
-                                let protocols = vec![
-                                    "openai".into(),
-                                    "openai_chat".into(),
-                                    "openai_responses".into(),
-                                    "anthropic".into(),
-                                    "anthropic_messages".into(),
-                                    "local".into(),
-                                    "local_serve".into(),
-                                    "local_cli".into(),
-                                ];
-                                let compile_opts = tofu_model_routing::traversal::CompileOptions {
-                                    required_capabilities: vec!["text".into()],
-                                    required_context: 1,
-                                    required_protocols: protocols,
-                                    now: crate::routes::now_seconds(),
-                                    ..Default::default()
-                                };
-                                if let Ok(out) = tofu_model_routing::traversal::compile_candidates(
-                                    &authority,
-                                    &sel,
-                                    &compile_opts,
-                                    None,
-                                ) {
+                            if let Ok(out) = tofu_model_routing::traversal::compile_candidates(
+                                &authority,
+                                &sel,
+                                &compile_opts,
+                                None,
+                            ) {
+                                if resolve_cli_route {
                                     if let Some(winner) = out.candidates.first() {
                                         if winner.connection.get("protocol").and_then(Value::as_str)
                                             == Some("local_cli")
@@ -1291,6 +1290,40 @@ pub(super) async fn submit(
                                             }
                                         }
                                     }
+                                } else if !out.candidates.is_empty()
+                                    && out.candidates.iter().all(|c| {
+                                        c.connection.get("protocol").and_then(Value::as_str)
+                                            == Some("local_cli")
+                                    })
+                                {
+                                    let mut reasons: Vec<&str> = Vec::new();
+                                    if plan_mode {
+                                        reasons.push("plan mode");
+                                    }
+                                    if coordinator_required {
+                                        reasons.push("coordinator turns");
+                                    }
+                                    if !attachment_ids.is_empty()
+                                        || !image_ids.is_empty()
+                                        || !video_ids.is_empty()
+                                    {
+                                        reasons.push("attachments/media");
+                                    }
+                                    let model_label = if !eff_model.is_empty() {
+                                        eff_model.as_str()
+                                    } else {
+                                        eff_model_ref
+                                            .as_ref()
+                                            .and_then(|r| {
+                                                r.get("model_id").or_else(|| r.get("offering_id"))
+                                            })
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("the requested model")
+                                    };
+                                    return bad_request(&format!(
+                                        "Model {model_label:?} is only available via a local CLI runtime (no native API route configured), and local CLI auto-routing is disabled for {}; switch to a native model or remove the restriction.",
+                                        reasons.join(", ")
+                                    ));
                                 }
                             }
                         }
@@ -2949,6 +2982,271 @@ mod tests {
         bad["turnIntent"] = json!({ "intent": "unknown.arbitrary.tool" });
         let (bad_status, bad_resp) = request(&routes, "conv-intent", "chat", Some("37"), bad).await;
         assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_resp}");
+
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn native_gemini_beats_local_cli_and_local_cli_only_fails_fast_when_auto_disabled() {
+        struct PersonalRoutingStore {
+            routing_row: Value,
+            writes: Mutex<Vec<(String, Map<String, Value>)>>,
+        }
+
+        impl crate::routes::ApiStoragePort for PersonalRoutingStore {
+            fn bound_sqlite_owner(&self) -> Option<u64> {
+                Some(7)
+            }
+
+            fn bound_tenant_id(&self) -> Option<u64> {
+                None
+            }
+
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "conversation.get" => Ok(json!({"metadata":{"rev":1,"settings":{}}})),
+                    "model_routing.get" => Ok(self.routing_row.clone()),
+                    other => panic!("unexpected query {other}"),
+                }
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push((operation.to_owned(), payload.clone()));
+                Ok(json!({
+                    "ok": true,
+                    "_needsStart": false,
+                    "conversationRevision": 2,
+                    "attempt": {"attemptId": "att-gem", "taskId": "conversation-attempt:att-gem"}
+                }))
+            }
+        }
+
+        let revision = 90_101i64;
+        let routing_doc = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": revision,
+            "creators": [
+                {"creator_id": "google", "name": "Google"},
+                {"creator_id": "opencode", "name": "OpenCode"}
+            ],
+            "models": [
+                {
+                    "creator_id": "google",
+                    "model_id": "gemini-3-flash-preview",
+                    "display_name": "Gemini 3 Flash Preview",
+                    "capabilities": ["text"],
+                    "context_window": 1_000_000,
+                    "quality_rank": 90.0
+                },
+                {
+                    "creator_id": "opencode",
+                    "model_id": "big-pickle",
+                    "display_name": "Big Pickle",
+                    "capabilities": ["text"],
+                    "context_window": 128_000,
+                    "quality_rank": 50.0
+                }
+            ],
+            "providers": [
+                {"provider_id": "google_ai", "name": "Google AI", "scope": "public"},
+                {"provider_id": "local_cli:opencode", "name": "OpenCode CLI", "scope": "owner"}
+            ],
+            "provider_accesses": [
+                {"provider_access_id": "pa_google", "provider_id": "google_ai", "enabled": true, "quota_policy": {}},
+                {"provider_access_id": "pa_oc", "provider_id": "local_cli:opencode", "enabled": true, "quota_policy": {}}
+            ],
+            "connections": [
+                {
+                    "connection_id": "conn_gemini",
+                    "provider_access_id": "pa_google",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                    "protocol": "gemini",
+                    "enabled": true,
+                    "priority": 10,
+                    "extra_headers": {}
+                },
+                {
+                    "connection_id": "conn_oc",
+                    "provider_access_id": "pa_oc",
+                    "base_url": "local-cli://opencode",
+                    "protocol": "local_cli",
+                    "external_runtime": {"runtime": "opencode_acp", "subscription": "opencode"},
+                    "enabled": true,
+                    "priority": 200,
+                    "extra_headers": {}
+                }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_google",
+                    "provider_access_id": "pa_google",
+                    "kind": "api_key",
+                    "enabled": true,
+                    "secret_reference": "sec-google",
+                    "authorization": {
+                        "connection_ids": ["conn_gemini"],
+                        "models": [{"creator_id": "google", "model_id": "gemini-3-flash-preview"}]
+                    },
+                    "quota_policy": {}
+                },
+                {
+                    "credential_id": "cred_oc",
+                    "provider_access_id": "pa_oc",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "secret_reference": "",
+                    "authorization": {
+                        "connection_ids": ["conn_oc"],
+                        "models": [
+                            {"creator_id": "google", "model_id": "gemini-3-flash-preview"},
+                            {"creator_id": "opencode", "model_id": "big-pickle"}
+                        ]
+                    },
+                    "quota_policy": {}
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off_gem_native",
+                    "provider_access_id": "pa_google",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "google", "model_id": "gemini-3-flash-preview"},
+                    "capabilities": ["text"],
+                    "context_window": 1_000_000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 10
+                },
+                {
+                    "offering_id": "off_gem_cli",
+                    "provider_access_id": "pa_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "google", "model_id": "gemini-3-flash-preview"},
+                    "capabilities": ["text"],
+                    "context_window": 1_000_000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 200
+                },
+                {
+                    "offering_id": "off_pickle_cli",
+                    "provider_access_id": "pa_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "opencode", "model_id": "big-pickle"},
+                    "capabilities": ["text"],
+                    "context_window": 128_000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 100
+                }
+            ],
+            "deployments": [
+                {
+                    "deployment_id": "dep_gem_native",
+                    "offering_id": "off_gem_native",
+                    "connection_id": "conn_gemini",
+                    "wire_model_id": "gemini-3-flash-preview",
+                    "priority": 10,
+                    "identity_confidence": "high",
+                    "probe_status": "passed"
+                },
+                {
+                    "deployment_id": "dep_gem_cli",
+                    "offering_id": "off_gem_cli",
+                    "connection_id": "conn_oc",
+                    "wire_model_id": "google/gemini-3-flash-preview",
+                    "priority": 200,
+                    "identity_confidence": "high",
+                    "probe_status": "passed"
+                },
+                {
+                    "deployment_id": "dep_pickle_cli",
+                    "offering_id": "off_pickle_cli",
+                    "connection_id": "conn_oc",
+                    "wire_model_id": "opencode/big-pickle",
+                    "priority": 100,
+                    "identity_confidence": "high",
+                    "probe_status": "passed"
+                }
+            ],
+            "revocation_history": []
+        });
+        let store = Arc::new(PersonalRoutingStore {
+            routing_row: json!({"revision": revision, "document": routing_doc}),
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-cli-gemini-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+
+        // 1. Native `gemini` protocol beats lower-priority `local_cli` (no externalRuntime selected).
+        let mut gem_body = browser_body();
+        gem_body["config"]["model"] = json!("gemini-3-flash-preview");
+        gem_body["config"]["modelRef"] =
+            json!({"creator_id": "google", "model_id": "gemini-3-flash-preview"});
+        let (gem_status, gem_resp) =
+            request(&routes, "conv-gem", "chat", None, gem_body.clone()).await;
+        assert_eq!(gem_status, StatusCode::OK, "{gem_resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert!(
+                writes[0].1["config"].get("externalRuntime").is_none()
+                    || writes[0].1["config"]["externalRuntime"].is_null(),
+                "native gemini must win over local_cli: {:?}",
+                writes[0].1["config"]
+            );
+        }
+
+        // 2. `local_cli`-only model with `allow_cli_auto == false` (planMode / media attachment)
+        //    and no `preferredProviderId` fails fast with HTTP 400 and an actionable message.
+        let mut plan_body = browser_body();
+        plan_body["config"]["model"] = json!("opencode/big-pickle");
+        plan_body["config"]["modelRef"] =
+            json!({"creator_id": "opencode", "model_id": "big-pickle"});
+        plan_body["config"]["planMode"] = json!(true);
+        let (plan_status, plan_resp) = request(&routes, "conv-plan", "chat", None, plan_body).await;
+        assert_eq!(plan_status, StatusCode::BAD_REQUEST, "{plan_resp}");
+        let plan_text = plan_resp.to_string().to_ascii_lowercase();
+        assert!(plan_text.contains("local cli"), "{plan_resp}");
+        assert!(plan_text.contains("plan mode"), "{plan_resp}");
+        assert!(!plan_text.contains("unsupported_protocol"), "{plan_resp}");
+
+        let mut media_body = browser_body();
+        media_body["config"]["model"] = json!("opencode/big-pickle");
+        media_body["config"]["modelRef"] =
+            json!({"creator_id": "opencode", "model_id": "big-pickle"});
+        media_body["message"]["attachments"] = json!([
+            {"kind": "video", "attachmentId": "vid_0123456789abcdef"}
+        ]);
+        let (media_status, media_resp) =
+            request(&routes, "conv-media", "chat", None, media_body).await;
+        assert_eq!(media_status, StatusCode::BAD_REQUEST, "{media_resp}");
+        let media_text = media_resp.to_string().to_ascii_lowercase();
+        assert!(media_text.contains("local cli"), "{media_resp}");
+        assert!(media_text.contains("attachments/media"), "{media_resp}");
+
+        // 3. Model with native `gemini` + `local_cli` still succeeds when `allow_cli_auto == false`.
+        gem_body["message"]["attachments"] = json!([
+            {"kind": "video", "attachmentId": "vid_0123456789abcdef"}
+        ]);
+        let (gem_media_status, gem_media_resp) =
+            request(&routes, "conv-gem-media", "chat", None, gem_body).await;
+        assert_eq!(gem_media_status, StatusCode::OK, "{gem_media_resp}");
+        assert_eq!(store.writes.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(data_dir);
     }

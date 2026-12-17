@@ -10,15 +10,14 @@ use tofu_contracts::{
 };
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
-use super::invocations::{
-    guard_child_record, require_conversation_publication_claim, starts_new_tool_effect, worker_root_for_task,
-};
+use super::invocations::{guard_child_record, starts_new_tool_effect, worker_root_for_task};
 use super::py::{
     attr_get, eq_str, get, int, int_or_zero, map_get, require_hashable, str_or_empty, strict_int, truncate,
 };
 use crate::codec::{dump, dump_param, load, py_eq};
 use crate::error::{fail, internal, Failure, OpResult, StorageError};
 use crate::json::{self, truthy};
+use crate::ops::worker_jobs::{AfterCancel, Publication};
 use crate::params;
 use crate::payload::{expected_version, integer, required_text, required_text_512, Payload};
 use crate::session::{Session, SqlValue};
@@ -2018,15 +2017,14 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
         let status = map_get(&checkpoint_value, "status");
         let terminal = !new_effect
             && ["done", "error", "aborted", "interrupted"].iter().any(|candidate| eq_str(status, candidate));
-        require_conversation_publication_claim(
-            session,
-            &attempt_id,
-            &root,
-            owner,
-            worker_claim,
-            terminal,
-            !new_effect,
-        )?;
+        let after_cancel = if terminal {
+            AfterCancel::Settle
+        } else if new_effect {
+            AfterCancel::Deny
+        } else {
+            AfterCancel::DrainEntered
+        };
+        Publication::Record.check(session, &attempt_id, &root, owner, worker_claim, after_cancel)?;
     }
     let current = session.fetch_one(
         "SELECT value_json, version, updated_at_ms FROM storage_records WHERE namespace = ? AND record_key = ?",

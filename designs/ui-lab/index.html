@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/frontend/src/features/settings/tools-inventory.css">
   <link rel="stylesheet" href="/frontend/src/features/model-catalog/model-catalog.css">
   <link rel="stylesheet" href="/static/project-integration.css">
+  <link rel="stylesheet" href="/frontend/src/styles/application/14-memory-shell.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/14-memory-panel.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader.css">
   <link rel="stylesheet" href="/frontend/src/styles/application/03-paper-reader-streaming.css">
@@ -274,7 +275,7 @@
                         <li>${lang === 'en' ? 'Zero competing button styles or leftover neon accents.' : '彻底统一按钮、开关与弹窗语言，消除多代风格混搭。'}</li>
                         <li>${lang === 'en' ? 'True dark mode parity across Settings, Onboarding, and Composer.' : '暗色模式下设置、引导与输入框全链路统一暖炭色阶。'}</li>
                       </ul>
-                      <pre><code>npm run check:styles &amp;&amp; python3 designs/ui-lab/audit.py --fail-on-warnings</code></pre>
+                      <pre><code>npm run check:styles &amp;&amp; npm run audit:ui -- --fail-on-warnings</code></pre>
                     </div>
                   </div>
                 </div>
@@ -776,28 +777,13 @@
       document.body.appendChild(dlg);
     } else if (scene === 'modals-parity') {
       populateConversationBar(true);
-      const mem = document.getElementById('memoryModal');
-      if (mem) {
-        mem.classList.add('open');
-        const body = document.getElementById('memoryBody');
-        if (body) {
-          body.innerHTML = `
-            <div class="memory-section">
-              <div class="memory-section-header">
-                <span class="memory-section-title">${lang === 'en' ? 'Working Preferences' : '工作偏好与约束'}</span>
-              </div>
-              <div class="memory-card">
-                <div class="memory-card-title">${lang === 'en' ? 'Warm editorial design language' : '温润克制的编辑室视觉语言'}</div>
-                <div class="memory-card-body">${lang === 'en' ? 'Prefer semantic tokens across Tofu, Dark, and Light themes.' : '三套主题严格走语义 Token，杜绝高对比度暗色刺眼弹窗。'}</div>
-              </div>
-            </div>
-            <div class="modal-actions" style="margin-top:16px;display:flex;gap:8px;justify-content:flex-end;">
-              <button type="button" class="btn btn-secondary">${lang === 'en' ? 'Cancel' : '取消'}</button>
-              <button type="button" class="btn btn-primary">${lang === 'en' ? 'Save changes' : '保存修改'}</button>
-            </div>
-          `;
-        }
-      }
+      const { mountMemory } = await import('/designs/ui-lab/surfaces.js');
+      await mountMemory(lang);
+    } else if (scene === 'paper-progress') {
+      populateConversationBar(true);
+      mountConversationFixture();
+      const { mountPaperProgress } = await import('/designs/ui-lab/surfaces.js');
+      await mountPaperProgress(lang);
     } else if (scene === 'resource-hub' || scene === 'resource-colab-setup' || scene === 'resource-detail-drawer') {
       document.body.dataset.workspace = 'devices';
       document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
@@ -1179,9 +1165,13 @@
       ['hg-option-label', '.hg-option-card .hg-opt-label'],
       ['hg-textarea', '.hg-textarea'],
       ['hg-submit-btn', '.hg-submit-btn'],
+      ['active-reply', '.assistant .conversation-turn-blocks p'],
+      ['paper-search', '.paper-arxiv-btn'],
+      ['paper-quote', '.ptool-coord-quotes li'],
+      ['paper-falsifier', '.ptool-paper-plan dd:last-child'],
       ['memory-modal', '#memoryModal.open .memory-modal'],
       ['memory-title', '#memoryModal.open .memory-modal-title'],
-      ['modal-primary-btn', '#memoryModal.open .btn-primary'],
+      ['modal-primary-btn', '#memoryModal.open #memoryModalToggleBtn'],
       ['world-empty', '.w-empty'],
       ['world-classic', '.w-classic'],
       ['resource-dock-label', '.sidebar-devices-pill__label'],
@@ -1194,6 +1184,15 @@
 
     const elements = [];
     const warnings = [];
+    const search = document.getElementById('memorySearchInput');
+    if (scene === 'modals-parity' && isVisible(search)) {
+      const style = getComputedStyle(search);
+      const available = search.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      ctx.font = style.font;
+      if (ctx.measureText(search.placeholder).width > available) {
+        warnings.push(`CLIPPED_SEARCH: memory search has only ${available}px for its placeholder`);
+      }
+    }
     for (const [name, sel] of probes) {
       const el = document.querySelector(sel);
       if (!isVisible(el)) continue;
@@ -1203,6 +1202,10 @@
       const ratio = contrastRatio(fg, bg);
       const bgLum = Number(relLum(bg).toFixed(3));
       const rect = el.getBoundingClientRect();
+      if (scene === 'paper-progress' && (name === 'paper-quote' || name === 'paper-falsifier')) {
+        const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        if (!el.contains(center)) warnings.push(`OCCLUDED: ${name}`);
+      }
       const entry = {
         name,
         selector: sel,

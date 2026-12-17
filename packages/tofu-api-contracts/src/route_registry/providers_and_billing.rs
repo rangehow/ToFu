@@ -1,1894 +1,655 @@
 //! Model providers, model routing, OAuth, billing, pricing, and experiments routes.
 
-use super::RouteRegistration;
-use crate::generated_api_v1::Transport;
+use super::{
+    route, v4, Access::Authenticated, Access::Public, Access::Require, Owner, RouteRegistration,
+};
+
+const OAUTH: Owner = owner!("routes/oauth", "routes/oauth_ext", "routes/oauth_device");
+const AUTH_SOURCES: Owner = owner!("routes/auth_sources");
+const BILLING: Owner = owner!("routes/billing");
+const CONFIG_SURFACE: Owner = owner!("routes/config_surface", "routes/server_config");
+const LICENSING: Owner = owner!("routes/licensing");
+const PROVIDERS: Owner = owner!("routes/providers", "routes/providers_ext");
+const MODEL_CATALOG_SYNC_WITH_MODEL_ROUTING: Owner =
+    owner!("routes/model_routing", "routes/model_catalog_sync").primary(1);
+const MODEL_CATALOG_SYNC_WITH_PROVIDERS_EXT: Owner =
+    owner!("routes/providers_ext", "routes/model_catalog_sync").primary(1);
+const OAUTH_ACCOUNTS: Owner = owner!(
+    "routes/oauth_accounts",
+    "routes/oauth_accounts/quota",
+    "routes/oauth_accounts/usage"
+);
+const PAGES: Owner = owner!("routes/pages", "routes/non_v4", "routes/meta");
 
 pub(super) const ROUTES: &[RouteRegistration] = &[
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/oauth/callback"),
-        rule: "/api/oauth/callback",
-        operation_id: Some("oauth_oauth_callback_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_callback",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_callback",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/oauth/callback"),
-        rule: "/api/oauth/callback",
-        operation_id: Some("oauth_oauth_callback_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_callback",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_callback",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/oauth/login"),
-        rule: "/api/oauth/login",
-        operation_id: Some("oauth_oauth_login_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_login",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/oauth/login"),
-        rule: "/api/oauth/login",
-        operation_id: Some("oauth_oauth_login_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_login",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/oauth/logout"),
-        rule: "/api/oauth/logout",
-        operation_id: Some("oauth_oauth_logout_get"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_logout",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_logout",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/oauth/logout"),
-        rule: "/api/oauth/logout",
-        operation_id: Some("oauth_oauth_logout_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_logout",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_logout",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/oauth/store-token"),
-        rule: "/api/oauth/store-token",
-        operation_id: Some("oauth_oauth_store_token_post"),
-        transport: Transport::Http,
-        response_contract: None,
-        raw_success: false,
-        summary: "oauth.oauth_store_token",
-        tags: &["legacy"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_store_token",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/auth-sources"),
-        rule: "/api/v4/auth-sources",
-        operation_id: Some("api_v1_auth_sources_v4_list_auth_sources_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List authenticated-fetch sources",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "list_auth_sources",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/auth-sources"),
-        rule: "/api/v4/auth-sources",
-        operation_id: Some("api_v1_auth_sources_v4_upsert_auth_source_1_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create or update an authenticated-fetch source",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "upsert_auth_source",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/auth-sources/{domain}"),
-        rule: "/api/v4/auth-sources/<domain>",
-        operation_id: Some("api_v1_auth_sources_v4_delete_auth_source_4_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete an authenticated-fetch source",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "delete_auth_source",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/auth-sources/{domain}/live-session"),
-        rule: "/api/v4/auth-sources/<domain>/live-session",
-        operation_id: Some("api_v1_auth_sources_v4_auth_source_live_session_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Probe the user's real browser for a live login on this domain",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "auth_source_live_session",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/auth-sources/{domain}/login"),
-        rule: "/api/v4/auth-sources/<domain>/login",
-        operation_id: Some("api_v1_auth_sources_v4_interactive_login_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Interactive login to auto-capture cookies (headful browser)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "interactive_login",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/auth-sources/{domain}/toggle"),
-        rule: "/api/v4/auth-sources/<domain>/toggle",
-        operation_id: Some("api_v1_auth_sources_v4_toggle_auth_source_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Enable/disable an authenticated-fetch source",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/auth_sources.rs",
-        handler: "toggle_auth_source",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/auth_sources.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/checkout"),
-        rule: "/api/v4/billing/checkout",
-        operation_id: Some("api_v1_billing_v4_create_checkout_route_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create a checkout session",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "create_checkout_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/debit"),
-        rule: "/api/v4/billing/debit",
-        operation_id: Some("api_v1_billing_v4_debit_route_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Admin: debit credits",
-        tags: &["billing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "debit_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/deposit"),
-        rule: "/api/v4/billing/deposit",
-        operation_id: Some("api_v1_billing_v4_deposit_route_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Admin: deposit credits",
-        tags: &["billing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "deposit_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/billing/ledger"),
-        rule: "/api/v4/billing/ledger",
-        operation_id: Some("api_v1_billing_v4_get_ledger_route_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read ledger entries",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "get_ledger_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/billing/payments"),
-        rule: "/api/v4/billing/payments",
-        operation_id: Some("api_v1_billing_v4_list_payments_route_12_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List payments",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "list_payments_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/billing/pricing"),
-        rule: "/api/v4/billing/pricing",
-        operation_id: Some("api_v1_billing_v4_get_pricing_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Public price table",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(true),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "get_pricing",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/billing/pricing"),
-        rule: "/api/v4/billing/pricing",
-        operation_id: Some("api_v1_billing_v4_put_pricing_route_1_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Admin: set the relay margin",
-        tags: &["billing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "put_pricing_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/redeem"),
-        rule: "/api/v4/billing/redeem",
-        operation_id: Some("api_v1_billing_v4_redeem_route_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Redeem a top-up code",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "redeem_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/billing/redeem-codes"),
-        rule: "/api/v4/billing/redeem-codes",
-        operation_id: Some("api_v1_billing_v4_list_codes_route_8_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Admin: list redemption codes",
-        tags: &["billing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "list_codes_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/redeem-codes"),
-        rule: "/api/v4/billing/redeem-codes",
-        operation_id: Some("api_v1_billing_v4_mint_codes_route_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Admin: mint redemption codes",
-        tags: &["billing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "mint_codes_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/billing/wallet"),
-        rule: "/api/v4/billing/wallet",
-        operation_id: Some("api_v1_billing_v4_get_wallet_route_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read wallet balance",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "get_wallet_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/webhooks/alipay"),
-        rule: "/api/v4/billing/webhooks/alipay",
-        operation_id: Some("api_v1_billing_v4_alipay_notify_route_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Alipay async-notify receiver",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(true),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "alipay_notify_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/billing/webhooks/stripe"),
-        rule: "/api/v4/billing/webhooks/stripe",
-        operation_id: Some("api_v1_billing_v4_stripe_webhook_route_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Stripe webhook receiver",
-        tags: &["billing"],
-        scope: Some(""),
-        public: Some(true),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/billing.rs",
-        handler: "stripe_webhook_route",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/billing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/cost-experiments/report"),
-        rule: "/api/v4/cost-experiments/report",
-        operation_id: Some("api_v1_config_v4_cost_experiment_report_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_config_v4.cost_experiment_report_2",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
-        handler: "cost_experiment_report",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/config_surface.rs",
-            "packages/tofu-front-rs/host/src/routes/server_config.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/experiments/capabilities"),
-        rule: "/api/v4/experiments/capabilities",
-        operation_id: Some("api_v1_config_v4_experiment_capabilities_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_config_v4.experiment_capabilities_1",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/config_surface.rs",
-        handler: "experiment_capabilities",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/config_surface.rs",
-            "packages/tofu-front-rs/host/src/routes/server_config.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/licensing/activate"),
-        rule: "/api/v4/licensing/activate",
-        operation_id: Some("licensing_deactivate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Deactivate the current license",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_deactivate",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/activate"),
-        rule: "/api/v4/licensing/activate",
-        operation_id: Some("licensing_activate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Activate a license",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_activate",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/admin/init-key"),
-        rule: "/api/v4/licensing/admin/init-key",
-        operation_id: Some("licensing_admin_init_key"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Initialize the license issuer key",
-        tags: &["licensing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_admin_init_key",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/admin/mint"),
-        rule: "/api/v4/licensing/admin/mint",
-        operation_id: Some("licensing_admin_mint"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Issue licenses",
-        tags: &["licensing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_admin_mint",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/admin/overview"),
-        rule: "/api/v4/licensing/admin/overview",
-        operation_id: Some("licensing_admin_overview"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read the licensing administration overview",
-        tags: &["licensing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_admin_overview",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/admin/revoke"),
-        rule: "/api/v4/licensing/admin/revoke",
-        operation_id: Some("licensing_admin_revoke"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Revoke a license",
-        tags: &["licensing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_admin_set_revoked",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/admin/unrevoke"),
-        rule: "/api/v4/licensing/admin/unrevoke",
-        operation_id: Some("licensing_admin_unrevoke"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Remove a license revocation",
-        tags: &["licensing"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_admin_set_revoked",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/certificate"),
-        rule: "/api/v4/licensing/certificate",
-        operation_id: Some("licensing_certificate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read the studio certificate",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_certificate",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/check"),
-        rule: "/api/v4/licensing/check",
-        operation_id: Some("licensing_check"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check access to a licensed feature",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_check",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/licensing/devices"),
-        rule: "/api/v4/licensing/devices",
-        operation_id: Some("licensing_revoke_device"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Revoke a device",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_revoke_device",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/devices"),
-        rule: "/api/v4/licensing/devices",
-        operation_id: Some("licensing_list_devices"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List registered devices",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_list_devices",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/devices"),
-        rule: "/api/v4/licensing/devices",
-        operation_id: Some("licensing_register_device"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Register a device",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_register_device",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/licensing/export-gate"),
-        rule: "/api/v4/licensing/export-gate",
-        operation_id: Some("licensing_export_gate"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Evaluate and record a licensed export",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_export_gate",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/ledger"),
-        rule: "/api/v4/licensing/ledger",
-        operation_id: Some("licensing_ledger"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read the deliverable ledger",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_ledger",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/licensing/status"),
-        rule: "/api/v4/licensing/status",
-        operation_id: Some("licensing_status"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read the current license",
-        tags: &["licensing"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: Some(&[]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/licensing.rs",
-        handler: "handle_status",
-        native_owner: &["packages/tofu-front-rs/host/src/routes/licensing.rs"],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/model-routing"),
-        rule: "/api/v4/model-routing",
-        operation_id: Some("api_v1_providers_v4_get_model_routing_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get the owner model-routing v2 authority",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "get_model_routing",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/model-routing"),
-        rule: "/api/v4/model-routing",
-        operation_id: Some("api_v1_providers_v4_put_model_routing_1_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "CAS replace the owner model-routing v2 authority",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "put_model_routing",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/model-routing/catalog/status"),
-        rule: "/api/v4/model-routing/catalog/status",
-        operation_id: Some("api_v1_providers_v4_model_catalog_status_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Inspect active cloud model catalog hot-update status",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
-        handler: "get_model_catalog_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/model_routing.rs",
-            "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/model-routing/catalog/sync"),
-        rule: "/api/v4/model-routing/catalog/sync",
-        operation_id: Some("api_v1_providers_v4_model_catalog_sync_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Hot-update signed cloud model catalog and reconcile owner routing",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
-        handler: "post_model_catalog_sync",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PUT",
-        path: Some("/api/v4/model-routing/credentials/{credential_id}/secret"),
-        rule: "/api/v4/model-routing/credentials/<credential_id>/secret",
-        operation_id: Some("api_v1_providers_v4_replace_credential_secret_16_put"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Replace one encrypted credential secret",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "replace_credential_secret",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/model-routing/credentials/{credential_id}/secret/reveal"),
-        rule: "/api/v4/model-routing/credentials/<credential_id>/secret/reveal",
-        operation_id: Some("api_v1_providers_v4_reveal_credential_secret_17_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Reveal one credential secret plaintext (audited)",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "reveal_credential_secret",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/model-routing/migration/commit"),
-        rule: "/api/v4/model-routing/migration/commit",
-        operation_id: Some("api_v1_providers_v4_migration_commit_route_19_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Validate and atomically activate model-routing v2",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "migration_commit_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/model-routing/migration/plan"),
-        rule: "/api/v4/model-routing/migration/plan",
-        operation_id: Some("api_v1_providers_v4_migration_plan_route_18_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Build a redacted one-way model-routing migration plan",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "migration_plan_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/accounts"),
-        rule: "/api/v4/oauth/accounts",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_inventory_13_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List one subscription’s accounts",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_accounts_inventory",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/accounts/commands"),
-        rule: "/api/v4/oauth/accounts/commands",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_command_16_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Manage a subscription account or authorization flow",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_accounts_command",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/accounts/flows/{flow_id}"),
-        rule: "/api/v4/oauth/accounts/flows/<flow_id>",
-        operation_id: Some("api_v1_oauth_v4_oauth_accounts_flow_17_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Read an exact subscription authorization flow",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_accounts_flow",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/antigravity"),
-        rule: "/api/v4/oauth/antigravity",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_status_6_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check the local Antigravity CLI session",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/antigravity"),
-        rule: "/api/v4/oauth/antigravity",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_prompt_7_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Send a text prompt to the local Antigravity agent",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_prompt",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/antigravity/install"),
-        rule: "/api/v4/oauth/antigravity/install",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_install_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Install the official Antigravity CLI on the Tofu host",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_install",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/opencode"),
-        rule: "/api/v4/oauth/opencode",
-        operation_id: Some("api_v1_oauth_v4_oauth_opencode_status_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Check the local OpenCode CLI and its ACP model catalog",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_opencode_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/opencode/install"),
-        rule: "/api/v4/oauth/opencode/install",
-        operation_id: Some("api_v1_oauth_v4_oauth_opencode_install_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Install the official OpenCode CLI on the Tofu host",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_opencode_install",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/antigravity/login"),
-        rule: "/api/v4/oauth/antigravity/login",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_login_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start personal Google sign-in through the local Antigravity CLI",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/antigravity/logout"),
-        rule: "/api/v4/oauth/antigravity/logout",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_logout_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Sign out of the local Antigravity account",
-        tags: &["subscriptions"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_logout",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/antigravity/verify"),
-        rule: "/api/v4/oauth/antigravity/verify",
-        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_verify_8_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Verify and record the Antigravity subscription account",
-        tags: &["subscriptions"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_antigravity_verify",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/device-login"),
-        rule: "/api/v4/oauth/device-login",
-        operation_id: Some("api_v1_oauth_v4_oauth_device_login_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start a device-authorization login flow (Codex, Kimi Code)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_device_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/device-login"),
-        rule: "/api/v4/oauth/device-login",
-        operation_id: Some("api_v1_oauth_v4_oauth_device_login_2_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start a device-authorization login flow (Codex, Kimi Code)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_device_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/egress-agent"),
-        rule: "/api/v4/oauth/egress-agent",
-        operation_id: Some("api_v1_oauth_v4_oauth_egress_agent_get_4_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Egress agent pin state + online agents",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_egress_agent_get",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/egress-agent"),
-        rule: "/api/v4/oauth/egress-agent",
-        operation_id: Some("api_v1_oauth_v4_oauth_egress_agent_set_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Pin the desktop egress agent for this user",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_egress_agent_set",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/oauth/reset-offer/consume"),
-        rule: "/api/v4/oauth/reset-offer/consume",
-        operation_id: Some("api_v1_oauth_v4_oauth_reset_offer_consume_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Redeem one earned Codex usage-limit reset",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_reset_offer_consume",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/status"),
-        rule: "/api/v4/oauth/status",
-        operation_id: Some("api_v1_oauth_v4_oauth_status_0_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "OAuth login status (per provider)",
-        tags: &["capabilities"],
-        scope: Some(""),
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/subscriptions"),
-        rule: "/api/v4/oauth/subscriptions",
-        operation_id: Some("api_v1_oauth_v4_oauth_subscription_directory_12_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List every subscription with account and connection status",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_subscription_directory",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/test"),
-        rule: "/api/v4/oauth/test",
-        operation_id: Some("api_v1_oauth_v4_oauth_test_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Test server-side OAuth endpoint reachability (admin)",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth.rs",
-        handler: "oauth_test",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_ext.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_device.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/usage"),
-        rule: "/api/v4/oauth/usage",
-        operation_id: Some("api_v1_oauth_v4_oauth_subscription_usage_14_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Local subscription usage record per login",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_subscription_usage",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/oauth/usage/quotas"),
-        rule: "/api/v4/oauth/usage/quotas",
-        operation_id: Some("api_v1_oauth_v4_oauth_subscription_plan_quotas_15_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Provider-reported plan quota meters",
-        tags: &["capabilities"],
-        scope: Some("admin"),
-        public: Some(false),
-        required_scopes: Some(&["admin"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-        handler: "register_accounts.<locals>.oauth_subscription_plan_quotas",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/quota.rs",
-            "packages/tofu-front-rs/host/src/routes/oauth_accounts/usage.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/pricing"),
-        rule: "/api/v4/pricing",
-        operation_id: Some("api_v1_common_v4_pricing_data_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_common_v4.pricing_data_2",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
-        handler: "pricing_data",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/pages.rs",
-            "packages/tofu-front-rs/host/src/routes/non_v4.rs",
-            "packages/tofu-front-rs/host/src/routes/meta.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/pricing/data"),
-        rule: "/api/v4/pricing/data",
-        operation_id: Some("api_v1_common_v4_pricing_data_1_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_common_v4.pricing_data_1",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
-        handler: "pricing_data",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/pages.rs",
-            "packages/tofu-front-rs/host/src/routes/non_v4.rs",
-            "packages/tofu-front-rs/host/src/routes/meta.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/pricing/refresh"),
-        rule: "/api/v4/pricing/refresh",
-        operation_id: Some("api_v1_common_v4_pricing_refresh_3_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "api_v1_common_v4.pricing_refresh_3",
-        tags: &["v4"],
-        scope: None,
-        public: Some(false),
-        required_scopes: None,
-        bridge: false,
-        documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/pages.rs",
-        handler: "pricing_refresh",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/pages.rs",
-            "packages/tofu-front-rs/host/src/routes/non_v4.rs",
-            "packages/tofu-front-rs/host/src/routes/meta.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/providers"),
-        rule: "/api/v4/providers",
-        operation_id: Some("api_v1_providers_v4_list_providers_route_2_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List service providers and owner access pools",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "list_providers_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers"),
-        rule: "/api/v4/providers",
-        operation_id: Some("api_v1_providers_v4_create_provider_route_11_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Create one ProviderAccess aggregate",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "create_provider_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "DELETE",
-        path: Some("/api/v4/providers/{provider_id}"),
-        rule: "/api/v4/providers/<provider_id>",
-        operation_id: Some("api_v1_providers_v4_delete_provider_route_14_delete"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Delete one ProviderAccess aggregate",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "delete_provider_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/providers/{provider_id}"),
-        rule: "/api/v4/providers/<provider_id>",
-        operation_id: Some("api_v1_providers_v4_get_provider_route_12_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Get one ProviderAccess aggregate",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "get_provider_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "PATCH",
-        path: Some("/api/v4/providers/{provider_id}"),
-        rule: "/api/v4/providers/<provider_id>",
-        operation_id: Some("api_v1_providers_v4_update_provider_route_13_patch"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "CAS replace one ProviderAccess aggregate",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "update_provider_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/{provider_id}/listed-models/import"),
-        rule: "/api/v4/providers/<provider_id>/listed-models/import",
-        operation_id: Some("api_v1_providers_v4_import_listed_provider_models_route_15_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Add every model the provider's authenticated /models lists",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "import_listed_provider_models_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/{provider_id}/probe-cells/start"),
-        rule: "/api/v4/providers/<provider_id>/probe-cells/start",
-        operation_id: Some("api_v1_providers_v4_probe_provider_cells_start_6_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Start or resume a per-(credential × wire id) reachability probe",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "probe_provider_cells_start",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/providers/{provider_id}/probe-cells/status"),
-        rule: "/api/v4/providers/<provider_id>/probe-cells/status",
-        operation_id: Some("api_v1_providers_v4_probe_provider_cells_status_7_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Poll a provider's access-matrix probe progress",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "probe_provider_cells_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/providers/catpaw/local-import"),
-        rule: "/api/v4/providers/catpaw/local-import",
-        operation_id: Some("api_v1_providers_v4_catpaw_local_import_status_8_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "CatPaw local-import availability (no secret returned)",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "catpaw_local_import_status",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/catpaw/local-import"),
-        rule: "/api/v4/providers/catpaw/local-import",
-        operation_id: Some("api_v1_providers_v4_catpaw_local_import_apply_10_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Import the local CatPaw CLI credential into model routing",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "catpaw_local_import_apply",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/catpaw/local-import/login"),
-        rule: "/api/v4/providers/catpaw/local-import/login",
-        operation_id: Some("api_v1_providers_v4_catpaw_local_import_login_9_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Kick the CatPaw CLI interactive login and return its SSO link",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "catpaw_local_import_login",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/probe"),
-        rule: "/api/v4/providers/probe",
-        operation_id: Some("api_v1_providers_v4_probe_provider_route_5_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Probe an OpenAI-compatible endpoint and compile a v2 ProviderAccess draft",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "probe_provider_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "GET",
-        path: Some("/api/v4/providers/templates"),
-        rule: "/api/v4/providers/templates",
-        operation_id: Some("api_v1_providers_v4_list_provider_templates_route_3_get"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "List provider onboarding recipes",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "list_provider_templates_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
-    RouteRegistration {
-        method: "POST",
-        path: Some("/api/v4/providers/templates/compile"),
-        rule: "/api/v4/providers/templates/compile",
-        operation_id: Some("api_v1_providers_v4_compile_provider_template_route_4_post"),
-        transport: Transport::Http,
-        response_contract: Some("tofu.api/v4"),
-        raw_success: false,
-        summary: "Compile a provider recipe into a v2 access draft",
-        tags: &["providers"],
-        scope: Some("providers"),
-        public: Some(false),
-        required_scopes: Some(&["providers"]),
-        bridge: false,
-        documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/providers.rs",
-        handler: "compile_provider_template_route",
-        native_owner: &[
-            "packages/tofu-front-rs/host/src/routes/providers.rs",
-            "packages/tofu-front-rs/host/src/routes/providers_ext.rs",
-        ],
-    },
+    route("GET", "/api/oauth/callback", Authenticated)
+        .operation("oauth_oauth_callback_get")
+        .describe(&["legacy"], "oauth.oauth_callback")
+        .undocumented()
+        .handler(OAUTH, "oauth_callback"),
+    route("POST", "/api/oauth/callback", Authenticated)
+        .operation("oauth_oauth_callback_post")
+        .describe(&["legacy"], "oauth.oauth_callback")
+        .undocumented()
+        .handler(OAUTH, "oauth_callback"),
+    route("GET", "/api/oauth/login", Authenticated)
+        .operation("oauth_oauth_login_get")
+        .describe(&["legacy"], "oauth.oauth_login")
+        .undocumented()
+        .handler(OAUTH, "oauth_login"),
+    route("POST", "/api/oauth/login", Authenticated)
+        .operation("oauth_oauth_login_post")
+        .describe(&["legacy"], "oauth.oauth_login")
+        .undocumented()
+        .handler(OAUTH, "oauth_login"),
+    route("GET", "/api/oauth/logout", Authenticated)
+        .operation("oauth_oauth_logout_get")
+        .describe(&["legacy"], "oauth.oauth_logout")
+        .undocumented()
+        .handler(OAUTH, "oauth_logout"),
+    route("POST", "/api/oauth/logout", Authenticated)
+        .operation("oauth_oauth_logout_post")
+        .describe(&["legacy"], "oauth.oauth_logout")
+        .undocumented()
+        .handler(OAUTH, "oauth_logout"),
+    route("POST", "/api/oauth/store-token", Authenticated)
+        .operation("oauth_oauth_store_token_post")
+        .describe(&["legacy"], "oauth.oauth_store_token")
+        .undocumented()
+        .handler(OAUTH, "oauth_store_token"),
+    v4("GET", "/api/v4/auth-sources", Authenticated)
+        .operation("api_v1_auth_sources_v4_list_auth_sources_0_get")
+        .describe(&["capabilities"], "List authenticated-fetch sources")
+        .handler(AUTH_SOURCES, "list_auth_sources"),
+    v4("POST", "/api/v4/auth-sources", Authenticated)
+        .operation("api_v1_auth_sources_v4_upsert_auth_source_1_post")
+        .describe(
+            &["capabilities"],
+            "Create or update an authenticated-fetch source",
+        )
+        .handler(AUTH_SOURCES, "upsert_auth_source"),
+    v4("DELETE", "/api/v4/auth-sources/<domain>", Authenticated)
+        .operation("api_v1_auth_sources_v4_delete_auth_source_4_delete")
+        .openapi_path("/api/v4/auth-sources/{domain}")
+        .describe(&["capabilities"], "Delete an authenticated-fetch source")
+        .handler(AUTH_SOURCES, "delete_auth_source"),
+    v4(
+        "GET",
+        "/api/v4/auth-sources/<domain>/live-session",
+        Authenticated,
+    )
+    .operation("api_v1_auth_sources_v4_auth_source_live_session_3_get")
+    .openapi_path("/api/v4/auth-sources/{domain}/live-session")
+    .describe(
+        &["capabilities"],
+        "Probe the user's real browser for a live login on this domain",
+    )
+    .handler(AUTH_SOURCES, "auth_source_live_session"),
+    v4("POST", "/api/v4/auth-sources/<domain>/login", Authenticated)
+        .operation("api_v1_auth_sources_v4_interactive_login_5_post")
+        .openapi_path("/api/v4/auth-sources/{domain}/login")
+        .describe(
+            &["capabilities"],
+            "Interactive login to auto-capture cookies (headful browser)",
+        )
+        .handler(AUTH_SOURCES, "interactive_login"),
+    v4(
+        "POST",
+        "/api/v4/auth-sources/<domain>/toggle",
+        Authenticated,
+    )
+    .operation("api_v1_auth_sources_v4_toggle_auth_source_2_post")
+    .openapi_path("/api/v4/auth-sources/{domain}/toggle")
+    .describe(
+        &["capabilities"],
+        "Enable/disable an authenticated-fetch source",
+    )
+    .handler(AUTH_SOURCES, "toggle_auth_source"),
+    v4("POST", "/api/v4/billing/checkout", Authenticated)
+        .operation("api_v1_billing_v4_create_checkout_route_11_post")
+        .describe(&["billing"], "Create a checkout session")
+        .handler(BILLING, "create_checkout_route"),
+    v4("POST", "/api/v4/billing/debit", Require(&["admin"]))
+        .operation("api_v1_billing_v4_debit_route_6_post")
+        .describe(&["billing"], "Admin: debit credits")
+        .handler(BILLING, "debit_route"),
+    v4("POST", "/api/v4/billing/deposit", Require(&["admin"]))
+        .operation("api_v1_billing_v4_deposit_route_5_post")
+        .describe(&["billing"], "Admin: deposit credits")
+        .handler(BILLING, "deposit_route"),
+    v4("GET", "/api/v4/billing/ledger", Authenticated)
+        .operation("api_v1_billing_v4_get_ledger_route_3_get")
+        .describe(&["billing"], "Read ledger entries")
+        .handler(BILLING, "get_ledger_route"),
+    v4("GET", "/api/v4/billing/payments", Authenticated)
+        .operation("api_v1_billing_v4_list_payments_route_12_get")
+        .describe(&["billing"], "List payments")
+        .handler(BILLING, "list_payments_route"),
+    v4("GET", "/api/v4/billing/pricing", Public)
+        .operation("api_v1_billing_v4_get_pricing_0_get")
+        .describe(&["billing"], "Public price table")
+        .handler(BILLING, "get_pricing"),
+    v4("PUT", "/api/v4/billing/pricing", Require(&["admin"]))
+        .operation("api_v1_billing_v4_put_pricing_route_1_put")
+        .describe(&["billing"], "Admin: set the relay margin")
+        .handler(BILLING, "put_pricing_route"),
+    v4("POST", "/api/v4/billing/redeem", Authenticated)
+        .operation("api_v1_billing_v4_redeem_route_4_post")
+        .describe(&["billing"], "Redeem a top-up code")
+        .handler(BILLING, "redeem_route"),
+    v4("GET", "/api/v4/billing/redeem-codes", Require(&["admin"]))
+        .operation("api_v1_billing_v4_list_codes_route_8_get")
+        .describe(&["billing"], "Admin: list redemption codes")
+        .handler(BILLING, "list_codes_route"),
+    v4("POST", "/api/v4/billing/redeem-codes", Require(&["admin"]))
+        .operation("api_v1_billing_v4_mint_codes_route_7_post")
+        .describe(&["billing"], "Admin: mint redemption codes")
+        .handler(BILLING, "mint_codes_route"),
+    v4("GET", "/api/v4/billing/wallet", Authenticated)
+        .operation("api_v1_billing_v4_get_wallet_route_2_get")
+        .describe(&["billing"], "Read wallet balance")
+        .handler(BILLING, "get_wallet_route"),
+    v4("POST", "/api/v4/billing/webhooks/alipay", Public)
+        .operation("api_v1_billing_v4_alipay_notify_route_10_post")
+        .describe(&["billing"], "Alipay async-notify receiver")
+        .handler(BILLING, "alipay_notify_route"),
+    v4("POST", "/api/v4/billing/webhooks/stripe", Public)
+        .operation("api_v1_billing_v4_stripe_webhook_route_9_post")
+        .describe(&["billing"], "Stripe webhook receiver")
+        .handler(BILLING, "stripe_webhook_route"),
+    v4("GET", "/api/v4/cost-experiments/report", Authenticated)
+        .operation("api_v1_config_v4_cost_experiment_report_2_get")
+        .describe(&["v4"], "api_v1_config_v4.cost_experiment_report_2")
+        .undocumented()
+        .handler(CONFIG_SURFACE, "cost_experiment_report"),
+    v4("GET", "/api/v4/experiments/capabilities", Authenticated)
+        .operation("api_v1_config_v4_experiment_capabilities_1_get")
+        .describe(&["v4"], "api_v1_config_v4.experiment_capabilities_1")
+        .undocumented()
+        .handler(CONFIG_SURFACE, "experiment_capabilities"),
+    v4("DELETE", "/api/v4/licensing/activate", Require(&[]))
+        .operation("licensing_deactivate")
+        .describe(&["licensing"], "Deactivate the current license")
+        .handler(LICENSING, "handle_deactivate"),
+    v4("POST", "/api/v4/licensing/activate", Require(&[]))
+        .operation("licensing_activate")
+        .describe(&["licensing"], "Activate a license")
+        .handler(LICENSING, "handle_activate"),
+    v4(
+        "POST",
+        "/api/v4/licensing/admin/init-key",
+        Require(&["admin"]),
+    )
+    .operation("licensing_admin_init_key")
+    .describe(&["licensing"], "Initialize the license issuer key")
+    .handler(LICENSING, "handle_admin_init_key"),
+    v4("POST", "/api/v4/licensing/admin/mint", Require(&["admin"]))
+        .operation("licensing_admin_mint")
+        .describe(&["licensing"], "Issue licenses")
+        .handler(LICENSING, "handle_admin_mint"),
+    v4(
+        "GET",
+        "/api/v4/licensing/admin/overview",
+        Require(&["admin"]),
+    )
+    .operation("licensing_admin_overview")
+    .describe(&["licensing"], "Read the licensing administration overview")
+    .handler(LICENSING, "handle_admin_overview"),
+    v4(
+        "POST",
+        "/api/v4/licensing/admin/revoke",
+        Require(&["admin"]),
+    )
+    .operation("licensing_admin_revoke")
+    .describe(&["licensing"], "Revoke a license")
+    .handler(LICENSING, "handle_admin_set_revoked"),
+    v4(
+        "POST",
+        "/api/v4/licensing/admin/unrevoke",
+        Require(&["admin"]),
+    )
+    .operation("licensing_admin_unrevoke")
+    .describe(&["licensing"], "Remove a license revocation")
+    .handler(LICENSING, "handle_admin_set_revoked"),
+    v4("GET", "/api/v4/licensing/certificate", Require(&[]))
+        .operation("licensing_certificate")
+        .describe(&["licensing"], "Read the studio certificate")
+        .handler(LICENSING, "handle_certificate"),
+    v4("GET", "/api/v4/licensing/check", Require(&[]))
+        .operation("licensing_check")
+        .describe(&["licensing"], "Check access to a licensed feature")
+        .handler(LICENSING, "handle_check"),
+    v4("DELETE", "/api/v4/licensing/devices", Require(&[]))
+        .operation("licensing_revoke_device")
+        .describe(&["licensing"], "Revoke a device")
+        .handler(LICENSING, "handle_revoke_device"),
+    v4("GET", "/api/v4/licensing/devices", Require(&[]))
+        .operation("licensing_list_devices")
+        .describe(&["licensing"], "List registered devices")
+        .handler(LICENSING, "handle_list_devices"),
+    v4("POST", "/api/v4/licensing/devices", Require(&[]))
+        .operation("licensing_register_device")
+        .describe(&["licensing"], "Register a device")
+        .handler(LICENSING, "handle_register_device"),
+    v4("POST", "/api/v4/licensing/export-gate", Require(&[]))
+        .operation("licensing_export_gate")
+        .describe(&["licensing"], "Evaluate and record a licensed export")
+        .handler(LICENSING, "handle_export_gate"),
+    v4("GET", "/api/v4/licensing/ledger", Require(&[]))
+        .operation("licensing_ledger")
+        .describe(&["licensing"], "Read the deliverable ledger")
+        .handler(LICENSING, "handle_ledger"),
+    v4("GET", "/api/v4/licensing/status", Require(&[]))
+        .operation("licensing_status")
+        .describe(&["licensing"], "Read the current license")
+        .handler(LICENSING, "handle_status"),
+    v4("GET", "/api/v4/model-routing", Require(&["providers"]))
+        .operation("api_v1_providers_v4_get_model_routing_0_get")
+        .describe(&["providers"], "Get the owner model-routing v2 authority")
+        .handler(PROVIDERS, "get_model_routing"),
+    v4("PUT", "/api/v4/model-routing", Require(&["providers"]))
+        .operation("api_v1_providers_v4_put_model_routing_1_put")
+        .describe(
+            &["providers"],
+            "CAS replace the owner model-routing v2 authority",
+        )
+        .handler(PROVIDERS, "put_model_routing"),
+    v4(
+        "GET",
+        "/api/v4/model-routing/catalog/status",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_model_catalog_status_get")
+    .describe(
+        &["providers"],
+        "Inspect active cloud model catalog hot-update status",
+    )
+    .handler(
+        MODEL_CATALOG_SYNC_WITH_MODEL_ROUTING,
+        "get_model_catalog_status",
+    ),
+    v4(
+        "POST",
+        "/api/v4/model-routing/catalog/sync",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_model_catalog_sync_post")
+    .describe(
+        &["providers"],
+        "Hot-update signed cloud model catalog and reconcile owner routing",
+    )
+    .handler(
+        MODEL_CATALOG_SYNC_WITH_PROVIDERS_EXT,
+        "post_model_catalog_sync",
+    ),
+    v4(
+        "PUT",
+        "/api/v4/model-routing/credentials/<credential_id>/secret",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_replace_credential_secret_16_put")
+    .openapi_path("/api/v4/model-routing/credentials/{credential_id}/secret")
+    .describe(&["providers"], "Replace one encrypted credential secret")
+    .handler(PROVIDERS, "replace_credential_secret"),
+    v4(
+        "POST",
+        "/api/v4/model-routing/credentials/<credential_id>/secret/reveal",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_reveal_credential_secret_17_post")
+    .openapi_path("/api/v4/model-routing/credentials/{credential_id}/secret/reveal")
+    .describe(
+        &["providers"],
+        "Reveal one credential secret plaintext (audited)",
+    )
+    .handler(PROVIDERS, "reveal_credential_secret"),
+    v4(
+        "POST",
+        "/api/v4/model-routing/migration/commit",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_migration_commit_route_19_post")
+    .describe(
+        &["providers"],
+        "Validate and atomically activate model-routing v2",
+    )
+    .handler(PROVIDERS, "migration_commit_route"),
+    v4(
+        "POST",
+        "/api/v4/model-routing/migration/plan",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_migration_plan_route_18_post")
+    .describe(
+        &["providers"],
+        "Build a redacted one-way model-routing migration plan",
+    )
+    .handler(PROVIDERS, "migration_plan_route"),
+    v4("GET", "/api/v4/oauth/accounts", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_accounts_inventory_13_get")
+        .describe(&["capabilities"], "List one subscription’s accounts")
+        .handler(
+            OAUTH_ACCOUNTS,
+            "register_accounts.<locals>.oauth_accounts_inventory",
+        ),
+    v4(
+        "POST",
+        "/api/v4/oauth/accounts/commands",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_accounts_command_16_post")
+    .describe(
+        &["capabilities"],
+        "Manage a subscription account or authorization flow",
+    )
+    .handler(
+        OAUTH_ACCOUNTS,
+        "register_accounts.<locals>.oauth_accounts_command",
+    ),
+    v4(
+        "GET",
+        "/api/v4/oauth/accounts/flows/<flow_id>",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_accounts_flow_17_get")
+    .openapi_path("/api/v4/oauth/accounts/flows/{flow_id}")
+    .describe(
+        &["capabilities"],
+        "Read an exact subscription authorization flow",
+    )
+    .handler(
+        OAUTH_ACCOUNTS,
+        "register_accounts.<locals>.oauth_accounts_flow",
+    ),
+    v4("GET", "/api/v4/oauth/antigravity", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_antigravity_status_6_get")
+        .describe(&["capabilities"], "Check the local Antigravity CLI session")
+        .handler(OAUTH, "oauth_antigravity_status"),
+    v4("POST", "/api/v4/oauth/antigravity", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_antigravity_prompt_7_post")
+        .describe(
+            &["capabilities"],
+            "Send a text prompt to the local Antigravity agent",
+        )
+        .handler(OAUTH, "oauth_antigravity_prompt"),
+    v4(
+        "POST",
+        "/api/v4/oauth/antigravity/install",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_antigravity_install_11_post")
+    .describe(
+        &["capabilities"],
+        "Install the official Antigravity CLI on the Tofu host",
+    )
+    .handler(OAUTH, "oauth_antigravity_install"),
+    v4("GET", "/api/v4/oauth/opencode", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_opencode_status_get")
+        .describe(
+            &["capabilities"],
+            "Check the local OpenCode CLI and its ACP model catalog",
+        )
+        .handler(OAUTH, "oauth_opencode_status"),
+    v4(
+        "POST",
+        "/api/v4/oauth/opencode/install",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_opencode_install_post")
+    .describe(
+        &["capabilities"],
+        "Install the official OpenCode CLI on the Tofu host",
+    )
+    .handler(OAUTH, "oauth_opencode_install"),
+    v4(
+        "POST",
+        "/api/v4/oauth/antigravity/login",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_antigravity_login_10_post")
+    .describe(
+        &["capabilities"],
+        "Start personal Google sign-in through the local Antigravity CLI",
+    )
+    .handler(OAUTH, "oauth_antigravity_login"),
+    v4(
+        "POST",
+        "/api/v4/oauth/antigravity/logout",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_antigravity_logout_9_post")
+    .describe(
+        &["subscriptions"],
+        "Sign out of the local Antigravity account",
+    )
+    .handler(OAUTH, "oauth_antigravity_logout"),
+    v4(
+        "POST",
+        "/api/v4/oauth/antigravity/verify",
+        Require(&["admin"]),
+    )
+    .operation("api_v1_oauth_v4_oauth_antigravity_verify_8_post")
+    .describe(
+        &["subscriptions"],
+        "Verify and record the Antigravity subscription account",
+    )
+    .handler(OAUTH, "oauth_antigravity_verify"),
+    v4("GET", "/api/v4/oauth/device-login", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_device_login_2_get")
+        .describe(
+            &["capabilities"],
+            "Start a device-authorization login flow (Codex, Kimi Code)",
+        )
+        .handler(OAUTH, "oauth_device_login"),
+    v4("POST", "/api/v4/oauth/device-login", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_device_login_2_post")
+        .describe(
+            &["capabilities"],
+            "Start a device-authorization login flow (Codex, Kimi Code)",
+        )
+        .handler(OAUTH, "oauth_device_login"),
+    v4("GET", "/api/v4/oauth/egress-agent", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_egress_agent_get_4_get")
+        .describe(&["capabilities"], "Egress agent pin state + online agents")
+        .handler(OAUTH, "oauth_egress_agent_get"),
+    v4("POST", "/api/v4/oauth/egress-agent", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_egress_agent_set_5_post")
+        .describe(
+            &["capabilities"],
+            "Pin the desktop egress agent for this user",
+        )
+        .handler(OAUTH, "oauth_egress_agent_set"),
+    v4("POST", "/api/v4/oauth/reset-offer/consume", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_reset_offer_consume_3_post")
+        .describe(
+            &["capabilities"],
+            "Redeem one earned Codex usage-limit reset",
+        )
+        .handler(OAUTH, "oauth_reset_offer_consume"),
+    v4("GET", "/api/v4/oauth/status", Authenticated)
+        .operation("api_v1_oauth_v4_oauth_status_0_get")
+        .describe(&["capabilities"], "OAuth login status (per provider)")
+        .handler(OAUTH, "oauth_status"),
+    v4("GET", "/api/v4/oauth/subscriptions", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_subscription_directory_12_get")
+        .describe(
+            &["capabilities"],
+            "List every subscription with account and connection status",
+        )
+        .handler(
+            OAUTH_ACCOUNTS,
+            "register_accounts.<locals>.oauth_subscription_directory",
+        ),
+    v4("GET", "/api/v4/oauth/test", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_test_1_get")
+        .describe(
+            &["capabilities"],
+            "Test server-side OAuth endpoint reachability (admin)",
+        )
+        .handler(OAUTH, "oauth_test"),
+    v4("GET", "/api/v4/oauth/usage", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_subscription_usage_14_get")
+        .describe(
+            &["capabilities"],
+            "Local subscription usage record per login",
+        )
+        .handler(
+            OAUTH_ACCOUNTS,
+            "register_accounts.<locals>.oauth_subscription_usage",
+        ),
+    v4("GET", "/api/v4/oauth/usage/quotas", Require(&["admin"]))
+        .operation("api_v1_oauth_v4_oauth_subscription_plan_quotas_15_get")
+        .describe(&["capabilities"], "Provider-reported plan quota meters")
+        .handler(
+            OAUTH_ACCOUNTS,
+            "register_accounts.<locals>.oauth_subscription_plan_quotas",
+        ),
+    v4("GET", "/api/v4/pricing", Authenticated)
+        .operation("api_v1_common_v4_pricing_data_2_get")
+        .describe(&["v4"], "api_v1_common_v4.pricing_data_2")
+        .undocumented()
+        .handler(PAGES, "pricing_data"),
+    v4("GET", "/api/v4/pricing/data", Authenticated)
+        .operation("api_v1_common_v4_pricing_data_1_get")
+        .describe(&["v4"], "api_v1_common_v4.pricing_data_1")
+        .undocumented()
+        .handler(PAGES, "pricing_data"),
+    v4("POST", "/api/v4/pricing/refresh", Authenticated)
+        .operation("api_v1_common_v4_pricing_refresh_3_post")
+        .describe(&["v4"], "api_v1_common_v4.pricing_refresh_3")
+        .undocumented()
+        .handler(PAGES, "pricing_refresh"),
+    v4("GET", "/api/v4/providers", Require(&["providers"]))
+        .operation("api_v1_providers_v4_list_providers_route_2_get")
+        .describe(
+            &["providers"],
+            "List service providers and owner access pools",
+        )
+        .handler(PROVIDERS, "list_providers_route"),
+    v4("POST", "/api/v4/providers", Require(&["providers"]))
+        .operation("api_v1_providers_v4_create_provider_route_11_post")
+        .describe(&["providers"], "Create one ProviderAccess aggregate")
+        .handler(PROVIDERS, "create_provider_route"),
+    v4(
+        "DELETE",
+        "/api/v4/providers/<provider_id>",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_delete_provider_route_14_delete")
+    .openapi_path("/api/v4/providers/{provider_id}")
+    .describe(&["providers"], "Delete one ProviderAccess aggregate")
+    .handler(PROVIDERS, "delete_provider_route"),
+    v4(
+        "GET",
+        "/api/v4/providers/<provider_id>",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_get_provider_route_12_get")
+    .openapi_path("/api/v4/providers/{provider_id}")
+    .describe(&["providers"], "Get one ProviderAccess aggregate")
+    .handler(PROVIDERS, "get_provider_route"),
+    v4(
+        "PATCH",
+        "/api/v4/providers/<provider_id>",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_update_provider_route_13_patch")
+    .openapi_path("/api/v4/providers/{provider_id}")
+    .describe(&["providers"], "CAS replace one ProviderAccess aggregate")
+    .handler(PROVIDERS, "update_provider_route"),
+    v4(
+        "POST",
+        "/api/v4/providers/<provider_id>/listed-models/import",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_import_listed_provider_models_route_15_post")
+    .openapi_path("/api/v4/providers/{provider_id}/listed-models/import")
+    .describe(
+        &["providers"],
+        "Add every model the provider's authenticated /models lists",
+    )
+    .handler(PROVIDERS, "import_listed_provider_models_route"),
+    v4(
+        "POST",
+        "/api/v4/providers/<provider_id>/probe-cells/start",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_probe_provider_cells_start_6_post")
+    .openapi_path("/api/v4/providers/{provider_id}/probe-cells/start")
+    .describe(
+        &["providers"],
+        "Start or resume a per-(credential × wire id) reachability probe",
+    )
+    .handler(PROVIDERS, "probe_provider_cells_start"),
+    v4(
+        "GET",
+        "/api/v4/providers/<provider_id>/probe-cells/status",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_probe_provider_cells_status_7_get")
+    .openapi_path("/api/v4/providers/{provider_id}/probe-cells/status")
+    .describe(
+        &["providers"],
+        "Poll a provider's access-matrix probe progress",
+    )
+    .handler(PROVIDERS, "probe_provider_cells_status"),
+    v4(
+        "GET",
+        "/api/v4/providers/catpaw/local-import",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_catpaw_local_import_status_8_get")
+    .describe(
+        &["providers"],
+        "CatPaw local-import availability (no secret returned)",
+    )
+    .handler(PROVIDERS, "catpaw_local_import_status"),
+    v4(
+        "POST",
+        "/api/v4/providers/catpaw/local-import",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_catpaw_local_import_apply_10_post")
+    .describe(
+        &["providers"],
+        "Import the local CatPaw CLI credential into model routing",
+    )
+    .handler(PROVIDERS, "catpaw_local_import_apply"),
+    v4(
+        "POST",
+        "/api/v4/providers/catpaw/local-import/login",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_catpaw_local_import_login_9_post")
+    .describe(
+        &["providers"],
+        "Kick the CatPaw CLI interactive login and return its SSO link",
+    )
+    .handler(PROVIDERS, "catpaw_local_import_login"),
+    v4("POST", "/api/v4/providers/probe", Require(&["providers"]))
+        .operation("api_v1_providers_v4_probe_provider_route_5_post")
+        .describe(
+            &["providers"],
+            "Probe an OpenAI-compatible endpoint and compile a v2 ProviderAccess draft",
+        )
+        .handler(PROVIDERS, "probe_provider_route"),
+    v4(
+        "GET",
+        "/api/v4/providers/templates",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_list_provider_templates_route_3_get")
+    .describe(&["providers"], "List provider onboarding recipes")
+    .handler(PROVIDERS, "list_provider_templates_route"),
+    v4(
+        "POST",
+        "/api/v4/providers/templates/compile",
+        Require(&["providers"]),
+    )
+    .operation("api_v1_providers_v4_compile_provider_template_route_4_post")
+    .describe(
+        &["providers"],
+        "Compile a provider recipe into a v2 access draft",
+    )
+    .handler(PROVIDERS, "compile_provider_template_route"),
 ];

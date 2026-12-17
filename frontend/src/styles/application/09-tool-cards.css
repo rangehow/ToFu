@@ -69,6 +69,22 @@
 .ptool-coord-nested { display: flex; flex-direction: column; gap: var(--space-1); padding-left: var(--space-3); border-left: 1px solid var(--border-light); }
 .ptool-coord-list { margin: 0; padding-left: var(--space-4); }
 .ptool-coord-section { display: flex; flex-direction: column; gap: var(--space-1); }
+.ptool-paper-plan {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+}
+.ptool-paper-plan dt { color: var(--text-secondary); }
+.ptool-paper-plan dd { margin: 0; }
+@media (max-width: 600px) {
+  .ptool-paper-plan { display: block; }
+  .ptool-paper-plan dt {
+    margin-block-start: var(--space-1);
+    font-size: var(--conversation-font-size-caption);
+    font-weight: var(--weight-medium);
+  }
+}
 .ptool-coord-heading {
   margin: 0;
   font-size: var(--conversation-font-size-caption);

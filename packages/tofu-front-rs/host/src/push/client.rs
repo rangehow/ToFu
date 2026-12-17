@@ -220,6 +220,14 @@ impl PushClient {
         }
     }
 
+    /// During a write the socket waits here instead of calling `next`.
+    /// Wake on overflow or shutdown without taking another queued frame.
+    pub(super) async fn disconnected(&self) {
+        while self.is_connected() {
+            self.wake.notified().await;
+        }
+    }
+
     pub fn queued_events(&self) -> usize {
         self.lanes().events.len()
     }

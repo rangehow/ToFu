@@ -132,6 +132,13 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+The task history drawer keeps keyed rows while they remain visible. Large
+scroll jumps used to rebuild every glyph and status badge. During one paint,
+the drawer can reuse departing, non-interactive rows with the same locale,
+status and board badge. It binds fresh text, tooltip, accessible name and
+position before insertion. Rows with deadline badges or explanation actions
+are built for their own task. No detached rows survive in a reuse cache.
+
 ### One progress source (owner decision 2026-11-08)
 
 The board is the single progress source. A report, note or chat message may

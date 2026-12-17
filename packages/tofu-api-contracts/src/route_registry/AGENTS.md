@@ -43,8 +43,12 @@ registration, auth visibility (`public`), required OAuth/API scopes
 
 ## Core data flow
 
-1. Add or edit a `RouteRegistration` in the owning domain file here (and update
-   `contracts/api_v1.yaml` / `../openapi_components.rs` if OpenAPI schemas change).
+1. Use `route` or `v4` in the owning domain. Always pass `Public`,
+   `Authenticated` or `Require(&[...])` and finish with `.handler(...)`.
+   Set `.bridge()` or `.websocket()` explicitly where needed. For published
+   operations use `.operation(...)`, overriding `.openapi_path(...)` for
+   captures. Edit `contracts/api_v1.paths.yaml` and `../openapi_components.rs`
+   when the OpenAPI surface changes.
 2. Run `make contracts` (`packages/tofu-xtask/src/api_v1.rs`) to regenerate
    `../generated_api_v1.rs` (`OPERATIONS`) and `contracts/api_endpoint_index_v1.json`.
 3. `packages/tofu-front-rs/host/src/authz.rs` enforces `public` and
@@ -59,7 +63,7 @@ registration, auth visibility (`public`), required OAuth/API scopes
   route files under `packages/tofu-front-rs/host/src/routes/`.
 - **Never hand-edit `../generated_api_v1.rs`**: always regenerate via
   `make contracts` and verify with `make contracts-check`.
-- **Keep `DOMAIN_SLICES` & `TOTAL_ROUTES` in sync** if adding a new domain file.
+- Add new domains to `DOMAIN_SLICES`. Its total length is computed at compile time.
 
 ## Verification
 

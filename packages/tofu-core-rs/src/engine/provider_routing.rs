@@ -67,16 +67,17 @@ pub enum ProviderDialect {
 
 impl ProviderDialect {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if tofu_model_routing::health::GEMINI_WIRE_PROTOCOLS.contains(&normalized.as_str()) {
+            return Some(Self::Gemini);
+        }
+        match normalized.as_str() {
             "openai" | "openai_chat" | "chat" | "openai_compat" | "openai-compatible"
             | "deepseek" | "openrouter" | "kimi" | "moonshot" | "minimax" | "qwen"
             | "dashscope" | "local" | "local_serve" | "ollama" | "vllm" | "lmstudio" | "groq"
             | "mistral" | "xai" | "doubao" | "glm" | "zhipu" => Some(Self::Chat),
             "openai_responses" | "responses" | "codex" => Some(Self::Responses),
             "anthropic" | "anthropic_messages" | "claude" => Some(Self::Anthropic),
-            "gemini" | "google" | "google_gemini" | "gemini_native" | "vertex_gemini" => {
-                Some(Self::Gemini)
-            }
             _ => None,
         }
     }
@@ -179,15 +180,30 @@ pub struct RouteLookup {
     pub deployment_id: Option<String>,
 }
 
+fn strip_models_resource_prefix(raw: &str) -> Option<&str> {
+    let (head, id) = raw.split_once('/')?;
+    (head.eq_ignore_ascii_case("models")
+        && !id.is_empty()
+        && !id.contains('/')
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric))
+    .then_some(id)
+}
+
 impl RouteLookup {
     pub fn for_model(owner_user_id: u64, model: impl Into<String>) -> Self {
         let raw = model.into();
         let trimmed = raw.trim();
-        let (creator_id, model_id) = match trimmed.split_once('/') {
-            Some((creator, id)) if !creator.is_empty() && !id.is_empty() => {
-                (Some(creator.to_owned()), id.to_owned())
+        let (creator_id, model_id) = if let Some(id) = strip_models_resource_prefix(trimmed) {
+            let inferred =
+                tofu_model_routing::creator_identity::creator_family(id).map(str::to_owned);
+            (inferred, id.to_owned())
+        } else {
+            match trimmed.split_once('/') {
+                Some((creator, id)) if !creator.is_empty() && !id.is_empty() => {
+                    (Some(creator.to_owned()), id.to_owned())
+                }
+                _ => (None, trimmed.to_owned()),
             }
-            _ => (None, trimmed.to_owned()),
         };
         Self {
             owner_user_id,
@@ -1278,14 +1294,32 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     });
                 (model_ref, vec![offering])
             } else {
+                let (effective_creator, effective_model_id) = if let Some(rest) =
+                    strip_models_resource_prefix(&lookup.model_id)
+                {
+                    let inferred = lookup
+                        .creator_id
+                        .as_deref()
+                        .filter(|c| !c.eq_ignore_ascii_case("models"))
+                        .or_else(|| tofu_model_routing::creator_identity::creator_family(rest));
+                    (inferred, rest)
+                } else {
+                    let creator = match lookup.creator_id.as_deref() {
+                        Some(c) if c.eq_ignore_ascii_case("models") => {
+                            tofu_model_routing::creator_identity::creator_family(&lookup.model_id)
+                        }
+                        other => other,
+                    };
+                    (creator, lookup.model_id.as_str())
+                };
                 let matched_models: Vec<&Map<String, Value>> = models
                     .iter()
                     .copied()
                     .filter(|m| {
                         let mid = m.get("model_id").and_then(Value::as_str).unwrap_or("");
                         let cid = m.get("creator_id").and_then(Value::as_str).unwrap_or("");
-                        mid == lookup.model_id
-                            && lookup.creator_id.as_deref().is_none_or(|want| want == cid)
+                        mid == effective_model_id
+                            && effective_creator.is_none_or(|want| want == cid)
                     })
                     .collect();
                 if matched_models.len() > 1 {
@@ -1332,10 +1366,30 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     // directly names a deployment `wire_model_id` or a `pending_identity`
                     // offering's `pending_model_id`.
                     let mut raw_candidates = vec![lookup.model_id.clone()];
-                    if let Some(ref prefix) = lookup.creator_id {
-                        let reconstructed = format!("{prefix}/{}", lookup.model_id);
-                        if reconstructed != lookup.model_id {
+                    if effective_model_id != lookup.model_id {
+                        raw_candidates.push(effective_model_id.to_owned());
+                    }
+                    for prefix in [lookup.creator_id.as_deref(), effective_creator]
+                        .into_iter()
+                        .flatten()
+                    {
+                        let reconstructed = format!("{prefix}/{effective_model_id}");
+                        if !raw_candidates.contains(&reconstructed) {
                             raw_candidates.push(reconstructed);
+                        }
+                    }
+                    if !effective_model_id.contains('/')
+                        && (effective_creator.is_none()
+                            || effective_creator == Some("google")
+                            || lookup
+                                .creator_id
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case("models"))
+                            || effective_model_id != lookup.model_id)
+                    {
+                        let models_prefixed = format!("models/{effective_model_id}");
+                        if !raw_candidates.contains(&models_prefixed) {
+                            raw_candidates.push(models_prefixed);
                         }
                     }
                     let matches_raw = |val: Option<&str>| -> bool {
@@ -1400,6 +1454,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
         let mut saw_revoked = false;
         let mut saw_unsupported_protocol = false;
+        let mut saw_local_cli_protocol = false;
         let mut saw_unsupported_credential_kind = false;
 
         for offering in target_offerings {
@@ -1506,7 +1561,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let Some(dialect) = ProviderDialect::parse(raw_protocol) else {
-                    saw_unsupported_protocol = true;
+                    if raw_protocol.trim().eq_ignore_ascii_case("local_cli") {
+                        saw_local_cli_protocol = true;
+                    } else {
+                        saw_unsupported_protocol = true;
+                    }
                     continue;
                 };
                 let Some(wire_model_id) = deployment.get("wire_model_id").and_then(Value::as_str)
@@ -1631,11 +1690,20 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     ),
                 ));
             }
-            if saw_unsupported_protocol {
+            if saw_local_cli_protocol && !saw_unsupported_protocol {
                 return Err(RouteResolveError::new(
                     RouteResolveErrorKind::UnsupportedProtocol,
                     format!(
-                        "no supported wire protocol (Chat/Responses/Anthropic) for {:?}",
+                        "model {:?} is only configured for a local_cli runtime (no native Chat/Responses/Anthropic/Gemini wire protocol); submit through the local CLI turn path or configure a native API route",
+                        lookup.model_id
+                    ),
+                ));
+            }
+            if saw_unsupported_protocol || saw_local_cli_protocol {
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::UnsupportedProtocol,
+                    format!(
+                        "no supported wire protocol (Chat/Responses/Anthropic/Gemini) for {:?}",
                         lookup.model_id
                     ),
                 ));
@@ -3526,5 +3594,189 @@ mod tests {
         let s2 = cached.get_secret(7, "", "sec-1").unwrap();
         assert_eq!(s1, s2);
         assert_eq!(inner.secret_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn normalizes_models_wire_prefix_against_google_canonical_and_wire_id() {
+        let lookup = RouteLookup::for_model(7, "models/gemini-3-flash-preview");
+        assert_eq!(lookup.creator_id.as_deref(), Some("google"));
+        assert_eq!(lookup.model_id, "gemini-3-flash-preview");
+
+        // Non-Google slug keeps creator unset instead of forcing "google".
+        let custom = RouteLookup::for_model(7, "models/acme-custom-1");
+        assert_eq!(custom.creator_id, None);
+        assert_eq!(custom.model_id, "acme-custom-1");
+
+        let key = test_fernet_key();
+        let secret_ct = seal_secret(
+            "sk-gemini-test-key-1234",
+            7,
+            "sec-gem",
+            &key,
+            [0x22u8; 16],
+            1_700_000_000,
+        )
+        .unwrap();
+        let doc = json!({
+            "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+            "revision": 1,
+            "creators": [{"creator_id": "google", "name": "Google"}],
+            "models": [{
+                "creator_id": "google",
+                "model_id": "gemini-3-flash-preview",
+                "display_name": "Gemini 3 Flash Preview",
+                "capabilities": ["text"],
+                "context_window": 1_000_000
+            }],
+            "revocation_history": [],
+            "providers": [{"provider_id": "openrouter", "name": "OpenRouter", "scope": "public"}],
+            "provider_accesses": [{"provider_access_id": "pa_or", "provider_id": "openrouter", "enabled": true}],
+            "connections": [{
+                "connection_id": "conn_or",
+                "provider_access_id": "pa_or",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "protocol": "gemini",
+                "enabled": true,
+                "priority": 100
+            }],
+            "credentials": [{
+                "credential_id": "cred_or",
+                "provider_access_id": "pa_or",
+                "kind": "api_key",
+                "secret_reference": "sec-gem",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["conn_or"],
+                    "models": [{"creator_id": "google", "model_id": "gemini-3-flash-preview"}]
+                }
+            }],
+            "offerings": [{
+                "offering_id": "off_gem",
+                "provider_access_id": "pa_or",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "google", "model_id": "gemini-3-flash-preview"},
+                "enabled": true,
+                "stale": false,
+                "priority": 10
+            }],
+            "deployments": [{
+                "deployment_id": "dep_gem",
+                "offering_id": "off_gem",
+                "connection_id": "conn_or",
+                "wire_model_id": "google/gemini-3-flash-preview",
+                "priority": 10
+            }]
+        });
+        let store = MockModelRoutingStore::new(
+            7,
+            Some(json!({"revision": 1, "document": doc})),
+            vec![("sec-gem", secret_ct)],
+        );
+        let resolver = StorageProviderResolver::new(store, SecretKeySource::Explicit(key));
+        let route = resolver
+            .resolve(&RouteLookup::for_model(7, "models/gemini-3-flash-preview"))
+            .expect("models/ prefix must resolve against google/gemini-3-flash-preview");
+        assert_eq!(route.creator_id, "google");
+        assert_eq!(route.logical_model_id, "gemini-3-flash-preview");
+        assert_eq!(route.wire_model_id, "google/gemini-3-flash-preview");
+        assert_eq!(route.dialect, ProviderDialect::Gemini);
+    }
+
+    #[test]
+    fn shared_protocol_list_matches_dialect_and_diagnostics_list_gemini_and_local_cli() {
+        for proto in tofu_model_routing::health::SUPPORTED_NATIVE_WIRE_PROTOCOLS {
+            assert!(
+                ProviderDialect::parse(proto).is_some(),
+                "shared protocol {proto:?} must be accepted by ProviderDialect::parse"
+            );
+        }
+        for proto in tofu_model_routing::health::GEMINI_WIRE_PROTOCOLS {
+            assert_eq!(ProviderDialect::parse(proto), Some(ProviderDialect::Gemini));
+        }
+
+        let make_doc = |protocol: &str| {
+            json!({
+                "contract_version": MODEL_ROUTING_CONTRACT_VERSION,
+                "revision": 1,
+                "creators": [{"creator_id": "opencode", "name": "OpenCode"}],
+                "models": [{"creator_id": "opencode", "model_id": "big-pickle"}],
+                "revocation_history": [],
+                "providers": [{"provider_id": "local_cli:opencode", "name": "OpenCode", "scope": "owner"}],
+                "provider_accesses": [{"provider_access_id": "pa_oc", "provider_id": "local_cli:opencode", "enabled": true}],
+                "connections": [{
+                    "connection_id": "conn_oc",
+                    "provider_access_id": "pa_oc",
+                    "base_url": "local-cli://opencode",
+                    "protocol": protocol,
+                    "enabled": true,
+                    "priority": 100
+                }],
+                "credentials": [{
+                    "credential_id": "cred_oc",
+                    "provider_access_id": "pa_oc",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "authorization": {"connection_ids": ["conn_oc"]}
+                }],
+                "offerings": [{
+                    "offering_id": "off_oc",
+                    "provider_access_id": "pa_oc",
+                    "identity_state": "confirmed",
+                    "model": {"creator_id": "opencode", "model_id": "big-pickle"},
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 100
+                }],
+                "deployments": [{
+                    "deployment_id": "dep_oc",
+                    "offering_id": "off_oc",
+                    "connection_id": "conn_oc",
+                    "wire_model_id": "opencode/big-pickle",
+                    "priority": 100
+                }]
+            })
+        };
+        let key = test_fernet_key();
+        let cli_resolver = StorageProviderResolver::new(
+            MockModelRoutingStore::new(
+                7,
+                Some(json!({"revision": 1, "document": make_doc("local_cli")})),
+                vec![],
+            ),
+            SecretKeySource::Explicit(key.clone()),
+        );
+        let cli_err = cli_resolver
+            .resolve(&RouteLookup::for_model(7, "opencode/big-pickle"))
+            .unwrap_err();
+        assert_eq!(cli_err.kind, RouteResolveErrorKind::UnsupportedProtocol);
+        assert!(cli_err.detail.contains("local_cli"), "{}", cli_err.detail);
+        assert!(cli_err.detail.contains("Gemini"), "{}", cli_err.detail);
+
+        let unknown_resolver = StorageProviderResolver::new(
+            MockModelRoutingStore::new(
+                7,
+                Some(json!({"revision": 1, "document": make_doc("grpc_custom")})),
+                vec![],
+            ),
+            SecretKeySource::Explicit(key),
+        );
+        let unknown_err = unknown_resolver
+            .resolve(&RouteLookup::for_model(7, "opencode/big-pickle"))
+            .unwrap_err();
+        assert_eq!(unknown_err.kind, RouteResolveErrorKind::UnsupportedProtocol);
+        assert!(
+            unknown_err
+                .detail
+                .contains("(Chat/Responses/Anthropic/Gemini)"),
+            "{}",
+            unknown_err.detail
+        );
+        assert!(
+            !unknown_err
+                .detail
+                .contains("only configured for a local_cli"),
+            "{}",
+            unknown_err.detail
+        );
     }
 }

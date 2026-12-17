@@ -8,7 +8,8 @@
  * public URL, or same-Wi-Fi LAN direct QR—always with token auth enforced and
  * 1-scan mobile QR login + instant revocation.
  */
-import { request as transportRequest, resolvePath } from '../../api/transport';
+import { request as transportRequest } from '../../api/transport';
+import { clientLink } from './client-links';
 import { t } from '../../i18n';
 import { createAlert, createButton, createDialog, createSpinner, toast } from '../../ui';
 import type { DevicesClient } from './client';
@@ -264,6 +265,17 @@ export function openRemoteAccess(
   let latestMobileLink: MobileLinkResult | null = null;
   let latestLanMobileLink: MobileLinkResult | null = null;
   let qrTab: 'browser' | 'app' | 'lan' = 'browser';
+  let androidUrl: string | undefined;
+
+  async function showAppQr() {
+    qrTab = 'app';
+    androidUrl = undefined;
+    render();
+    const home = await client.home(controller.signal);
+    if (controller.signal.aborted) return;
+    androidUrl = home.state === 'ok' ? clientLink(home.value.androidUrl) : '';
+    if (qrTab === 'app') render();
+  }
   let tailscaleAppPlatform: 'universal' | 'ios' | 'android' = 'universal';
   let lanQrFocused = false;
   let focusNamedTokenNext = false;
@@ -1407,7 +1419,9 @@ export function openRemoteAccess(
       );
     }
 
-    const activeTab: 'browser' | 'app' | 'lan' = !publicUrl ? 'lan' : qrTab;
+    const appTarget = (publicUrl && st.connect) || st.lan;
+    const activeTab = qrTab === 'app' && appTarget ? 'app'
+      : !publicUrl || (qrTab === 'lan' && st.lan) ? 'lan' : 'browser';
     const tabs = el('div', 'rh-colab__mode-tabs');
     if (publicUrl) {
       tabs.append(
@@ -1416,12 +1430,6 @@ export function openRemoteAccess(
           variant: activeTab === 'browser' ? 'primary' : 'ghost',
           size: 'sm',
           onClick: () => { qrTab = 'browser'; render(); },
-        }),
-        createButton({
-          label: t('devicesPage.remote.tabAppQr'),
-          variant: activeTab === 'app' ? 'primary' : 'ghost',
-          size: 'sm',
-          onClick: () => { qrTab = 'app'; render(); },
         }),
       );
     }
@@ -1435,6 +1443,12 @@ export function openRemoteAccess(
         }),
       );
     }
+    if (appTarget) tabs.append(createButton({
+      label: t('devicesPage.remote.tabAppQr'),
+      variant: activeTab === 'app' ? 'primary' : 'ghost',
+      size: 'sm',
+      onClick: () => { void showAppQr(); },
+    }));
     if (tabs.childElementCount > 0) section.append(tabs);
 
     if (activeTab === 'lan') {
@@ -1471,7 +1485,7 @@ export function openRemoteAccess(
       );
       section.append(mintRow);
 
-      if (latestMobileLink) {
+      if (latestMobileLink && latestMobileLink.url === publicUrl) {
         const qrPanel = el('div', 'rh-remote__qr-panel');
         if (latestMobileLink.login_qr) {
           const img = document.createElement('img');
@@ -1493,12 +1507,18 @@ export function openRemoteAccess(
         );
         qrPanel.append(meta);
         section.append(qrPanel);
-      }
-    } else if (st.connect) {
-      const qrPanel = el('div', 'rh-remote__qr-panel');
-      if (st.connect.app_qr) {
+      } else if (st.connect?.web_qr) {
         const img = document.createElement('img');
-        img.src = st.connect.app_qr;
+        img.src = st.connect.web_qr;
+        img.alt = t('devicesPage.remote.mobileQrAlt');
+        img.className = 'rh-remote__qr-img';
+        section.append(img);
+      }
+    } else if (appTarget) {
+      const qrPanel = el('div', 'rh-remote__qr-panel');
+      if (appTarget.app_qr) {
+        const img = document.createElement('img');
+        img.src = appTarget.app_qr;
         img.alt = t('devicesPage.remote.appQrAlt');
         img.className = 'rh-remote__qr-img';
         qrPanel.append(img);
@@ -1507,20 +1527,25 @@ export function openRemoteAccess(
       meta.append(
         el('strong', '', t('devicesPage.remote.androidAppTitle')),
         el('p', 'devices-muted', t('devicesPage.remote.androidAppHint')),
+        el('code', 'rh-colab__uri', appTarget.url),
         createButton({
           label: t('devicesPage.remote.copyDeepLink'),
           variant: 'secondary',
           size: 'sm',
-          onClick: () => copyWithToast(st.connect!.deep_link),
+          onClick: () => copyWithToast(appTarget.deep_link),
         }),
       );
-      const apkLink = document.createElement('a');
-      apkLink.href = resolvePath('/api/v4/mobile/android');
-      apkLink.target = '_blank';
-      apkLink.rel = 'noopener noreferrer';
-      apkLink.className = 'rh-colab__ext-link';
-      apkLink.textContent = t('devicesPage.remote.openAndroidApkPage');
-      meta.append(apkLink);
+      if (androidUrl) {
+        const apkLink = document.createElement('a');
+        apkLink.href = androidUrl;
+        apkLink.target = '_blank';
+        apkLink.rel = 'noopener noreferrer';
+        apkLink.className = 'rh-colab__ext-link';
+        apkLink.textContent = t('devicesPage.remote.openAndroidApkPage');
+        meta.append(apkLink);
+      } else if (androidUrl === '') {
+        meta.append(el('p', 'devices-muted', t('devicesPage.remote.noApk')));
+      }
       qrPanel.append(meta);
       section.append(qrPanel);
     }
@@ -1616,15 +1641,10 @@ export function openRemoteAccess(
       }
     }
 
-    const hasLivePublicUrl = !isTailscaleServeError(status.runtime)
-      && Boolean(status.connect?.url || status.runtime.public_url);
     const mobileCard = renderMobileConnect(status);
 
-    // When a public link is live (or user explicitly clicked LAN QR), put Step 2 QR card
-    // immediately at the top above provider config for zero-scroll daily phone scanning.
-    if (mobileCard && (hasLivePublicUrl || lanQrFocused)) {
-      body.append(mobileCard);
-    }
+    // A LAN connection needs no tunnel configuration.
+    if (mobileCard) body.append(mobileCard);
 
     // Step 1: Server Tunnel Provider selector & configuration
     const step1Section = el('section', 'rh-remote__section-group');
@@ -1640,11 +1660,6 @@ export function openRemoteAccess(
     }
     step1Section.append(providerBar, renderProviderBody(status));
     body.append(step1Section);
-
-    // Step 2: Phone Connect card below Step 1 when tunnel is not live yet (e.g., LAN QR always ready)
-    if (mobileCard && !hasLivePublicUrl && !lanQrFocused) {
-      body.append(mobileCard);
-    }
 
     // Public-access owner credentials status & inline password set/reset panel.
     body.append(renderOwnerCredentials(status));

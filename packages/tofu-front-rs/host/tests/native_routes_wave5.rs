@@ -3872,11 +3872,18 @@ async fn wave5_tasks_conv_wire_mobile_qr_and_logs_clean_diagnostics() {
     .await;
     assert_rfc7807_problem(&r_foreign, 404, "not_found");
 
-    // mobile: GET /api/v4/mobile/{android,connect}/link (valid PNG QR, admin-only)
+    // With no staged APK the connection QR works, but there is no download to authorize.
     for ep in ["/api/v4/mobile/android/link", "/api/v4/mobile/connect/link"] {
         assert_eq!(send(server.addr, "GET", ep, &[AUTH1]).await.status, 403);
         let r = send(server.addr, "GET", ep, &[ADMIN]).await;
         assert_eq!(r.status, 200, "{ep}: {}", r.text());
+        if ep == "/api/v4/mobile/android/link" {
+            let data = &r.json()["data"];
+            assert_eq!(data["available"], false);
+            assert_eq!(data["tokenEmbedded"], false);
+            assert!(data["url"].is_null() && data["qr"].is_null());
+            continue;
+        }
         let qr = r.json()["data"]["qr"].as_str().unwrap_or("").to_owned();
         assert!(
             qr.starts_with("data:image/png;base64,"),

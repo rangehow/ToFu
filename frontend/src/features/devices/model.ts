@@ -97,6 +97,7 @@ export interface WireWait {
 }
 
 export interface HomeFacts {
+  androidUrl?: string;
   version?: string;
   bootId?: string;
   bootedAt?: number | null;

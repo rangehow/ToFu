@@ -1150,12 +1150,10 @@ GET /api/v4/mobile/android/apk    — the APK attachment
                                     (application/vnd.android.package-archive)
 ```
 
-All three require auth. The URL returned by `link` (and encoded in the QR)
-names `api/v4/mobile/android/` under this request's root, and carries the
-caller's own credential via the `?token=` first-link transport when one was
-presented (the session cookie stores the raw token, so a normal browser
-session always embeds one); the phone's first hit installs its own session
-cookie through the standard query-token redirect. A path-prefixed gateway
+All three require auth. An unavailable APK yields `available: false` with no
+URL, QR or token. Otherwise the QR names `api/v4/mobile/android/apk` under
+this request's root. An admin GET can include a one-hour, download-only
+credential in `?token=`. The phone signs in separately. A path-prefixed gateway
 (code-server `/proxy/<port>/`) strips its prefix before the request arrives,
 so callers behind one pass the root they reach as `?base=`; it must name the
 request's Host, without query or fragment, or `link` answers 400. The scan

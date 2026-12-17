@@ -17,6 +17,19 @@
       }
     },
     {
+      "key": "desktop-downloads",
+      "scheme": "setting",
+      "tab": "general",
+      "name": {
+        "zh": "完整桌面版",
+        "en": "Full desktop app"
+      },
+      "description": {
+        "zh": "已安装 Tofu？添加设备，核对指纹后在资源中心确认上线。",
+        "en": "Already installed Tofu? Add the device, check its fingerprint and confirm it’s online in Resources."
+      }
+    },
+    {
       "key": "models-hub",
       "scheme": "setting",
       "tab": "models-hub",

@@ -376,6 +376,7 @@ describe('scene-layers caching & sheetLayer/sheetCell outline optimization', () 
     layers.sheetCell('/assets/owner-1.dark.webp', sheet, 1, 0, 0, 'dark');
     layers.sheetCell('/assets/owner-1.dark.webp', sheet, 1, 1, 0, 'dark');
     expect(mock.created).toHaveLength(3); // cell(0,0) + 1 shared scratch + cell(1,0)
+    expect(mock.created[1].ctx.imageSmoothingQuality).toBe('medium');
     expect(mock.created[0].canvas.width).toBe(CELL.w);
     expect(mock.created[0].canvas.height).toBe(CELL.h);
     expect(mock.created[2].canvas.width).toBe(CELL.w);
@@ -502,11 +503,20 @@ describe('scene-layers caching & sheetLayer/sheetCell outline optimization', () 
     const furnCanvas = mock.created[1].canvas;
     expect(furnCanvas.width).toBeGreaterThan(0);
 
-    // Once furniture reaches 1, transient furnitureLayer is released and steady-state floorLayer bakes once.
+    // Once furniture reaches 1 with matching floorBaseKey, furnitureLayer is blitted once onto floorLayer
+    // and promoted to floorContentKey without repainting the floor from scratch, then released.
+    const floorCtx = mock.created[0].ctx;
     renderer.draw(frame, { ...baseState, furniture: 1 });
     renderer.draw(frame, { ...baseState, furniture: 1 });
     expect(furnCanvas.width).toBe(0);
     expect(furnCanvas.height).toBe(0);
+    expect(floorSpy).toHaveBeenCalledTimes(1);
+    expect(floorCtx.drawCalls.filter(c => c.args[0] === furnCanvas)).toHaveLength(1);
+    expect(floorCtx.drawCalls.find(c => c.args[0] === furnCanvas)?.alpha).toBe(1);
+    expect(layers.layerCounts().floor).toEqual({ builds: 1, hits: 4, direct: 0 });
+
+    // If the key changes on the frame furniture hits 1 (e.g. shapeKey/hour mismatch), fallback repaints floorLayer.
+    renderer.draw(frame, { ...baseState, shapeKey: '500x300|', furniture: 1 });
     expect(floorSpy).toHaveBeenCalledTimes(2);
     expect(layers.layerCounts().floor.direct).toBe(0);
     layers.clear();

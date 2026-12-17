@@ -2,6 +2,7 @@
  * Entry: createComposerOptionsSheet. Existing toolbar actions supply content
  * refresh; this owner never copies capability, model or conversation state.
  */
+import { ensureTemplateMounted } from './application-shell/template-mount';
 import { createLifecycleScope, type LifecycleScope } from './lifecycle';
 
 interface Ports { document: Document; refresh(): void; label(): string }
@@ -30,6 +31,7 @@ export function createComposerOptionsSheet(ports: Ports): {
     if (active) { close(); return; }
     const sheet = ports.document.getElementById('mobileSheet');
     if (!sheet) return;
+    ensureTemplateMounted('mobileSheet', 'mobileSheetTemplate', ports.document);
     const backdrop = ports.document.getElementById('mobileSheetBackdrop');
     const opener = ports.document.activeElement instanceof HTMLElement ? ports.document.activeElement : null;
     const scope = createLifecycleScope();

@@ -119,6 +119,7 @@ function toggleRequestInspector() {
 }
 
 function openRequestInspector() {
+  ensureTemplateMounted('riDrawer');
   _riSession.open(DebugShellState.activeConversationId || null);
   _riNavigation.open();
   DebugShellState.visible = true;

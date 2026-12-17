@@ -975,6 +975,11 @@
     } else if (scene === 'paper-empty') {
       document.body.dataset.workspace = 'paper';
       const paper = document.getElementById('paperModeContainer');
+      const paperTpl = document.getElementById('paperModeContainerTemplate');
+      if (paper && paperTpl && 'content' in paperTpl && paper.contains(paperTpl)) {
+        paper.insertBefore(paperTpl.content, paperTpl);
+        paperTpl.remove();
+      }
       if (paper) paper.style.display = 'flex';
       document.querySelectorAll('.chat-wrapper, .input-area').forEach(el => { el.style.display = 'none'; });
       const viewer = document.getElementById('paperPdfViewer');

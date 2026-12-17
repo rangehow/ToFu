@@ -591,7 +591,7 @@ export function createSceneLayerStore() {
     if (!plainCtx) { releaseCanvas(layer); return { source: sheet, sx: srcX, sy: srcY, scale: own }; }
     plainCtx.clearRect(0, 0, width, height);
     plainCtx.imageSmoothingEnabled = true;
-    plainCtx.imageSmoothingQuality = 'high';
+    plainCtx.imageSmoothingQuality = scale === ART_SCALE ? 'low' : 'medium';
     plainCtx.drawImage(sheet, srcX, srcY, srcW, srcH, 0, 0, width, height);
     paintStickerOutline(ctx, cellScratch, width, height, scale, isDark);
     sheetCells.set(key, layer);
@@ -698,6 +698,38 @@ export function createSceneLayerStore() {
     ctx.globalAlpha = 1;
   }
 
+  /** Composites `furnitureLayer` onto `floorLayer` once at 1:1 device pixels when both hold matching
+   * base/furniture content at the same raster scale, avoiding a third full-world floor repaint when
+   * `furniture` reaches 1.0. Returns true when `floorLayer` was promoted to `floorContentKey`. */
+  function promoteFurnitureIntoFloor(
+    floorBaseKey: string,
+    furnitureKey: string,
+    floorContentKey: string,
+  ): boolean {
+    if (!floorBaseKey || !furnitureKey || !floorContentKey) return false;
+    const floorCanvas = floorLayer.canvas;
+    const furnCanvas = furnitureLayer.canvas;
+    if (!floorCanvas || !furnCanvas) return false;
+    if (floorLayer.scale <= 0 || floorLayer.scale !== furnitureLayer.scale) return false;
+    if (floorCanvas.width !== furnCanvas.width || floorCanvas.height !== furnCanvas.height) return false;
+    const scaleTag = floorLayer.scale.toFixed(4);
+    if (floorLayer.key !== `${floorBaseKey}|${scaleTag}`
+        || furnitureLayer.key !== `${furnitureKey}|${scaleTag}`) {
+      return false;
+    }
+    const target = floorCanvas.getContext('2d');
+    if (!target) return false;
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.globalCompositeOperation = 'source-over';
+    target.globalAlpha = 1;
+    target.drawImage(furnCanvas, 0, 0);
+    const promotedKey = `${floorContentKey}|${scaleTag}`;
+    floorLayer.key = promotedKey;
+    floorLayer.contentKey = floorContentKey;
+    floorLayer.pending = promotedKey;
+    return true;
+  }
+
   return {
     zonesMap,
     cachedLights,
@@ -724,6 +756,7 @@ export function createSceneLayerStore() {
     releaseFurnitureLayer() {
       resetCachedLayer(furnitureLayer);
     },
+    promoteFurnitureIntoFloor,
     drawGradeLayer,
     sheetLayer,
     sheetCell,

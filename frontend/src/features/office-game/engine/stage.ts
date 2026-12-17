@@ -66,6 +66,8 @@ export interface StageOptions {
    * 'targets': arrows move keyboard focus to the nearest target in that direction
    * (the camera follows the scene's focus again); there is no held movement. */
   navigation?:'move'|'targets';
+  /** True when the hosted scene paints every pixel; requests an opaque 2D backing store (`{ alpha: false }`). */
+  opaque?:boolean;
 }
 
 export function mountStage(host:HTMLElement,options:StageOptions) {
@@ -73,7 +75,8 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   const canvas=document.createElement('canvas');canvas.className='evo-stage-canvas';canvas.setAttribute('aria-hidden','true');
   const layer=document.createElement('div');layer.className='evo-stage-targets';layer.style.transformOrigin='0 0';
   host.replaceChildren(canvas,layer);
-  const ctx=canvas.getContext('2d');
+  let ctx:CanvasRenderingContext2D|null=options.opaque!==undefined?canvas.getContext('2d',options.opaque?{alpha:false}:undefined):null;
+  let ctxInitialized=options.opaque!==undefined;
   const painter=createPainter(options.fontFamily||window.getComputedStyle(host).fontFamily||'sans-serif');
   const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const camera=createCamera(960,720);
@@ -259,6 +262,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     lastById=nextById;
     signature='synced';
     const keep=new Set<string>();
+    const ordered:HTMLButtonElement[]=new Array(targets.length);
     for(let index=0;index<targets.length;index++){
       const target=targets[index];
       keep.add(target.id);
@@ -273,7 +277,6 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
         buttons.set(target.id,button);
         buttonDataKeys.set(target.id,[]);
       }
-      if(layer.children[index]!==button)layer.insertBefore(button,layer.children[index]||null);
       if(created||!prev||prev.x!==target.x||prev.y!==target.y||prev.width!==target.width||prev.height!==target.height){
         button.style.cssText=`left:${target.x}px;top:${target.y}px;width:${target.width}px;height:${target.height}px;`;
       }
@@ -300,8 +303,28 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
           buttonDataKeys.set(target.id,[]);
         }
       }
+      ordered[index]=button;
     }
     for(const [id,button] of buttons)if(!keep.has(id)){button.remove();buttons.delete(id);buttonDataKeys.delete(id);}
+    let fragment:DocumentFragment|null=null;
+    let pendingCount=0;
+    for(let index=0;index<ordered.length;index++){
+      const button=ordered[index];
+      if(!button.parentNode){
+        if(!fragment)fragment=document.createDocumentFragment();
+        fragment.appendChild(button);
+        pendingCount++;
+        continue;
+      }
+      if(fragment){
+        layer.insertBefore(fragment,layer.children[index-pendingCount]||null);
+        fragment=null;
+        pendingCount=0;
+      }
+      const current=layer.children[index]||null;
+      if(current!==button)layer.insertBefore(button,current);
+    }
+    if(fragment)layer.appendChild(fragment);
   }
   const detachPointer=attachPointer(canvas,{
     hover(point){
@@ -397,6 +420,11 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     camera,
     setScene(next:Scene){
       if(disposed)return;
+      if(!ctxInitialized){
+        ctxInitialized=true;
+        ctx=canvas.getContext('2d',next.opaque?{alpha:false}:undefined);
+        reusableFrame.ctx=ctx!;
+      }
       scene=next;camera.worldWidth=next.width;camera.worldHeight=next.height;resetCamera(camera);
       userCamera=false;hover='';focus='';signature='';marqueeRect=null;lastTargets=undefined;lastSnapshot=undefined;lastById=new Map();lastOriginX=NaN;lastOriginY=NaN;lastScale=NaN;lastNotifiedZoom=NaN;
       buttons.forEach(button=>button.remove());buttons.clear();buttonDataKeys.clear();

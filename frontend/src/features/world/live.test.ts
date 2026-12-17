@@ -14,6 +14,9 @@ const notFound = async (): Promise<RouterOfficeFacts> => { throw Object.assign(n
 let officeSnapshot: () => Promise<RouterOfficeFacts> = notFound;
 let officeReads = 0;
 let routerProjectsPage: (() => Promise<{ projects: Array<Record<string, unknown>>; nextCursor: string | null }>) | null = null;
+let coordinationSummaryReader: ((signal?: AbortSignal) => Promise<unknown>) | null = null;
+let payrollReader: ((date?: string, signal?: AbortSignal) => Promise<unknown>) | null = null;
+let payrollCalls = 0;
 let coordinationCalls = 0;
 let hidden = false;
 Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
@@ -28,6 +31,15 @@ vi.mock('../../api/endpoint-registry/project', () => ({
     globalRouter: async () => ({ availability: 'unbound' }),
     routerWatchdog: async () => ({ availability: 'unbound' }),
     routerProjects: () => routerProjectsPage ? routerProjectsPage() : Promise.reject(Object.assign(new Error('404'), { status: 404 })),
+    coordinationSummary: (signal?: AbortSignal) => coordinationSummaryReader
+      ? coordinationSummaryReader(signal)
+      : Promise.reject(Object.assign(new Error('404'), { status: 404 })),
+    routerOfficePayroll: (date?: string, signal?: AbortSignal) => {
+      payrollCalls += 1;
+      return payrollReader
+        ? payrollReader(date, signal)
+        : Promise.reject(Object.assign(new Error('404'), { status: 404 }));
+    },
     coordination: async () => { coordinationCalls += 1; return { availability: 'available', conversationId: LEAD }; },
     workerConversations: async () => { reads.push('team'); return teamValue; },
     coordinationAssignments: async (_path: string, _command?: string, options?: { assignmentId?: string }) => {
@@ -69,7 +81,8 @@ async function started() {
 describe('live office reads follow push hints, never a timer', () => {
   beforeEach(() => {
     vi.useFakeTimers(); reads.length = 0; hidden = false; teamValue = teamPage(memberRunning, reporterBusy);
-    officeSnapshot = notFound; officeReads = 0; routerProjectsPage = null; coordinationCalls = 0;
+    officeSnapshot = notFound; officeReads = 0; routerProjectsPage = null; coordinationSummaryReader = null;
+    payrollReader = null; payrollCalls = 0; coordinationCalls = 0;
   });
   afterEach(() => { vi.useRealTimers(); });
 
@@ -271,5 +284,52 @@ describe('live office reads follow push hints, never a timer', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(reads.sort()).toEqual(['assignments', 'progress', 'reports', 'team']);
     live.stop();
+  });
+
+  it('starts initial readPayroll only after discover settles and skips it when stopped mid-discovery', async () => {
+    let resolveSummary!: (value: unknown) => void;
+    coordinationSummaryReader = () => new Promise((resolve) => { resolveSummary = resolve; });
+    payrollReader = async () => ({ contract: 'tofu.office-payroll/v1', date: '2026-12-17', company: { costCny: 0 }, departments: [] });
+
+    const live = createWorldLive(() => {}, pushPort().port);
+    const startPromise = live.start();
+    await Promise.resolve();
+    expect(payrollCalls).toBe(0);
+
+    resolveSummary({ router: null, watchdog: null, projects: [] });
+    await startPromise;
+    expect(payrollCalls).toBe(1);
+    live.stop();
+
+    // If stopped before discover settles, readPayroll must not fire afterward.
+    payrollCalls = 0;
+    let resolveSecond!: (value: unknown) => void;
+    coordinationSummaryReader = () => new Promise((resolve) => { resolveSecond = resolve; });
+    const live2 = createWorldLive(() => {}, pushPort().port);
+    const start2 = live2.start();
+    await Promise.resolve();
+    expect(payrollCalls).toBe(0);
+    live2.stop();
+    resolveSecond({ router: null, watchdog: null, projects: [] });
+    await start2;
+    expect(payrollCalls).toBe(0);
+
+    // An explicit readPayroll() (e.g. opening the payroll drawer) mid-discovery is not duplicated when discover settles.
+    let resolveThird!: (value: unknown) => void;
+    let resolvePayroll!: (value: unknown) => void;
+    coordinationSummaryReader = () => new Promise((resolve) => { resolveThird = resolve; });
+    payrollReader = () => new Promise((resolve) => { resolvePayroll = resolve; });
+    const live3 = createWorldLive(() => {}, pushPort().port);
+    const start3 = live3.start();
+    await Promise.resolve();
+    live3.readPayroll?.();
+    expect(payrollCalls).toBe(1);
+    resolveThird({ router: null, watchdog: null, projects: [] });
+    await start3;
+    resolvePayroll({ contract: 'tofu.office-payroll/v1', date: '2026-12-17', company: { costCny: 1 }, departments: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(payrollCalls).toBe(1);
+    live3.stop();
   });
 });

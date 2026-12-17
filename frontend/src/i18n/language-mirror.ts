@@ -45,7 +45,11 @@ export function createLanguageMirror(ports: LanguageMirrorPorts) {
     active = controller;
     try {
       if (intent.initialize) {
-        const result = checked(await ports.initialize(ownerId, intent.language, controller.signal), ownerId);
+        const current = checked(await ports.read(controller.signal), ownerId);
+        if (disposed || intent.generation !== generation) return;
+        const result = current.revision > 0
+          ? current
+          : checked(await ports.initialize(ownerId, intent.language, controller.signal), ownerId);
         if (!disposed && intent.generation === generation) {
           // A differing existing mirror is not a failed create. Keep the
           // local choice and require an explicit user action to replace it.

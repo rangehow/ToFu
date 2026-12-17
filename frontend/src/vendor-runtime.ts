@@ -1,6 +1,47 @@
 import type { HLJSApi, HighlightOptions } from 'highlight.js';
 import { escapeHtml } from './html-safety';
-import { DOMPurify, marked } from './markdown-vendors';
+import { installMarkdownPolicy } from './markdown-policy';
+
+export type MarkdownVendorsModule = typeof import('./markdown-vendors');
+export type MarkedModule = MarkdownVendorsModule['marked'];
+export type DOMPurifyInstance = MarkdownVendorsModule['DOMPurify'];
+
+let loadedMarked: MarkedModule | null = null;
+let loadedDOMPurify: DOMPurifyInstance | null = null;
+let markdownPolicyInstalled = false;
+let markdownVendorsPromise: Promise<void> | undefined;
+
+/** Return the demand-loaded `marked` module once ready, or null before load. */
+export function getLoadedMarked(): MarkedModule | null {
+  return loadedMarked;
+}
+
+/** Return the demand-loaded `DOMPurify` instance once ready, or null before load. */
+export function getLoadedDOMPurify(): DOMPurifyInstance | null {
+  return loadedDOMPurify;
+}
+
+/** Load `marked` and `DOMPurify` once (singleflight) and install policy before publishing. */
+export function ensureMarkdownVendors(): Promise<void> {
+  if (loadedMarked && loadedDOMPurify) return Promise.resolve();
+  if (!markdownVendorsPromise) {
+    const pending = import('./markdown-vendors')
+      .then((mod) => {
+        if (!markdownPolicyInstalled) {
+          installMarkdownPolicy(mod.marked);
+          markdownPolicyInstalled = true;
+        }
+        loadedMarked = mod.marked;
+        loadedDOMPurify = mod.DOMPurify;
+      })
+      .catch((error: unknown) => {
+        if (markdownVendorsPromise === pending) markdownVendorsPromise = undefined;
+        throw error;
+      });
+    markdownVendorsPromise = pending;
+  }
+  return markdownVendorsPromise;
+}
 // highlight.js core + every grammar live in the single lazy `hljs-lazy-langs`
 // chunk (browsers also highlight off the main thread in `highlight-worker.ts`).
 // Syntax-highlight styles are owned by 00-design-tokens.css (--syntax-*) and
@@ -61,7 +102,7 @@ export function ensureHljsLanguage(lang: string): Promise<boolean> {
   }).catch(() => false);
 }
 
-export { DOMPurify, hljs, marked };
+export { hljs };
 
 let sharedHighlightWorkerPromise:
   | Promise<import('./markdown/highlight-worker-client').HighlightWorkerClient>

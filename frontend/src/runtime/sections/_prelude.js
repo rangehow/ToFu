@@ -28,7 +28,6 @@ import { createNetworkIndicator } from '../network-indicator';
 import { createAvailabilityHealthProbeCoordinator } from '../availability-health-probe';
 import { createFeatureFlagsLoader } from '../core/feature-flags-loader';
 import { createModelPickerStartup } from '../features/model-catalog/model-picker-startup';
-import { installMarkdownPolicy } from '../markdown-policy';
 import { createMarkdownRenderer } from '../markdown';
 import { createStorageAvailabilityMonitor } from '../storage-availability-monitor';
 import { installRestartBundleReload } from '../features/settings/restart-bundle-reload';
@@ -244,7 +243,7 @@ import {
 } from '../core/send-startup';
 import { sendFailureToastDetail } from '../conversation/presentation/send-failure-message';
 import {
-  DOMPurify, canEnsureHljsLanguage, ensureHljsLanguage, highlightCodeInWorker, hljs, loadHtml2Canvas, loadKatex, marked,
+  canEnsureHljsLanguage, ensureHljsLanguage, ensureMarkdownVendors, getLoadedDOMPurify, getLoadedMarked, highlightCodeInWorker, hljs, loadHtml2Canvas, loadKatex,
 } from '../vendor-runtime';
 // The retained service registry is infrastructure, not a feature initialized
 // in manifest order. Declare it before any eager composition so adding a new
@@ -255,7 +254,7 @@ runtimeScope.t = t;
 // Settings publishes the typed owner after its static presenter import has
 // evaluated. Resolve it on click rather than capturing an unavailable service.
 runtimeScope.getManualMatrixProbe = () => runtimeScope.manualMatrixProbe;
-installMarkdownPolicy(marked);
+runtimeScope.ensureMarkdownVendors = ensureMarkdownVendors;
 // Temporary lexical names consumed by retained sections. The typed icon owner
 // remains module-private; only `Icon` is injected into declared lazy features.
 const Icon = iconHtml;

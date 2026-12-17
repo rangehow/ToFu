@@ -132,6 +132,10 @@ projection are checked at the same admission boundary that owns the effect.
 
 ## Board, progress and commitments
 
+Every deliverables page includes counts for the whole board. The most recently
+started successful read supplies those counts, even when they are unchanged.
+A late page can still fill its own task's list without hiding another task's reports.
+
 An expanded task keeps its reports visible when a deliverables read fails.
 Retry repeats that task's failed request. A refresh starts at the newest
 page and preserves older reports. Loading more resumes at the failed cursor.

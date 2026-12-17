@@ -85,9 +85,10 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   once as Administrator to materialize the `bin\` runtime aliases inside a
   read-only folder (and optionally create Desktop/Start Menu shortcuts or
   `HKCU\...\Run` autostart).
-- **Single-copy deduplicated Windows ZIP**: ZIP archives cannot store hardlinks
-  (and would otherwise inflate every multicall and `target/release/` alias into
-  a full duplicate `.exe`). `scripts/stage_native_bundle.sh`
+- The default Windows package is a per-user installer. The optional
+  portable ZIP shares the same deduplicated payload. Repeating multicall
+  aliases in the package would duplicate entire executables.
+  `scripts/stage_native_bundle.sh`
   (automatically for `.exe`, or via `--no-hardlink-dups`) and
   `scripts/build_desktop_bundle.sh` omit `target/release/`, move `bin/tofu.exe`
   to `Tofu.exe`, store each unique `.exe` once, and write `bin/hardlinks.tsv`
@@ -101,9 +102,10 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   `llvm-rc`, `rc.exe`, or `windres` is present without adding crates to
   `Cargo.lock`.
 - The desktop download index (`packages/tofu-front-rs/host/src/routes/devices/distribution.rs`)
-  serves only attested `rust-native` artifacts (portable `.zip` on Windows),
+  serves only attested `rust-native` artifacts. For Windows it verifies the
+  native EXE's build metadata, PE header, size and SHA-256. It also
   quarantines legacy pre-Rust `.exe` installers (which had broken NSIS BMP
-  wizard resources), and normalizes `aarch64` manifests to `arm64`.
+  wizard resources) and normalizes `aarch64` manifests to `arm64`.
 - `POST /api/v4/desktop/build` (`packages/tofu-front-rs/host/src/routes/devices/desktop_release.rs`)
   returns `501 Not Implemented` (`code: "desktop_builder_unavailable"`,
   `in_process_builder: false`, `execution_mode: "external_workflow"`) without
@@ -111,17 +113,14 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   in-process builder exists. The storage route census checks the exact status
   and problem code for this operation.
 
-Linux and macOS artifacts plus the unsigned Windows portable ZIP are built by
-`scripts/build_desktop_bundle.sh` (which packages Windows ZIPs via .NET
-`ZipFile` with forward-slash entries and asserts `.tofu-prebuilt`,
-`static/icons/tofu.ico`, `bin/hardlinks.tsv`, and zero duplicate `.exe` SHA-256
-digests) and verified by `.github/workflows/desktop.yml`
-(which builds `tofu-manager` alongside the multicall binaries and runs a
-post-archive binary + frontend digest smoke check). Windows has no NSIS
-installer or Authenticode code-signing step. Before creating the ZIP, the
-builder checks every executable's PE signature, 64-bit optional header,
-executable flags and machine type. Native execution on Windows remains a
-separate check.
+Windows users previously had to extract a ZIP and find the launcher.
+The [Windows installer](../desktop/README.md#windows) now uses Inno Setup
+to install for the current user and create shortcuts. The Windows runner
+checks installation, reinstallation, runtime inventory, the frontend digest
+and removal while retaining user data. The EXE is unsigned. The optional
+`--portable-zip` path remains for manual deployments. Both paths check each
+staged executable's PE signature, 64-bit optional header, executable flags
+and machine type. The installer loader itself may be 32-bit.
 
 The macOS builder reads the architecture from the staged launcher with
 `lipo`. It calls `scripts/verify_macos_dmg.sh` on the final DMG before
@@ -133,8 +132,8 @@ Developer ID builds. Renaming a host-labelled image after packaging could
 leave an incorrect label on a mixed-architecture build.
 
 Run `node --test tests/windows_desktop_packaging.test.cjs` for the isolated
-ZIP, updater, Linux archive and macOS verification fixtures. The fixtures
-simulate PowerShell and Apple tools. Only native jobs exercise the OS tools.
+EXE, ZIP, updater, Linux archive and macOS verification fixtures. The fixtures
+simulate the installer compiler, PowerShell and Apple tools. Only native jobs exercise the OS tools.
 
 ## Linux bundle integration and login startup
 

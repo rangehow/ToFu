@@ -574,9 +574,12 @@ browser's CPU. It lists all available architectures unless `arch` is supplied.
 The host selects the latest version per architecture and format, preferring
 a server build at the same version. Each row links to the authenticated
 `/api/v4/desktop/download/…` route, which rechecks the manifest entry, archive
-header and SHA-256 and supports byte ranges. The card warns on older versions.
-Only a validated ZIP is offered for Windows. Quarantined EXEs return 410.
-The release history is informational.
+header and SHA-256 and supports byte ranges. Settings selects one current
+download per OS and CPU, omitting packages older than the server and the
+optional Windows ZIP. A missing local installer is labelled before downloads
+for other machines. Windows EXEs require the native builder's exact versioned
+filename, source revision, frontend fingerprint and PE header even when
+pinned in the manifest. Legacy installers remain quarantined with HTTP 410.
 
 Native builds produce adjacent attestations. A manifest-only index required
 manual editing after every build. To publish a trusted bundle locally, stage

@@ -1,7 +1,6 @@
 # Tofu desktop builds
 
-Standalone portable bundles for Linux, macOS and Windows from the native Rust
-runtime — no Python, no conda, no bundled interpreter.
+Native Rust desktop packages for Linux, macOS and Windows.
 
 **One artifact** ([remote execution](../docs/modules/remote_execution.md)):
 the bundle contains the application server, the desktop node/tray and the
@@ -12,7 +11,7 @@ built web UI. Every install is a peer node that joins servers by pairing
 
 Requirements: Rust (with the workspace toolchain), Node 22.12+, `npm`, `make`,
 and the platform packaging tools (`dpkg-deb` on Debian/Ubuntu, `hdiutil` on
-macOS, PowerShell 5.1+ with .NET `ZipFile` on Windows). On Windows, build
+macOS, Inno Setup 6.3+ on Windows). On Windows, build
 and package from Git Bash (MSYS2 or Cygwin) so the POSIX packaging scripts can
 run; the native payload is still a normal Windows `.exe` tree.
 
@@ -31,7 +30,7 @@ Outputs:
 | --- | --- |
 | Linux | `dist/Tofu-<version>-linux-<arch>.tar.gz` |
 | macOS | `dist/Tofu-<version>-macos-<arch>.dmg` (unsigned local build) |
-| Windows | `dist/Tofu-<version>-windows-<arch>.zip` (unsigned portable bundle) |
+| Windows | `dist/Tofu-<version>-windows-<arch>.exe` (per-user installer) |
 
 Use `--skip-build` to package binaries that are already built, `--bin-dir DIR`
 to point at a specific Cargo target output directory (used by CI), or `--out DIR`
@@ -39,8 +38,12 @@ to change the output root. `--deb` additionally builds the Debian package
 through `desktop/build-deb.sh`; that package installs under `/opt/Tofu`, so use
 the tarball when the application root must be writable by the user. Every
 packaging path verifies the built frontend bundle with
-`scripts/frontend_bundle_digest.mjs` before and after staging, and writes a
-`.sha256` sidecar alongside the archive (the Windows path uses PowerShell).
+`scripts/frontend_bundle_digest.mjs` before and after staging, and writes
+`.sha256` and `.attestation.json` files beside the package.
+
+Linux tarballs and Debian packages use the ELF architecture of the staged
+launcher. Cross builds can pass an ARM64 or x86-64 output directory via
+`--bin-dir`. Packaging stops if any bundled Tofu binary targets another CPU.
 
 ## What is included
 
@@ -61,7 +64,7 @@ packaging path verifies the built frontend bundle with
 
 For a local resource center check, run `./bin/tofu fabric self-check </dev/null`
 from the extracted runtime root (on macOS, `Tofu.app/Contents/Resources`).
-On Windows, extract the entire ZIP, run `.\Tofu.exe --help` once to create
+On Windows, open the install directory, run `.\Tofu.exe --help` once to create
 the aliases, then run `'{}' | .\bin\tofu.exe fabric self-check` in PowerShell.
 Check for `"ok":true` and `resource-center` in the result. Pairing and access
 to a second device require a separate connection test.
@@ -141,14 +144,32 @@ with the same staging script; desktop artifacts are built by this script.
 
 ## Windows
 
-The Windows artifact is an unsigned portable ZIP (`Tofu-<version>-windows-x86_64.zip`
-plus `.sha256`), not an installer. Extract the full archive and double-click
-`Tofu.exe` (or run it from PowerShell):
+Open `Tofu-<version>-windows-x86_64.exe` and choose Install. The installer
+creates Start Menu and desktop shortcuts for the current user, then offers
+to launch Tofu. The default directory is `%LOCALAPPDATA%\Programs\Tofu`.
+Use Windows Installed apps to uninstall. The uninstaller leaves user data
+and logs in place. The EXE is unsigned and Windows may show a publisher warning.
 
-```powershell
-Expand-Archive -Path Tofu-<version>-windows-x86_64.zip -DestinationPath Tofu
-.\Tofu\Tofu.exe
+The build runs `ISCC.exe` from the PATH or the standard Inno Setup 6 directory.
+On an x86-64 Linux host with MinGW-w64, the Rust Windows GNU target and
+Wine with WoW64, install Inno Setup into the Wine prefix. Put the directory
+containing `ISCC.exe` on PATH and run in a graphical session or under Xvfb.
+
+```bash
+cargo build --locked --release --target x86_64-pc-windows-gnu \
+  --bin tofu --bin tofu-server --bin tofu-manager --bin tofu-db --bin tofu-node \
+  --bin tofu-fabric --bin tofu-sql-authority --bin tofu-overleaf-mcp
+npm run build:frontend
+bash scripts/build_desktop_bundle.sh --skip-build --bin-dir target/x86_64-pc-windows-gnu/release
 ```
+
+An EXE-only binary directory selects Windows packaging. The staging check
+rejects PE payloads that do not match the host CPU. Native Windows CI
+exercises installation, upgrade and removal on Windows itself.
+
+For a portable archive, run `scripts/build_desktop_bundle.sh --portable-zip`
+in Git Bash with PowerShell and .NET ZipFile. Extract the whole archive
+before opening `Tofu.exe`. Settings offers the installer only.
 
 Runtime behavior on Windows:
 - **Zero console popups & anti-orphan process trees**: `Tofu.exe` and
@@ -172,19 +193,9 @@ Runtime behavior on Windows:
   shortcuts, or add `-Autostart` to register login startup via
   `bin\tofu-node.exe autostart --enable` (`HKCU\...\Run`).
 
-The ZIP is assembled by `scripts/build_desktop_bundle.sh` from the native
-`bin/*.exe` and `target/release/*.exe` tree staged by
-`scripts/stage_native_bundle.sh` using PowerShell `Compress-Archive`, after
-verifying the built Vite frontend digest (`scripts/frontend_bundle_digest.mjs`).
-`.github/workflows/desktop.yml` builds all desktop binaries (including
-`tofu-manager.exe`) on `windows-latest`, assembles the ZIP, unpacks it, and
-runs an executable smoke gate across `Tofu.exe`, `tofu.exe`, `tofu-manager.exe`,
-`tofu-server.exe`, `tofu-db.exe`, `tofu-node.exe`, and multicall aliases
-(`tofu-engine.exe`, `tofu-mcp-host.exe`, `tofu-project-cli.exe`) before
-uploading the artifact.
-
-There is no NSIS installer and no Authenticode code-signing certificate in this
-pipeline. Windows Defender SmartScreen may warn on first run of the unsigned
-executable ("More info" -> "Run anyway"); a signed installer remains a separate
-follow-up. Build locally from source in Git Bash when a local Windows artifact
-is needed.
+The [installer definition](windows/Tofu.iss) consumes the checked native
+tree from `scripts/stage_native_bundle.sh`. The Windows job in
+`.github/workflows/desktop.yml` installs the compiled artifact, launches the
+CLI, repeats installation in place, checks the frontend digest and binary
+inventory, exercises Resource Fabric and uninstalls. A data file must
+survive both installation and removal before upload.

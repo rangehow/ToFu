@@ -644,10 +644,7 @@ input.settings-mono {
   color: var(--s-ink-soft);
 }
 .stg-mobile-get { margin-inline-start: auto; }
-.stg-desktop-tip { color: var(--s-ink-soft); }
-.stg-mobile-get,
-.stg-mobile-card a.stg-desktop-all,
-.stg-mobile-card a.stg-desktop-all:hover {
+.stg-mobile-get {
   color: var(--s-ink);
   font-weight: var(--weight-semibold);
   text-decoration: underline;
@@ -657,34 +654,11 @@ input.settings-mono {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
-.stg-desktop-details {
-  display: grid;
-  gap: var(--space-1);
-}
 .stg-desktop-rec { color: var(--s-done); }
-.stg-desktop-tip,
-.stg-desktop-older { margin: var(--space-2) var(--space-0) var(--space-0); }
-.stg-desktop-older {
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-sm);
-  background: var(--s-cream);
-}
-.stg-desktop-older { color: var(--warning-text); }
-.stg-desktop-blocked,
-.stg-desktop-all {
-  display: inline-block;
-  margin-block-start: var(--space-2);
-  margin-inline-end: var(--space-3);
-  max-inline-size: 100%;
-  vertical-align: top;
-}
-.stg-desktop-blocked[open] { display: block; }
-.stg-desktop-blocked summary {
+.stg-desktop-empty {
+  align-self: center;
   color: var(--s-ink-soft);
-  cursor: pointer;
-  font-weight: var(--weight-semibold);
 }
-.stg-desktop-blocked code { font-family: var(--font-mono); }
 
 /* ══════════════════════════════════════
    Tactile Precision Toggle Switch (.stg-toggle)

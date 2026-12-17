@@ -280,6 +280,11 @@ sum those allocations. Rounding each clip separately would add frames
 throughout the film. SRT, WebVTT and cue timestamps share millisecond rounding
 of the speech boundaries, excluding pauses.
 
+Cinema audio analysis detects onsets only for `pick`, `strokes` and `cuts`.
+The `notes` report tracks pitch directly, and `arc` measures per-second levels
+and a short frequency profile around the title drop. A score render therefore
+runs one full-track onset scan with cut verification and zero without it.
+
 Subtitle burn evidence is preserved through the subtitle node into the final
 owner-facing result: `safe_box_checked` counts verified samples and
 `subtitle_vertical_inconclusive` retains timestamped bounding boxes for samples

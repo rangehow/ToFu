@@ -13,6 +13,7 @@ import type {
   ResourceWorkspaceMoveAdvice, ResourceWorkspaceMoveScope, WorkspaceMoveRecheck,
 } from './model';
 
+import type { ColabMode } from './colab-oauth';
 import type { ColabAllocationResult, ColabConfigPayload, ColabConfigResult, ColabInventory } from './colab';
 import type {
   GdriveConfigPayload, GdriveConfigResult, GdriveFileListResult, GdriveFileReadResult, GdriveStatus,
@@ -93,7 +94,8 @@ export interface DevicesClient {
   colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
   configureColab?(payload: ColabConfigPayload): Promise<ColabConfigResult>;
   allocateColab?(requirements?: Partial<ColabSpec>): Promise<ColabAllocationResult>;
-  authorizeColab?(): Promise<{ authorization_url: string }>;
+  colabStatus?(signal: AbortSignal): Promise<ColabInventory>;
+  authorizeColab?(mode: ColabMode, popup: boolean): Promise<{ authorization_url: string; flow_id: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
   gdriveStatus?(signal: AbortSignal): Promise<GdriveStatus>;
   configureGdrive?(payload: GdriveConfigPayload): Promise<GdriveConfigResult>;
@@ -240,7 +242,8 @@ export function createDevicesClient(request: Request = transportRequest): Device
       '/api/v4/resources/colab/allocate', 'POST',
       requirements ? { requirements } : {},
     ),
-    authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
+    colabStatus: signal => get('/api/v4/resources/colab/config', signal),
+    authorizeColab: (mode, popup) => send('/api/v4/resources/colab/oauth/authorize', 'POST', { mode, popup }),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
     gdriveStatus: signal => get('/api/v4/resources/gdrive', signal),
     configureGdrive: payload => send('/api/v4/resources/gdrive/config', 'PUT', payload),

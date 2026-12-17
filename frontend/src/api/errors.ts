@@ -111,6 +111,9 @@ export interface ApiProblemDetails {
   restartPreflightFailed?: boolean;
   retryAfterSec?: number;
   restartPending?: boolean;
+  action_url?: string;
+  expected_redirect_uri?: string;
+  reason?: string;
 }
 
 const API_PROBLEM_REQUIRED_KEYS = [
@@ -123,7 +126,7 @@ const API_PROBLEM_ALLOWED_KEYS = new Set<string>([
   'runningTasks',
   'restartPreflightFailed',
   'retryAfterSec',
-  'restartPending',
+  'restartPending', 'action_url', 'expected_redirect_uri', 'reason',
 ]);
 
 export function normalizeApiProblemDetails(value: unknown): ApiProblemDetails | null {
@@ -140,7 +143,9 @@ export function normalizeApiProblemDetails(value: unknown): ApiProblemDetails | 
       || typeof candidate.detail !== 'string' || !candidate.detail
       || typeof candidate.instance !== 'string' || !candidate.instance
       || typeof candidate.code !== 'string'
-      || !/^[a-z][a-z0-9_]*$/.test(candidate.code)
+      || !/^([a-z][a-z0-9_]*|COLAB_API_DISABLED|INVALID_CLIENT_CONFIG|REDIRECT_URI_MISMATCH|ACCESS_DENIED_TEST_USER)$/.test(candidate.code)
+      || ['action_url', 'expected_redirect_uri', 'reason'].some(key =>
+        Object.hasOwn(candidate, key) && (typeof candidate[key] !== 'string' || !candidate[key]))
       || typeof candidate.requestId !== 'string' || !candidate.requestId
       || (Object.hasOwn(candidate, 'upgradeUrl')
         && (typeof candidate.upgradeUrl !== 'string' || !candidate.upgradeUrl))

@@ -323,6 +323,8 @@ real-browser round, activity, note-group and navigation suites.
   into the durable model. An edit session owns a persistent host element that
   `reconcileTurnInlineEditors()` re-attaches after each surface commit, so an
   open draft survives authoritative repaints without touching TurnStore.
+  While submission is pending, both Escape and Cancel are inactive so a failed
+  save leaves the draft available for retry.
   The
   surface's per-commit content-part ordering indexes only managed parts, so it
   never displaces the host (moving a focused node would blur it), and a
@@ -342,7 +344,11 @@ real-browser round, activity, note-group and navigation suites.
   chip blocks save because its projection payload does not exist yet. Each
   chip thumbnail is a native button carrying `data-preview-src`, so the
   surface's shared image lightbox opens it exactly as it opens a read-only
-  bubble image; the `×` remove control is a separate action.
+  bubble image. Each image keeps its preview and remove buttons through upload
+  completion. With multiple images, accessible names include the attachment
+  position and Left/Right moves between matching actions. Removing a focused
+  image moves focus to the next preview, the previous one at the end, or the
+  draft when no preview is available. See [the editor tests](ui/turn-inline-editor.test.ts).
 
 ## Dependency and mutation rules
 

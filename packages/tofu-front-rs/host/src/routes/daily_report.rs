@@ -27,9 +27,9 @@ use crate::routes::usage::{
 use crate::routes::{
     civil_from_unix_secs, local_now, local_utc_offset_seconds, now_millis, parse_json_body,
     percent_decode_segment, pricing, random_hex, require_owner_id, sha256_hex,
-    unix_secs_from_civil, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
-    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, CivilDateTime,
-    JsonFileError, NativeRoutes,
+    sorted_json_sha256_hex, unix_secs_from_civil, update_json_file_atomic, v4_bad_request,
+    v4_conditional_read_response, v4_internal_error, v4_json_response, v4_not_found,
+    v4_unauthorized, CivilDateTime, JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
 use futures_util::future::join_all;
@@ -63,6 +63,44 @@ async fn get_daily_report_job(
     (!val.is_null()).then_some(val)
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn daily_report_job_put_command_id(
+    owner_id: i64,
+    date_str: &str,
+    now_ms: i64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_id));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!(
+        "daily-report-job:{owner_id}:{date_str}:{now_ms}:{}",
+        &digest[..16]
+    );
+    let cmd_id =
+        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
+            candidate
+        } else {
+            format!("daily-report-job:{owner_id}:{now_ms}:{digest}")
+        };
+    (payload_out, cmd_id)
+}
+
 async fn set_daily_report_job(routes: &NativeRoutes, owner_id: i64, date_str: &str, job: Value) {
     let mut payload = Map::new();
     payload.insert(
@@ -75,7 +113,8 @@ async fn set_daily_report_job(routes: &NativeRoutes, owner_id: i64, date_str: &s
     );
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("value".to_owned(), job);
-    let cmd_id = format!("daily-report-job:{owner_id}:{date_str}:{}", now_millis());
+    let (payload, cmd_id) =
+        daily_report_job_put_command_id(owner_id, date_str, now_millis(), payload);
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
@@ -3436,5 +3475,69 @@ mod tests {
             assert!(!text.contains("os error"), "leaked os error: {text}");
             assert!(!text.contains(&tmp_str), "leaked path: {text}");
         }
+    }
+
+    #[test]
+    fn daily_report_job_put_command_id_is_content_addressed_and_bounded() {
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!(DAILY_REPORT_JOB_NAMESPACE));
+        p1.insert("key".into(), json!("7:2026-12-17"));
+        p1.insert("user_id".into(), json!(7));
+        p1.insert(
+            "value".into(),
+            json!({"status": "generating", "progress": {"stage": "starting", "pct": 0}}),
+        );
+
+        let mut p2 = Map::new();
+        p2.insert(
+            "value".into(),
+            json!({"progress": {"pct": 0, "stage": "starting"}, "status": "generating"}),
+        );
+        p2.insert("user_id".into(), json!(7));
+        p2.insert("key".into(), json!("7:2026-12-17"));
+        p2.insert("namespace".into(), json!(DAILY_REPORT_JOB_NAMESPACE));
+
+        let ts = 1_765_967_755_118i64;
+        let (ret1, id1) = daily_report_job_put_command_id(7, "2026-12-17", ts, p1.clone());
+        let (_, id2) = daily_report_job_put_command_id(7, "2026-12-17", ts, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("daily-report-job:7:2026-12-17:1765967755118:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        let mut p_changed = p1.clone();
+        p_changed.insert("value".into(), json!({"status": "done"}));
+        let (_, id_changed) = daily_report_job_put_command_id(7, "2026-12-17", ts, p_changed);
+        assert_ne!(id1, id_changed, "same-ms changed payload must differ");
+
+        let mut p_meta = p1.clone();
+        p_meta.insert("tenant_id".into(), json!(2));
+        let (_, id_meta) = daily_report_job_put_command_id(7, "2026-12-17", ts, p_meta);
+        assert_ne!(id1, id_meta, "differing metadata must differ");
+
+        let (_, id_other_ts) = daily_report_job_put_command_id(7, "2026-12-17", ts + 1, p1.clone());
+        assert_ne!(id1, id_other_ts, "differing timestamp must differ");
+
+        let long_date = "d".repeat(250);
+        let (_, long_id1) = daily_report_job_put_command_id(7, &long_date, ts, p1.clone());
+        let (_, long_id2) = daily_report_job_put_command_id(7, &long_date, ts, p1.clone());
+        let mut p_long_diff = p1.clone();
+        p_long_diff.insert("expected_version".into(), json!(1));
+        let (_, long_id_diff) = daily_report_job_put_command_id(7, &long_date, ts, p_long_diff);
+        assert_eq!(long_id1, long_id2);
+        assert_ne!(long_id1, long_id_diff);
+        assert!(long_id1.len() <= 200);
+        assert!(!long_id1.as_bytes().contains(&0));
+
+        let (_, nul_id) = daily_report_job_put_command_id(7, "2026\0bad", ts, p1);
+        assert!(nul_id.len() <= 200);
+        assert!(!nul_id.as_bytes().contains(&0));
     }
 }

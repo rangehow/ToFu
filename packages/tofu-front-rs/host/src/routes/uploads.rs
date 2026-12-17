@@ -7,9 +7,9 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, now_seconds, percent_decode_segment, query_param, require_owner_id, tenant_id_str,
-    v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found, v4_unauthorized,
-    NativeRoutes,
+    now_millis, now_seconds, percent_decode_segment, query_param, require_owner_id,
+    sorted_json_sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -158,6 +158,44 @@ async fn list_vlm_tasks(routes: &NativeRoutes, owner_id: i64, filename: &str) ->
         .collect()
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn vlm_task_put_command_id(
+    owner_user_id: i64,
+    task_id: &str,
+    now_ms: i64,
+    payload: Map<String, Value>,
+) -> (Map<String, Value>, String) {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert(
+        "operation".to_owned(),
+        Value::String("record.put".to_owned()),
+    );
+    envelope.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
+    envelope.insert("payload".to_owned(), Value::Object(payload));
+    let envelope = Value::Object(envelope);
+    let digest = sorted_json_sha256_hex(&envelope);
+    let mut payload_out = Map::new();
+    if let Value::Object(mut map) = envelope {
+        if let Some(Value::Object(inner)) = map.remove("payload") {
+            payload_out = inner;
+        }
+    }
+    let candidate = format!(
+        "vlm-task-put:{owner_user_id}:{task_id}:{now_ms}:{}",
+        &digest[..16]
+    );
+    let cmd_id =
+        if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES && !candidate.as_bytes().contains(&0) {
+            candidate
+        } else {
+            format!("vlm-task-put:{owner_user_id}:{now_ms}:{digest}")
+        };
+    (payload_out, cmd_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_and_register_vlm_task(
     routes: &NativeRoutes,
@@ -210,7 +248,7 @@ pub(crate) async fn persist_and_register_vlm_task(
     );
     payload.insert("user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("value".to_owned(), task.to_record_value());
-    let cmd_id = format!("vlm-task-put:{owner_user_id}:{task_id}:{}", now_millis());
+    let (payload, cmd_id) = vlm_task_put_command_id(owner_user_id, &task_id, now_millis(), payload);
     if let Err(err) = routes.command("record.put", payload, Some(cmd_id)).await {
         let _ = tokio::fs::remove_file(&text_path).await;
         return Err(std::io::Error::other(format!(
@@ -756,5 +794,72 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn vlm_task_put_command_id_is_content_addressed_and_bounded() {
+        let mut p1 = Map::new();
+        p1.insert("namespace".into(), json!(PAPER_VLM_TASK_NAMESPACE));
+        p1.insert("key".into(), json!("7:task-1"));
+        p1.insert("user_id".into(), json!(7));
+        p1.insert(
+            "value".into(),
+            json!({"task_id": "task-1", "filename": "a.pdf", "status": "running", "pages": 3}),
+        );
+
+        let mut p2 = Map::new();
+        p2.insert(
+            "value".into(),
+            json!({"pages": 3, "status": "running", "filename": "a.pdf", "task_id": "task-1"}),
+        );
+        p2.insert("user_id".into(), json!(7));
+        p2.insert("key".into(), json!("7:task-1"));
+        p2.insert("namespace".into(), json!(PAPER_VLM_TASK_NAMESPACE));
+
+        let ts = 1_765_967_755_118i64;
+        let (ret1, id1) = vlm_task_put_command_id(7, "task-1", ts, p1.clone());
+        let (_, id2) = vlm_task_put_command_id(7, "task-1", ts, p2);
+        assert_eq!(ret1, p1);
+        assert_eq!(id1, id2, "key insertion order must not change cmd_id");
+        let suffix = id1
+            .strip_prefix("vlm-task-put:7:task-1:1765967755118:")
+            .expect("short cmd_id preserves prefix and appends digest");
+        assert!(
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+
+        let mut p_changed = p1.clone();
+        p_changed.insert(
+            "value".into(),
+            json!({"task_id": "task-1", "filename": "a.pdf", "status": "done", "pages": 3}),
+        );
+        let (_, id_changed) = vlm_task_put_command_id(7, "task-1", ts, p_changed);
+        assert_ne!(id1, id_changed, "same-ms changed payload must differ");
+
+        let mut p_meta = p1.clone();
+        p_meta.insert("expected_version".into(), json!(1));
+        let (_, id_meta) = vlm_task_put_command_id(7, "task-1", ts, p_meta);
+        assert_ne!(id1, id_meta, "differing metadata must differ");
+
+        let (_, id_other_ts) = vlm_task_put_command_id(7, "task-1", ts + 1, p1.clone());
+        assert_ne!(id1, id_other_ts, "differing timestamp must differ");
+
+        let long_task = "t".repeat(250);
+        let (_, long_id1) = vlm_task_put_command_id(7, &long_task, ts, p1.clone());
+        let (_, long_id2) = vlm_task_put_command_id(7, &long_task, ts, p1.clone());
+        let mut p_long_diff = p1.clone();
+        p_long_diff.insert("tenant_id".into(), json!(4));
+        let (_, long_id_diff) = vlm_task_put_command_id(7, &long_task, ts, p_long_diff);
+        assert_eq!(long_id1, long_id2);
+        assert_ne!(long_id1, long_id_diff);
+        assert!(long_id1.len() <= 200);
+        assert!(!long_id1.as_bytes().contains(&0));
+
+        let (_, nul_id) = vlm_task_put_command_id(7, "task\0bad", ts, p1);
+        assert!(nul_id.len() <= 200);
+        assert!(!nul_id.as_bytes().contains(&0));
     }
 }

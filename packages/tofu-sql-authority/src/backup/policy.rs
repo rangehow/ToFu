@@ -1,14 +1,19 @@
 //! Filesystem-only recovery-copy capacity, publication retention and stale jobs.
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use super::{appended, io, unlink};
+use super::{appended, io, unlink, MAX_MANIFEST_BYTES};
 use crate::error::{OpResult, StorageError};
 use crate::platform;
+
+// Tighter than `super::MAX_MANIFEST_BYTES` (64 KiB) for single-artifact
+// `tofu.storage-backup.v1` publication manifests (`backup.rs:21-22`).
+const MAX_PUBLICATION_MANIFEST_BYTES: u64 = 16 * 1024;
 
 fn setting(name: &str, default: u64, minimum: u64) -> u64 {
     std::env::var(name)
@@ -30,20 +35,36 @@ fn allocated(metadata: &fs::Metadata) -> u64 {
     platform::allocated_bytes(metadata)
 }
 
+fn read_regular_manifest_bounded(path: &Path, max_bytes: u64) -> std::io::Result<(Vec<u8>, fs::Metadata)> {
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "manifest is a symlink"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    platform::set_open_nofollow(&mut options, true);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "manifest is not a regular file"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "manifest exceeds maximum size"));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "manifest exceeds maximum size"));
+    }
+    Ok((buf, metadata))
+}
+
 fn publication_valid(path: &Path, bytes: u64) -> bool {
     let manifest = appended(path, ".manifest.json");
-    if regular(&manifest).is_none() {
+    let Ok((payload, _)) = read_regular_manifest_bounded(&manifest, MAX_PUBLICATION_MANIFEST_BYTES) else {
         return false;
-    }
-    let read = || -> Option<Value> {
-        let mut payload = Vec::new();
-        File::open(manifest).ok()?.take(16 * 1024 + 1).read_to_end(&mut payload).ok()?;
-        if payload.len() > 16 * 1024 {
-            return None;
-        }
-        serde_json::from_slice(&payload).ok()
     };
-    let Some(value) = read() else {
+    let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
         return false;
     };
     value["format"] == "tofu.storage-backup.v1"
@@ -400,13 +421,11 @@ pub(crate) fn reclaim(backups: &Path) -> OpResult<u64> {
             continue;
         }
         let temporary = PathBuf::from(manifest.as_os_str().to_string_lossy().trim_end_matches(".job.json"));
-        let Some(metadata) = regular(manifest) else {
+        let Ok((payload, metadata)) = read_regular_manifest_bounded(manifest, MAX_MANIFEST_BYTES) else {
             protected.insert(temporary);
             continue;
         };
-        let Ok(value) =
-            fs::read(manifest).and_then(|v| serde_json::from_slice::<Value>(&v).map_err(std::io::Error::other))
-        else {
+        let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
             protected.insert(temporary);
             continue;
         };
@@ -453,14 +472,24 @@ pub(crate) fn reclaim(backups: &Path) -> OpResult<u64> {
     Ok(removed)
 }
 
+fn legacy_temp_pattern() -> Option<&'static regex::Regex> {
+    static PATTERN: OnceLock<Option<regex::Regex>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            regex::Regex::new(r"^\.tofu-\d{8}_\d{6}-(?P<pid>[1-9]\d*)-[0-9a-f]{8}\.sqlite3\.tmp-[0-9a-f]{32}$").ok()
+        })
+        .as_ref()
+}
+
 fn reclaim_legacy(backups: &Path, ttl: f64) -> OpResult<u64> {
     let directory =
         backups.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).join("db_snapshots");
     let Ok(entries) = fs::read_dir(&directory) else {
         return Ok(0);
     };
-    let pattern = regex::Regex::new(r"^\.tofu-\d{8}_\d{6}-(?P<pid>[1-9]\d*)-[0-9a-f]{8}\.sqlite3\.tmp-[0-9a-f]{32}$")
-        .expect("legacy name regex");
+    let Some(pattern) = legacy_temp_pattern() else {
+        return Ok(0);
+    };
     let mut removed = 0;
     for entry in entries.take(256) {
         let path = entry.map_err(io)?.path();
@@ -479,19 +508,18 @@ fn reclaim_legacy(backups: &Path, ttl: f64) -> OpResult<u64> {
         }
         let mut artifacts = Vec::new();
         let manifest = appended(&path, ".job.json");
-        if fs::symlink_metadata(&manifest).is_ok() {
-            let Some(metadata) = regular(&manifest) else {
-                continue;
-            };
-            let Ok(value) =
-                fs::read(&manifest).and_then(|v| serde_json::from_slice::<Value>(&v).map_err(std::io::Error::other))
-            else {
-                continue;
-            };
-            if age(&metadata) <= ttl || alive(&value["pid"]) {
-                continue;
+        match read_regular_manifest_bounded(&manifest, MAX_MANIFEST_BYTES) {
+            Ok((payload, metadata)) => {
+                let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                if age(&metadata) <= ttl || alive(&value["pid"]) {
+                    continue;
+                }
+                artifacts.push(manifest);
             }
-            artifacts.push(manifest);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => continue,
         }
         let mut unsafe_companion = false;
         for suffix in ["-journal", "-wal", "-shm"] {
@@ -607,5 +635,306 @@ mod tests {
         assert!(rollback_name("tofu.db.pre-compact-20261118T120000Z"));
         assert!(!rollback_name("tofu.db.pre-compact-20261118T120000Z-wal"));
         assert!(!rollback_name("tofu.db.pre-compact-20261118X120000Z"));
+    }
+
+    fn mark_stale(path: &Path) {
+        let times = fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1));
+        fs::File::open(path).unwrap().set_times(times).unwrap();
+    }
+
+    fn padded_job_manifest(total_bytes: usize) -> Vec<u8> {
+        let prefix = format!("{{\"pid\":{},\"p\":\"", i32::MAX);
+        let suffix = "\"}";
+        assert!(total_bytes >= prefix.len() + suffix.len());
+        let mut bytes = Vec::with_capacity(total_bytes);
+        bytes.extend_from_slice(prefix.as_bytes());
+        bytes.resize(total_bytes - suffix.len(), b'a');
+        bytes.extend_from_slice(suffix.as_bytes());
+        assert_eq!(bytes.len(), total_bytes);
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn create_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success(), "mkfifo failed: {status:?}");
+    }
+
+    #[cfg(unix)]
+    fn run_without_hanging<F, T>(f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("operation must not hang on FIFO")
+    }
+
+    #[test]
+    fn publication_valid_rejects_unsafe_and_oversized_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        let artifact = root.path().join("storage-sqlite-test.sqlite3");
+        fs::write(&artifact, b"copy").unwrap();
+        let manifest = appended(&artifact, ".manifest.json");
+        let base = serde_json::to_vec(&json!({
+            "format": "tofu.storage-backup.v1",
+            "backend": "sqlite",
+            "artifact": "storage-sqlite-test.sqlite3",
+            "bytes": 4,
+            "integrity": "ok",
+            "sha256": "a".repeat(64)
+        }))
+        .unwrap();
+
+        let mut exact = base.clone();
+        exact.resize(16 * 1024, b' ');
+        fs::write(&manifest, &exact).unwrap();
+        assert!(publication_valid(&artifact, 4));
+
+        let mut oversized = base.clone();
+        oversized.resize(16 * 1024 + 1, b' ');
+        fs::write(&manifest, &oversized).unwrap();
+        assert!(!publication_valid(&artifact, 4));
+        assert!(manifest.exists());
+        fs::remove_file(&manifest).unwrap();
+
+        fs::create_dir(&manifest).unwrap();
+        assert!(!publication_valid(&artifact, 4));
+        assert!(manifest.is_dir());
+        fs::remove_dir(&manifest).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = root.path().join("real-manifest.json");
+            fs::write(&target, &base).unwrap();
+            std::os::unix::fs::symlink(&target, &manifest).unwrap();
+            assert!(!publication_valid(&artifact, 4));
+            assert!(target.exists());
+            fs::remove_file(&manifest).unwrap();
+
+            std::os::unix::fs::symlink(root.path().join("missing.json"), &manifest).unwrap();
+            assert!(!publication_valid(&artifact, 4));
+            fs::remove_file(&manifest).unwrap();
+
+            create_fifo(&manifest);
+            let artifact_clone = artifact.clone();
+            assert!(!run_without_hanging(move || publication_valid(&artifact_clone, 4)));
+            assert!(fs::symlink_metadata(&manifest).is_ok());
+        }
+    }
+
+    #[test]
+    fn reclaim_rejects_unsafe_and_oversized_job_manifests_without_deleting() {
+        assert!(!alive(&json!(i32::MAX)));
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+
+        let oversized_tmp = backups.join(".storage-sqlite-oversized.sqlite3.tmp-1");
+        let oversized_manifest = appended(&oversized_tmp, ".job.json");
+        fs::write(&oversized_tmp, b"partial").unwrap();
+        fs::write(&oversized_manifest, padded_job_manifest(65_537)).unwrap();
+        mark_stale(&oversized_tmp);
+        mark_stale(&oversized_manifest);
+
+        let dir_tmp = backups.join(".storage-sqlite-dir.sqlite3.tmp-2");
+        let dir_manifest = appended(&dir_tmp, ".job.json");
+        fs::write(&dir_tmp, b"partial").unwrap();
+        mark_stale(&dir_tmp);
+        fs::create_dir(&dir_manifest).unwrap();
+
+        #[cfg(unix)]
+        let (target, link_tmp, link_manifest, dangling_tmp, dangling_manifest, fifo_tmp, fifo_manifest) = {
+            let target = root.path().join("outside.job.json");
+            fs::write(&target, padded_job_manifest(128)).unwrap();
+            mark_stale(&target);
+
+            let link_tmp = backups.join(".storage-sqlite-link.sqlite3.tmp-3");
+            let link_manifest = appended(&link_tmp, ".job.json");
+            fs::write(&link_tmp, b"partial").unwrap();
+            mark_stale(&link_tmp);
+            std::os::unix::fs::symlink(&target, &link_manifest).unwrap();
+
+            let dangling_tmp = backups.join(".storage-sqlite-dangling.sqlite3.tmp-4");
+            let dangling_manifest = appended(&dangling_tmp, ".job.json");
+            fs::write(&dangling_tmp, b"partial").unwrap();
+            mark_stale(&dangling_tmp);
+            std::os::unix::fs::symlink(root.path().join("absent.job.json"), &dangling_manifest).unwrap();
+
+            let fifo_tmp = backups.join(".storage-sqlite-fifo.sqlite3.tmp-5");
+            let fifo_manifest = appended(&fifo_tmp, ".job.json");
+            fs::write(&fifo_tmp, b"partial").unwrap();
+            mark_stale(&fifo_tmp);
+            create_fifo(&fifo_manifest);
+
+            (target, link_tmp, link_manifest, dangling_tmp, dangling_manifest, fifo_tmp, fifo_manifest)
+        };
+
+        #[cfg(unix)]
+        let removed = {
+            let backups_clone = backups.clone();
+            run_without_hanging(move || reclaim(&backups_clone)).unwrap()
+        };
+        #[cfg(not(unix))]
+        let removed = reclaim(&backups).unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(oversized_tmp.exists());
+        assert!(oversized_manifest.exists());
+        assert!(dir_tmp.exists());
+        assert!(dir_manifest.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(target.exists());
+            assert!(link_tmp.exists());
+            assert!(fs::symlink_metadata(&link_manifest).unwrap().file_type().is_symlink());
+            assert!(dangling_tmp.exists());
+            assert!(fs::symlink_metadata(&dangling_manifest).unwrap().file_type().is_symlink());
+            assert!(fifo_tmp.exists());
+            assert!(fs::symlink_metadata(&fifo_manifest).is_ok());
+        }
+
+        let exact_tmp = backups.join(".storage-sqlite-exact.sqlite3.tmp-6");
+        let exact_manifest = appended(&exact_tmp, ".job.json");
+        fs::write(&exact_tmp, b"partial").unwrap();
+        fs::write(&exact_manifest, padded_job_manifest(65_536)).unwrap();
+        mark_stale(&exact_tmp);
+        mark_stale(&exact_manifest);
+        assert_eq!(reclaim(&backups).unwrap(), 2);
+        assert!(!exact_tmp.exists());
+        assert!(!exact_manifest.exists());
+    }
+
+    #[test]
+    fn reclaim_legacy_rejects_unsafe_and_oversized_job_manifests_without_deleting() {
+        assert!(!alive(&json!(i32::MAX)));
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join("backups");
+        let snapshots = root.path().join("db_snapshots");
+        fs::create_dir_all(&backups).unwrap();
+        fs::create_dir_all(&snapshots).unwrap();
+
+        let legacy_name = |tail: &str| {
+            format!(".tofu-20261118_120000-{}-abcdef12.sqlite3.tmp-0123456789abcdef0123456789abcd{tail}", i32::MAX)
+        };
+
+        let oversized_tmp = snapshots.join(legacy_name("01"));
+        let oversized_manifest = appended(&oversized_tmp, ".job.json");
+        fs::write(&oversized_tmp, b"partial").unwrap();
+        fs::write(&oversized_manifest, padded_job_manifest(65_537)).unwrap();
+        mark_stale(&oversized_tmp);
+        mark_stale(&oversized_manifest);
+
+        let dir_tmp = snapshots.join(legacy_name("02"));
+        let dir_manifest = appended(&dir_tmp, ".job.json");
+        fs::write(&dir_tmp, b"partial").unwrap();
+        mark_stale(&dir_tmp);
+        fs::create_dir(&dir_manifest).unwrap();
+
+        #[cfg(unix)]
+        let (target, link_tmp, link_manifest, dangling_tmp, dangling_manifest, fifo_tmp, fifo_manifest) = {
+            let target = root.path().join("outside-legacy.job.json");
+            fs::write(&target, padded_job_manifest(128)).unwrap();
+            mark_stale(&target);
+
+            let link_tmp = snapshots.join(legacy_name("03"));
+            let link_manifest = appended(&link_tmp, ".job.json");
+            fs::write(&link_tmp, b"partial").unwrap();
+            mark_stale(&link_tmp);
+            std::os::unix::fs::symlink(&target, &link_manifest).unwrap();
+
+            let dangling_tmp = snapshots.join(legacy_name("04"));
+            let dangling_manifest = appended(&dangling_tmp, ".job.json");
+            fs::write(&dangling_tmp, b"partial").unwrap();
+            mark_stale(&dangling_tmp);
+            std::os::unix::fs::symlink(root.path().join("absent-legacy.job.json"), &dangling_manifest).unwrap();
+
+            let fifo_tmp = snapshots.join(legacy_name("05"));
+            let fifo_manifest = appended(&fifo_tmp, ".job.json");
+            fs::write(&fifo_tmp, b"partial").unwrap();
+            mark_stale(&fifo_tmp);
+            create_fifo(&fifo_manifest);
+
+            (target, link_tmp, link_manifest, dangling_tmp, dangling_manifest, fifo_tmp, fifo_manifest)
+        };
+
+        #[cfg(unix)]
+        let removed = {
+            let backups_clone = backups.clone();
+            run_without_hanging(move || reclaim_legacy(&backups_clone, 3600.0)).unwrap()
+        };
+        #[cfg(not(unix))]
+        let removed = reclaim_legacy(&backups, 3600.0).unwrap();
+
+        assert_eq!(removed, 0);
+        assert!(oversized_tmp.exists());
+        assert!(oversized_manifest.exists());
+        assert!(dir_tmp.exists());
+        assert!(dir_manifest.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(target.exists());
+            assert!(link_tmp.exists());
+            assert!(fs::symlink_metadata(&link_manifest).unwrap().file_type().is_symlink());
+            assert!(dangling_tmp.exists());
+            assert!(fs::symlink_metadata(&dangling_manifest).unwrap().file_type().is_symlink());
+            assert!(fifo_tmp.exists());
+            assert!(fs::symlink_metadata(&fifo_manifest).is_ok());
+        }
+
+        let exact_tmp = snapshots.join(legacy_name("06"));
+        let exact_manifest = appended(&exact_tmp, ".job.json");
+        fs::write(&exact_tmp, b"partial").unwrap();
+        fs::write(&exact_manifest, padded_job_manifest(65_536)).unwrap();
+        mark_stale(&exact_tmp);
+        mark_stale(&exact_manifest);
+        assert_eq!(reclaim_legacy(&backups, 3600.0).unwrap(), 2);
+        assert!(!exact_tmp.exists());
+        assert!(!exact_manifest.exists());
+    }
+
+    #[test]
+    fn read_regular_manifest_bounded_enforces_type_nofollow_and_limit() {
+        assert_eq!(MAX_MANIFEST_BYTES, 65_536);
+        assert!(legacy_temp_pattern().is_some());
+        let root = tempfile::tempdir().unwrap();
+
+        let missing = read_regular_manifest_bounded(&root.path().join("missing.json"), 16).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        let regular_path = root.path().join("ok.json");
+        fs::write(&regular_path, b"0123456789abcdef").unwrap();
+        let (bytes, meta) = read_regular_manifest_bounded(&regular_path, 16).unwrap();
+        assert_eq!(bytes, b"0123456789abcdef");
+        assert_eq!(meta.len(), 16);
+
+        let over = read_regular_manifest_bounded(&regular_path, 15).unwrap_err();
+        assert_ne!(over.kind(), std::io::ErrorKind::NotFound);
+
+        let dir = root.path().join("dir.json");
+        fs::create_dir(&dir).unwrap();
+        let dir_err = read_regular_manifest_bounded(&dir, 16).unwrap_err();
+        assert_ne!(dir_err.kind(), std::io::ErrorKind::NotFound);
+
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link.json");
+            std::os::unix::fs::symlink(&regular_path, &link).unwrap();
+            let link_err = read_regular_manifest_bounded(&link, 16).unwrap_err();
+            assert_ne!(link_err.kind(), std::io::ErrorKind::NotFound);
+
+            let dangling = root.path().join("dangling.json");
+            std::os::unix::fs::symlink(root.path().join("absent.json"), &dangling).unwrap();
+            let dangling_err = read_regular_manifest_bounded(&dangling, 16).unwrap_err();
+            assert_ne!(dangling_err.kind(), std::io::ErrorKind::NotFound);
+
+            let fifo = root.path().join("fifo.json");
+            create_fifo(&fifo);
+            let fifo_err = run_without_hanging(move || read_regular_manifest_bounded(&fifo, 16)).unwrap_err();
+            assert_ne!(fifo_err.kind(), std::io::ErrorKind::NotFound);
+        }
     }
 }

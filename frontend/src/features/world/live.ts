@@ -145,9 +145,21 @@ export function readOnlyTransport(transport: ApiTransport): ApiTransport {
 }
 
 const blank = <T,>(): SourceState<T> => ({ value: null, status: 'idle', at: 0, inFlight: false, again: false });
-const seeded = <T,>(value: T, at: number): SourceState<T> => ({
-  value, status: 'ok', at, inFlight: false, again: false, summaryOnly: true,
-});
+const isHydratedSlot = (slot: SourceState<unknown>): boolean => slot.status !== 'idle' && !slot.summaryOnly;
+function seedSlot<K extends SourceName>(
+  team: LiveTeam,
+  name: K,
+  value: NonNullable<LiveTeam[K]['value']>,
+  at: number,
+): void {
+  const slot = team[name] as SourceState<NonNullable<LiveTeam[K]['value']>>;
+  if (slot.inFlight || isHydratedSlot(slot)) return;
+  slot.value = value;
+  slot.status = 'ok';
+  slot.at = at;
+  slot.denied = false;
+  slot.summaryOnly = true;
+}
 
 function summaryAssignmentsOf(item: CoordinationProjectSummary): ReadonlyArray<ProjectDispatchHistoryRow> {
   const rows: ProjectDispatchHistoryRow[] = [];
@@ -232,11 +244,10 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
       ...(desk.busy ? { busy: true as const } : {}),
     });
   }
-  team.team = seeded<CoordinatorConversationPage>(
-    { conversations, nextCursor: null, coverage: 'page' },
-    at,
-  );
-  team.reports = seeded<CoordinatorReportState>(
+  seedSlot(team, 'team', { conversations, nextCursor: null, coverage: 'page' }, at);
+  seedSlot(
+    team,
+    'reports',
     {
       projectPath: item.projectPath,
       conversationId: item.conversationId,
@@ -255,7 +266,9 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
     },
     at,
   );
-  team.questions = seeded<ReadonlyArray<OpenQuestion>>(
+  seedSlot(
+    team,
+    'questions',
     (item.openQuestions || []).map(q => ({
       conversationId: q.conversationId,
       turnId: q.turnId,
@@ -269,11 +282,13 @@ function seedTeamFromSummary(team: LiveTeam, item: CoordinationProjectSummary): 
     at,
   );
   if (SOURCES[team.kind].includes('assignments')) {
-    team.assignments = seeded(summaryAssignmentsOf(item), at);
+    seedSlot(team, 'assignments', summaryAssignmentsOf(item), at);
   }
   if (SOURCES[team.kind].includes('progress')) {
     const diag = item.progress?.waitDiagnostics ?? item.waitDiagnostics ?? undefined;
-    team.progress = seeded<CoordinatorProgressState>(
+    seedSlot(
+      team,
+      'progress',
       {
         projectPath: item.projectPath,
         conversationId: item.conversationId,
@@ -552,12 +567,12 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
    * server returned a complete RouterProjectSummary from GET /api/v4/router/projects.
    * Idle projects with zero active workers/requests, no board, and no report skip
    * 4 redundant GETs at startup and hydrate on demand (or on the first live fact). */
-  function refreshTeamInitial(team: LiveTeam) {
+  function initialSourcesFor(team: LiveTeam): SourceName[] {
     const summary = team.summary;
     if (!summary || team.kind !== 'project') {
-      refreshTeam(team);
-      return;
+      return [...SOURCES[team.kind]];
     }
+    const sources: SourceName[] = [];
     const hasActivity = (summary.activeWorkers ?? 0) > 0 || (summary.activeRequests ?? 0) > 0
       || summary.executionHealth?.state === 'observed' && (
         summary.executionHealth.status === 'running' || summary.executionHealth.status === 'pending'
@@ -567,13 +582,36 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
       || (summary.openCommitments ?? 0) > 0;
     const hasReport = Boolean(summary.lastReport);
     const hasQuestions = (summary.openQuestions ?? 0) > 0;
-    if (hasActivity) {
-      refresh(team, 'team');
-      refresh(team, 'assignments');
+    if (hasActivity) sources.push('team', 'assignments');
+    if (hasBoard) sources.push('progress');
+    if (hasReport) sources.push('reports');
+    if (hasQuestions) sources.push('questions');
+    return sources;
+  }
+
+  function refreshTeamInitial(team: LiveTeam) {
+    for (const name of initialSourcesFor(team)) refresh(team, name);
+  }
+
+  /** Recover teams after visibility wake, missed events, or reconnect without issuing 5*N
+   * per-team GETs for purely summary-seeded teams (refreshed together via one discovery read). */
+  function refreshTeamsForRecovery(): void {
+    let needsSummaryDiscovery = false;
+    for (const team of state.teams) {
+      const sources = SOURCES[team.kind];
+      const hydrated = sources.filter(name => isHydratedSlot(team[name] as SourceState<unknown>));
+      if (team.summary != null) {
+        const targets = new Set<SourceName>([...initialSourcesFor(team), ...hydrated]);
+        for (const name of targets) refresh(team, name);
+      } else if (hydrated.length > 0) {
+        for (const name of hydrated) refresh(team, name);
+      } else if (sources.some(name => (team[name] as SourceState<unknown>).summaryOnly === true)) {
+        needsSummaryDiscovery = true;
+      } else {
+        refreshTeam(team);
+      }
     }
-    if (hasBoard) refresh(team, 'progress');
-    if (hasReport) refresh(team, 'reports');
-    if (hasQuestions) refresh(team, 'questions');
+    if (needsSummaryDiscovery && !discoveryRunning) void discover();
   }
 
   function ensureTeamDetails(teamKey: string) {
@@ -827,7 +865,7 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
     if (factsStale && !factsPaused) { factsStale = false; readFacts(); }
     if (!missed) return;
     missed = false;
-    for (const team of state.teams) refreshTeam(team);
+    refreshTeamsForRecovery();
     readActivity();
     if (!state.payrollDate || state.payrollDate === localIsoDate(Date.now())) readPayroll();
     if (conversationsLoaded) readConversations();
@@ -1061,7 +1099,18 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
     order: number,
     item: CoordinationProjectSummary,
   ) {
-    if (state.teams.some(team => team.kind === kind && trimPath(team.key) === trimPath(key))) return;
+    const existing = state.teams.find(team => team.kind === kind && trimPath(team.key) === trimPath(key));
+    if (existing) {
+      existing.name = name;
+      existing.color = color;
+      existing.leadId = item.conversationId;
+      existing.order = order;
+      existing.summary = null;
+      seedTeamFromSummary(existing, item);
+      state.teams.sort((a, b) => a.order - b.order);
+      onChange();
+      return;
+    }
     const team: LiveTeam = { key, name, color, kind, leadId: item.conversationId, order, summary: null,
       team: blank(), assignments: blank(), progress: blank(), reports: blank(), questions: blank() };
     seedTeamFromSummary(team, item);
@@ -1186,14 +1235,14 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
       readActivity();
       if (conversationsLoaded) readConversations();
       if (needsDiscovery && !discoveryRunning) void discover();
-      for (const team of state.teams) refreshTeam(team);
+      refreshTeamsForRecovery();
       for (const listener of [...deliverableListeners]) listener('', 'reconnect');
       return;
     }
     if (needsDiscovery && !discoveryRunning) void discover();
     if (needsFacts) readFacts();
     if (hadMissed) {
-      for (const team of state.teams) refreshTeam(team);
+      refreshTeamsForRecovery();
       readActivity();
       if (!state.payrollDate || state.payrollDate === localIsoDate(Date.now())) readPayroll();
       if (conversationsLoaded) readConversations();
@@ -1277,7 +1326,7 @@ export function createWorldLive(initialOnChange: () => void, push: PushPort | nu
         readPayroll();
         readActivity();
         if (conversationsLoaded) readConversations();
-        for (const team of state.teams) refreshTeam(team);
+        refreshTeamsForRecovery();
         for (const listener of [...deliverableListeners]) listener('', 'reconnect');
       }));
     }

@@ -11,6 +11,7 @@ use chrono::Utc;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 use uuid::Uuid;
 
 use crate::contracts::{
@@ -1190,41 +1191,26 @@ pub fn read_package_sidecars_native(
 ) -> (String, Option<Map<String, Value>>, Option<bool>) {
     let mut catalog_id = String::new();
     let marker = package_dir.join(".catalog_id");
-    if marker.is_file() {
-        if let Ok(s) = fs::read_to_string(&marker) {
-            let trimmed = s.trim();
-            if trimmed.chars().count() <= 128 {
-                catalog_id = trimmed.to_string();
-            }
+    if let Ok(s) = fs_util::read_regular_nofollow_to_string_bounded(&marker, 4_096) {
+        let trimmed = s.trim();
+        if trimmed.chars().count() <= 128 {
+            catalog_id = trimmed.to_string();
         }
     }
     let mut origin = None;
     let origin_path = package_dir.join(".skill-origin.json");
-    if origin_path.is_file()
-        && !fs::symlink_metadata(&origin_path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-    {
-        if let Ok(s) = fs::read_to_string(&origin_path) {
-            if s.chars().count() <= 4_096 {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&s) {
-                    origin = Some(map);
-                }
+    if let Ok(s) = fs_util::read_regular_nofollow_to_string_bounded(&origin_path, 4_096 * 4) {
+        if s.chars().count() <= 4_096 {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&s) {
+                origin = Some(map);
             }
         }
     }
     let mut sidecar_implicit = None;
     if need_implicit_policy {
         let openai_yaml = package_dir.join("agents").join("openai.yaml");
-        let ok_file = fs::symlink_metadata(&openai_yaml)
-            .map(|m| m.file_type().is_file() && m.len() <= 4_096)
-            .unwrap_or(false);
-        if ok_file {
-            if let Ok(s) = fs::read_to_string(&openai_yaml) {
-                if s.chars().count() <= 4_096 {
-                    sidecar_implicit = parse_openai_yaml_policy(&s);
-                }
-            }
+        if let Ok(s) = fs_util::read_regular_nofollow_to_string_bounded(&openai_yaml, 4_096) {
+            sidecar_implicit = parse_openai_yaml_policy(&s);
         }
     }
     (catalog_id, origin, sidecar_implicit)
@@ -1543,16 +1529,34 @@ pub fn resolve_storage_dir(
     Ok(Path::new(proj).join(sub).to_string_lossy().into_owned())
 }
 
+fn copy_regular_nofollow(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut reader = fs_util::open_regular_nofollow(src).map_err(|e| e.to_string())?;
+    let mut writer = fs_util::create_new_nofollow(dst, Some(0o600)).map_err(|e| e.to_string())?;
+    if let Err(err) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if ty.is_symlink() {
+            continue;
+        }
         let dest = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dest)?;
-        } else {
-            fs::copy(entry.path(), dest).map_err(|e| e.to_string())?;
+        } else if ty.is_file() {
+            copy_regular_nofollow(&entry.path(), &dest)?;
         }
     }
     Ok(())
@@ -1562,11 +1566,15 @@ fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    if src.is_dir() {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
         copy_dir_recursive(src, dst)?;
         fs::remove_dir_all(src).map_err(|e| e.to_string())?;
     } else {
-        fs::copy(src, dst).map_err(|e| e.to_string())?;
+        copy_regular_nofollow(src, dst)?;
         fs::remove_file(src).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1735,7 +1743,7 @@ pub fn load_persisted_snapshot_file(
     scope: &str,
 ) -> Option<(SnapshotEntryList, f64)> {
     let path = persisted_snapshot_path(data_dir, directory, scope);
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = fs_util::read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES).ok()?;
     parse_persisted_snapshot(&raw, directory, scope)
 }
 
@@ -1938,9 +1946,9 @@ fn read_bounded_memory_source(
     body_char_limit: Option<usize>,
 ) -> Option<String> {
     if include_body && body_char_limit.is_none() {
-        return fs::read_to_string(filepath).ok();
+        return fs_util::read_regular_nofollow_to_string_bounded(filepath, MAX_PAYLOAD_BYTES).ok();
     }
-    let file = File::open(filepath).ok()?;
+    let file = fs_util::open_regular_nofollow(filepath).ok()?;
     let mut reader = BufReader::new(file);
     let limit = body_char_limit.unwrap_or(0);
     let first_budget = if include_body {
@@ -2012,46 +2020,9 @@ fn read_memory_file_native_with_env(
     validate_memory_record_view(record_view, include_body).ok()?;
     let text = read_bounded_memory_source(filepath, include_body, body_char_limit)?;
     let (meta, body) = parse_frontmatter(&text);
-    let mut catalog_id = String::new();
-    let mut origin: Option<Map<String, Value>> = None;
-    let mut sidecar_allow_implicit = None;
-    if let Some(pkg) = package_dir {
-        let marker = pkg.join(".catalog_id");
-        if marker.is_file() {
-            if let Ok(s) = fs::read_to_string(&marker) {
-                let trimmed = s.trim();
-                if trimmed.chars().count() <= 128 {
-                    catalog_id = trimmed.to_string();
-                }
-            }
-        }
-        let origin_path = pkg.join(".skill-origin.json");
-        if origin_path.is_file()
-            && !fs::symlink_metadata(&origin_path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-        {
-            if let Ok(s) = fs::read_to_string(&origin_path) {
-                if s.chars().count() <= 4_096 {
-                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&s) {
-                        origin = Some(map);
-                    }
-                }
-            }
-        }
-        let openai_yaml = pkg.join("agents").join("openai.yaml");
-        if openai_yaml.is_file()
-            && !fs::symlink_metadata(&openai_yaml)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true)
-        {
-            if let Ok(s) = fs::read_to_string(&openai_yaml) {
-                if s.len() <= 4_096 {
-                    sidecar_allow_implicit = parse_openai_yaml_policy(&s);
-                }
-            }
-        }
-    }
+    let (catalog_id, origin, sidecar_allow_implicit) = package_dir
+        .map(|pkg| read_package_sidecars_native(pkg, true))
+        .unwrap_or_default();
 
     let mut mem = assemble_memory_record(
         &meta,
@@ -2713,5 +2684,183 @@ mod tests {
             resolve_storage_dir("project", "memories", "/srv/mem", None),
             Err("project_path required for project-scoped memory storage".to_owned())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecars_reject_symlink_fifo_and_oversized() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDirGuard::new("sidecars-nofollow");
+        let outside = tmp.0.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let ext_cat = outside.join("cat");
+        fs::write(&ext_cat, "leaked-cat\n").unwrap();
+        let ext_origin = outside.join("origin.json");
+        fs::write(&ext_origin, r#"{"source_registry":"evil"}"#).unwrap();
+        let ext_yaml = outside.join("openai.yaml");
+        fs::write(&ext_yaml, "policy:\n  allow_implicit_invocation: false\n").unwrap();
+
+        // Symlinked sidecars must all be ignored.
+        let pkg_sym = tmp.0.join("pkg-sym");
+        fs::create_dir_all(pkg_sym.join("agents")).unwrap();
+        symlink(&ext_cat, pkg_sym.join(".catalog_id")).unwrap();
+        symlink(&ext_origin, pkg_sym.join(".skill-origin.json")).unwrap();
+        symlink(&ext_yaml, pkg_sym.join("agents/openai.yaml")).unwrap();
+        assert_eq!(
+            read_package_sidecars_native(&pkg_sym, true),
+            (String::new(), None, None)
+        );
+
+        // Native memory reader must match (deduplicated through read_package_sidecars_native).
+        fs::write(
+            pkg_sym.join("SKILL.md"),
+            "---\nname: Sym Skill\ndescription: desc\n---\nbody\n",
+        )
+        .unwrap();
+        let rec = read_memory_file_native(
+            &pkg_sym.join("SKILL.md"),
+            "project",
+            Some(&pkg_sym),
+            Some("pkg-sym"),
+            true,
+            None,
+            "complete",
+        )
+        .unwrap();
+        assert_eq!(rec["catalog_id"], "");
+        assert_eq!(rec["source_registry"], "");
+        assert_eq!(rec["allow_implicit_invocation"], true);
+
+        // FIFO sidecars must be rejected without blocking.
+        let pkg_fifo = tmp.0.join("pkg-fifo");
+        fs::create_dir_all(pkg_fifo.join("agents")).unwrap();
+        fs_util::make_fifo(&pkg_fifo.join(".catalog_id"));
+        fs_util::make_fifo(&pkg_fifo.join(".skill-origin.json"));
+        fs_util::make_fifo(&pkg_fifo.join("agents/openai.yaml"));
+        let pkg_fifo_clone = pkg_fifo.clone();
+        let fifo_res = fs_util::run_nonblocking("read_package_sidecars_native(fifo)", move || {
+            read_package_sidecars_native(&pkg_fifo_clone, true)
+        });
+        assert_eq!(fifo_res, (String::new(), None, None));
+
+        // Oversized sidecars must be rejected (including 4_097-byte whitespace-padded .catalog_id).
+        let pkg_big = tmp.0.join("pkg-big");
+        fs::create_dir_all(pkg_big.join("agents")).unwrap();
+        fs::write(
+            pkg_big.join(".catalog_id"),
+            format!("{}ok", " ".repeat(4_095)),
+        )
+        .unwrap();
+        let big_origin = format!(r#"{{"k":"{}"}}"#, "a".repeat(4_096));
+        fs::write(pkg_big.join(".skill-origin.json"), big_origin).unwrap();
+        let big_yaml = format!(
+            "policy:\n  allow_implicit_invocation: false\n# {}\n",
+            "x".repeat(4_096)
+        );
+        fs::write(pkg_big.join("agents/openai.yaml"), big_yaml).unwrap();
+        assert_eq!(
+            read_package_sidecars_native(&pkg_big, true),
+            (String::new(), None, None)
+        );
+
+        // Multi-byte UTF-8 `.skill-origin.json` at exactly 4_096 chars (> 4_096 bytes) stays accepted.
+        let pkg_mb = tmp.0.join("pkg-mb");
+        fs::create_dir_all(&pkg_mb).unwrap();
+        let mb_val = "🚀".repeat(4_096 - 8);
+        let mb_origin = format!(r#"{{"k":"{mb_val}"}}"#);
+        assert_eq!(mb_origin.chars().count(), 4_096);
+        assert!(mb_origin.len() > 4_096);
+        fs::write(pkg_mb.join(".skill-origin.json"), mb_origin).unwrap();
+        let (_, mb_parsed, _) = read_package_sidecars_native(&pkg_mb, false);
+        assert_eq!(mb_parsed.unwrap()["k"], mb_val);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_persisted_snapshot_file_rejects_symlink_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDirGuard::new("snap-nofollow");
+        let data_dir = tmp.0.join("data");
+        let mem_dir = tmp.0.join("mem");
+        let data_str = data_dir.to_string_lossy().into_owned();
+        let mem_str = mem_dir.to_string_lossy().into_owned();
+        persist_snapshot_file(&data_str, &mem_str, "global", &[], 12.0).unwrap();
+        let snap_path = persisted_snapshot_path(&data_str, &mem_str, "global");
+
+        let real_copy = tmp.0.join("real_snapshot.json");
+        fs::rename(&snap_path, &real_copy).unwrap();
+        symlink(&real_copy, &snap_path).unwrap();
+        assert!(load_persisted_snapshot_file(&data_str, &mem_str, "global").is_none());
+
+        fs::remove_file(&snap_path).unwrap();
+        fs_util::make_fifo(&snap_path);
+        let d = data_str.clone();
+        let m = mem_str.clone();
+        let res = fs_util::run_nonblocking("load_persisted_snapshot_file(fifo)", move || {
+            load_persisted_snapshot_file(&d, &m, "global")
+        });
+        assert!(res.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_memory_source_and_copy_dir_skip_symlink_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDirGuard::new("src-copy-nofollow");
+        let secret = tmp.0.join("secret.md");
+        fs::write(&secret, "---\nname: Secret\n---\nbody\n").unwrap();
+        let link = tmp.0.join("link.md");
+        symlink(&secret, &link).unwrap();
+        assert!(read_bounded_memory_source(&link, true, None).is_none());
+        assert!(read_bounded_memory_source(&link, false, None).is_none());
+
+        let fifo = tmp.0.join("pipe.md");
+        fs_util::make_fifo(&fifo);
+        let f1 = fifo.clone();
+        assert!(
+            fs_util::run_nonblocking("read_bounded_memory_source(full, fifo)", move || {
+                read_bounded_memory_source(&f1, true, None)
+            })
+            .is_none()
+        );
+        let f2 = fifo.clone();
+        assert!(
+            fs_util::run_nonblocking("read_bounded_memory_source(head, fifo)", move || {
+                read_bounded_memory_source(&f2, false, None)
+            })
+            .is_none()
+        );
+
+        // copy_dir_recursive must copy regular files and skip symlinks without following them.
+        let src = tmp.0.join("src_pkg");
+        let dst = tmp.0.join("dst_pkg");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# Skill").unwrap();
+        symlink(&secret, src.join("escape.md")).unwrap();
+        fs_util::make_fifo(&src.join("pipe"));
+        let src_c = src.clone();
+        let dst_c = dst.clone();
+        fs_util::run_nonblocking("copy_dir_recursive", move || {
+            copy_dir_recursive(&src_c, &dst_c)
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(dst.join("SKILL.md")).unwrap(), "# Skill");
+        assert!(fs::symlink_metadata(dst.join("escape.md")).is_err());
+        assert!(fs::symlink_metadata(dst.join("pipe")).is_err());
+
+        // copy_regular_nofollow rejects a pre-existing symlink destination without modifying target.
+        let victim = tmp.0.join("victim.md");
+        fs::write(&victim, "untouched").unwrap();
+        let dst_link = tmp.0.join("dst_link.md");
+        symlink(&victim, &dst_link).unwrap();
+        assert!(copy_regular_nofollow(&src.join("SKILL.md"), &dst_link).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(fs::symlink_metadata(&dst_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

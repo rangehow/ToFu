@@ -4,9 +4,13 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use tofu_contracts::generated_storage_v2::MAX_PAYLOAD_BYTES;
 use uuid::Uuid;
 
-use crate::fs_util::{atomic_write_json_pretty, atomic_write_text, read_json_file};
+use crate::fs_util::{
+    atomic_write_json_pretty, atomic_write_text, open_regular_nofollow, read_json_file,
+    read_regular_nofollow_to_string_bounded,
+};
 use crate::storage::now_iso_utc;
 
 use super::markdown::*;
@@ -206,13 +210,14 @@ impl ProjectMemoryStore {
     }
 
     pub(super) fn read_state_unlocked(&self) -> Result<ProjectStateDoc, ProjectMemoryError> {
-        let raw = match fs::read_to_string(self.state_path()) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ProjectStateDoc::default())
-            }
-            Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
-        };
+        let raw =
+            match read_regular_nofollow_to_string_bounded(&self.state_path(), MAX_PAYLOAD_BYTES) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(ProjectStateDoc::default())
+                }
+                Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
+            };
         Ok(parse_state_markdown(&raw))
     }
 
@@ -229,11 +234,12 @@ impl ProjectMemoryStore {
     }
 
     pub(super) fn read_rules_unlocked(&self) -> Result<Vec<RuleEntry>, ProjectMemoryError> {
-        let raw = match fs::read_to_string(self.rules_path()) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
-        };
+        let raw =
+            match read_regular_nofollow_to_string_bounded(&self.rules_path(), MAX_PAYLOAD_BYTES) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(ProjectMemoryError::Io(e.to_string())),
+            };
         Ok(parse_rules_markdown(&raw))
     }
 
@@ -248,19 +254,19 @@ impl ProjectMemoryStore {
     }
 
     pub fn read_index_markdown(&self) -> Option<String> {
-        fs::read_to_string(self.index_path())
+        read_regular_nofollow_to_string_bounded(&self.index_path(), MAX_PAYLOAD_BYTES)
             .ok()
             .filter(|s| !s.trim().is_empty())
     }
 
     pub fn read_rules_markdown(&self) -> Option<String> {
-        fs::read_to_string(self.rules_path())
+        read_regular_nofollow_to_string_bounded(&self.rules_path(), MAX_PAYLOAD_BYTES)
             .ok()
             .filter(|s| !s.trim().is_empty())
     }
 
     pub fn read_state_markdown(&self) -> Option<String> {
-        fs::read_to_string(self.state_path())
+        read_regular_nofollow_to_string_bounded(&self.state_path(), MAX_PAYLOAD_BYTES)
             .ok()
             .filter(|s| !s.trim().is_empty())
     }
@@ -286,8 +292,8 @@ impl ProjectMemoryStore {
         for kind in MemoryKind::all() {
             let path = self.item_path(kind, &valid_id);
             if path.is_file() {
-                let raw =
-                    fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+                let raw = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+                    .map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
                 return Ok(Some(parse_memory_card_markdown(&valid_id, kind, &raw)));
             }
         }
@@ -357,7 +363,8 @@ impl ProjectMemoryStore {
                 if stem.starts_with('.') {
                     continue;
                 }
-                let Ok(raw) = fs::read_to_string(&path) else {
+                let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES)
+                else {
                     continue;
                 };
                 items.push(parse_memory_card_markdown(stem, kind, &raw));
@@ -393,7 +400,7 @@ impl ProjectMemoryStore {
             if stem.starts_with('.') {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Ok(raw) = read_regular_nofollow_to_string_bounded(&path, MAX_PAYLOAD_BYTES) else {
                 continue;
             };
             let mut item = parse_memory_card_markdown(stem, MemoryKind::Lesson, &raw);
@@ -445,7 +452,7 @@ impl ProjectMemoryStore {
         if !link_meta.file_type().is_file() {
             return None;
         }
-        let file = File::open(&joined).ok()?;
+        let file = open_regular_nofollow(&joined).ok()?;
         let opened_meta = file.metadata().ok()?;
         if !opened_meta.is_file() {
             return None;
@@ -1370,5 +1377,58 @@ mod git_blob_tests {
         let skipped = stream_file_digests(io::repeat(0u8), 0, false, false).unwrap();
         assert!(skipped.git_blob_oid.is_none());
         assert!(skipped.sha256.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_workspace_regular_file_rejects_fifo_without_blocking() {
+        let ws = TempDir::new("ws-fifo");
+        let fifo = ws.0.join("stream.fifo");
+        crate::fs_util::make_fifo(&fifo);
+        let root = ws.0.clone();
+        let opened =
+            crate::fs_util::run_nonblocking("open_workspace_regular_file(fifo)", move || {
+                let store = ProjectMemoryStore::new(&root);
+                store.open_workspace_regular_file("stream.fifo").is_some()
+            });
+        assert!(!opened);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_reads_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let parent = TempDir::new("store-sym");
+        let ws = parent.0.join("ws");
+        let store = ProjectMemoryStore::new(&ws);
+        store.ensure_initialized().unwrap();
+
+        let outside = parent.0.join("secret.md");
+        fs::write(&outside, "# Secret\n").unwrap();
+
+        symlink(&outside, store.state_path()).unwrap();
+        assert!(matches!(store.read_state(), Err(ProjectMemoryError::Io(_))));
+        assert!(store.read_state_markdown().is_none());
+
+        symlink(&outside, store.rules_path()).unwrap();
+        assert!(matches!(store.read_rules(), Err(ProjectMemoryError::Io(_))));
+        assert!(store.read_rules_markdown().is_none());
+
+        fs::remove_file(store.index_path()).unwrap();
+        symlink(&outside, store.index_path()).unwrap();
+        assert!(store.read_index_markdown().is_none());
+
+        let card_path = store.item_path(MemoryKind::Lesson, "les-sym");
+        symlink(&outside, &card_path).unwrap();
+        assert!(matches!(
+            store.get_item("les-sym"),
+            Err(ProjectMemoryError::Io(_))
+        ));
+        assert!(store.list_items(true).unwrap().is_empty());
+
+        fs::create_dir_all(store.trash_dir()).unwrap();
+        symlink(&outside, store.trash_item_path("les-trash-sym")).unwrap();
+        assert!(store.list_trash().unwrap().is_empty());
     }
 }

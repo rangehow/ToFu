@@ -66,7 +66,7 @@ fn ship_counts_both_owners_of_staged_and_committed_renames() {
     assert!(plan.build.server && plan.build.engine && plan.build.frontend);
 }
 
-fn spawn_loopback_http(
+pub(super) fn spawn_loopback_http(
     responses: Vec<(&'static str, String)>,
 ) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

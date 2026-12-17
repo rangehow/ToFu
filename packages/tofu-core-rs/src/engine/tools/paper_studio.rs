@@ -717,9 +717,9 @@ fn run_paper_figure(
     {
         let xl = args.get("xlabel").and_then(Value::as_str).unwrap_or("x");
         let yl = args.get("ylabel").and_then(Value::as_str).unwrap_or("y");
-        let rendered = figures::render_csv_auto_figure(csv, xl, yl)
-            .ok_or_else(|| "csv_text did not contain >= 2 valid numeric rows".to_string())?;
-        ("csv_auto".to_string(), rendered)
+        let chart = figures::render_results_csv(csv, xl, yl)
+            .map_err(|reason| format!("csv_text: {reason}"))?;
+        ("csv_auto".to_string(), chart.tex)
     } else if args.get("kind").and_then(Value::as_str).is_some() {
         (
             args["kind"].as_str().unwrap_or("").to_string(),
@@ -2023,6 +2023,23 @@ mod tests {
         assert_eq!(tex.matches("Same input").count(), 1);
         assert!(tex.contains(r"\linewidth"));
         std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn paper_studio_rejects_invalid_observations_before_overwriting_a_chart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("figure.tex");
+        std::fs::write(&path, "reviewed").unwrap();
+        let err = run_paper_figure(
+            dir.path(),
+            &json!({
+                "out_path":"figure.tex","csv_text":"series,x,y\nA,10,70\nB,10,NaN\nC,10,90"
+            }),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("record 3, column 3"), "{err}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "reviewed");
     }
 
     #[test]

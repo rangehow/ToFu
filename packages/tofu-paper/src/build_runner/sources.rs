@@ -170,6 +170,16 @@ fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
 /// Receives each chunk read by `read_source`.
 pub(crate) type Consume<'a> = &'a mut dyn FnMut(&[u8]) -> Outcome<()>;
 
+/// Read one named source from a frozen inventory without accepting aliases.
+pub fn read_snapshot_member(root: &Path, relative: &Path) -> Outcome<Vec<u8>> {
+    let root = canonical(root).map_err(|_| outside())?;
+    let path = contained_path(&root, relative)?;
+    if path != root.join(relative) || relative.is_absolute() {
+        return Err(outside());
+    }
+    read_canonical(&root, &path, None, None)
+}
+
 /// Read a regular file beneath `root`, refusing raced symlink components and
 /// files that change while being read. `consume` receives the bytes instead
 /// of the returned buffer when given.
@@ -177,16 +187,25 @@ pub(crate) fn read_source(
     root: &Path,
     path: &Path,
     limit: Option<u64>,
-    mut consume: Option<Consume>,
+    consume: Option<Consume>,
 ) -> Outcome<Vec<u8>> {
     let root = canonical(root).map_err(|_| outside())?;
     let path = contained_path(&root, path)?;
+    read_canonical(&root, &path, limit, consume)
+}
+
+fn read_canonical(
+    root: &Path,
+    path: &Path,
+    limit: Option<u64>,
+    mut consume: Option<Consume>,
+) -> Outcome<Vec<u8>> {
     let relative = path
-        .strip_prefix(&root)
+        .strip_prefix(root)
         .map_err(|_| outside())?
         .to_path_buf();
     let unsafe_read = |_| Fault::build("source_path", "Cannot read paper source safely");
-    let mut file = open_beneath(&root, &relative).map_err(unsafe_read)?;
+    let mut file = open_beneath(root, &relative).map_err(unsafe_read)?;
     let before = file.metadata().map_err(unsafe_read)?;
     if !before.is_file() {
         return Err(Fault::build(
@@ -218,7 +237,7 @@ pub(crate) fn read_source(
         }
     }
     let after = file.metadata().map_err(unsafe_read)?;
-    let current = fs::metadata(contained_path(&root, &path)?).map_err(unsafe_read)?;
+    let current = fs::metadata(contained_path(root, path)?).map_err(unsafe_read)?;
     if signature(&before, false) != signature(&after, false)
         || signature(&after, false) != signature(&current, false)
     {
@@ -523,7 +542,8 @@ fn snapshot_read(root: &Path, path: &Path, consume: Consume) -> Outcome<()> {
 }
 
 /// Canonical content identity shared by filesystem and explicit records.
-pub(crate) fn manifest_digest(rows: &[SourceRow]) -> String {
+/// Canonical identity used both by the compiler and by source bundle verification.
+pub fn manifest_digest(rows: &[SourceRow]) -> String {
     let mut ordered: Vec<&SourceRow> = rows.iter().collect();
     ordered.sort_by(|a, b| a.path.cmp(&b.path));
     let text = dumps(&Value::Array(ordered.iter().map(|r| r.to_json()).collect()));

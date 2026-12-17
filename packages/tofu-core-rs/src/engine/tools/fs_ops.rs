@@ -9,7 +9,8 @@
 //! - "Atomic writers own the temp descriptor and close it in every path;
 //!   ENOENT during a racing replace on FUSE is not absence".
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -210,9 +211,27 @@ fn normalize_relative(rel: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// POSIX / Linux `SYMLOOP_MAX` symlink expansion limit (external OS contract).
+const POSIX_SYMLOOP_MAX: usize = 40;
+
+#[derive(Clone, Debug)]
+enum PathToken {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+#[derive(Clone, Debug)]
+struct PendingComponent {
+    token: PathToken,
+    from_symlink: bool,
+}
+
 /// Resolve `raw_path` strictly inside `workspace_root`, refusing `..` escapes,
-/// absolute escapes, NUL bytes, and symlinks pointing outside the workspace
-/// (including dangling symlinks).
+/// absolute escapes, NUL bytes, symlink loops, and symlinks pointing outside
+/// the workspace (including chained dangling symlinks). Always returns the
+/// rebuilt canonicalized path (never a raw symlink path).
 pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<PathBuf, String> {
     if raw_path.is_empty() {
         return Err("path must not be empty".to_owned());
@@ -224,7 +243,7 @@ pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
         .map_err(|err| format!("workspace root unavailable: {err}"))?;
 
     let raw = Path::new(raw_path);
-    let candidate = if raw.is_absolute() {
+    let initial_rel = if raw.is_absolute() {
         // An absolute path is accepted only if it resolves lexically and
         // canonically inside `canonical_root`.
         let mut normalized = PathBuf::new();
@@ -239,92 +258,151 @@ pub fn resolve_confined_path(workspace_root: &Path, raw_path: &str) -> Result<Pa
                 Component::Prefix(p) => normalized.push(p.as_os_str()),
             }
         }
-        if !normalized.starts_with(&canonical_root) {
+        if let Ok(stripped) = normalized.strip_prefix(&canonical_root) {
+            stripped.to_path_buf()
+        } else if let Ok(stripped) = normalized.strip_prefix(workspace_root) {
             // Also compare against non-canonical workspace_root in case workspace_root itself is behind a symlink.
-            if let Ok(stripped) = normalized.strip_prefix(workspace_root) {
-                canonical_root.join(stripped)
-            } else {
-                return Err(format!("path {raw_path:?} escapes workspace root"));
-            }
+            stripped.to_path_buf()
         } else {
-            normalized
+            return Err(format!("path {raw_path:?} escapes workspace root"));
         }
     } else {
-        let rel = normalize_relative(raw)?;
-        canonical_root.join(rel)
+        normalize_relative(raw)?
     };
 
-    // Walk ancestors up to the deepest existing node and verify its canonical
-    // path stays strictly inside `canonical_root`.
-    let mut existing = candidate.as_path();
-    let mut suffix_parts: Vec<&std::ffi::OsStr> = Vec::new();
-    while fs::symlink_metadata(existing).is_err() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix_parts.push(name);
-        match existing.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
-            _ => break,
-        }
-    }
+    // Walk components left-to-right, expanding symlink hops up to
+    // `POSIX_SYMLOOP_MAX` and canonicalizing the parent directory at every hop
+    // so `..` after a symlinked directory and chained dangling symlinks cannot
+    // bypass confinement.
+    let mut queue: VecDeque<PendingComponent> = initial_rel
+        .components()
+        .filter_map(|comp| match comp {
+            Component::Normal(name) => Some(PendingComponent {
+                token: PathToken::Normal(name.to_os_string()),
+                from_symlink: false,
+            }),
+            _ => None,
+        })
+        .collect();
+    let mut resolved = canonical_root.clone();
+    let mut deepest_existing = canonical_root.clone();
+    let mut last_is_dir = canonical_root.is_dir();
+    let mut symlink_hops: usize = 0;
+    let mut saw_symlink = false;
+    let mut dangling_symlink = false;
+    let mut in_missing_tail = false;
 
-    // If `existing` is a symlink (including a dangling symlink), verify its target!
-    if let Ok(meta) = fs::symlink_metadata(existing) {
-        if meta.file_type().is_symlink() {
-            match fs::canonicalize(existing) {
-                Ok(canon) => {
-                    if !canon.starts_with(&canonical_root) {
-                        return Err(format!("path {raw_path:?} escapes workspace via symlink"));
-                    }
-                    let mut rebuilt = canon;
-                    for part in suffix_parts.into_iter().rev() {
-                        rebuilt.push(part);
-                    }
-                    return Ok(rebuilt);
+    while let Some(item) = queue.pop_front() {
+        match item.token {
+            PathToken::Prefix(prefix) => {
+                resolved.clear();
+                resolved.push(prefix);
+                deepest_existing = resolved.clone();
+                last_is_dir = true;
+                in_missing_tail = false;
+            }
+            PathToken::RootDir => {
+                if !matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Prefix(_))
+                ) {
+                    resolved.clear();
                 }
-                Err(_) => {
-                    // Dangling symlink: inspect link target and refuse if outside root.
-                    let target = fs::read_link(existing)
-                        .map_err(|err| format!("unreadable symlink {raw_path:?}: {err}"))?;
-                    let resolved_target = if target.is_absolute() {
-                        target
-                    } else {
-                        existing.parent().unwrap_or(&canonical_root).join(target)
-                    };
-                    let mut norm_target = PathBuf::new();
-                    for comp in resolved_target.components() {
-                        match comp {
-                            Component::RootDir => norm_target.push(comp.as_os_str()),
-                            Component::CurDir => {}
-                            Component::Normal(p) => norm_target.push(p),
-                            Component::ParentDir => {
-                                norm_target.pop();
-                            }
-                            Component::Prefix(p) => norm_target.push(p.as_os_str()),
+                resolved.push(Component::RootDir.as_os_str());
+                deepest_existing = resolved.clone();
+                last_is_dir = true;
+                in_missing_tail = false;
+            }
+            PathToken::ParentDir => {
+                if in_missing_tail {
+                    return Err(format!(
+                        "path {raw_path:?} escapes workspace via dangling symlink"
+                    ));
+                }
+                if !last_is_dir {
+                    return Err(format!(
+                        "cannot resolve path {raw_path:?}: parent component is not a directory"
+                    ));
+                }
+                resolved.pop();
+                deepest_existing = resolved.clone();
+                last_is_dir = true;
+            }
+            PathToken::Normal(name) => {
+                if in_missing_tail {
+                    resolved.push(name);
+                    continue;
+                }
+                let next = resolved.join(&name);
+                match fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > POSIX_SYMLOOP_MAX {
+                            return Err(format!(
+                                "path {raw_path:?} exceeds maximum symlink depth ({POSIX_SYMLOOP_MAX}); possible symlink loop"
+                            ));
+                        }
+                        saw_symlink = true;
+                        let canon_parent = fs::canonicalize(&resolved)
+                            .map_err(|err| format!("cannot resolve path {raw_path:?}: {err}"))?;
+                        resolved = canon_parent;
+                        deepest_existing = resolved.clone();
+                        last_is_dir = true;
+                        let target = fs::read_link(resolved.join(&name))
+                            .map_err(|err| format!("unreadable symlink {raw_path:?}: {err}"))?;
+                        if target.as_os_str().is_empty() {
+                            return Err(format!("unreadable symlink {raw_path:?}: empty target"));
+                        }
+                        for comp in target.components().rev() {
+                            let token = match comp {
+                                Component::Prefix(p) => {
+                                    PathToken::Prefix(p.as_os_str().to_os_string())
+                                }
+                                Component::RootDir => PathToken::RootDir,
+                                Component::CurDir => continue,
+                                Component::ParentDir => PathToken::ParentDir,
+                                Component::Normal(p) => PathToken::Normal(p.to_os_string()),
+                            };
+                            queue.push_front(PendingComponent {
+                                token,
+                                from_symlink: true,
+                            });
                         }
                     }
-                    if !norm_target.starts_with(&canonical_root) {
-                        return Err(format!(
-                            "path {raw_path:?} escapes workspace via dangling symlink"
-                        ));
+                    Ok(meta) => {
+                        last_is_dir = meta.is_dir();
+                        resolved = next;
+                        deepest_existing = resolved.clone();
                     }
-                    return Ok(candidate);
+                    Err(err)
+                        if err.kind() == io::ErrorKind::NotFound
+                            || (!last_is_dir && err.kind() == io::ErrorKind::NotADirectory) =>
+                    {
+                        in_missing_tail = true;
+                        if item.from_symlink {
+                            dangling_symlink = true;
+                        }
+                        resolved = next;
+                    }
+                    Err(err) => {
+                        return Err(format!("cannot resolve path {raw_path:?}: {err}"));
+                    }
                 }
             }
         }
     }
 
-    let canon_existing = fs::canonicalize(existing)
-        .map_err(|err| format!("cannot resolve path {raw_path:?}: {err}"))?;
-    if !canon_existing.starts_with(&canonical_root) {
-        return Err(format!("path {raw_path:?} escapes workspace via symlink"));
+    if !resolved.starts_with(&canonical_root) || !deepest_existing.starts_with(&canonical_root) {
+        let msg = if saw_symlink && dangling_symlink {
+            format!("path {raw_path:?} escapes workspace via dangling symlink")
+        } else if saw_symlink {
+            format!("path {raw_path:?} escapes workspace via symlink")
+        } else {
+            format!("path {raw_path:?} escapes workspace root")
+        };
+        return Err(msg);
     }
-    let mut final_path = canon_existing;
-    for part in suffix_parts.into_iter().rev() {
-        final_path.push(part);
-    }
-    Ok(final_path)
+    Ok(resolved)
 }
 
 /// Format `path` relative to canonical `workspace_root`.
@@ -3902,6 +3980,86 @@ mod behavioral_tests {
             let resolved_dangling_in = resolve_confined_path(ws.path(), "dangling_in").unwrap();
             assert!(resolved_dangling_in.starts_with(&canon_ws));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_confined_path_rejects_chained_dangling_symlinks_and_loops() {
+        use std::os::unix::fs::symlink;
+
+        let ws = TempWorkspace::new("chain-confine");
+        let outside = TempWorkspace::new("chain-outside");
+        let canon_ws = fs::canonicalize(ws.path()).unwrap();
+        fs::create_dir_all(ws.path().join("sub")).unwrap();
+
+        // Chained dangling symlink escaping workspace: a -> b -> /outside/x.
+        symlink(outside.path().join("x"), ws.path().join("b")).unwrap();
+        symlink(ws.path().join("b"), ws.path().join("a")).unwrap();
+        let err = resolve_confined_path(ws.path(), "a").unwrap_err();
+        assert!(
+            err.contains("escapes workspace via dangling symlink"),
+            "expected chained dangling escape error, got: {err}"
+        );
+
+        // Relative chained dangling symlink traversing through a symlinked parent dir.
+        let deep = ws.path().join("deep/inner");
+        fs::create_dir_all(&deep).unwrap();
+        symlink(&deep, ws.path().join("dir_link")).unwrap();
+        symlink("../../../outside-missing", deep.join("hop")).unwrap();
+        symlink("dir_link/hop", ws.path().join("via_dir_link")).unwrap();
+        assert!(
+            resolve_confined_path(ws.path(), "via_dir_link").is_err(),
+            "expected relative escape through symlinked parent dir to fail"
+        );
+
+        // Dangling symlink whose `..` collapses lexically inside `ws` but escapes after
+        // expanding an intermediate directory symlink (`sub/esc_deep -> outside/d1/d2`).
+        let outside_deep = outside.path().join("d1/d2");
+        fs::create_dir_all(&outside_deep).unwrap();
+        symlink(&outside_deep, ws.path().join("sub/esc_deep")).unwrap();
+        symlink(
+            "sub/esc_deep/../../outside-new",
+            ws.path().join("via_esc_dotdot"),
+        )
+        .unwrap();
+        assert!(
+            resolve_confined_path(ws.path(), "via_esc_dotdot").is_err(),
+            "expected symlink with `..` after symlinked dir to fail closed"
+        );
+
+        // Chained dangling symlink staying inside workspace returns canonicalized target, not raw link.
+        symlink("sub/new_target.txt", ws.path().join("in_b")).unwrap();
+        symlink("in_b", ws.path().join("in_a")).unwrap();
+        let resolved = resolve_confined_path(ws.path(), "in_a").unwrap();
+        assert_eq!(resolved, canon_ws.join("sub/new_target.txt"));
+
+        // Direct and mutual symlink loops fail closed.
+        symlink("self_loop", ws.path().join("self_loop")).unwrap();
+        let self_err = resolve_confined_path(ws.path(), "self_loop").unwrap_err();
+        assert!(self_err.contains("symlink"), "{self_err}");
+
+        symlink("loop_b", ws.path().join("loop_a")).unwrap();
+        symlink("loop_a", ws.path().join("loop_b")).unwrap();
+        let loop_err = resolve_confined_path(ws.path(), "loop_a").unwrap_err();
+        assert!(loop_err.contains("symlink"), "{loop_err}");
+
+        // Chain exceeding POSIX_SYMLOOP_MAX (40) fails closed.
+        for i in 0..=40usize {
+            let link = ws.path().join(format!("c_{i}"));
+            let target = if i == 40 {
+                "sub/end.txt".to_owned()
+            } else {
+                format!("c_{}", i + 1)
+            };
+            symlink(target, link).unwrap();
+        }
+        let deep_err = resolve_confined_path(ws.path(), "c_0").unwrap_err();
+        assert!(deep_err.contains("40"), "{deep_err}");
+        // 40 hops (c_1 -> ... -> c_40 -> sub/end.txt) succeeds and returns canonical target.
+        assert_eq!(
+            resolve_confined_path(ws.path(), "c_1").unwrap(),
+            canon_ws.join("sub/end.txt")
+        );
     }
 
     #[test]

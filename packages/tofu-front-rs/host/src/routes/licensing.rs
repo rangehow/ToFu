@@ -47,6 +47,7 @@ enum LicensingRoute {
     AdminOverview,
     AdminInitKey,
     AdminMint,
+    AdminFulfillment,
     AdminRevoke,
     AdminUnrevoke,
 }
@@ -63,6 +64,7 @@ fn match_route(path: &str) -> Option<LicensingRoute> {
         "/api/v4/licensing/certificate" => Some(LicensingRoute::Certificate),
         "/api/v4/licensing/admin/overview" => Some(LicensingRoute::AdminOverview),
         "/api/v4/licensing/admin/init-key" => Some(LicensingRoute::AdminInitKey),
+        "/api/v4/licensing/admin/fulfillment" => Some(LicensingRoute::AdminFulfillment),
         "/api/v4/licensing/admin/mint" => Some(LicensingRoute::AdminMint),
         "/api/v4/licensing/admin/revoke" => Some(LicensingRoute::AdminRevoke),
         "/api/v4/licensing/admin/unrevoke" => Some(LicensingRoute::AdminUnrevoke),
@@ -79,6 +81,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             LicensingRoute::ExportGate
             | LicensingRoute::AdminInitKey
             | LicensingRoute::AdminMint
+            | LicensingRoute::AdminFulfillment
             | LicensingRoute::AdminRevoke
             | LicensingRoute::AdminUnrevoke,
         ) => *method == Method::POST,
@@ -97,15 +100,16 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     let route = match_route(path)?;
-    if matches!(
+    let issuer_route = matches!(
         route,
         LicensingRoute::AdminOverview
             | LicensingRoute::AdminInitKey
             | LicensingRoute::AdminMint
+            | LicensingRoute::AdminFulfillment
             | LicensingRoute::AdminRevoke
             | LicensingRoute::AdminUnrevoke
-    ) && routes.license_store().is_commercial_enforced()
-    {
+    );
+    if issuer_route && routes.license_store().is_commercial_enforced() {
         return Some(v4_problem_with_code(
             method,
             StatusCode::FORBIDDEN,
@@ -115,7 +119,7 @@ pub(crate) async fn handle(
             request_id,
         ));
     }
-    match route {
+    let mut response = match route {
         LicensingRoute::Workflows => {
             if !matches!(*method, Method::GET | Method::HEAD) {
                 return None;
@@ -197,6 +201,17 @@ pub(crate) async fn handle(
                     .await,
             )
         }
+        LicensingRoute::AdminFulfillment => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_admin_fulfillment(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            )
+        }
         LicensingRoute::AdminMint => {
             if *method != Method::POST {
                 return None;
@@ -227,7 +242,14 @@ pub(crate) async fn handle(
                 .await,
             )
         }
+    }?;
+    if issuer_route {
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::HeaderValue::from_static("private, no-store"),
+        );
     }
+    Some(response)
 }
 
 fn plans_catalog() -> &'static Value {
@@ -889,7 +911,7 @@ async fn handle_admin_overview(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
-    headers: &HeaderMap,
+    _headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -901,8 +923,9 @@ async fn handle_admin_overview(
     let res = crate::spawn_blocking(move || store.admin_overview(now)).await;
     match res {
         Ok(Ok(overview)) => {
-            let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
-            v4_conditional_read_response(method, headers, &payload, request_id)
+            let mut payload = json!(overview);
+            payload["afdian_configured"] = json!(afdian::configured(routes).await);
+            v4_json_response(method, StatusCode::OK, &payload, request_id)
         }
         Ok(Err(err)) => map_store_error(method, path, request_id, err),
         Err(_) => v4_internal_error(method, "Failed to read admin overview", path, request_id),
@@ -942,6 +965,42 @@ async fn handle_admin_init_key(
     }
 }
 
+async fn handle_admin_fulfillment(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
+        return denied;
+    }
+    let mut parsed =
+        match parse_json_body(body, headers, true, true, Some(&["license_id", "action"])) {
+            Ok(map) => map,
+            Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+        };
+    let license_id = match require_str(&parsed, "license_id", Some(160)) {
+        Ok(value) => value,
+        Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let Ok(action) = serde_json::from_value(parsed.remove("action").unwrap_or(Value::Null)) else {
+        return v4_bad_request(method, "Unknown fulfillment action", path, request_id);
+    };
+    let store = std::sync::Arc::clone(routes.license_store());
+    match crate::spawn_blocking(move || {
+        store.confirm_fulfillment(&license_id, action, now_seconds() as u64)
+    })
+    .await
+    {
+        Ok(Ok(overview)) => v4_json_response(method, StatusCode::OK, &json!(overview), request_id),
+        Ok(Err(err)) => map_admin_error(method, path, request_id, err),
+        Err(_) => v4_internal_error(method, "Could not record fulfillment", path, request_id),
+    }
+}
+
 async fn handle_admin_mint(
     routes: &NativeRoutes,
     method: &Method,
@@ -954,9 +1013,14 @@ async fn handle_admin_mint(
     if let Some(denied) = require_admin_gate(method, path, principal, request_id) {
         return denied;
     }
-    let parsed = match parse_json_body(body, headers, true, true, None) {
+    let mut parsed = match parse_json_body(body, headers, true, true, None) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
+    };
+    let renewal = match parsed.remove("renew_license_id") {
+        None => None,
+        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 160 => Some(id),
+        _ => return v4_bad_request(method, "Invalid prior license ID", path, request_id),
     };
     let req = if let Some(number) = parsed.get("afdian_order") {
         if parsed.len() != 1 {
@@ -991,7 +1055,9 @@ async fn handle_admin_mint(
     };
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = crate::spawn_blocking(move || store.admin_mint(req, now)).await;
+    let res =
+        crate::spawn_blocking(move || store.admin_mint_with_renewal(req, renewal.as_deref(), now))
+            .await;
     match res {
         Ok(Ok(res)) => {
             let payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
@@ -1216,6 +1282,26 @@ mod tests {
             read_json(ok).await["data"],
             json!({"revision":"r1","workflows":[{"title":"Review","prompt":"Check figures"}]})
         );
+        let renewal=private_issuer.admin_mint_with_renewal(
+            serde_json::from_value(json!({"tier":"pro","days":365,"order_ref":"renewal","payment":{"currency":"CNY","amount_minor":19900}})).unwrap(),
+            Some(&paid.license_id),now).unwrap().minted.remove(0);
+        let after_first = paid.expires_at.unwrap() + 1;
+        assert!(matches!(
+            access(&store, after_first),
+            WorkflowAccess::Granted(_)
+        ));
+        private_issuer
+            .confirm_fulfillment(
+                &renewal.license_id,
+                crate::licensing::admin::fulfillment::Action::Refunded,
+                now,
+            )
+            .unwrap();
+        assert!(matches!(
+            access(&store, after_first),
+            WorkflowAccess::Denied
+        ));
+        assert!(matches!(access(&store, now), WorkflowAccess::Granted(_)));
         private_issuer
             .admin_set_revoked(&paid.license_id, true, now)
             .unwrap();
@@ -1265,6 +1351,7 @@ mod tests {
             (Method::GET, "/api/v4/licensing/admin/overview"),
             (Method::POST, "/api/v4/licensing/admin/init-key"),
             (Method::POST, "/api/v4/licensing/admin/mint"),
+            (Method::POST, "/api/v4/licensing/admin/fulfillment"),
             (Method::POST, "/api/v4/licensing/admin/revoke"),
             (Method::POST, "/api/v4/licensing/admin/unrevoke"),
         ] {
@@ -1737,6 +1824,27 @@ mod tests {
             mint_json["data"]["minted"][0]["payment"]["amount_minor"],
             1980000
         );
+        for (action, expected) in [
+            ("invalid", StatusCode::BAD_REQUEST),
+            ("delivered", StatusCode::OK),
+        ] {
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/licensing/admin/fulfillment",
+                    None,
+                    &HeaderMap::new(),
+                    Bytes::from(json!({"license_id":minted_id,"action":action}).to_string()),
+                    Some(&p1),
+                    "fulfill",
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert!(read_json(response).await["data"]["issued"][0]["delivered_at"].is_u64());
+            }
+        }
         for (body, expected) in [
             (json!({"order_ref":" LAB-01 "}), StatusCode::CONFLICT),
             (json!({"order_ref":123}), StatusCode::BAD_REQUEST),

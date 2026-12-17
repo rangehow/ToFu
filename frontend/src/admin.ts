@@ -35,6 +35,15 @@ async function start(): Promise<void> {
     const consoleCtrl = mountStudioAdminConsole(studioHost);
     const ok = await consoleCtrl.refresh();
     studioHost.style.display = ok ? '' : 'none';
+    if (ok) {
+      const followSubscriptionLink = () => {
+        if (window.location.hash !== '#subscriptions') return;
+        consoleCtrl.openOrders();
+        studioHost.scrollIntoView({ block: 'start' });
+      };
+      followSubscriptionLink();
+      window.addEventListener('hashchange', followSubscriptionLink);
+    }
   }
   window.dispatchEvent(new CustomEvent('tofu:app-ready', {
     detail: { version: 3, entry: 'admin' },

@@ -13,6 +13,8 @@ use super::{host_matches_bypass, inject_proxy_credential, is_subscription_host, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteScope {
     Global,
+    /// Explicitly scoped model and token requests use an applicable configured
+    /// proxy when present. Host-inferred legacy requests remain adaptive.
     Subscription,
 }
 
@@ -317,7 +319,14 @@ impl NetworkRoutePolicy {
         } else {
             &[RouteScope::Global][..]
         };
-        let mut routes = vec![direct];
+        // Constrain the eligible set *before* health admission. An earlier
+        // direct probe, even for this same origin, cannot override a model's
+        // proxy policy. No proxy configured still means direct.
+        let mut routes = if scope == Some(RouteScope::Subscription) {
+            Vec::new()
+        } else {
+            vec![direct]
+        };
         let mut seen = HashSet::new();
         let mut credential_missing = false;
         for scope in allowed_scopes {
@@ -360,8 +369,11 @@ impl NetworkRoutePolicy {
                 });
             }
         }
-        if credential_missing && routes.len() == 1 {
+        if credential_missing && seen.is_empty() {
             return Err(RoutePolicyError::CredentialUnavailable);
+        }
+        if routes.is_empty() {
+            routes.push(RouteSpec::direct());
         }
         Ok(routes)
     }

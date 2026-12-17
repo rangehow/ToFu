@@ -2925,8 +2925,28 @@ impl ProductionToolPort {
                 "resource_storage" if self.tool_schemas.contains_key("resource_storage") => {
                     let config_dir = self.colab_execution.as_ref().map(|(cfg, _, _)| cfg.as_path());
                     let mcp_host = self.colab_execution.as_ref().map(|(_, host, _)| host.as_ref());
+                    // TODO(enterprise): `execute_job.rs` does not yet plumb the authenticated
+                    // API `tenant_id` unconditionally onto `ProductionToolPort` / engine RPC.
+                    // Reuse the bound working-file scope's verified `tenant` when present; turns
+                    // without `working_files` (non-Unix, restricted projects, attended
+                    // checkpoints, delegated workers) remain unscoped until plumbed on every turn.
+                    #[cfg(unix)]
+                    let tenant_id = self
+                        .working_files
+                        .as_ref()
+                        .and_then(|scope| scope.tenant.as_deref());
+                    #[cfg(not(unix))]
+                    let tenant_id: Option<&str> = None;
                     self.run_storage_tool(call, |ctx| {
-                        resource_tools::storage::execute(ctx, args, config_dir, mcp_host, cancel)
+                        resource_tools::storage::execute(
+                            ctx,
+                            args,
+                            config_dir,
+                            self.data_root.as_deref(),
+                            tenant_id,
+                            mcp_host,
+                            cancel,
+                        )
                     })
                 }
                 "resource_change" if self.tool_schemas.contains_key("resource_change") => {

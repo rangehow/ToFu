@@ -194,12 +194,40 @@ describe('live status elapsed clock', () => {
 
 describe('live status wait tick', () => {
   let render: typeof renderLiveStatusBlock;
+  const originalHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')
+    ?? Object.getOwnPropertyDescriptor(document, 'hidden');
+  const originalVisibility = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState')
+    ?? Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+  function setDocHidden(hidden: boolean): void {
+    Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+    Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+
   beforeEach(async () => {
     // The tick interval is module state; a fresh module owns this test's fake clock.
     vi.resetModules();
+    document.body.innerHTML = '';
+    delete document.body.dataset.workspace;
+    delete document.body.dataset.conversationDock;
+    delete document.documentElement.dataset.landing;
     ({ renderLiveStatusBlock: render } = await import('./text-blocks'));
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    const pagehide = new Event('pagehide');
+    Object.defineProperty(pagehide, 'persisted', { value: false });
+    window.dispatchEvent(pagehide);
+    document.body.innerHTML = '';
+    delete document.body.dataset.workspace;
+    delete document.body.dataset.conversationDock;
+    delete document.documentElement.dataset.landing;
+    if (originalHidden) Object.defineProperty(document, 'hidden', originalHidden);
+    else delete (document as unknown as Record<string, unknown>).hidden;
+    if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility);
+    else delete (document as unknown as Record<string, unknown>).visibilityState;
+    vi.useRealTimers();
+  });
 
   it('advances the elapsed argument even when a name placed before it contains its digits', () => {
     vi.useFakeTimers({ now: 1_793_693_000_000, toFake: ['Date', 'setInterval', 'clearInterval'] });
@@ -234,6 +262,86 @@ describe('live status wait tick', () => {
     expect(text()).toBe('kunlunbedrock.claude-opus-5.5-m17 のモデルサービスはまだ応答していません（送信から173秒）…');
     vi.advanceTimersByTime(2_000);
     expect(text()).toBe('kunlunbedrock.claude-opus-5.5-m17 のモデルサービスはまだ応答していません（送信から175秒）…');
+  });
+
+  it('pauses waitTickTimer when hidden or in undocked world workspace and immediately syncs on return', async () => {
+    vi.useFakeTimers({ now: 1_793_693_000_000, toFake: ['Date', 'setInterval', 'clearInterval'] });
+    document.body.dataset.workspace = 'chat';
+    const node = document.createElement('div');
+    node.className = 'conversation-block conversation-block--live-status';
+    document.body.appendChild(node);
+    const catalog: Record<string, string> = {
+      'stream.phase.waitingForResponse': 'Waiting for {model} ({elapsed}s)…',
+    };
+    const ports: ClassicConversationRendererPorts = {
+      renderSafeMarkdownHtml: text => text,
+      localizedText: (key, fallback, values) => (catalog[key] ?? fallback)
+        .replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? '')),
+    };
+    const block: LiveStatusBlockViewModel = {
+      kind: 'live-status', blockId: 'live-status', source: {}, identitySource: 'contract',
+      value: {
+        kind: 'attempt', phase: 'waiting_model', label: '', detail: '',
+        detailKey: 'stream.phase.waitingForResponse',
+        detailArgs: { model: 'm', elapsed: 1 },
+      },
+    };
+    render(node, block, ports);
+    expect(vi.getTimerCount()).toBe(1);
+    const text = () => node.querySelector('.stream-phase-text')?.textContent ?? '';
+    expect(text()).toBe('Waiting for m (1s)…');
+
+    // Navigate to world workspace without chat dock -> interval must stop.
+    document.body.dataset.workspace = 'world';
+    await Promise.resolve();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(5_000);
+    expect(text()).toBe('Waiting for m (1s)…');
+
+    // Open chat dock inside world -> immediately syncs elapsed (1 + 5 = 6) and resumes.
+    document.body.dataset.conversationDock = 'chat';
+    await Promise.resolve();
+    expect(text()).toBe('Waiting for m (6s)…');
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Hide tab -> interval stops; advance 4s; unhide -> immediately syncs to 10 and resumes.
+    setDocHidden(true);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(4_000);
+    expect(text()).toBe('Waiting for m (6s)…');
+    setDocHidden(false);
+    expect(text()).toBe('Waiting for m (10s)…');
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it('does not arm waitTickTimer while initially hidden in world workspace until returning to chat', async () => {
+    vi.useFakeTimers({ now: 1_793_693_000_000, toFake: ['Date', 'setInterval', 'clearInterval'] });
+    document.body.dataset.workspace = 'world';
+    const node = document.createElement('div');
+    node.className = 'conversation-block conversation-block--live-status';
+    document.body.appendChild(node);
+    const catalog: Record<string, string> = {
+      'stream.phase.waitingForResponse': 'Waiting for {model} ({elapsed}s)…',
+    };
+    const ports: ClassicConversationRendererPorts = {
+      renderSafeMarkdownHtml: text => text,
+      localizedText: (key, fallback, values) => (catalog[key] ?? fallback)
+        .replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? '')),
+    };
+    render(node, {
+      kind: 'live-status', blockId: 'live-status', source: {}, identitySource: 'contract',
+      value: {
+        kind: 'attempt', phase: 'waiting_model', label: '', detail: '',
+        detailKey: 'stream.phase.waitingForResponse',
+        detailArgs: { model: 'm', elapsed: 3 },
+      },
+    }, ports);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(7_000);
+    document.body.dataset.workspace = 'chat';
+    await Promise.resolve();
+    expect(node.querySelector('.stream-phase-text')?.textContent).toBe('Waiting for m (10s)…');
+    expect(vi.getTimerCount()).toBe(1);
   });
 });
 

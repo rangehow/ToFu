@@ -127,6 +127,7 @@ const runtimeActions = Object.freeze({
   toggleChatModeMenu,
   toggleCodeBlock,
   toggleConversationToolDisabled,
+  toggleDesktopControl,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,

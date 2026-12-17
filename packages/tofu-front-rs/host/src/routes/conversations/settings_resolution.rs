@@ -1044,7 +1044,10 @@ pub(super) async fn handle_patch_resolved_settings(
         Ok(m) => m.unwrap_or_default(),
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let resolved = resolve_conv_settings_map(&conv_settings, &overrides);
+    let mut resolved = resolve_conv_settings_map(&conv_settings, &overrides);
+    // A stale composer snapshot cannot grant or revoke paired-computer
+    // permission. Only the explicit per-chat settings patch changes it.
+    tofu_contracts::desktop_step::clear_consent(&mut resolved);
     let filtered = public_settings(Some(&Value::Object(resolved)), false);
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));

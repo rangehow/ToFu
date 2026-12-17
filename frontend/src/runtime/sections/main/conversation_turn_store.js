@@ -2325,6 +2325,7 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     applySettings(conv, settings, projection) {
       const previousPaper = JSON.stringify(conv.paperDocument || null);
       if (typeof _applySettingsToConv === 'function') _applySettingsToConv(conv, settings, projection);
+      if (activeConvId === conv.id) desktopControl.paint();
       if (activeConvId === conv.id && previousPaper !== JSON.stringify(conv.paperDocument || null)) {
         runtimeScope._paperPreviewDiscover(conv.id);
       }

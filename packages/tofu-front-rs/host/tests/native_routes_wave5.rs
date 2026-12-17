@@ -4770,11 +4770,28 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
             method,
             ep,
             &[AUTH1, JSON_CT],
-            br#"{"conv_settings":{"model":"opus-high"},"overrides":{"planMode":true}}"#,
+            br#"{"conv_settings":{"model":"opus-high","desktopEnabled":true,"desktopControlEnabled":true},"overrides":{"planMode":true}}"#,
         )
         .await;
         assert_eq!(r.status, 200, "{method} {ep}: {}", r.text());
     }
+
+    // A stale copy of composer settings cannot re-grant desktop access.
+    let stored =
+        || store.conversations.lock().unwrap()[&(1, "conv_w5".to_owned())]["settings"].clone();
+    assert!(stored().get("desktopEnabled").is_none());
+    assert!(stored().get("desktopControlEnabled").is_none());
+    let grant = send_body(
+        server.addr,
+        "PATCH",
+        "/api/v4/conversations/conv_w5/settings",
+        &[AUTH1, JSON_CT],
+        br#"{"desktopEnabled":true,"desktopControlEnabled":true}"#,
+    )
+    .await;
+    assert_eq!(grant.status, 200, "desktop control grant: {}", grant.text());
+    assert_eq!(stored()["desktopEnabled"], true);
+    assert_eq!(stored()["desktopControlEnabled"], true);
 
     // 3. Export markdown (native raw text/markdown)
     let r = send(

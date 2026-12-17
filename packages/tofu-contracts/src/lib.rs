@@ -20,6 +20,7 @@ pub mod coordinator_report;
 pub mod coordinator_report_files;
 pub mod desktop_device_waits;
 pub mod desktop_pairing;
+pub mod desktop_step;
 pub mod direct_model_pricing;
 pub mod document_attachments;
 pub mod generated_delivery_manifest;

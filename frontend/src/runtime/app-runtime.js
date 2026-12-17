@@ -141,6 +141,7 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
+import { createDesktopControl } from '../conversation/ui/desktop-control';
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.
@@ -2844,6 +2845,8 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   ]) {
     if (settings[key] !== undefined) conv[key] = settings[key];
   }
+  if (projection === 'full' || settings.desktopControlEnabled !== undefined)
+    conv.desktopControlEnabled = settings.desktopControlEnabled ?? null;
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
   if (settings.disabledTools !== undefined) {
@@ -6337,6 +6340,7 @@ function _stopGenerationStartup(conv) {
 }
 
 function updateSendButton() {
+  if (typeof desktopControl !== 'undefined') desktopControl.paint();
   const conv = getActiveConv();
   const translating = Boolean(conv?._translating);
   const startupConnecting = Boolean(conv?._genStartCtrl);
@@ -9651,6 +9655,7 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     applySettings(conv, settings, projection) {
       const previousPaper = JSON.stringify(conv.paperDocument || null);
       if (typeof _applySettingsToConv === 'function') _applySettingsToConv(conv, settings, projection);
+      if (activeConvId === conv.id) desktopControl.paint();
       if (activeConvId === conv.id && previousPaper !== JSON.stringify(conv.paperDocument || null)) {
         runtimeScope._paperPreviewDiscover(conv.id);
       }
@@ -11040,6 +11045,10 @@ async function sendMessage() {
       sendBranchMessage(text, imgs.length ? imgs : null);
       return;
     }
+  }
+  if (typeof desktopControl !== 'undefined' && desktopControl.blocksSend(activeConvId)) {
+    showToast(t('toolbar.desktopPending'), 'info');
+    return;
   }
   const selectionAtSend = activeConvId;
   const lane = String(selectionAtSend || _NEW_CONVERSATION_SUBMISSION_LANE);
@@ -12469,7 +12478,40 @@ document.addEventListener("click", e => {
   if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
 });
 
+// Remove this adapter with retained composer actions. The typed control owns
+// consent and the settings PATCH, while the catalog owns the selected shell.
+const desktopControl = createDesktopControl({
+  document, current: () => getActiveConv(), t: (key) => t(key),
+  checkpoint: () => _projectConversationNavigation.checkpoint(),
+  eligible: () => !isBootSendBlocked() && !imageGenMode && !activeFlow
+    && resolveAgentMode(planMode, autopilotEnabled, delegateMode) === 'standard'
+    && !runtimeScope.isCoordinatorConversation?.(activeConvId)
+    && !(_agentInteractionChangeBlocked() || (activeConvId && !getActiveConv()))
+    && !_composerSubmissionGate.isPending(activeConvId || _NEW_CONVERSATION_SUBMISSION_LANE),
+  confirm: () => showConfirm(t('toolbar.desktopConfirm'), { okText: t('toolbar.desktopAllow') }),
+  create: () => Api.conversations.createEmptyChat(),
+  adopt: (id) => {
+    const conv = getConvById(id) || _newCatalogShell({ id, title: 'New Chat' });
+    Object.assign(conv, _conversationProjectController.captureDraftIdentity());
+    if (!getConvById(id)) conversations.unshift(conv);
+    activeConvId = id;
+    try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
+    captureActiveConversationSettings();
+    renderConversationList();
+    return conv;
+  },
+  patch: (id, updates) => Api.conversations.patchSettings(id, updates),
+  warn: () => showToast(t('toolbar.desktopFailed'), 'error'),
+  changed: () => updateSubmenuCounts(),
+});
+function toggleDesktopControl() {
+  _closeToolbarSubmenus();
+  closeMobileSheet();
+  return desktopControl.toggle();
+}
+
 function updateSubmenuCounts() {
+  desktopControl.paint();
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
    * inline-block).  That pill is the only thing here that changes the
    * toolbar's natural content width — when it appears, the box must be
@@ -12494,7 +12536,7 @@ function updateSubmenuCounts() {
   // (Scheduler, Swarm and Browser are default tools — no toggles — so they
   // don't count.)
   const extrasCount = (autoTranslate ? 1 : 0) + (humanGuidanceEnabled ? 1 : 0)
-    + (imageGenEnabled ? 1 : 0);
+    + (imageGenEnabled ? 1 : 0) + (desktopControl.granted(getActiveConv()) ? 1 : 0);
   _setCount(document.getElementById("submenuExtrasCount"), extrasCount);
   const extrasTrigger = document.querySelector("#submenuExtras .submenu-trigger");
   if (extrasTrigger) extrasTrigger.classList.toggle("has-active", extrasCount > 0);
@@ -13170,6 +13212,7 @@ function updateMobileSheet() {
     mobileTranslate: "translateToggle",
     mobileImageGen: "imageGenToggle",
     mobileHumanGuidance: "humanGuidanceToggle",
+    mobileDesktop: "desktopToggle",
   };
   let activeCount = agentMode === 'standard' && !activeFlow ? 0 : 1;
   for (const [mobileId, desktopId] of Object.entries(map)) {
@@ -14499,8 +14542,7 @@ function captureActiveConversationSettings() {
   conv.fetchEnabled = !!fetchEnabled;
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
-  /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * packages/tofu-front-rs/host/src/routes/conversations.rs), never a per-conversation browser switch. */
+  // desktopEnabled is written only by explicit consent in the desktop control.
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;
@@ -16394,6 +16436,7 @@ const runtimeActions = Object.freeze({
   toggleChatModeMenu,
   toggleCodeBlock,
   toggleConversationToolDisabled,
+  toggleDesktopControl,
   toggleHumanGuidance,
   toggleImageGenTool,
   toggleMobileSheet,

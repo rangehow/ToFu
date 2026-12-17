@@ -30,6 +30,9 @@ export function createConversationsEndpoints(ports: EndpointPorts) {
     messageActivity: (convId: string, msgId: string) =>
       get(`/api/v4/conversations/${encodeURIComponent(convId)}/messages/by-id/${encodeURIComponent(msgId)}/activity`,
           { convId }),
+    createEmptyChat: () => post<{ conv_id: string; dispatched: boolean }>(
+      '/api/v4/conversations', { presentationSurface: 'interactive_web', title: 'New Chat' },
+      { headers: { 'Idempotency-Key': newIdempotencyKey() } }),
     patchSettings: (convId: string, patch: JsonObject) =>
       _idempotentResponseWrite(
         `/api/v4/conversations/${encodeURIComponent(convId)}/settings`,

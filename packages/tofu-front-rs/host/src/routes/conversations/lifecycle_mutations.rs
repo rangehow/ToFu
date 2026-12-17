@@ -105,6 +105,9 @@ pub(super) async fn handle_patch_settings(
             request_id,
         );
     }
+    let revoke_desktop = ["desktopEnabled", "desktopControlEnabled"]
+        .iter()
+        .any(|key| updates.get(*key).is_some_and(|value| value != true));
     let filtered = public_settings(Some(&Value::Object(updates)), false);
     let mut payload = Map::new();
     payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
@@ -132,6 +135,11 @@ pub(super) async fn handle_patch_settings(
     }
     if obj.get("applied").and_then(Value::as_bool) != Some(true) {
         return v4_conflict(method, "conversation_changed", path, request_id);
+    }
+    if revoke_desktop {
+        routes
+            .desktop_commands
+            .revoke_desktop_steps(owner_id, conv_id);
     }
     routes.notify_conv_changed(owner_id, conv_id, None, false);
     v4_json_response(method, StatusCode::OK, &json!({}), request_id)
@@ -406,6 +414,9 @@ pub(super) async fn handle_delete_conversation(
             request_id,
         ));
     }
+    routes
+        .desktop_commands
+        .revoke_desktop_steps(owner_id, conv_id);
     routes.notify_conv_changed(owner_id, conv_id, None, true);
     cancel_conversation_device_waits(routes, owner_id, conv_id).await;
     resolve_deleted_conversation_watchdog_signals(routes, owner_id, conv_id).await;

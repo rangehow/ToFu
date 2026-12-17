@@ -144,6 +144,9 @@ struct Inner {
     last_poll: f64,
     agents: BTreeMap<String, Value>,
     commands: BTreeMap<String, Command>,
+    // Reserved invocation IDs awaiting authorization. A revocation marks
+    // an in-flight check invalid until its caller drops the reservation.
+    desktop_checks: BTreeMap<String, bool>,
     streams: BTreeMap<String, StreamRecord>,
 }
 
@@ -180,6 +183,19 @@ pub enum PendingPickup {
 
 pub struct DesktopEngine {
     inner: Mutex<Inner>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) struct DesktopCheck<'a> {
+    engine: &'a DesktopEngine,
+    id: String,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl Drop for DesktopCheck<'_> {
+    fn drop(&mut self) {
+        self.engine.lock().desktop_checks.remove(&self.id);
+    }
 }
 
 impl Default for DesktopEngine {
@@ -464,6 +480,19 @@ impl DesktopEngine {
             .unwrap_or(Value::Null)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn reserve_desktop_step(&self, id: &str) -> Option<DesktopCheck<'_>> {
+        let mut inner = self.lock();
+        if inner.desktop_checks.contains_key(id) || inner.commands.contains_key(id) {
+            return None;
+        }
+        inner.desktop_checks.insert(id.to_owned(), true);
+        Some(DesktopCheck {
+            engine: self,
+            id: id.to_owned(),
+        })
+    }
+
     pub fn enqueue_command(&self, new: NewCommand) -> DesktopResult<Value> {
         let NewCommand {
             cmd_type,
@@ -510,6 +539,12 @@ impl DesktopEngine {
             settled: false,
         };
         let mut inner = self.lock();
+        if inner.commands.contains_key(&cmd_id) {
+            return Err(DesktopError::value("Command ID is already in flight"));
+        }
+        if command.cmd_type == "desktop_step" && inner.desktop_checks.get(&cmd_id) != Some(&true) {
+            return Err(DesktopError::value("Desktop control was not authorized"));
+        }
         if inner
             .streams
             .get(&cmd_id)
@@ -610,6 +645,31 @@ impl DesktopEngine {
             .values()
             .filter(|command| !command.settled)
             .count()
+    }
+
+    /// Revoke under the same lock as pickup. A claimed command cannot be
+    /// rolled back, but it must not be reissued or return pixels on revocation.
+    pub(crate) fn withdraw_desktop_steps(&self, owner_scope: &str, prefix: &str) -> bool {
+        let mut withdrawn = false;
+        let mut inner = self.lock();
+        // The prefix binds both the conversation and its authenticated owner.
+        for (id, valid) in &mut inner.desktop_checks {
+            if id.starts_with(prefix) {
+                *valid = false;
+            }
+        }
+        for command in inner.commands.values_mut() {
+            if command.cmd_type == "desktop_step"
+                && command.user_id == owner_scope
+                && command.id.starts_with(prefix)
+                && !command.settled
+            {
+                command.error = Some("Desktop control revoked".into());
+                command.settled = true;
+                withdrawn = true;
+            }
+        }
+        withdrawn
     }
 
     pub fn pending_commands_for_agents(&self, user_id: &str, agents: &HashSet<String>) -> usize {

@@ -953,8 +953,7 @@ function captureActiveConversationSettings() {
   conv.fetchEnabled = !!fetchEnabled;
   conv.codeExecEnabled = !!codeExecEnabled;
   conv.browserEnabled = !!browserEnabled;
-  /* Device tools are the Home's decision (Devices page: Home ceiling ∩ device switch;
-   * packages/tofu-front-rs/host/src/routes/conversations.rs), never a per-conversation browser switch. */
+  // desktopEnabled is written only by explicit consent in the desktop control.
   conv.memoryEnabled = !!memoryEnabled;
   conv.schedulerEnabled = !!schedulerEnabled;
   conv.autopilotEnabled = !!autopilotEnabled;

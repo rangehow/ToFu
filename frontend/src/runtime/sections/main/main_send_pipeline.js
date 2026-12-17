@@ -363,6 +363,10 @@ async function sendMessage() {
       return;
     }
   }
+  if (typeof desktopControl !== 'undefined' && desktopControl.blocksSend(activeConvId)) {
+    showToast(t('toolbar.desktopPending'), 'info');
+    return;
+  }
   const selectionAtSend = activeConvId;
   const lane = String(selectionAtSend || _NEW_CONVERSATION_SUBMISSION_LANE);
   const pending = _composerSubmissionGate.isPending(lane);

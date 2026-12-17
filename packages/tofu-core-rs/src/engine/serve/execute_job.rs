@@ -1616,7 +1616,7 @@ fn execute_conversation_attempt(
 
     let (
         coordinator_scope_result,
-        device_wait_allowed,
+        desktop,
         effective_charter,
         response_publication,
         prefetched_mcp_tools,
@@ -1637,13 +1637,15 @@ fn execute_conversation_attempt(
             })
         });
         let device_h = scope.spawn(|| {
-            need_device_wait_check
-                && super::super::tools::device_wait::enabled(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    &attempt_config,
-                )
+            if !need_device_wait_check {
+                return Default::default();
+            }
+            super::super::tools::device_wait::enabled(
+                &ctx.client,
+                ctx.owner_user_id,
+                conversation_id,
+                &attempt_config,
+            )
         });
         let charter_h = scope.spawn(|| {
             super::super::tools::resource_brief::load_effective_charter(
@@ -1709,7 +1711,7 @@ fn execute_conversation_attempt(
         let _ = routing_h.join();
         (
             coord_h.join().ok().flatten(),
-            device_h.join().unwrap_or(false),
+            device_h.join().unwrap_or_default(),
             charter_h.join().unwrap_or_else(|_| {
                 tofu_resource_fabric::supply::ResourceCharter::global_default(now_unix_ms() as i64)
             }),
@@ -1816,6 +1818,7 @@ fn execute_conversation_attempt(
         builtins.insert(super::super::tools::swarm_archive::NAME.to_owned());
         builtins.insert("manage_agents".to_owned());
         builtins.insert(super::super::tools::device_wait::NAME.to_owned());
+        builtins.insert(super::super::tools::computer_use::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::super::tools::response_documents::NAME.to_owned());
         builtins.insert(super::super::tools::response_documents::ASSET_NAME.to_owned());
@@ -1939,19 +1942,42 @@ fn execute_conversation_attempt(
         }
     }
 
-    if let Some(specs) = attempt_config
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-    {
-        specs.retain(|spec| spec["function"]["name"] != super::super::tools::device_wait::NAME);
-        if device_wait_allowed {
-            specs.push(super::super::tools::device_wait::specification().clone());
+    use super::super::tools::{computer_use, device_wait};
+    // A saved desktop wait grant also applies to device wakes. Screen/input
+    // requires an independent opt-in and a direct, human-authored parent.
+    let computer_allowed = cfg!(target_os = "linux")
+        && desktop.control
+        && standard_turn_tools_allowed
+        && !staged_consultation
+        && !staged_file_grant
+        && !staged_automation_agent
+        && !worker_read_only
+        && session_role == super::super::tools::SessionRole::Unspecified
+        && preloaded_turn_ok
+            .and_then(|turn| turn["parentTurnId"].as_str())
+            .and_then(|parent| {
+                read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, parent).ok()
+            })
+            .is_some_and(|parent| computer_use::human_input(&parent));
+    if desktop.wait || attempt_config.contains_key("tools") {
+        if let Some(specs) = attempt_config
+            .entry("tools")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
+            specs.retain(|spec| {
+                !matches!(
+                    spec["function"]["name"].as_str(),
+                    Some(device_wait::NAME | computer_use::NAME)
+                )
+            });
+            if desktop.wait {
+                specs.push(device_wait::specification().clone());
+            }
+            if computer_allowed {
+                specs.push(computer_use::specification());
+            }
         }
-    } else if device_wait_allowed {
-        attempt_config.insert(
-            "tools".into(),
-            json!([super::super::tools::device_wait::specification()]),
-        );
     }
 
     let delegated_resource_read_allowed = !resource_tools_allowed
@@ -2738,7 +2764,10 @@ fn execute_conversation_attempt(
     if let Some(binding) = coordinator_report {
         tools = tools.with_coordinator_report(binding);
     }
-    if device_wait_allowed {
+    if computer_allowed && read_vision_enabled {
+        tools = tools.with_computer_use();
+    }
+    if desktop.wait {
         tools = tools.with_device_wait(super::super::tools::device_wait::Binding {
             allow_selector: ctx.device_wait_selector_available,
             attempt: attempt_id.to_owned(),

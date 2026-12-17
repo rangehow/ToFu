@@ -1647,7 +1647,7 @@ pub fn tool_namespace_for_name(name: &str) -> String {
     if name.starts_with("knowledge_") {
         return "knowledge".into();
     }
-    if name == "await_device" {
+    if matches!(name, "await_device" | super::computer_use::NAME) {
         return "device".into();
     }
     if matches!(

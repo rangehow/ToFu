@@ -44,6 +44,7 @@ const SYNC_COMMANDS: &[&str] = &[
     "project_grep_search",
     "project_find_files",
     "desktop_screenshot",
+    "desktop_step",
     "desktop_gui_action",
     "desktop_clipboard",
     "egress_http",
@@ -107,6 +108,16 @@ fn unknown(cmd_type: &str) -> Value {
 /// Run one synchronous command. The result is the command's JSON object; a
 /// failure is an object with `error`.
 pub fn dispatch(cmd_type: &str, params: &Value) -> Value {
+    dispatch_with_gui_control(cmd_type, params, &|| true)
+}
+
+/// The link can be closed or a local GUI grant revoked during a capture
+/// or text entry. The caller supplies the live control check.
+pub(crate) fn dispatch_with_gui_control(
+    cmd_type: &str,
+    params: &Value,
+    gui_enabled: &dyn Fn() -> bool,
+) -> Value {
     let empty = json!({});
     let params = if params.is_object() { params } else { &empty };
     match cmd_type {
@@ -125,6 +136,7 @@ pub fn dispatch(cmd_type: &str, params: &Value) -> Value {
         "project_grep_search" => project::grep_search(params),
         "project_find_files" => project::find_files(params),
         "desktop_screenshot" => gui::screenshot(params),
+        "desktop_step" => gui::desktop_step(params, gui_enabled),
         "desktop_gui_action" => gui::gui_action(params),
         "desktop_clipboard" => gui::clipboard(params),
         "egress_http" => egress::egress_http(params),

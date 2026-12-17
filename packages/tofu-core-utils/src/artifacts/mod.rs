@@ -17,7 +17,7 @@ use serde_json::Value;
 pub use file_snapshot::op_resolve_snapshot_path as resolve_snapshot_path;
 pub use pdf_export::{op_build_print_html as build_print_html, strip_scripts};
 pub use preview::op_page_payload as preview_page_payload;
-pub use response_assets::decode_published_image;
+pub use response_assets::{decode_published_image, validate_jpeg};
 pub use response_files::{
     compute_file_info as response_file_info, decode_response_file_row,
     op_build_publish_receipt as build_publish_receipt, op_download_metadata as download_metadata,

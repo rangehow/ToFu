@@ -222,7 +222,26 @@ pub const PLACEMENT_FRAME: u8 = 5;
 pub const COMMAND_WEB_CHECK_FRAME: u8 = 6;
 pub const COMMAND_NETWORK_FRAME: u8 = 7;
 pub const RESOURCE_OBSERVATION_FRAME: u8 = 8;
+pub const DESKTOP_STEP_FRAME: u8 = 9;
 pub const COMMAND_NETWORK_REVIEW_STATUS: u8 = 2;
+
+/// The enclosing connection authenticates the owner. Never accept an owner,
+/// tenant, credential, or command type from model-provided parameters.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopStepRequest {
+    pub conversation: String,
+    pub call_id: String,
+    pub node_id: String,
+    pub params: serde_json::Value,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum DesktopStepReply {
+    Completed(serde_json::Value),
+    Denied,
+    Unknown,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -626,6 +645,36 @@ pub fn request_resource_observations(
     request: &ObservationRequest,
 ) -> io::Result<crate::error::Result<serde_json::Value>> {
     request_resource_read(stream, owner, RESOURCE_OBSERVATION_FRAME, request)
+}
+
+/// The caller holds a shutdown handle to cancel a step before pickup.
+/// Never retry an interrupted request: input may already have reached the OS.
+pub fn request_desktop_step(
+    stream: &mut UnixStream,
+    owner: u64,
+    conversation: &str,
+    call_id: &str,
+    node_id: &str,
+    params: &serde_json::Value,
+) -> io::Result<serde_json::Value> {
+    let request = DesktopStepRequest {
+        conversation: conversation.into(),
+        call_id: call_id.into(),
+        node_id: node_id.into(),
+        params: params.clone(),
+    };
+    let mut payload = vec![DESKTOP_STEP_FRAME];
+    serde_json::to_writer(&mut payload, &request).map_err(io::Error::other)?;
+    send(stream, owner, &payload)?;
+    // The desktop bridge already bounds the node result. Decode directly
+    // from the trusted Home instead of imposing the public-page byte budget.
+    match serde_json::from_reader(std::io::BufReader::new(stream))
+        .map_err(|_| io::ErrorKind::InvalidData)?
+    {
+        DesktopStepReply::Completed(result) => Ok(result),
+        DesktopStepReply::Denied => Err(io::ErrorKind::PermissionDenied.into()),
+        DesktopStepReply::Unknown => Err(io::ErrorKind::ConnectionAborted.into()),
+    }
 }
 
 fn request_resource_read(

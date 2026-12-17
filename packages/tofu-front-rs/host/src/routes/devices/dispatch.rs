@@ -74,7 +74,117 @@ impl Drop for PendingCommand<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl crate::routes::NativeRoutes {
+    /// A private Home request cannot select the tenant or forward arbitrary
+    /// bridge commands. Resolve the current binding anew for every action.
+    pub(crate) async fn desktop_step(
+        &self,
+        owner: i64,
+        request: tofu_resource_fabric::network::relay_socket::DesktopStepRequest,
+    ) -> tofu_resource_fabric::network::relay_socket::DesktopStepReply {
+        use tofu_resource_fabric::network::relay_socket::DesktopStepReply::{
+            Completed, Denied, Unknown,
+        };
+
+        if owner <= 0
+            || request.call_id.is_empty()
+            || request.conversation.is_empty()
+            || tofu_contracts::desktop_step::validate(&request.params).is_err()
+        {
+            return Denied;
+        }
+        let node_id = &request.node_id;
+        let conversation = &request.conversation;
+        // The node journal keys replay protection by invocation, independent
+        // of the action payload, connection epoch and any retry timing.
+        // Reserve before awaiting storage so a concurrent revoke wins.
+        let commands = &self.desktop_commands;
+        let prefix = DesktopCommands::desktop_prefix(owner, conversation);
+        let identity = json!([request.call_id, node_id]);
+        let id = format!("{prefix}{}", sha256_hex(identity.to_string().as_bytes()));
+        let Some(_check) = commands.engine.reserve_desktop_step(&id) else {
+            return Unknown;
+        };
+        let payload = serde_json::Map::from_iter([
+            ("user_id".into(), json!(owner)),
+            ("conv_id".into(), json!(conversation)),
+            ("derive_messages".into(), json!(false)),
+        ]);
+        let Ok((record, (policy, _), Some((node, _)))) = tokio::try_join!(
+            self.query("conversation.get", payload),
+            super::read_device_policy(self, owner),
+            super::read_node_row(self, owner, node_id)
+        ) else {
+            return Denied;
+        };
+        if !record["metadata"]["settings"]
+            .as_object()
+            .is_some_and(|settings| {
+                tofu_contracts::desktop_step::permitted(conversation, settings)
+                    && settings.get("planMode").is_none_or(|value| value != true)
+            })
+            || ceiling_tiers(&policy, node_id)["gui"] != true
+            || node["state"] != "active"
+            || node["nodeId"].as_str() != Some(node_id)
+            || node.get("kind").and_then(Value::as_str) != Some("computer")
+        {
+            return Denied;
+        }
+        let Some(credential) = node["credentialId"].as_str() else {
+            return Denied;
+        };
+        // The execution socket authenticates personal Homes only.
+        let binding = CommandBinding::new(owner, "", node_id, credential);
+        let agent = commands.engine.agent_snapshot(&binding.agent_key);
+        let now = now_seconds();
+        if agent["capabilities"]["gui"] != true
+            || agent["protocol_features"]["desktop_step"] != 1
+            || commands
+                .engine
+                .online_connection(&binding.agent_key, &binding.owner_scope, now)
+                .is_null()
+        {
+            return Denied;
+        }
+
+        let ttl = crate::desktop_domain::config::command_ttl_s();
+        let command = NewCommand {
+            cmd_type: "desktop_step".into(),
+            params: request.params,
+            target_agent_id: Some(binding.agent_key),
+            user_id: binding.owner_scope,
+            cmd_id: id,
+            ttl: Some(ttl),
+            stream_limits: None,
+            fire_and_forget: false,
+            now,
+        };
+        match commands
+            .dispatch_command(command, Duration::from_secs_f64(ttl))
+            .await
+        {
+            Ok(result) if result.is_object() && result.get("error").is_none() => Completed(result),
+            _ => Unknown,
+        }
+    }
+}
+
 impl DesktopCommands {
+    fn desktop_prefix(owner: i64, conversation: &str) -> String {
+        let scope = json!([owner, conversation]);
+        format!("desktop-step:{}:", sha256_hex(scope.to_string().as_bytes()))
+    }
+
+    pub(in crate::routes) fn revoke_desktop_steps(&self, owner: i64, conversation: &str) {
+        if self.engine.withdraw_desktop_steps(
+            &CommandBinding::owner_scope(owner, ""),
+            &Self::desktop_prefix(owner, conversation),
+        ) {
+            self.completed.notify_waiters();
+        }
+    }
+
     pub(in crate::routes) async fn read_adapter_status(
         &self,
         owner: i64,

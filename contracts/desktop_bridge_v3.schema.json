@@ -146,6 +146,7 @@
           "description": "Optional negotiated Resource Fabric 2.0 feature versions advertised by this node. Omitted features remain unknown/unsupported for backward compatibility with older nodes.",
           "properties": {
             "resource_manifest": {"type": "integer", "minimum": 0},
+            "desktop_step": {"type": "integer", "minimum": 0, "description": "Version 1 checks a screen and pointer fingerprint before input and returns the next JPEG in the same reply."},
             "inventory_delta": {"type": "integer", "minimum": 0},
             "network_observation": {"type": "integer", "minimum": 0},
             "workspace_binding": {"type": "integer", "minimum": 0},

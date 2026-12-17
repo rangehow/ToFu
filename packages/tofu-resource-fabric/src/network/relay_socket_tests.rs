@@ -421,3 +421,38 @@ fn command_ports_network_web_check_file_exec_and_mutation_frames_enforce_protoco
     ));
     h.join().unwrap();
 }
+
+#[test]
+fn desktop_step_pins_invocation_and_distinguishes_denial_from_unknown_outcome() {
+    use serde_json::json;
+    for (reply, kind) in [
+        (json!("Denied"), io::ErrorKind::PermissionDenied),
+        (json!("Unknown"), io::ErrorKind::ConnectionAborted),
+        (json!({"unexpected":"secret"}), io::ErrorKind::InvalidData),
+    ] {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            let (owner, payload) = read_header_and_payload(&mut server);
+            assert_eq!(owner, 9);
+            assert_eq!(payload[0], DESKTOP_STEP_FRAME);
+            let request: DesktopStepRequest = serde_json::from_slice(&payload[1..]).unwrap();
+            assert_eq!(request.conversation, "chat");
+            assert_eq!(request.call_id, "attempt:call");
+            assert_eq!(request.node_id, "workstation");
+            assert_eq!(request.params, json!({"action":"observe"}));
+            serde_json::to_writer(server, &reply).unwrap();
+        });
+        let err = request_desktop_step(
+            &mut client,
+            9,
+            "chat",
+            "attempt:call",
+            "workstation",
+            &json!({"action":"observe"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert!(!err.to_string().contains("secret"));
+        worker.join().unwrap();
+    }
+}

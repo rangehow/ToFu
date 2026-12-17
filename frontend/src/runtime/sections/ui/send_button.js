@@ -37,6 +37,7 @@ function _stopGenerationStartup(conv) {
 }
 
 function updateSendButton() {
+  if (typeof desktopControl !== 'undefined') desktopControl.paint();
   const conv = getActiveConv();
   const translating = Boolean(conv?._translating);
   const startupConnecting = Boolean(conv?._genStartCtrl);

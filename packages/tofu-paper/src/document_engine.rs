@@ -772,6 +772,15 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
 /// Checks: zero vertical rules (`|`), `booktabs` (`\toprule`/`\bottomrule`, no `\hline`),
 /// shrink-only `adjustbox` on wide tables (`>= 5` columns), `\label`, and caption terminal punctuation.
 pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
+    booktabs_table_quality_audit_in_project(tables, [])
+}
+
+/// Table names here are relative to the project's tables directory.
+pub fn booktabs_table_quality_audit_in_project<'a>(
+    tables: &[(String, String)],
+    sources: impl IntoIterator<Item = &'a str>,
+) -> Value {
+    let labelled_inputs = crate::tex_diagnostics::labelled_table_inputs(sources);
     static TABULAR_SPEC_RE: OnceLock<Regex> = OnceLock::new();
     static CAPTION_RE: OnceLock<Regex> = OnceLock::new();
     let tab_re = TABULAR_SPEC_RE.get_or_init(|| {
@@ -820,7 +829,7 @@ pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
                 "table {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up narrow tables; prefer \\begin{{adjustbox}}{{max width=\\linewidth}}"
             ));
         }
-        if !tex.contains("\\label{") {
+        if !labelled_inputs.contains(name) && !crate::tex_diagnostics::has_tex_label(tex) {
             warnings.push(format!("table {name:?}: missing \\label{{tab:...}}"));
         }
         if let Some(cap) = cap_re.captures(tex) {
@@ -1130,8 +1139,12 @@ pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
                             right_words += 1;
                         }
                     }
+                    // ACL's two-column review class numbers the outer edge
+                    // of each column. Numbers crossing the text boundary
+                    // still count as overflow.
                     let is_review_lineno = is_acl_review
-                        && w.x_max <= margin_left_pt + 2.0
+                        && (w.x_max <= margin_left_pt + 2.0
+                            || (two_column && w.x_min >= pg.width_pt - margin_right_pt - 2.0))
                         && w.text.chars().all(|c| c.is_ascii_digit());
                     if !is_review_lineno {
                         if w.x_max > pg.width_pt - margin_right_pt + 4.0 {
@@ -1589,6 +1602,31 @@ Ours & Stable & 91.2 \\
     }
 
     #[test]
+    fn acl_review_numbers_belong_in_both_outer_margins() {
+        let xml = r#"<doc><page width="600" height="810">
+        <line><word xMin="10" yMin="80" xMax="26" yMax="90">001</word></line>
+        <line><word xMin="575" yMin="100" xMax="590" yMax="110">045</word></line>
+        <line><word xMin="525" yMin="120" xMax="570" yMax="130">1000</word></line>
+        </page></doc>"#;
+        for (is_acl_review, expected) in [(true, 1), (false, 3)] {
+            let report = audit_pdf_visual_geometry(
+                xml,
+                PdfVisualMode::ManuscriptPage {
+                    two_column: true,
+                    margin_left_pt: 65.,
+                    margin_right_pt: 65.,
+                    is_acl_review,
+                },
+            );
+            assert_eq!(
+                report["margin_overflows"].as_array().unwrap().len(),
+                expected,
+                "{report}"
+            );
+        }
+    }
+
+    #[test]
     fn pdf_visual_geometry_audit_detects_text_overlaps_tiny_fonts_and_margin_overflow() {
         // Synthetic pdftotext -bbox-layout XML containing two colliding words ("75" and "QA")
         // plus a tiny over-shrunk word (height 3.8pt) and a right-margin overflow word!
@@ -1757,6 +1795,25 @@ Ours & Stable & 91.2 \\
                 .any(|e| e.starts_with("[deferred_body_figures]")),
             "expected [deferred_body_figures] in blocking_errors: {deferred_blocking:?}"
         );
+    }
+
+    #[test]
+    fn review_source_matches_labels_to_the_enclosing_table_only() {
+        let tab = r"\begin{tabular}{lr}\toprule A&B\\\bottomrule\end{tabular}";
+        let tables =
+            ["one.tex", "two.tex", "three.tex", "four.tex"].map(|s| (s.to_owned(), tab.to_owned()));
+        let main = r"\begin{table*}\input{./tables/one}\caption{A.}\label{tab:a}\end{table*}
+            \begin{table}\input{tables/two.tex}% \label{tab:invisible}
+            \end{table}
+            \begin{figure}\input{tables/three}\label{fig:f}\end{figure}
+            \begin{table}\input{tables/four.tex}\label{tab:b}\end{table}
+            \begin{table}\input{tables/four}\end{table}";
+        let audit = booktabs_table_quality_audit_in_project(&tables, [main]);
+        let findings = audit["warnings"].to_string();
+        assert!(!findings.contains("one.tex"), "{findings}");
+        for name in ["two.tex", "three.tex", "four.tex"] {
+            assert!(findings.contains(name), "{findings}");
+        }
     }
 
     #[test]

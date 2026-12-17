@@ -222,7 +222,7 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
                     (sse_text("The approved file is ready"), "stop")
                 }
             };
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &chunk).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
         sse_chunk(&mut socket, &(sse_finish(finish) + "data: [DONE]\n\n")).unwrap();

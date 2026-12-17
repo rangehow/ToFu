@@ -402,10 +402,10 @@ fn paragraphs_html(paragraphs: &[ParsedParagraph]) -> Vec<String> {
                     style_bits.push(format!("font-size:{}px", format_py_float(sz)));
                 }
             }
-            if !r.color_hex.is_empty() && !r.color_hex.starts_with("$theme_") {
+            if super::pptd::hex_re().is_match(&r.color_hex) {
                 style_bits.push(format!("color:{}", r.color_hex));
             }
-            let mut text = html_escape_no_quote(&r.text);
+            let mut text = html_escape_no_quote(&r.text).replace('\n', "<br/>");
             if !style_bits.is_empty() {
                 text = format!(r#"<span style="{}">{}</span>"#, style_bits.join(";"), text);
             }
@@ -420,14 +420,12 @@ fn paragraphs_html(paragraphs: &[ParsedParagraph]) -> Vec<String> {
             }
             runs_html.push(text);
         }
-        if !runs_html.is_empty() {
-            let style = if !p.align.is_empty() {
-                format!(r#" style="text-align:{}""#, p.align)
-            } else {
-                String::new()
-            };
-            paras.push(format!("<p{}>{}</p>", style, runs_html.join("")));
-        }
+        let style = if !p.align.is_empty() {
+            format!(r#" style="text-align:{}""#, p.align)
+        } else {
+            String::new()
+        };
+        paras.push(format!("<p{}>{}</p>", style, runs_html.join("")));
     }
     paras
 }
@@ -466,10 +464,11 @@ fn text_element_from_sp(
 ) -> Option<Value> {
     let tx_body = sp.find_direct(&clark(NS_P, "txBody"))?;
     let paragraphs = parse_paragraphs(tx_body, rels);
-    let paras = paragraphs_html(&paragraphs);
-    if paras.is_empty() {
+    // Shapes often have an empty text body. Only keep blank paragraphs alongside content.
+    if paragraphs.iter().all(|p| p.runs.is_empty()) {
         return None;
     }
+    let paras = paragraphs_html(&paragraphs);
     let fs = max_run_size(&paragraphs);
     let mut fam = String::new();
     'outer: for p in &paragraphs {
@@ -614,9 +613,12 @@ fn table_element_from_tbl(
                 .flat_map(|p| p.runs.iter())
                 .filter(|r| !r.text.is_empty())
                 .collect();
-            let has_link = all_runs.iter().any(|r| !r.link.is_empty());
+            // Plain text uses newlines for paragraph boundaries, so soft breaks need <br/>.
+            let needs_markup = all_runs
+                .iter()
+                .any(|r| !r.link.is_empty() || r.text.contains('\n'));
             let mut cell = Map::new();
-            if has_link || plain.contains('<') {
+            if needs_markup || plain.contains('<') {
                 cell.insert(
                     "text".to_string(),
                     json!(paragraphs_html(&paragraphs).join("\n")),

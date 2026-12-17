@@ -834,6 +834,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Desktop/mobile share off/low/medium/high/xhigh/max (default medium); the current level renders once, beside the heading, with no scale or explanatory footer.
   A 24px capsule groove carries a solid fill with a two-tone tick dot at each stop; a 26px card-colored knob overlaps the groove, and the fill reaches both rail ends, with 44/48px hit targets. Captured pointers bypass native touch slop; one geometry read per gesture preserves grab offset, fractional thumb/fill/label movement, no DOM reconstruction or saves while dragging.
   Release snaps and commits a changed level once through `selectThinkingDepth`; keyboard remains native integer range. Cancel/blur/focus loss/model sync release capture without saves, and a fresh keyboard gesture clears cancelled ownership even without pointerup. Teardown releases capture/listeners.
+  Persistent is a separate, opt-in 24-hour mode, **not** the next slider rung after Max. Only a positive `reasoning_controls[].persistent` on the selected route enables its desktop/mobile button. All eligible candidates must support it. The button sends `thinkingDepth: "persistent"`; switching it off restores the previous rung. Never infer it from a model name, an old saved token, or a provider effort ladder.
   Locale/ARIA and legacy ultra→Max are display-only; provider mapping stays backend-owned. Specs: `tests/thinking_depth_slider.test.cjs`, isolated real-Chromium the owning crate's test suite.
 - Pre-send translating/connecting presentation lives in
   `frontend/src/conversation/application/send-preparation-overlay.ts`. It owns
@@ -3099,10 +3100,19 @@ available even when package discovery fails. The buttons enter the existing
 wizard links back to the desktop card through the `desktop-downloads` Settings
 jump. Only the wizard's explicit next step requests a pairing code.
 
-Desktop rows require a native package for the selected OS and use the
-proxy-aware authenticated download route. Blocked filenames stay in a
-collapsed disclosure. The release index alone proves no package availability.
-Android and iOS use individual health links. The remote access dialog offers
+The browser card keeps the current proxy prefix or uses a server-advertised
+address when opened on loopback. On visibility it requests the existing
+remote-access status and displays a matching web QR. Copy and Windows URL
+or macOS webloc shortcuts open `#/resources` without session credentials.
+Opening Settings never mints a mobile login token. When the browser offers
+web app installation, `web-install.ts` retains that one-use prompt for an
+explicit click. The browser's regular install menu remains available.
+
+One desktop catalog read orders validated packages by visitor OS and CPU.
+Desktop rows use the proxy-aware authenticated route. The release index and
+blocked filenames stay in a collapsed disclosure. Android and iOS show only
+individual links returned by health. Returning to the tab refreshes package
+discovery without polling. The remote access dialog offers
 web and Android connection codes on LAN even without a public tunnel or APK.
 It reads the APK link on demand when the app tab opens. Settings uses its own
 surface and ink tokens in every theme. Focused browser specs live in
@@ -3969,7 +3979,11 @@ Forensic static analysis, production `logs/frontend.log` (`11,323ms` / `7,010ms`
 **Problem:** Paper-iteration projects in `#/world` and the Project Coordinator canvas showed only raw task progress without surfacing the paper cover, figures, vitality metrics, or a fastest path to read the manuscript; meanwhile Paper Mode (`#/paper`) lacked direct project switching, a structured project Fast-Read Guide rail, and direct toolbar page navigation.
 
 **Decision:**
-- **Visual-first Project Showcase (`frontend/src/features/paper/project-paper-showcase.ts`, `frontend/src/styles/application/03-paper-project-showcase.css`):** Mounts via minimal hooks at the top of `#/world` (`frontend/src/features/world/panel.ts`) and Project Coordinator (`frontend/src/features/project-coordination-surface.ts`) ONLY when `overview.is_paper_project === true`, staying completely detached for non-paper projects (`attachTo` leaves zero extra DOM nodes). Renders a `pdf.js` Page-1 cover preview, compile status pill, quick figure strip, vitality badges, multi-manuscript switcher, 5-step interactive Fast-Read Guide, and direct "Open in Paper Mode" / "Open PDF" CTAs.
+- **Visual-first Project Showcase (`frontend/src/features/paper/project-paper-showcase.ts`, `frontend/src/styles/application/03-paper-project-showcase.css`):** Mounts via minimal hooks at the top of `#/world` (`frontend/src/features/world/panel.ts`) and Project Coordinator (`frontend/src/features/project-coordination-surface.ts`) ONLY when `overview.is_paper_project === true`, staying completely detached for non-paper projects (`attachTo` leaves zero extra DOM nodes). Both hosts can open before Paper Mode, so the showcase waits for the lazy `paper` catalog before painting even a skeleton. Cached translations render synchronously; a failed catalog load offers a core-language retry. The collapsed strip reserves room for status and actions and truncates the title and venue within the remaining space. Renders a `pdf.js` Page-1 cover preview, compile status pill, quick figure strip, vitality badges, multi-manuscript switcher, 5-step interactive Fast-Read Guide, and direct "Open in Paper Mode" / "Open PDF" CTAs.
+  If the PDF asset is unavailable, the cover keeps the manuscript title sheet.
+  `project-paper-showcase.test.ts` verifies this fallback with real PDF.js,
+  answering the asset request separately from delayed project overviews and
+  awaiting the preview before teardown.
 - **Bidirectional Project ↔ Paper Mode Bridge (`frontend/src/features/paper/project-bridge.ts`, `frontend/src/features/paper/project-overview-client.ts`, `frontend/src/features/paper/session.ts`, `frontend/src/features/paper/library.ts`):** Supports 1-click deep-link handoffs from any Project Showcase step/figure directly to the exact PDF page, Fast-Read Guide sub-tab, or LaTeX source line in Paper Mode, plus a "Project Papers" quick-switcher at the top of `#paperLibraryList`.
 - **Built-in Fast-Read Guide & PDF Reader Polish (`frontend/src/features/paper/fast-read-guide.ts`, `frontend/src/features/paper/workbench.ts`, `frontend/src/features/paper/pdf-viewer.ts`, `frontend/src/styles/application/03-paper-workbench.css`):** Adds a 4-view Fast-Read Guide rail (Reading Path with completion tracking, Section Outline, Figures & Tables Gallery with filter, Checks & Review issues) plus an inline LaTeX Source Inspector (`GET /api/v4/paper/project-asset`), native PDF outline/destination jumping for standalone library PDFs, dynamic `< [page] / total >` toolbar navigation with NaN/clamp zoom guards, and complete 7-locale i18n coverage.
 

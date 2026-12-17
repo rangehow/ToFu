@@ -112,6 +112,35 @@ fn same_history_source_allows_two_actual_reads_before_either_completes() {
 }
 
 #[test]
+fn history_slice_hash_matches_block_identity_at_chunk_edges() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BlockStore::initialize(directory.path()).unwrap();
+    let source: Vec<_> = (0..V2_CHUNK_BYTES * 2).map(|n| (n % 251) as u8).collect();
+    let source_id = store.put_loose(&source).unwrap();
+    for length in [0, 1, 4096 - BlockId::DOMAIN.len(), 4096, V2_CHUNK_BYTES + 1] {
+        let offset = V2_CHUNK_BYTES - 1;
+        let expected = &source[offset..offset + length];
+        let location = crate::history_payload::PayloadLocation {
+            source: source_id,
+            source_bytes: source.len() as u32,
+            offset: offset as u32,
+            length: length as u32,
+        };
+        let id = BlockId::for_payload(expected);
+        assert_eq!(store.read_history_location(id, location).unwrap(), expected);
+        let mut bad = id;
+        bad.0[31] ^= 1;
+        assert_eq!(
+            store
+                .read_history_location(bad, location)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
 fn interleaved_history_chunks_share_the_byte_budget_and_recheck_the_source() {
     let directory = tempfile::tempdir().unwrap();
     let store = BlockStore::initialize(directory.path()).unwrap();

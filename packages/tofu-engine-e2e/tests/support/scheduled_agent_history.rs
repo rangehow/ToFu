@@ -66,7 +66,7 @@ fn scheduled_attempts(sqlite: bool) {
     let provider = MockHttpServer::start(move |mut socket| {
         read_http_post_json(&mut socket);
         let response = sse_text("Scheduled run complete.") + &sse_finish("stop");
-        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        socket.write_all(crate::ONE_SHOT_SSE_HEAD).unwrap();
         sse_chunk(&mut socket, &(response + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
         socket.flush().unwrap();

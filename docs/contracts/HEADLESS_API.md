@@ -1310,9 +1310,10 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,915 B` serialized OpenAI tools and `482 B` static coding guidance
+    `1,915 B` serialized OpenAI tools and `459 B` static coding guidance
     before workspace, project and request-specific content). The guidance
-    recommends checking call sites, grouping related reads, and sending a
+    recommends reading known paths directly, batching related reads with
+    `paths`, checking call sites and tests, and sending a
     known, safe verification command after an edit in the same response.
     Commands wait for preceding edits. A failed edit can still be followed by
     a successful command on unchanged files. Inspect both results. Each tool
@@ -1344,8 +1345,10 @@ server when `--server URL` is passed:
     captured automatically on mutating turns via shadow-git
     (`packages/tofu-core-rs/src/engine/tools/checkpoint_git.rs`) without
     touching the user's `.git/HEAD`, `.git/index`, or `git status`.
-    On first use, the workspace metadata write overlaps initialization of
-    the private Git repository. Both must finish before capture. Each changed
+    Git sees a complete, atomically replaced exclusion file before staging.
+    When setup changes, the workspace metadata write and exclusion file
+    sync overlap the sync of the temporary manifest. Publication waits for
+    both. An unchanged setup takes the direct manifest write path. Each changed
     tree supplies file mode changes, statuses and line counts in one
     NUL-delimited Git diff. The previous checkpoint's blob count plus the
     mode changes gives the new file count, excluding gitlinks. The first
@@ -1353,6 +1356,9 @@ server when `--server URL` is passed:
     This removes repeated tree listings and separate status scans while
     retaining fresh staging, atomic writes and rewind data. A failed diff
     or Git ref update cannot publish a successful checkpoint in the manifest.
+    Only an absent manifest starts an empty history. A malformed, unreadable
+    or non-regular manifest fails listing, comparison, rewind and capture.
+    Capture checks this before initializing the store or updating Git refs.
   * Time-machine flags on `tofu run`:
     * `--diff [NODE|CP]` (or prompt `/diff [NODE]`): print the real net unified
       diff between a session node / checkpoint and the current workspace.

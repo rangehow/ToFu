@@ -399,8 +399,43 @@ pub fn reasoning_choices(
     (support.to_owned(), disable, choices)
 }
 
+/// A long-running mode is not an effort rung. The model declaration alone
+/// cannot grant it to a compatible proxy. Use this same check at send time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistentRoute {
+    OpenAi,
+    Codex,
+}
+
+pub fn persistent_route(
+    profile: &Value,
+    protocol: &str,
+    base_url: &str,
+    model: &str,
+) -> Option<PersistentRoute> {
+    if !matches!(protocol, "responses" | "openai_responses")
+        || model != "gpt-6.3-astra"
+        || profile["features"]["responses_persistent_reasoning"] != "supported"
+        || profile["reasoning"]["support"] != "supported"
+        || profile["reasoning"]["wire_format"] != "reasoning_effort"
+    {
+        return None;
+    }
+    match base_url.trim_end_matches('/') {
+        "https://api.openai.com/v1" | "https://api.openai.com/v1/responses"
+            if profile["responses"]["feature_profile"] != "codex" =>
+        {
+            Some(PersistentRoute::OpenAi)
+        }
+        "https://chatgpt.com/backend-api/codex"
+        | "https://chatgpt.com/backend-api/codex/responses" => Some(PersistentRoute::Codex),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ChoiceState {
+    persistent: bool,
     support: String,
     can_disable: Option<bool>,
     depths: Vec<String>,
@@ -587,6 +622,15 @@ pub fn reasoning_controls_with_authority(
                     }));
                 }
                 let st = ChoiceState {
+                    persistent: persistent_route(
+                        &profile,
+                        cand.connection["protocol"].as_str().unwrap_or_default(),
+                        cand.connection["base_url"].as_str().unwrap_or_default(),
+                        cand.deployment["wire_model_id"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+                    .is_some(),
                     support,
                     can_disable,
                     depths,
@@ -712,6 +756,7 @@ pub fn reasoning_controls_with_authority(
                 .and_then(|r| r.get("default_effort"))
                 .cloned();
             let st = ChoiceState {
+                persistent: false,
                 support,
                 can_disable,
                 depths,
@@ -792,6 +837,9 @@ pub fn reasoning_controls_with_authority(
             "depths".into(),
             Value::Array(depths.iter().cloned().map(Value::String).collect()),
         );
+        if available && support == "supported" && states.iter().all(|st| st.persistent) {
+            row.insert("persistent".into(), Value::Bool(true));
+        }
         if available && support == "supported" && depths.len() > 1 {
             row.insert("restoration".into(), reasoning_depth_restoration(&depths));
         }
@@ -891,6 +939,75 @@ mod tests {
             }}),
             &empty
         ));
+    }
+
+    #[test]
+    fn persistent_requires_every_eligible_route_and_is_not_a_rung() {
+        let model = json!({"creator_id":"openai", "model_id":"gpt-6.3-astra"});
+        let mut doc = json!({
+            "contract_version":"tofu.model-routing/v2", "revision":1,
+            "creators":[{"creator_id":"openai","name":"OpenAI"}],
+            "models":[{"creator_id":"openai","model_id":"gpt-6.3-astra","display_name":"Astra","capabilities":["text","thinking"],"context_window":1050000,"quality_rank":1.0,"registration_state":"ready"}],
+            "providers":[],"provider_accesses":[],"connections":[],"credentials":[],"offerings":[],"deployments":[]
+        });
+        let defaults = ModelDefaultsTable::parse(include_str!(
+            "../../../lib/model_info/model_inference_defaults.json"
+        ))
+        .unwrap();
+        for (id, url) in [
+            ("official", "https://api.openai.com/v1"),
+            ("proxy", "https://proxy.test/v1"),
+        ] {
+            for (key, row) in [
+                (
+                    "providers",
+                    json!({"provider_id":id,"name":id,"scope":"owner"}),
+                ),
+                (
+                    "provider_accesses",
+                    json!({"provider_access_id":id,"provider_id":id,"enabled":true,"quota_policy":{}}),
+                ),
+                (
+                    "connections",
+                    json!({"connection_id":id,"provider_access_id":id,"base_url":url,"protocol":"openai_responses","enabled":true,"priority":100,"extra_headers":{}}),
+                ),
+                (
+                    "credentials",
+                    json!({"credential_id":id,"provider_access_id":id,"kind":"api_key","secret_reference":id,"enabled":true,"authorization":{"connection_ids":[id],"models":[model]},"quota_policy":{}}),
+                ),
+                (
+                    "offerings",
+                    json!({"offering_id":id,"provider_access_id":id,"identity_state":"confirmed","model":model,"enabled":true,"stale":false,"capabilities":["text","thinking"],"context_window":1050000,"priority":100}),
+                ),
+                (
+                    "deployments",
+                    json!({"deployment_id":id,"offering_id":id,"connection_id":id,"wire_model_id":model["model_id"],"identity_confidence":"high","probe_status":"unprobed","priority":100}),
+                ),
+            ] {
+                doc[key].as_array_mut().unwrap().push(row);
+            }
+            let (rows, _) = reasoning_controls_with_excluded(
+                &doc,
+                &defaults,
+                &[],
+                &BTreeSet::new(),
+                false,
+                1_700_000_000.0,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            let get = |provider: &str| {
+                rows.iter()
+                    .find(|r| r["provider_id"] == provider && r["offering_id"] == "")
+                    .unwrap()
+            };
+            assert_eq!(get("official")["persistent"], true, "{rows:?}");
+            assert_eq!(get("")["persistent"] == true, id == "official");
+            assert!(!get("")["depths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("persistent")));
+        }
     }
 
     #[test]

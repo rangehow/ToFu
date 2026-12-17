@@ -541,7 +541,18 @@ pub struct PaperVisualAsset {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimulatedReview {
+    pub venue: String,
+    pub axes: Value,
+    pub revision_plan: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaperCheckHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_review: Option<SimulatedReview>,
     pub review_score: Option<String>,
     pub review_venue: Option<String>,
     pub review_summary: Option<String>,
@@ -3443,6 +3454,21 @@ fn extract_cached_review_fields(
     (score, cached.venue.clone(), summary, weakness_issues)
 }
 
+fn local_receipts(files: &[PathBuf], dir: &Path, count: usize, siblings: usize) -> Vec<PathBuf> {
+    if count == 1 {
+        return files.to_vec();
+    }
+    if siblings != 1 {
+        return Vec::new();
+    }
+    let tofu = dir.join(".tofu");
+    files
+        .iter()
+        .filter(|p| p.parent() == Some(dir) || p.starts_with(&tofu))
+        .cloned()
+        .collect()
+}
+
 fn parse_review_receipts(
     root: &Path,
     review_files: &[PathBuf],
@@ -4281,61 +4307,92 @@ fn build_reading_guide_step5(
 /// with `cached_review: None`, matching a full second [`analyze_paper_project`] pass
 /// without re-reading the filesystem or re-running TeX/SyncTeX/Git analysis.
 pub fn apply_cached_review_hint(overview: &mut PaperProjectOverview, hint: &CachedReviewHint) {
-    let (cached_score, cached_venue, cached_summary, cached_issues) =
+    if let Some(primary) = overview.manuscripts.first_mut() {
+        apply_manuscript_review(primary, hint);
+    }
+}
+
+/// Attach only a review of this manuscript. A local report keeps its own metadata.
+pub fn apply_manuscript_review(ms: &mut PaperManuscriptOverview, hint: &CachedReviewHint) {
+    if ms.pdf_is_stale {
+        return;
+    }
+    let (mut cached_score, cached_venue, cached_summary, cached_issues) =
         extract_cached_review_fields(hint);
-    for ms in &mut overview.manuscripts {
-        if ms.check_health.review_score.is_none() {
-            ms.check_health.review_score = cached_score.clone();
+    let venue = cached_venue
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let axes = if matches!(venue.as_str(), "ACL" | "EMNLP") {
+        let axes = crate::review::arr_assessment(&hint.review_body);
+        cached_score = axes["oa"]["score"].as_f64().map(|n| n.to_string());
+        axes
+    } else {
+        serde_json::json!({})
+    };
+    let values = extract_review_values(&hint.review_body, "");
+    ms.check_health.simulated_review = Some(SimulatedReview {
+        venue,
+        axes,
+        revision_plan: values["revision_plan"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    });
+    if ms.check_health.review_score.is_some() || ms.check_health.has_local_review_venue {
+        return;
+    }
+    if ms.check_health.review_score.is_none() {
+        ms.check_health.review_score = cached_score.clone();
+    }
+    if !ms.check_health.has_local_review_venue {
+        if let Some(venue) = cached_venue.clone() {
+            ms.check_health.review_venue = Some(venue);
         }
-        if !ms.check_health.has_local_review_venue {
-            if let Some(venue) = cached_venue.clone() {
-                ms.check_health.review_venue = Some(venue);
-            }
-        }
-        if ms.check_health.review_summary.is_none() {
-            ms.check_health.review_summary = cached_summary.clone();
-        }
-        if !ms.check_health.has_local_review_issues && !cached_issues.is_empty() {
-            ms.check_health.issues.extend(cached_issues.iter().cloned());
-            ms.check_health.has_local_review_issues = true;
-            if ms.main_tex_path.is_some() {
-                ms.check_health
-                    .issues
-                    .sort_by_key(|iss| match iss.severity.as_str() {
-                        "error" => 0u8,
-                        "warning" => 1u8,
-                        _ => 2u8,
-                    });
-            }
-        }
-        ms.check_health.open_blocker_count = ms
-            .check_health
-            .issues
-            .iter()
-            .filter(|i| i.severity == "error")
-            .count();
-        ms.check_health.warning_count = ms
-            .check_health
-            .issues
-            .iter()
-            .filter(|i| i.severity == "warning")
-            .count();
+    }
+    if ms.check_health.review_summary.is_none() {
+        ms.check_health.review_summary = cached_summary.clone();
+    }
+    if !ms.check_health.has_local_review_issues && !cached_issues.is_empty() {
+        ms.check_health.issues.extend(cached_issues.iter().cloned());
+        ms.check_health.has_local_review_issues = true;
         if ms.main_tex_path.is_some() {
-            ms.check_health.passed_checks =
-                ms.check_health.open_blocker_count == 0 && ms.compile_status != "error";
+            ms.check_health
+                .issues
+                .sort_by_key(|iss| match iss.severity.as_str() {
+                    "error" => 0u8,
+                    "warning" => 1u8,
+                    _ => 2u8,
+                });
         }
-        if let Some(step5) = ms
-            .reading_guide
-            .iter_mut()
-            .find(|step| step.id == "open_review_items")
-        {
-            let rel = ms
-                .main_tex_path
-                .as_deref()
-                .or(ms.pdf_rel_path.as_deref())
-                .unwrap_or("");
-            *step5 = build_reading_guide_step5(rel, &ms.check_health);
-        }
+    }
+    ms.check_health.open_blocker_count = ms
+        .check_health
+        .issues
+        .iter()
+        .filter(|i| i.severity == "error")
+        .count();
+    ms.check_health.warning_count = ms
+        .check_health
+        .issues
+        .iter()
+        .filter(|i| i.severity == "warning")
+        .count();
+    if ms.main_tex_path.is_some() {
+        ms.check_health.passed_checks =
+            ms.check_health.open_blocker_count == 0 && ms.compile_status != "error";
+    }
+    if let Some(step5) = ms
+        .reading_guide
+        .iter_mut()
+        .find(|step| step.id == "open_review_items")
+    {
+        let rel = ms
+            .main_tex_path
+            .as_deref()
+            .or(ms.pdf_rel_path.as_deref())
+            .unwrap_or("");
+        *step5 = build_reading_guide_step5(rel, &ms.check_health);
     }
 }
 
@@ -4930,7 +4987,7 @@ fn analyze_tex_manuscript(
         }
     }
 
-    let parsed_review = parse_review_receipts(root, review_files, input.cached_review.as_ref());
+    let parsed_review = parse_review_receipts(root, review_files, None);
     issues.extend(parsed_review.issues);
 
     // Sort blockers (`error`) ahead of `warning` and `info`.
@@ -4943,6 +5000,8 @@ fn analyze_tex_manuscript(
     let open_blocker_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
     let check_health = PaperCheckHealth {
+        paper_hash: None,
+        simulated_review: None,
         review_score: parsed_review.review_score,
         review_venue: parsed_review.review_venue.or_else(|| venue_hint.clone()),
         review_summary: parsed_review.review_summary,
@@ -5064,7 +5123,7 @@ fn analyze_pdf_only_manuscript(
         }
     }
 
-    let parsed_review = parse_review_receipts(root, review_files, input.cached_review.as_ref());
+    let parsed_review = parse_review_receipts(root, review_files, None);
     let open_blocker_count = parsed_review
         .issues
         .iter()
@@ -5076,6 +5135,8 @@ fn analyze_pdf_only_manuscript(
         .filter(|i| i.severity == "warning")
         .count();
     let check_health = PaperCheckHealth {
+        paper_hash: None,
+        simulated_review: None,
         review_score: parsed_review.review_score,
         review_venue: parsed_review.review_venue,
         review_summary: parsed_review.review_summary,
@@ -5253,7 +5314,15 @@ pub fn analyze_paper_project_summary_with_manifest(
             });
         let parsed_review = parse_review_receipts(
             &canon_root,
-            &discovered.review_files,
+            &local_receipts(
+                &discovered.review_files,
+                &primary.main_dir,
+                manuscript_count,
+                tex_candidates
+                    .iter()
+                    .filter(|c| c.main_dir == primary.main_dir)
+                    .count(),
+            ),
             input.cached_review.as_ref(),
         );
         let review_errors = parsed_review
@@ -5364,7 +5433,11 @@ pub fn analyze_paper_project_summary_with_manifest(
     }
     let parsed_review = parse_review_receipts(
         &canon_root,
-        &discovered.review_files,
+        if pdf_entries.len() == 1 {
+            &discovered.review_files
+        } else {
+            &[]
+        },
         input.cached_review.as_ref(),
     );
     let open_blocker_count = parsed_review
@@ -5670,7 +5743,16 @@ fn analyze_paper_project_inner(
             &bib_files,
             &pdf_files,
             Some(&cand.artifacts),
-            &review_files,
+            &local_receipts(
+                &review_files,
+                cand.path.parent().unwrap_or(&canon_root),
+                discovered.main_tex_candidates.len(),
+                discovered
+                    .main_tex_candidates
+                    .iter()
+                    .filter(|c| c.path.parent() == cand.path.parent())
+                    .count(),
+            ),
             git_snapshot.as_ref(),
             include_recent_changes,
             recorder,
@@ -5703,13 +5785,14 @@ fn analyze_paper_project_inner(
                 .cloned()
                 .collect();
             candidate_pdfs.sort_by_key(|p| std::cmp::Reverse(file_mtime_ms(p).unwrap_or(0)));
+            let single_pdf = candidate_pdfs.len() == 1;
             for pdf in candidate_pdfs.into_iter().take(3) {
                 if let Some(ms) = analyze_pdf_only_manuscript(
                     input,
                     &canon_root,
                     &pdf,
                     &bib_files,
-                    &review_files,
+                    if single_pdf { &review_files } else { &[] },
                     git_snapshot.as_ref(),
                     include_recent_changes,
                 ) {
@@ -5729,6 +5812,9 @@ fn analyze_paper_project_inner(
 
     let is_paper_project = !manuscripts.is_empty();
     let primary_manuscript_id = manuscripts.first().map(|m| m.id.clone());
+    if let (Some(primary), Some(hint)) = (manuscripts.first_mut(), input.cached_review.as_ref()) {
+        apply_manuscript_review(primary, hint);
+    }
     // Derive `scanned_at_ms` deterministically from the newest manuscript/source/commit
     // timestamp so unchanged projects produce a stable ETag for conditional GET (`304`).
     let latest_content_ms = manuscripts
@@ -6532,6 +6618,42 @@ Body text that must never be swallowed into the title.
         .expect("write");
         let fast_after = analyze_paper_project_summary(&input).expect("fast_after");
         assert_eq!(fast_after.page_count, 7);
+    }
+
+    #[test]
+    fn review_for_one_pdf_does_not_rate_its_siblings() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["first", "second"] {
+            let root = tmp.path().join(dir);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("main.tex"), format!("\\documentclass{{article}}\n\\title{{Study {dir}}}\n\\begin{{document}}\\section{{Introduction}}A question.\\end{{document}}")).unwrap();
+        }
+        let input = PaperOverviewInput {
+            project_id: "fixture".into(),
+            project_path: tmp.path().into(),
+            project_name: "fixture".into(),
+            asset_url_prefix: "/assets/".into(),
+            retained_builds: vec![],
+            cached_review: None,
+            now_ms: 1,
+        };
+        let mut overview = analyze_paper_project(&input);
+        assert_eq!(overview.manuscripts.len(), 2);
+        let hint = CachedReviewHint {venue:Some("ACL".into()), review_body:"## Revision plan\nTest a matched control.\n## Quantitative Scores\n- Overall Assessment: 3.5 — check Table 1".into()};
+        apply_cached_review_hint(&mut overview, &hint);
+        let health = &overview.manuscripts[0].check_health;
+        assert_eq!(health.review_score.as_deref(), Some("3.5"));
+        assert_eq!(
+            health.simulated_review.as_ref().unwrap().revision_plan,
+            "Test a matched control."
+        );
+        assert!(overview.manuscripts[1].check_health.review_score.is_none());
+        let mut input = input;
+        input.cached_review = Some(hint);
+        assert!(analyze_paper_project(&input).manuscripts[1]
+            .check_health
+            .review_score
+            .is_none());
     }
 
     #[test]

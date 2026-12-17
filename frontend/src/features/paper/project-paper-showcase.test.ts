@@ -10,9 +10,12 @@
  * - Paper Mode Library "Project Papers" quick-switcher (`library.ts`)
  * - PDF toolbar page navigation controls & NaN/clamp zoom guards (`pdf-viewer.ts`)
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { featureRegistry } from '../../feature-registry';
-import { t } from '../../i18n';
+import { ensureI18nDomains, t } from '../../i18n';
+import zhCore from '../../i18n/generated/zh.generated.core.json';
+import zhPaper from '../../i18n/generated/zh.generated.paper.json';
+import * as overviewClient from './project-overview-client';
 import {
   clearPaperProjectOverviewCaches,
   fetchPaperProjectsList,
@@ -293,9 +296,23 @@ function makePaperOverview(manuscripts: PaperManuscriptOverview[] = [makeManuscr
   };
 }
 
-function mockFetchJson(handler: (url: string) => { status?: number; body: unknown; contentType?: string }) {
-  const spy = vi.fn(async (input: RequestInfo | URL) => {
+function mockProjectFetch(handler: (url: string, init?: RequestInit) => Promise<Response>) {
+  const spy = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    // These fixtures have PDF metadata but no binary assets. Never feed PDF.js
+    // overview JSON or leave its request in a deferred overview queue.
+    const asset = new URL(url, document.baseURI);
+    if (asset.pathname === '/api/v4/paper/project-asset' && asset.searchParams.get('file')?.endsWith('.pdf')) {
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
+    return handler(url, init);
+  });
+  vi.stubGlobal('fetch', spy);
+  return spy;
+}
+
+function mockFetchJson(handler: (url: string) => { status?: number; body: unknown; contentType?: string }) {
+  return mockProjectFetch(async url => {
     const res = handler(url);
     const status = res.status ?? 200;
     const contentType = res.contentType ?? 'application/json';
@@ -305,8 +322,6 @@ function mockFetchJson(handler: (url: string) => { status?: number; body: unknow
       headers: { 'Content-Type': contentType },
     });
   });
-  vi.stubGlobal('fetch', spy);
-  return spy;
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -315,8 +330,93 @@ async function flushMicrotasks(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 0));
 }
 
-describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode polish', () => {
+describe('Project Showcase before opening Paper Mode', () => {
   beforeEach(() => {
+    vi.resetModules();
+    document.body.replaceChildren();
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('waits for translations and only attaches live paper projects when the catalog arrives', async () => {
+    const { ready, setLanguage } = await import('../../i18n');
+    const { createProjectPaperShowcase } = await import('./project-paper-showcase');
+    const ms = makeManuscript({ pdf_url: null });
+    ms.check_health.open_blocker_count = 0;
+    const overview = makePaperOverview([ms]);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    let catalogs = 0;
+    const plain = { ...makePaperOverview([]), project_id: 'aaaaaaaa11111111', project_path: '/plain' };
+    let current = plain;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.includes('en.generated.paper.json')) return Response.json((await import('../../i18n/generated/en.generated.paper.json')).default);
+      if (url.includes('.core.json')) return Response.json(zhCore);
+      if (url.includes('.paper.json')) {
+        catalogs++;
+        await pending;
+        return Response.json(zhPaper);
+      }
+      return Response.json(current);
+    });
+    await ready();
+    const strip = createProjectPaperShowcase({ projectPath: plain.project_path, variant: 'coordinator', attachTo: document.body });
+    await flushMicrotasks();
+    expect(catalogs).toBe(0);
+    current = overview;
+    strip.setProjectPath(overview.project_path);
+    const retired = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world', attachTo: document.body });
+    await flushMicrotasks();
+    expect(catalogs).toBe(1);
+    expect(document.body.innerHTML).not.toContain('paper.showcase.');
+    retired.destroy();
+    release();
+    await flushMicrotasks();
+    expect(document.body.querySelectorAll('[data-paper-showcase]')).toHaveLength(1);
+    expect(strip.el.querySelector('.pps-eyebrow')?.textContent).toBe('论文项目概览');
+    expect(strip.el.querySelector('.pps-metric-pill')?.textContent).toBe('2 条提醒');
+    expect(strip.el.querySelector('.pps-cta-primary')?.textContent).toBe('精读');
+    expect(strip.el.querySelector('.pps-toggle-btn')?.getAttribute('aria-label')).toBe('展开概览');
+    await setLanguage('en');
+    expect(strip.el.querySelector('.pps-cta-primary')?.textContent).toBe('Read');
+    expect(strip.el.getAttribute('aria-label')).toContain('Paper Project Showcase');
+    await setLanguage('zh');
+    strip.destroy();
+  });
+
+  it('offers a translated retry if the paper catalog is unavailable', async () => {
+    const { ready } = await import('../../i18n');
+    const { createProjectPaperShowcase } = await import('./project-paper-showcase');
+    const overview = makePaperOverview([makeManuscript({ pdf_url: null })]);
+    let offline = true;
+    mockFetchJson(url => {
+      if (url.includes('.core.json')) return { body: zhCore };
+      if (url.includes('.paper.json')) return offline ? { status: 503, body: {} } : { body: zhPaper };
+      return { body: overview };
+    });
+    await ready();
+    const card = createProjectPaperShowcase({ projectPath: overview.project_path, variant: 'world' });
+    await flushMicrotasks();
+    const retry = card.el.querySelector<HTMLButtonElement>('.pps-error-bar button');
+    expect(retry?.textContent).toBe('重试');
+    offline = false;
+    retry!.click();
+    await flushMicrotasks();
+    expect(card.el.querySelector('.pps-eyebrow')?.textContent).toBe('论文项目概览');
+    expect(card.el.innerHTML).not.toContain('paper.showcase.');
+    card.destroy();
+  });
+});
+
+describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode polish', () => {
+  beforeAll(async () => {
+    mockFetchJson(url => ({ body: url.includes('.paper.json') ? zhPaper : zhCore }));
+    await ensureI18nDomains('paper');
+    vi.unstubAllGlobals();
+  });
+
+  beforeEach(async () => {
+    // Use PDF.js's Node worker in jsdom through the existing reader service.
+    registry.pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
     document.body.replaceChildren();
     clearPaperProjectOverviewCaches();
     resetProjectPaperBridgeMemory();
@@ -325,6 +425,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
   });
 
   afterEach(() => {
+    delete registry.pdfjsLib;
     vi.unstubAllGlobals();
     clearPaperProjectOverviewCaches();
     resetProjectPaperBridgeMemory();
@@ -767,19 +868,25 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
     expect(sorted.map(i => i.code)).toEqual(['E1', 'W1', 'I1']);
   });
 
-  it('prevents stale slow fetch from overwriting a cached project switch in showcase', async () => {
+  it('prevents stale slow fetch from overwriting a cached project switch in showcase', async ({ onTestFinished }) => {
+    const cover = vi.spyOn(overviewClient, 'renderPdfCoverThumbnail');
+    onTestFinished(() => cover.mockRestore());
     const resolvers = new Map<string, (res: Response) => void>();
     const abortedSignals: string[] = [];
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const requests = mockProjectFetch((url, init) => {
       init?.signal?.addEventListener('abort', () => abortedSignals.push(url));
       return new Promise<Response>(resolve => {
         resolvers.set(url, resolve);
       });
-    }));
+    });
 
     const ovA = { ...makePaperOverview([makeManuscript({ id: 'a', title: 'Paper A' })]), project_id: 'aaaa000000000001', project_path: '/proj/a' };
-    const ovB = { ...makePaperOverview([makeManuscript({ id: 'b', title: 'Paper B' })]), project_id: 'bbbb000000000002', project_path: '/proj/b' };
+    const pdfB = '/api/v4/paper/project-asset?project=bbbb000000000002&file=paper%2Fmain.pdf';
+    const ovB = {
+      ...makePaperOverview([makeManuscript({ id: 'b', title: 'Paper B', pdf_url: pdfB })]),
+      project_id: 'bbbb000000000002',
+      project_path: '/proj/b',
+    };
 
     // Warm cache for B
     const warmB = fetchProjectPaperOverview('/proj/b');
@@ -789,6 +896,7 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Start slow fetch for A, then immediately switch to cached B
     const showcase = createProjectPaperShowcase({ projectPath: '/proj/a', variant: 'world' });
+    onTestFinished(() => showcase.destroy());
     const keyA = [...resolvers.keys()].find(k => k !== keyB)!;
     showcase.setProjectPath('/proj/b');
     expect(abortedSignals).toContain(keyA);
@@ -796,9 +904,12 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Late resolution of A must NOT overwrite B
     resolvers.get(keyA)!(new Response(JSON.stringify(ovA), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-    await flushMicrotasks();
+    expect(cover).toHaveBeenCalledTimes(1);
+    await expect(cover.mock.results[0].value).resolves.toBeNull();
+    expect(requests).toHaveBeenCalledWith(expect.stringContaining(pdfB), expect.anything());
+    expect([...resolvers.keys()]).toEqual([keyB, keyA]);
     expect(showcase.el.querySelector('.pps-title')?.textContent).toBe('Paper B');
-    showcase.destroy();
+    expect(showcase.el.querySelector('.pps-cover-sheet-title')?.textContent).toBe('Paper B');
   });
 
   it('isolates shared in-flight abort signals and avoids caching empty list on failure', async () => {
@@ -847,10 +958,9 @@ describe('Paper-Centric Project Showcase, Bridge, Fast-Read Guide & Paper Mode p
 
     // Refresh for ov1 aborted/ignored after switching to ov2
     const pending: Array<{ url: string; resolve: (r: Response) => void }> = [];
-    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    mockProjectFetch(url => {
       return new Promise<Response>(resolve => pending.push({ url, resolve }));
-    }));
+    });
 
     const refreshP = refreshActiveProjectPaper();
     setActiveProjectPaper(ov2, { manuscriptId: 'm9' });

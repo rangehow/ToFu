@@ -249,6 +249,24 @@ impl ProductionToolPort {
             "workspace_rewind".into(),
             checkpoint_git::workspace_rewind_schema(),
         );
+        Self::with_initial_schemas(
+            workspace,
+            owner_user_id,
+            task_id,
+            registry,
+            mcp_client,
+            tool_schemas,
+        )
+    }
+
+    pub(super) fn with_initial_schemas(
+        workspace: PathBuf,
+        owner_user_id: u64,
+        task_id: impl Into<String>,
+        registry: Option<Arc<ActiveTurnRegistry>>,
+        mcp_client: Option<Arc<McpHostClient>>,
+        tool_schemas: HashMap<String, Value>,
+    ) -> Self {
         Self {
             workspace,
             owner_user_id,

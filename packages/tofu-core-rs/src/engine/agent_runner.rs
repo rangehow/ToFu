@@ -3005,23 +3005,59 @@ impl AgentRunner {
             .clone();
         let declarative_hooks = self.ensure_declarative_hooks();
 
-        let mut inner_tools = ProductionToolPort::new(
-            self.config.workspace.clone(),
-            self.config.owner_user_id,
-            self.config.task_id.clone(),
-            None,
-            active_mcp_client,
-        )
-        .with_surface_profile(SurfaceProfile::Headless)
-        .with_session_role(SessionRole::Unspecified)
-        .with_read_before_edit(should_enforce_read_before_edit(
-            SessionRole::Unspecified,
-            true,
-        ))
-        .with_shared_read_tracker(Arc::clone(&self.read_tracker))
-        .with_shared_pty_sessions(Arc::clone(&self.pty_sessions))
-        .with_tool_output_scratch_dir(self.config.scratch_dir.clone())
-        .with_disabled_tools(self.config.disabled_tools.clone());
+        let wire_schemas: HashMap<String, Value> = wire_tools
+            .iter()
+            .filter_map(|spec| {
+                let function = &spec["function"];
+                Some((
+                    function["name"].as_str()?.to_owned(),
+                    function["parameters"].clone(),
+                ))
+            })
+            .collect();
+        // Standalone minimal sessions have no deferred catalog. Share one
+        // repair map between the dispatcher and session. Never let a dynamic
+        // schema introduce an extra built-in capability into this map.
+        let minimal = self.config.profile == ToolProfile::MinimalCoding
+            && active_mcp_client.is_none()
+            && wire_schemas
+                .keys()
+                .all(|k| super::tools::surface::MINIMAL_CODING_TOOLS.contains(&k.as_str()));
+        let (inner_tools, separate_schemas) = if minimal {
+            (
+                ProductionToolPort::with_initial_schemas(
+                    self.config.workspace.clone(),
+                    self.config.owner_user_id,
+                    self.config.task_id.clone(),
+                    None,
+                    None,
+                    wire_schemas,
+                ),
+                None,
+            )
+        } else {
+            (
+                ProductionToolPort::new(
+                    self.config.workspace.clone(),
+                    self.config.owner_user_id,
+                    self.config.task_id.clone(),
+                    None,
+                    active_mcp_client,
+                ),
+                Some(wire_schemas),
+            )
+        };
+        let mut inner_tools = inner_tools
+            .with_surface_profile(SurfaceProfile::Headless)
+            .with_session_role(SessionRole::Unspecified)
+            .with_read_before_edit(should_enforce_read_before_edit(
+                SessionRole::Unspecified,
+                true,
+            ))
+            .with_shared_read_tracker(Arc::clone(&self.read_tracker))
+            .with_shared_pty_sessions(Arc::clone(&self.pty_sessions))
+            .with_tool_output_scratch_dir(self.config.scratch_dir.clone())
+            .with_disabled_tools(self.config.disabled_tools.clone());
 
         if !self.config.read_only_roots.is_empty() {
             inner_tools.read_only_roots = self.config.read_only_roots.clone();
@@ -3117,14 +3153,6 @@ impl AgentRunner {
             auto_turn_retry_max: 0,
         };
 
-        let mut tool_schemas = BTreeMap::new();
-        for spec in &wire_tools {
-            if let Some(name) = spec["function"]["name"].as_str() {
-                tool_schemas.insert(name.to_owned(), spec["function"]["parameters"].clone());
-            }
-        }
-        let tool_schemas_hash: HashMap<String, Value> = tool_schemas.into_iter().collect();
-
         let checkpoint_service = self.checkpoint_service();
         let checkpoint_hook = self.config.auto_checkpoint.then(|| {
             Arc::new(ShadowGitCheckpointHook::new(
@@ -3138,7 +3166,11 @@ impl AgentRunner {
             context_budget: Some(budget),
             artifact_offloader: Some(&offloader as &dyn ArtifactOffloadPort),
             approval_gate,
-            tool_schemas: Some(&tool_schemas_hash),
+            tool_schemas: Some(
+                separate_schemas
+                    .as_ref()
+                    .unwrap_or(&tools.inner.tool_schemas),
+            ),
             enable_tool_input_repair: true,
             enable_streaming_tool_exec: true,
             emit_round_usage: true,

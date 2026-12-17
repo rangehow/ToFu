@@ -130,7 +130,9 @@ impl VectorIndex {
         F: FnMut(&str) -> Result<bool, IndexError>,
     {
         let prefix = self.vvec_prefix();
-        let mut scored: Vec<(f32, String)> = Vec::new();
+        // Transaction-backed visitors hold the read borrow until the scan returns.
+        // Keep only distances (including deferred codec errors), never vector bytes.
+        let mut distances = Vec::new();
 
         kv.scan_prefix_each(&prefix, &mut |key, val| {
             if key.len() != prefix.len() + 8 {
@@ -142,16 +144,17 @@ impl VectorIndex {
             id_bytes.copy_from_slice(&key[prefix.len()..]);
             let internal_id = u64::from_be_bytes(id_bytes);
 
-            let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
-            if !predicate(&doc_id)? {
-                return Ok(());
-            }
-
-            let dist = distance_from_raw_vvec(val, dim, metric, qv)?;
-            scored.push((dist, doc_id));
+            distances.push((internal_id, distance_from_raw_vvec(val, dim, metric, qv)));
             Ok(())
         })?;
 
+        let mut scored = Vec::new();
+        for (internal_id, distance) in distances {
+            let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
+            if predicate(&doc_id)? {
+                scored.push((distance?, doc_id));
+            }
+        }
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(limit);
 

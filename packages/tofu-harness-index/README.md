@@ -13,6 +13,11 @@ and rejected document IDs. It checks the same filter for any ID BM25 did not
 examine, including candidates beyond the text ranking limit. These decisions
 expire with the query.
 
+Uncached filtered exact search scores vectors during the scan and reads
+document IDs and metadata after the visitor releases its transaction.
+This costs distance arithmetic for rejected vectors, but keeps vector bytes
+borrowed and reports distance errors only for matching documents.
+
 For each scope and COW root, cached hybrid search shares one document table
 for filters, timestamps and hit metadata. Vector-only queries skip BM25
 frequencies and postings. The first query with text terms loads and validates

@@ -18,6 +18,7 @@
 //! - `DELETE` `/api/v4/daily-report/task`
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::oauth_accounts::TURN_USAGE_BATCH_SIZE;
 use crate::routes::router::office_payroll;
 use crate::routes::usage::{
@@ -546,7 +547,8 @@ fn load_normalized_report_in(
     date_str: &str,
 ) -> Option<Map<String, Value>> {
     let path = report_file_path_in(config_dir, owner_id, date_str);
-    let text = std::fs::read_to_string(path).ok()?;
+    let text =
+        read_regular_nofollow_to_string_bounded(&path, crate::MAX_NATIVE_JSON_BODY_BYTES).ok()?;
     let Value::Object(mut report) = serde_json::from_str::<Value>(&text).ok()? else {
         return None;
     };
@@ -3539,5 +3541,78 @@ mod tests {
         let (_, nul_id) = daily_report_job_put_command_id(7, "2026\0bad", ts, p1);
         assert!(nul_id.len() <= 200);
         assert!(!nul_id.as_bytes().contains(&0));
+    }
+
+    #[test]
+    fn bounded_nofollow_load_normalized_report_rejects_oversize_symlink_fifo_and_scopes_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config");
+        let date = "2026-12-17";
+
+        // Missing file returns None.
+        assert!(load_normalized_report_in(&cfg, 7, date).is_none());
+
+        // Normal file loads only for its owning owner_id.
+        let ok_path = report_file_path_in(&cfg, 7, date);
+        std::fs::create_dir_all(ok_path.parent().unwrap()).unwrap();
+        std::fs::write(&ok_path, r#"{"summary":"owner 7"}"#).unwrap();
+        assert_eq!(
+            load_normalized_report_in(&cfg, 7, date)
+                .unwrap()
+                .get("summary")
+                .and_then(Value::as_str),
+            Some("owner 7")
+        );
+        assert!(load_normalized_report_in(&cfg, 8, date).is_none());
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) returns None.
+        let big_cfg = tmp.path().join("big");
+        let big_path = report_file_path_in(&big_cfg, 7, date);
+        std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
+        let prefix = r#"{"summary":"big","pad":""#;
+        let suffix = r#""}"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(&big_path, format!("{prefix}{pad}{suffix}")).unwrap();
+        assert!(load_normalized_report_in(&big_cfg, 7, date).is_none());
+
+        #[cfg(unix)]
+        {
+            let link_cfg = tmp.path().join("link");
+            let link_path = report_file_path_in(&link_cfg, 7, date);
+            std::fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&ok_path, &link_path).unwrap();
+            assert!(load_normalized_report_in(&link_cfg, 7, date).is_none());
+
+            let fifo_cfg = tmp.path().join("fifo");
+            let fifo_path = report_file_path_in(&fifo_cfg, 7, date);
+            std::fs::create_dir_all(fifo_path.parent().unwrap()).unwrap();
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_cfg_bg = fifo_cfg.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let _ = tx.send(load_normalized_report_in(&fifo_cfg_bg, 7, date).is_none());
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(is_none) => {
+                    let _ = handle.join();
+                    assert!(is_none, "FIFO daily report must be rejected");
+                }
+                Err(_) => {
+                    let _ = rustix::fs::open(
+                        &fifo_path,
+                        rustix::fs::OFlags::WRONLY
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    );
+                    let _ = handle.join();
+                    panic!("load_normalized_report_in blocked on FIFO");
+                }
+            }
+        }
     }
 }

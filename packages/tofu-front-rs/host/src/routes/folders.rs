@@ -13,6 +13,7 @@
 //! binding and stores the path natively.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
+use crate::routes::database_panel::{read_regular_nofollow_to_string_bounded, BoundedReadError};
 use crate::routes::{
     is_strict_int, now_millis, optional_list_str, parse_json_body, percent_decode_segment,
     random_hex, require_owner_id, update_json_file_atomic, v4_bad_request,
@@ -350,10 +351,14 @@ pub(crate) async fn list_owned_folders(
     owner_id: i64,
 ) -> Result<Vec<Value>, ()> {
     let folders_path = routes.config_dir().join("folders.json");
-    let raw_text = match tokio::fs::read_to_string(&folders_path).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(()),
+    let raw_text = match crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&folders_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    {
+        Ok(Ok(text)) => text,
+        Ok(Err(BoundedReadError::NotFound)) => return Ok(Vec::new()),
+        Ok(Err(_)) | Err(_) => return Err(()),
     };
     let parsed: Value = serde_json::from_str(&raw_text).map_err(|_| ())?;
     let rows = ensure_rows_array(parsed).map_err(|_| ())?;
@@ -828,5 +833,110 @@ mod tests {
         assert_eq!(view["readOnlyPaths"], json!(["/b"]));
         assert_eq!(view["revision"], 0);
         assert!(view.get("ownerUserId").is_none());
+    }
+
+    struct StubStore;
+    impl crate::routes::ApiStoragePort for StubStore {
+        fn query(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+        fn command(
+            &self,
+            _op: &str,
+            _payload: &Map<String, Value>,
+            _cid: Option<&str>,
+        ) -> Result<Value, crate::routes::RouteStorageError> {
+            Ok(Value::Null)
+        }
+    }
+
+    fn routes_for(data_dir: &std::path::Path) -> std::sync::Arc<NativeRoutes> {
+        NativeRoutes::with_store(std::sync::Arc::new(StubStore))
+            .with_data_dir(data_dir.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_list_owned_folders_rejects_oversize_symlink_fifo_and_scopes_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing file preserves NotFound -> Ok(vec![]).
+        let empty = tmp.path().join("empty");
+        assert_eq!(list_owned_folders(&routes_for(&empty), 7).await, Ok(vec![]));
+
+        // Normal file filters strictly by owner_id.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let ok_file = ok_cfg.join("folders.json");
+        std::fs::write(
+            &ok_file,
+            r#"[{"id":"f7","name":"Seven","ownerUserId":7},{"id":"f8","name":"Eight","ownerUserId":8}]"#,
+        )
+        .unwrap();
+        let ok_routes = routes_for(&ok_data);
+        let owner7 = list_owned_folders(&ok_routes, 7).await.unwrap();
+        assert_eq!(owner7.len(), 1);
+        assert_eq!(owner7[0]["id"], json!("f7"));
+        let owner8 = list_owned_folders(&ok_routes, 8).await.unwrap();
+        assert_eq!(owner8.len(), 1);
+        assert_eq!(owner8[0]["id"], json!("f8"));
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) returns Err(()).
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        let prefix = r#"[{"id":"f7","name":"Seven","ownerUserId":7,"pad":""#;
+        let suffix = r#""}]"#;
+        let pad = "a".repeat(crate::MAX_NATIVE_JSON_BODY_BYTES + 1 - prefix.len() - suffix.len());
+        std::fs::write(
+            big_cfg.join("folders.json"),
+            format!("{prefix}{pad}{suffix}"),
+        )
+        .unwrap();
+        assert!(list_owned_folders(&routes_for(&big_data), 7).await.is_err());
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&ok_file, link_cfg.join("folders.json")).unwrap();
+            assert!(list_owned_folders(&routes_for(&link_data), 7)
+                .await
+                .is_err());
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let fifo_file = fifo_cfg.join("folders.json");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_file)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_routes = routes_for(&fifo_data);
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                list_owned_folders(&fifo_routes, 7),
+            )
+            .await
+            {
+                Ok(res) => assert!(res.is_err(), "FIFO folders.json must be rejected"),
+                Err(_) => {
+                    let _ = rustix::fs::open(
+                        &fifo_file,
+                        rustix::fs::OFlags::WRONLY
+                            | rustix::fs::OFlags::NONBLOCK
+                            | rustix::fs::OFlags::CLOEXEC,
+                        rustix::fs::Mode::empty(),
+                    );
+                    panic!("list_owned_folders blocked on FIFO");
+                }
+            }
+        }
     }
 }

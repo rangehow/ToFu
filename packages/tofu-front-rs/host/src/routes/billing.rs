@@ -15,6 +15,7 @@
 //! - `POST` `/api/v4/billing/checkout` (Alipay RSA2 + validation native; live Stripe HTTPS falls through)
 
 use crate::auth::AuthContext;
+use crate::routes::database_panel::read_regular_nofollow_to_string_bounded;
 use crate::routes::{
     is_strict_int, local_now, now_seconds, optional_int, optional_str, parse_json_body, pricing,
     query_param, random_hex, require_owner_id, require_str, rsa2, sha256_hex, sort_json_value,
@@ -898,7 +899,11 @@ pub(super) async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool 
         }
     }
     let relay_path = data_dir.join("config").join("relay.json");
-    if let Ok(raw) = tokio::fs::read_to_string(relay_path).await {
+    if let Ok(Ok(raw)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&relay_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
             if let Some(val) = obj.get("billing_enabled") {
                 return match val {
@@ -1451,7 +1456,11 @@ async fn handle_put_pricing(
 
 pub(super) async fn read_default_margin_async(data_dir: std::path::PathBuf) -> f64 {
     let pricing_path = data_dir.join("config").join("pricing.json");
-    if let Ok(text) = tokio::fs::read_to_string(&pricing_path).await {
+    if let Ok(Ok(text)) = crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&pricing_path, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    {
         if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
             if let Some(m) = obj.get("default_margin").and_then(Value::as_f64) {
                 if m.is_finite() && (0.0..=100.0).contains(&m) {
@@ -1500,12 +1509,15 @@ pub(super) async fn read_payments_settings_async(
     config_dir: std::path::PathBuf,
 ) -> Map<String, Value> {
     let p = config_dir.join("payments.json");
-    tokio::fs::read_to_string(&p)
-        .await
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+    crate::spawn_blocking(move || {
+        read_regular_nofollow_to_string_bounded(&p, crate::MAX_NATIVE_JSON_BODY_BYTES)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    .and_then(|v| v.as_object().cloned())
+    .unwrap_or_default()
 }
 
 fn stable_payment_id(prefix: &str, parts: &[&str]) -> String {
@@ -2399,5 +2411,141 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
+    }
+
+    fn padded_json(prefix: &str, suffix: &str, total_len: usize) -> String {
+        let pad = "a".repeat(total_len - prefix.len() - suffix.len());
+        format!("{prefix}{pad}{suffix}")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    #[cfg(unix)]
+    async fn run_without_blocking_fifo<T, F>(fifo: &std::path::Path, label: &str, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), fut).await {
+            Ok(val) => val,
+            Err(_) => {
+                let _ = rustix::fs::open(
+                    fifo,
+                    rustix::fs::OFlags::WRONLY
+                        | rustix::fs::OFlags::NONBLOCK
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("{label} blocked on FIFO");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_nofollow_billing_config_reads_reject_oversize_symlink_and_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing files preserve defaults.
+        let empty = tmp.path().join("empty");
+        assert!(billing_enabled_async(empty.clone()).await);
+        assert_eq!(read_default_margin_async(empty.clone()).await, 0.0);
+        assert!(read_payments_settings_async(empty).await.is_empty());
+
+        // Normal regular files load cleanly.
+        let ok_data = tmp.path().join("ok");
+        let ok_cfg = ok_data.join("config");
+        std::fs::create_dir_all(&ok_cfg).unwrap();
+        let relay_ok = ok_cfg.join("relay.json");
+        let pricing_ok = ok_cfg.join("pricing.json");
+        let payments_ok = ok_cfg.join("payments.json");
+        std::fs::write(&relay_ok, r#"{"billing_enabled":false}"#).unwrap();
+        std::fs::write(&pricing_ok, r#"{"default_margin":12.5}"#).unwrap();
+        std::fs::write(&payments_ok, r#"{"provider":"stripe"}"#).unwrap();
+        assert!(!billing_enabled_async(ok_data.clone()).await);
+        assert_eq!(read_default_margin_async(ok_data).await, 12.5);
+        assert_eq!(
+            read_payments_settings_async(ok_cfg)
+                .await
+                .get("provider")
+                .and_then(Value::as_str),
+            Some("stripe")
+        );
+
+        // Oversized (> MAX_NATIVE_JSON_BODY_BYTES) files fall back to defaults.
+        let big_len = crate::MAX_NATIVE_JSON_BODY_BYTES + 1;
+        let big_data = tmp.path().join("big");
+        let big_cfg = big_data.join("config");
+        std::fs::create_dir_all(&big_cfg).unwrap();
+        std::fs::write(
+            big_cfg.join("relay.json"),
+            padded_json(r#"{"billing_enabled":false,"pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("pricing.json"),
+            padded_json(r#"{"default_margin":12.5,"pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        std::fs::write(
+            big_cfg.join("payments.json"),
+            padded_json(r#"{"provider":"stripe","pad":""#, r#""}"#, big_len),
+        )
+        .unwrap();
+        assert!(billing_enabled_async(big_data.clone()).await);
+        assert_eq!(read_default_margin_async(big_data).await, 0.0);
+        assert!(read_payments_settings_async(big_cfg).await.is_empty());
+
+        #[cfg(unix)]
+        {
+            let link_data = tmp.path().join("link");
+            let link_cfg = link_data.join("config");
+            std::fs::create_dir_all(&link_cfg).unwrap();
+            std::os::unix::fs::symlink(&relay_ok, link_cfg.join("relay.json")).unwrap();
+            std::os::unix::fs::symlink(&pricing_ok, link_cfg.join("pricing.json")).unwrap();
+            std::os::unix::fs::symlink(&payments_ok, link_cfg.join("payments.json")).unwrap();
+            assert!(billing_enabled_async(link_data.clone()).await);
+            assert_eq!(read_default_margin_async(link_data).await, 0.0);
+            assert!(read_payments_settings_async(link_cfg).await.is_empty());
+
+            let fifo_data = tmp.path().join("fifo");
+            let fifo_cfg = fifo_data.join("config");
+            std::fs::create_dir_all(&fifo_cfg).unwrap();
+            let relay_fifo = fifo_cfg.join("relay.json");
+            let pricing_fifo = fifo_cfg.join("pricing.json");
+            let payments_fifo = fifo_cfg.join("payments.json");
+            make_fifo(&relay_fifo);
+            make_fifo(&pricing_fifo);
+            make_fifo(&payments_fifo);
+            assert!(
+                run_without_blocking_fifo(
+                    &relay_fifo,
+                    "billing_enabled_async",
+                    billing_enabled_async(fifo_data.clone()),
+                )
+                .await
+            );
+            assert_eq!(
+                run_without_blocking_fifo(
+                    &pricing_fifo,
+                    "read_default_margin_async",
+                    read_default_margin_async(fifo_data),
+                )
+                .await,
+                0.0
+            );
+            assert!(run_without_blocking_fifo(
+                &payments_fifo,
+                "read_payments_settings_async",
+                read_payments_settings_async(fifo_cfg),
+            )
+            .await
+            .is_empty());
+        }
     }
 }

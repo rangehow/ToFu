@@ -99,7 +99,8 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   returns `501 Not Implemented` (`code: "desktop_builder_unavailable"`,
   `in_process_builder: false`, `execution_mode: "external_workflow"`) without
   writing a phantom `queued` entry to `desktop_dist/manifest.json`, because no
-  in-process builder exists.
+  in-process builder exists. The storage route census checks the exact status
+  and problem code for this operation.
 
 Linux and macOS artifacts plus the unsigned Windows portable ZIP are built by
 `scripts/build_desktop_bundle.sh` (which packages Windows ZIPs via .NET

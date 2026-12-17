@@ -59,10 +59,10 @@ STAGE_ARGS=()
 scripts/stage_native_bundle.sh "${STAGE_ARGS[@]}" "$STAGE" "$VERSION"
 
 SERVER_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-FRONTEND_TREE_SHA=""
-if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
-  FRONTEND_TREE_SHA="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0,"utf8")); process.stdout.write(d.treeSha256 || "");' 2>/dev/null || true)"
-fi
+FRONTEND_TREE_SHA="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" |
+  node -e 'const {treeSha256} = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (!/^[0-9a-f]{64}$/.test(treeSha256)) throw new Error("missing frontend tree digest");
+    process.stdout.write(treeSha256);')"
 BUILD_FINGERPRINT="rust-native:${VERSION}:${SERVER_COMMIT:0:12}:${FRONTEND_TREE_SHA:0:12}"
 
 write_attestation() {
@@ -144,7 +144,7 @@ case "$(uname -s)" in
     tar -C "$STAGE" -czf "$TARBALL" .
     TAR_ENTRIES="$(tar -tzf "$TARBALL")"
     for req in ./Tofu ./VERSION ./.tofu-prebuilt ./index.html ./bin/tofu-server ./static/vite/manifest.json ./static/icons/tofu.ico; do
-      printf '%s\n' "$TAR_ENTRIES" | grep -Fxq "$req" || {
+      grep -Fxq "$req" <<< "$TAR_ENTRIES" || {
         echo "tarball missing required entry: $req" >&2
         exit 1
       }

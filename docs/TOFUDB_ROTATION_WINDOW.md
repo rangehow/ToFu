@@ -205,6 +205,15 @@ SIGKILL scenarios cover prefix encoding, CONTROL publication, barrier-covered
 Normal mode and Strict grouped commits; each recovers all 41 acknowledged
 records, including a successor larger than the former quota.
 
+The prefix-fsync SIGKILL test runs its child with the serial Rust test
+harness. Its first event begins on a fresh line because the harness can
+leave the test name on stdout without a line ending. The parent still
+requires both exact events in order before killing and reaping the child.
+The background-drain test checks the initial backlog while holding the
+writer lock, observes progress during the blocked scope round, then joins
+the driver before taking over the remainder. Inspecting the initial queue
+after unlocking would race a successful drain.
+
 Application workload observations use source-attested baseline `d141cd66f` and
 candidate `091a9d115`, the production application adapter, Strict durability,
 the system allocator and disposable authorities on the same FUSE volume. Four

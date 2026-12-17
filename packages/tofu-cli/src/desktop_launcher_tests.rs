@@ -364,3 +364,94 @@ fn tray_command_propagates_supervisor_port_and_logs_dir() {
         Some("/opt/tofu-workspace/logs")
     );
 }
+
+#[test]
+fn materialize_bundle_hardlinks_is_idempotent_updates_stale_and_rejects_unsafe_paths() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).expect("create bin");
+    fs::write(root.join(".tofu-prebuilt"), b"").expect("write marker");
+
+    // Absent manifest is a no-op.
+    assert_eq!(materialize_bundle_hardlinks(root).expect("no manifest"), 0);
+
+    fs::write(root.join("Tofu.exe"), b"tofu-v1").expect("write Tofu.exe");
+    fs::write(root.join("bin/tofu-server.exe"), b"server-v1").expect("write tofu-server.exe");
+    fs::write(
+        root.join("bin/hardlinks.tsv"),
+        "# alias\ttarget\n\
+         bin/tofu.exe\tTofu.exe\n\
+         bin/tofu-engine.exe\tbin/tofu-server.exe\n\
+         bin/tofu-mcp-host.exe\tbin/tofu-server.exe\n\
+         bin/tofu-project-cli.exe\tbin/tofu-server.exe\n",
+    )
+    .expect("write manifest");
+
+    assert_eq!(materialize_bundle_hardlinks(root).expect("first pass"), 4);
+    assert_eq!(
+        fs::read(root.join("bin/tofu.exe")).expect("read tofu alias"),
+        b"tofu-v1"
+    );
+    for alias in [
+        "bin/tofu-engine.exe",
+        "bin/tofu-mcp-host.exe",
+        "bin/tofu-project-cli.exe",
+    ] {
+        assert_eq!(
+            fs::read(root.join(alias)).expect("read server alias"),
+            b"server-v1"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let server_meta = fs::symlink_metadata(root.join("bin/tofu-server.exe")).unwrap();
+        let engine_meta = fs::symlink_metadata(root.join("bin/tofu-engine.exe")).unwrap();
+        assert_eq!(
+            (server_meta.dev(), server_meta.ino()),
+            (engine_meta.dev(), engine_meta.ino())
+        );
+    }
+
+    // Second pass is an exact no-op.
+    assert_eq!(materialize_bundle_hardlinks(root).expect("second pass"), 0);
+
+    // Replacing target with a new same-length file (in-place upgrade) refreshes only its aliases.
+    let updated = root.join("bin/tofu-server.exe.new");
+    fs::write(&updated, b"server-v2").expect("write updated server");
+    fs::rename(&updated, root.join("bin/tofu-server.exe")).expect("replace server");
+    assert_eq!(materialize_bundle_hardlinks(root).expect("upgrade pass"), 3);
+    assert_eq!(
+        fs::read(root.join("bin/tofu-engine.exe")).expect("read updated engine"),
+        b"server-v2"
+    );
+
+    // Unsafe traversal, absolute, backslash, drive-letter, self-link, and malformed rows fail.
+    for bad in [
+        "../escape.exe\tTofu.exe\n",
+        "/abs.exe\tTofu.exe\n",
+        "bin\\slash.exe\tTofu.exe\n",
+        "C:drive.exe\tTofu.exe\n",
+        "Tofu.exe\tTofu.exe\n",
+        "only-one-column\n",
+        "bin/missing-target.exe\tbin/does-not-exist.exe\n",
+    ] {
+        fs::write(root.join("bin/hardlinks.tsv"), bad).expect("write bad manifest");
+        assert!(
+            materialize_bundle_hardlinks(root).is_err(),
+            "expected rejection for manifest: {bad:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("Tofu.exe"), root.join("bin/sym.exe"))
+            .expect("create symlink");
+        fs::write(
+            root.join("bin/hardlinks.tsv"),
+            "bin/from-sym.exe\tbin/sym.exe\n",
+        )
+        .expect("write symlink manifest");
+        assert!(materialize_bundle_hardlinks(root).is_err());
+    }
+}

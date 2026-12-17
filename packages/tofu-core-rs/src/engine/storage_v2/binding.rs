@@ -54,6 +54,10 @@ pub struct PreparedTurnEvent {
     pub now_ms: u64,
 }
 
+/// Opaque candidate state staged by [`StorageProjection::prepare_staged`] and
+/// committed strictly after the backing storage command is acknowledged.
+pub type StagedProjection = Box<dyn std::any::Any + Send>;
+
 pub trait StorageProjection: Send + Sync {
     /// Must produce byte-identical payloads for the same input on replay.
     /// Worker claims and flow-root fences are issued by the host, never config.
@@ -63,6 +67,35 @@ pub trait StorageProjection: Send + Sync {
         event: &Value,
         terminal_summary: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError>;
+
+    /// Stage a batch of events without mutating the projection's committed
+    /// state until [`Self::commit_staged`] is called. Projections that do not
+    /// maintain transactional staged state return `None` and fall back to
+    /// [`Self::prepare`].
+    fn prepare_staged(
+        &self,
+        identity: &StorageIdentity,
+        events: &[&Value],
+        terminal_summary: Option<&Value>,
+    ) -> Result<(Vec<PreparedTurnEvent>, Option<StagedProjection>), StoreError> {
+        let prepared = events
+            .iter()
+            .map(|event| self.prepare(identity, event, terminal_summary))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((prepared, None))
+    }
+
+    /// Apply a previously staged state after the storage authority confirms the
+    /// command (or adopts an exact committed match). When `revision_override`
+    /// is `Some(rev)`, set the next expected base revision to `rev` and reset
+    /// incremental patch initialization.
+    fn commit_staged(&self, _staged: StagedProjection, _revision_override: Option<u64>) {}
+
+    /// Return the authoritative `(content, thinking)` lanes currently committed
+    /// in this projection, when tracked.
+    fn committed_presentation(&self) -> Option<(String, String)> {
+        None
+    }
 
     /// Synchronize the projection owner's next expected base revision after an
     /// authoritative readback (e.g. a concurrent steer or guidance answer
@@ -86,6 +119,12 @@ pub trait SteerRequeue: Send + Sync {
     ) -> Result<(), StoreError>;
 }
 
+struct PendingRecord {
+    payload: Value,
+    staged: Option<StagedProjection>,
+    committed_revision: Option<u64>,
+}
+
 pub struct StorageV2DurableStore {
     client: Arc<StorageV2Client>,
     identity: StorageIdentity,
@@ -98,9 +137,10 @@ pub struct StorageV2DurableStore {
     steer_deliveries: Mutex<HashMap<u32, BTreeSet<String>>>,
     checkpoint_created: AtomicBool,
     steers_known_empty_at_rev: Mutex<Option<u64>>,
-    // A failed command may have committed: keep its exact prepared payload
-    // until acknowledgement, rather than re-projecting changed live state.
-    pending: Mutex<HashMap<String, Value>>,
+    // A failed command may have committed: keep its exact prepared payload and
+    // staged projection state until acknowledgement, rather than re-projecting
+    // changed live state or committing mutations before storage confirms them.
+    pending: Mutex<HashMap<String, PendingRecord>>,
 }
 
 fn refused(message: &str) -> StoreError {
@@ -989,7 +1029,11 @@ impl StorageV2DurableStore {
             .unwrap_or_else(|p| p.into_inner()) = Some(candidate);
     }
 
-    fn prepare_record(&self, event: &Value, terminal: Option<&Value>) -> Result<Value, StoreError> {
+    fn validate_record_event(
+        &self,
+        event: &Value,
+        terminal: Option<&Value>,
+    ) -> Result<Option<Value>, StoreError> {
         let effect = &event["executionEffect"];
         let reference = &effect["reconciliation"];
         let inspected = if self.worker_claim.is_some()
@@ -1049,7 +1093,15 @@ impl StorageV2DurableStore {
                 }
             }
         }
-        let prepared = self.projection.prepare(&self.identity, event, terminal)?;
+        Ok(inspected)
+    }
+
+    fn build_record_payload(
+        &self,
+        event: &Value,
+        terminal: Option<&Value>,
+        prepared: PreparedTurnEvent,
+    ) -> Result<Value, StoreError> {
         if terminal.is_some() != (prepared.event_type == "terminal_settlement") {
             return Err(refused(
                 "Projection owner returned the wrong terminal event class",
@@ -1267,9 +1319,32 @@ impl StorageV2DurableStore {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let was_already_pending = pending.contains_key(&id);
         if !was_already_pending {
-            let entries = events
+            if events.len() > 1
+                && (terminal.is_some() || events.iter().any(|e| e["type"] == "tool_effect"))
+            {
+                return Err(refused("Barrier events cannot join a structural batch"));
+            }
+            let inspected_events = events
                 .iter()
-                .map(|event| self.prepare_record(event, terminal))
+                .map(|event| self.validate_record_event(event, terminal))
+                .collect::<Result<Vec<_>, _>>()?;
+            let event_refs: Vec<&Value> = events
+                .iter()
+                .zip(inspected_events.iter())
+                .map(|(event, inspected)| inspected.as_ref().unwrap_or(event))
+                .collect();
+            let (prepared_list, staged) =
+                self.projection
+                    .prepare_staged(&self.identity, &event_refs, terminal)?;
+            if prepared_list.len() != event_refs.len() {
+                return Err(refused(
+                    "Projection owner returned a mismatched batch length",
+                ));
+            }
+            let entries = event_refs
+                .into_iter()
+                .zip(prepared_list)
+                .map(|(event, prepared)| self.build_record_payload(event, terminal, prepared))
                 .collect::<Result<Vec<_>, _>>()?;
             let payload = if entries.len() == 1 {
                 entries
@@ -1277,9 +1352,6 @@ impl StorageV2DurableStore {
                     .next()
                     .ok_or_else(|| refused("Prepared single turn event entry is missing"))?
             } else {
-                if terminal.is_some() || events.iter().any(|e| e["type"] == "tool_effect") {
-                    return Err(refused("Barrier events cannot join a structural batch"));
-                }
                 let mut last = None;
                 for entry in &entries {
                     let sequence = entry["task_event"]["sequence"]
@@ -1292,21 +1364,33 @@ impl StorageV2DurableStore {
                 }
                 json!({"user_id": self.identity.owner_user_id, "entries": entries})
             };
-            pending.insert(id.clone(), payload);
+            pending.insert(
+                id.clone(),
+                PendingRecord {
+                    payload,
+                    staged,
+                    committed_revision: None,
+                },
+            );
         }
         let is_tool_effect = events.iter().any(|e| e["type"] == "tool_effect");
         let mut last_rebased_to: Option<u64> = None;
         let result = loop {
-            match self.command(operation, &pending[&id], &id) {
+            match self.command(operation, &pending[&id].payload, &id) {
                 Ok(result) => break result,
                 Err(error) if is_turn_projection_stale(&error) => {
                     if self.client.backend() == StorageBackend::TofuDb
                         && operation == "turn.event.record"
-                        && self.read_prepared_file_intent(&pending[&id])?
+                        && self.read_prepared_file_intent(&pending[&id].payload)?
                     {
                         // Nonterminal TofuDB events lack a generic receipt. Adopt only this
                         // exact persisted task event and its matching projection revision.
-                        pending.remove(&id);
+                        if let Some(entry) = pending.remove(&id) {
+                            if let Some(staged) = entry.staged {
+                                self.projection
+                                    .commit_staged(staged, entry.committed_revision);
+                            }
+                        }
                         return Ok(None);
                     }
                     let meta = match self.read_turn_metadata() {
@@ -1325,7 +1409,7 @@ impl StorageV2DurableStore {
                         return Err(error);
                     };
                     if terminal.is_none() {
-                        match self.inspect_committed_entries(&pending[&id]) {
+                        match self.inspect_committed_entries(&pending[&id].payload) {
                             Ok(CommittedEntriesState::ExactMatch)
                                 if was_already_pending
                                     && !is_tool_effect
@@ -1333,16 +1417,26 @@ impl StorageV2DurableStore {
                             {
                                 // Genuine retry of an already-committed nonterminal TofuDB batch
                                 // after a transport drop: adopt it and resync the revision cursor.
-                                self.projection.sync_revision(live_rev);
                                 *self
                                     .steers_known_empty_at_rev
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner()) = None;
+                                let Some(entry) = pending.remove(&id) else {
+                                    return Err(acknowledgement(
+                                        "Adopted committed event payload is missing",
+                                    ));
+                                };
+                                if let Some(staged) = entry.staged {
+                                    self.projection.commit_staged(staged, Some(live_rev));
+                                } else {
+                                    self.projection.sync_revision(live_rev);
+                                }
+                                let payload = entry.payload;
                                 {
-                                    let entries_slice = pending[&id]["entries"]
+                                    let entries_slice = payload["entries"]
                                         .as_array()
                                         .map(Vec::as_slice)
-                                        .unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
+                                        .unwrap_or_else(|| std::slice::from_ref(&payload));
                                     let mut deliveries = self
                                         .steer_deliveries
                                         .lock()
@@ -1356,9 +1450,6 @@ impl StorageV2DurableStore {
                                         }
                                     }
                                 }
-                                let payload = pending
-                                    .remove(&id)
-                                    .expect("adopted committed event payload");
                                 return Ok(include_sequences
                                     .then(|| extract_entry_sequences(&payload, events.len())));
                             }
@@ -1373,10 +1464,10 @@ impl StorageV2DurableStore {
                             Err(_) => return Err(error),
                         }
                     }
-                    if !entries_have_contiguous_revisions(&pending[&id]) {
+                    if !entries_have_contiguous_revisions(&pending[&id].payload) {
                         return Err(error);
                     }
-                    let current_base = first_entry_base_revision(&pending[&id]);
+                    let current_base = first_entry_base_revision(&pending[&id].payload);
                     let made_progress = match last_rebased_to {
                         None => current_base != Some(live_rev),
                         Some(prev) => live_rev > prev,
@@ -1384,13 +1475,16 @@ impl StorageV2DurableStore {
                     if !made_progress {
                         return Err(error);
                     }
-                    let Some(next_rev) = pending
-                        .get_mut(&id)
-                        .and_then(|payload| rebase_stale_entries(payload, live_rev))
-                    else {
+                    let Some((next_rev, has_staged)) = pending.get_mut(&id).and_then(|entry| {
+                        let next_rev = rebase_stale_entries(&mut entry.payload, live_rev)?;
+                        entry.committed_revision = Some(next_rev);
+                        Some((next_rev, entry.staged.is_some()))
+                    }) else {
                         return Err(error);
                     };
-                    self.projection.sync_revision(next_rev);
+                    if !has_staged {
+                        self.projection.sync_revision(next_rev);
+                    }
                     *self
                         .steers_known_empty_at_rev
                         .lock()
@@ -1407,10 +1501,10 @@ impl StorageV2DurableStore {
                     .get("steer_delivery")
                     .is_none_or(|delivery| result.get("steer_delivery") == Some(delivery))
         };
-        let entries = pending[&id]["entries"]
+        let entries = pending[&id].payload["entries"]
             .as_array()
             .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(&pending[&id]));
+            .unwrap_or_else(|| std::slice::from_ref(&pending[&id].payload));
         let applied = if events.len() == 1 {
             exact_ack(&result, &entries[0])
         } else {
@@ -1464,9 +1558,16 @@ impl StorageV2DurableStore {
                     .unwrap_or_else(|p| p.into_inner()) = None;
             }
         }
-        let payload = pending
-            .remove(&id)
-            .expect("acknowledged prepared event payload");
+        let Some(entry) = pending.remove(&id) else {
+            return Err(acknowledgement(
+                "Acknowledged prepared event payload is missing",
+            ));
+        };
+        if let Some(staged) = entry.staged {
+            self.projection
+                .commit_staged(staged, entry.committed_revision);
+        }
+        let payload = entry.payload;
         if !include_sequences {
             return Ok(None);
         }
@@ -1651,6 +1752,10 @@ impl DurableStore for StorageV2DurableStore {
             return Err(refused("Tool settlement must carry a settled tool_effect"));
         }
         self.record(std::slice::from_ref(settlement), None)
+    }
+
+    fn committed_presentation(&self) -> Option<(String, String)> {
+        self.projection.committed_presentation()
     }
 
     fn save_checkpoint(&self, checkpoint: &Value) -> Result<(), StoreError> {

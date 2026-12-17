@@ -1044,6 +1044,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     handler.bind_endpoint(endpoint.clone());
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_cancel = CancelToken::new();
     let shutdown_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let manager_eof = Arc::new(AtomicBool::new(false));
     let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1080,6 +1081,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     let trigger_shutdown: Arc<dyn Fn(&str) + Send + Sync> = {
         let stop_flag = Arc::clone(&shutdown);
+        let stop_shutdown_cancel = shutdown_cancel.clone();
         let stop_reason = Arc::clone(&shutdown_reason);
         let stop_watch = Arc::clone(&watch_wake);
         let stop_registry = Arc::clone(&registry);
@@ -1093,7 +1095,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     *slot = Some(reason.to_owned());
                 }
             }
+            let settles_via_drain = crate::engine::restart_drain::settles_through_the_drain(reason);
+            let stop = crate::engine::restart_drain::StopKind::classify(
+                signals::stop_signal(),
+                Some(reason),
+                supervised,
+            );
+            if settles_via_drain && stop == crate::engine::restart_drain::StopKind::PlannedRestart {
+                // Enter quiesce before flipping `shutdown` so newly starting
+                // turns observe quiesce instead of stamping `server_shutdown`,
+                // and in-flight turns/polling tools immediately yield at their
+                // next resumable boundary.
+                stop_registry.begin_quiesce();
+            }
             stop_flag.store(true, Ordering::SeqCst);
+            stop_shutdown_cancel.cancel(reason);
             stop_watch.wake();
             // A planned restart is settled by the drain at the bottom of this
             // function, which stamps `planned_restart` and counts the loss. A
@@ -1101,17 +1117,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             // cancelling the registry here first would stamp every attempt
             // `server_shutdown` and make the drain's own cancel report `0` newly
             // cancelled: the attempts would still die, uncounted and unnamed.
-            if !crate::engine::restart_drain::settles_through_the_drain(reason) {
+            if !settles_via_drain {
                 // Every other stop cancels here, and each attempt it settles must
                 // still carry the stop's own cause (`engine::stop_attribution`),
                 // not an anonymous cancel. This branch only runs for stops that are
                 // not the drain's planned restart, so no restart may be named for
                 // them: a person's stop is never credited to a restart.
-                let stop = crate::engine::restart_drain::StopKind::classify(
-                    signals::stop_signal(),
-                    Some(reason),
-                    supervised,
-                );
                 match crate::engine::stop_attribution::StopAttribution::new(
                     stop.reason(),
                     crate::engine::stop_attribution::RestartLookup::NoRestart,
@@ -1124,10 +1135,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                         stop_registry.cancel_all(reason);
                     }
                 }
+                stop_swarms.cancel_all(reason);
+                stop_channels.cancel(reason);
+                stop_browser.close();
             }
-            stop_swarms.cancel_all(reason);
-            stop_channels.cancel(reason);
-            stop_browser.close();
         })
     };
 
@@ -1415,6 +1426,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         wake_hook: Some(wake_hook_for_ctx),
         channel_outbox_wake: Some(channel_outbox_wake_for_ctx),
         shutdown: Arc::clone(&shutdown),
+        shutdown_cancel: shutdown_cancel.clone(),
     });
 
     #[cfg(target_os = "linux")]
@@ -1734,7 +1746,25 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // borrow the identity of a restart that did not settle it — even when the
     // supervisor's record still carries the restart it performed a moment ago.
     let restart = crate::engine::restart_drain::restart_identity_for_stop(stop, || stop_identity());
-    let drain = crate::engine::restart_drain::drain_for_stop_with(&registry, stop, restart);
+    // Two-phase drain bounded strictly by the existing supervisor stop contract
+    // (`SUPERVISOR_STOP_CONTRACT` = 100s) and durable worker contract constants:
+    // one `HEARTBEAT_INTERVAL_MS` (20s) cooperative boundary wait for planned
+    // restarts, plus `WORKER_LEASE_MS` (60s) unwind wait for escalated unmarked
+    // attempts, leaving one `HEARTBEAT_INTERVAL_MS` (20s) for clean teardown
+    // before SIGKILL.
+    let cooperative_wait = if stop == crate::engine::restart_drain::StopKind::PlannedRestart {
+        Duration::from_millis(HEARTBEAT_INTERVAL_MS)
+    } else {
+        Duration::ZERO
+    };
+    let unwind_wait = Duration::from_millis(WORKER_LEASE_MS);
+    let drain = crate::engine::restart_drain::drain_for_stop_with_grace(
+        &registry,
+        stop,
+        restart,
+        cooperative_wait,
+        unwind_wait,
+    );
     // The drain itself ended on the observable state: every attempt is either
     // settled (it unwound) or named in `resumableAtBoundary` for the successor. What
     // is left live is what it named as settled by this stop, so nothing here needs a
@@ -1754,13 +1784,19 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.still_running,
         drain.waited_ms
     );
-    // Swarms belong to the same stop the drain served: they are cancelled with its
-    // reason instead of a constant, and after the drain (which ends on the quiescent
-    // state, not on a bound) instead of before it.
+    // Swarms, channels, browser, and specialized jobs are cancelled after the
+    // drain finishes so attempts yielding at resumable boundaries do not lose
+    // live dependencies mid-drain, and unobserved exits still fire shutdown.
+    shutdown_cancel.cancel(drain.reason.as_str());
     handler.swarms.cancel_all(drain.reason.as_str());
+    channel_stop.cancel(drain.reason.as_str());
+    ctx.browser.close();
     sweeper.stop_and_join();
     for handle in worker_threads {
         let _ = handle.join();
+    }
+    if let Some(pool) = ctx.compaction_pool.get() {
+        pool.shutdown();
     }
     registry.shutdown_background_commands();
     #[cfg(target_os = "linux")]

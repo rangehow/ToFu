@@ -555,3 +555,111 @@ fn the_settlement_finds_the_restart_when_the_runtime_root_is_relocated() {
     let _ = std::fs::remove_dir_all(&checkout_data);
     let _ = std::fs::remove_dir_all(&runtime_data);
 }
+
+#[test]
+fn cooperative_drain_waits_for_boundary_and_only_cancels_unmarked_attempts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tofu_core_rs::engine::restart_drain::{drain_for_stop_with_grace, StopKind};
+
+    let registry = ActiveTurnRegistry::new();
+    let cancel_a = CancelToken::new();
+    let guard_a = registry
+        .register(registration("task-cooperative", &cancel_a))
+        .unwrap();
+    let (cancel_b, handle_b) = spawn_running_attempt(&registry, "task-wedged");
+
+    let release_a = Arc::new(AtomicBool::new(false));
+    let reg_a = Arc::clone(&registry);
+    let rel_a = Arc::clone(&release_a);
+    let handle_a = std::thread::spawn(move || {
+        while !reg_a.is_quiescing() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reg_a.mark_resumable_boundary("task-cooperative", "attempt-task-cooperative"));
+        while !rel_a.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(guard_a);
+    });
+
+    let report = drain_for_stop_with_grace(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_millis(80),
+        Duration::from_secs(2),
+    );
+    assert_eq!(report.resumable, vec!["attempt-task-cooperative"]);
+    assert_eq!(report.force_settled_attempts, vec!["attempt-task-wedged"]);
+    assert!(
+        cancel_a.reason().is_none(),
+        "marked-resumable attempt must never be force-cancelled: {:?}",
+        cancel_a.reason()
+    );
+    assert_eq!(cancel_b.reason().as_deref(), Some(PLANNED_RESTART));
+    assert_eq!(handle_b.join().unwrap().as_deref(), Some(PLANNED_RESTART));
+    release_a.store(true, Ordering::Release);
+    handle_a.join().unwrap();
+}
+
+#[test]
+fn cooperative_drain_completes_cleanly_when_all_attempts_yield_and_bounds_stuck_unwind() {
+    use std::sync::Arc;
+    use tofu_core_rs::engine::restart_drain::{drain_for_stop_with_grace, StopKind};
+
+    let registry = ActiveTurnRegistry::new();
+    let cancel_a = CancelToken::new();
+    let guard_a = registry
+        .register(registration("task-yield", &cancel_a))
+        .unwrap();
+    let reg_a = Arc::clone(&registry);
+    let handle_a = std::thread::spawn(move || {
+        while !reg_a.is_quiescing() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reg_a.mark_resumable_boundary("task-yield", "attempt-task-yield"));
+        drop(guard_a);
+    });
+
+    let started = Instant::now();
+    let report = drain_for_stop_with_grace(
+        &registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    handle_a.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "drain must wake immediately once all attempts yield: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(report.force_settled, 0);
+    assert_eq!(report.resumable, vec!["attempt-task-yield"]);
+    assert_eq!(report.verdict(), "resumable");
+    assert!(report.clean(), "{report:?}");
+
+    // Unmarked attempt that ignores cancel is still bounded by `unwind_wait`.
+    let stuck_registry = ActiveTurnRegistry::new();
+    let stuck_cancel = CancelToken::new();
+    let _stuck_guard = stuck_registry
+        .register(registration("task-stuck", &stuck_cancel))
+        .unwrap();
+    let started = Instant::now();
+    let stuck_report = drain_for_stop_with_grace(
+        &stuck_registry,
+        StopKind::PlannedRestart,
+        RestartLookup::RecordMissing,
+        Duration::from_millis(15),
+        Duration::from_millis(40),
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        stuck_report.force_settled_attempts,
+        vec!["attempt-task-stuck"]
+    );
+    assert_eq!(stuck_report.still_running, 1);
+    assert_eq!(stuck_cancel.reason().as_deref(), Some(PLANNED_RESTART));
+}

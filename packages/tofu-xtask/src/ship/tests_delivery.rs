@@ -6,7 +6,9 @@ use std::thread;
 
 use serde_json::json;
 
-use super::deploy::emit_ship_verdict;
+use super::deploy::{
+    acquire_ship_lock_if_needed, emit_ship_verdict, ShipLockGuard, SHIP_LOCK_REL_PATH,
+};
 use super::inspect::*;
 use super::planner::*;
 use super::probe::*;
@@ -1095,4 +1097,164 @@ fn release_build_verify_derive_skips_historical_literals_moved_to_cfg_test_or_de
         !literals.contains(&"deleted production literal no longer present".to_owned()),
         "deleted literal leaked from ancestor commit: {literals:?}"
     );
+}
+
+#[test]
+fn ship_lock_serializes_callers_preserves_inode_and_skips_plan_only() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fresh = tempfile::tempdir().unwrap();
+    assert!(acquire_ship_lock_if_needed(fresh.path(), true, None)
+        .unwrap()
+        .is_none());
+    assert!(
+        !fresh.path().join(SHIP_LOCK_REL_PATH).exists(),
+        "--plan must not create data/.ship.lock"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let canonical_root = fs::canonicalize(root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let lock_path = root.join(SHIP_LOCK_REL_PATH);
+
+    let head1 = "1".repeat(40);
+    let mut guard1 = ShipLockGuard::acquire(root, Some(&head1)).unwrap();
+    assert_eq!(guard1.path(), lock_path.as_path());
+    let read_meta = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let meta1 = read_meta(&lock_path);
+    assert_eq!(meta1["pid"], u64::from(std::process::id()));
+    assert!(meta1["startedAtUnix"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(meta1["head"], head1);
+    assert_eq!(meta1["checkout"], canonical_root);
+
+    // Updating head with a shorter string truncates trailing bytes cleanly.
+    guard1.record_head("abc123").unwrap();
+    let meta1_updated = read_meta(&lock_path);
+    assert_eq!(meta1_updated["head"], "abc123");
+
+    // Non-blocking probe sees the lock as contended while guard1 is held.
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    #[allow(clippy::incompatible_msrv)]
+    let probe_res = probe.try_lock();
+    assert!(
+        matches!(probe_res, Err(std::fs::TryLockError::WouldBlock)),
+        "expected WouldBlock while ship lock is held, got {probe_res:?}"
+    );
+    drop(probe);
+
+    #[cfg(unix)]
+    let inode1 = {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = fs::metadata(&lock_path).unwrap();
+        (m.dev(), m.ino())
+    };
+
+    // `--plan` never blocks while the exclusive lock is held.
+    assert!(acquire_ship_lock_if_needed(root, true, Some("ignored"))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        run_ship(&["--help".into()], root).unwrap(),
+        ExitCode::SUCCESS
+    );
+    let plan_err = run_ship(&["--plan".into()], root).unwrap_err();
+    assert!(
+        plan_err.contains("git rev-parse HEAD failed"),
+        "expected run_ship --plan to bypass lock and reach git_head, got: {plan_err}"
+    );
+
+    // Second acquirer blocks until guard1 is dropped, then refreshes holder metadata.
+    let head2 = "2".repeat(40);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (acquired_tx, acquired_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let root_bg = root.to_path_buf();
+    let head2_bg = head2.clone();
+    let waiter = thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        let guard2 = ShipLockGuard::acquire(&root_bg, Some(&head2_bg)).unwrap();
+        acquired_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(guard2);
+    });
+
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(
+            acquired_rx.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "second ShipLockGuard::acquire must block while first guard is held"
+    );
+
+    drop(guard1);
+    acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let meta2 = read_meta(&lock_path);
+    assert_eq!(meta2["head"], head2);
+    assert_eq!(meta2["pid"], u64::from(std::process::id()));
+
+    // Non-`--plan` run_ship acquires the lock BEFORE calling git_head.
+    let (ship_entered_tx, ship_entered_rx) = mpsc::channel();
+    let (ship_done_tx, ship_done_rx) = mpsc::channel();
+    let root_ship = root.to_path_buf();
+    let ship_waiter = thread::spawn(move || {
+        ship_entered_tx.send(()).unwrap();
+        let res = run_ship(&[], &root_ship);
+        ship_done_tx.send(res).unwrap();
+    });
+    ship_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        matches!(
+            ship_done_rx.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "mutating run_ship must block on data/.ship.lock before git_head"
+    );
+
+    release_tx.send(()).unwrap();
+    waiter.join().unwrap();
+    let ship_err = ship_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        ship_err.contains("git rev-parse HEAD failed"),
+        "expected run_ship to reach git_head after lock release, got: {ship_err}"
+    );
+    ship_waiter.join().unwrap();
+
+    // Lock file remains in place (never unlinked); 3rd sequential acquirer sees the same inode.
+    assert!(
+        lock_path.is_file(),
+        "lock file must not be unlinked on drop"
+    );
+    let head3 = "3".repeat(40);
+    let guard3 = acquire_ship_lock_if_needed(root, false, Some(&head3))
+        .unwrap()
+        .expect("non-plan acquire must return guard");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = fs::metadata(&lock_path).unwrap();
+        assert_eq!(
+            (m.dev(), m.ino()),
+            inode1,
+            "sequential acquirers must lock the same inode"
+        );
+    }
+    let meta3 = read_meta(&lock_path);
+    assert_eq!(meta3["head"], head3);
+    drop(guard3);
 }

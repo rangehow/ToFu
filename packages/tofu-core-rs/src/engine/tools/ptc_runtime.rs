@@ -2964,7 +2964,31 @@ impl<'a> Vm<'a> {
             )));
         }
 
-        let func_val = self.eval_expr(callee)?;
+        // Resolve a computed receiver and key once, before arguments. A host
+        // namespace has no ordinary properties for get_index to look up.
+        let func_val = if let Expr::Index {
+            object,
+            index,
+            optional,
+        } = callee
+        {
+            self.tick()?; // Charge the index expression, as in eval_expr.
+            let recv = self.eval_expr(object)?;
+            if *optional && matches!(recv, JsValue::Null | JsValue::Undefined) {
+                return Ok(JsValue::Undefined);
+            }
+            let key = self.eval_expr(index)?;
+            if matches!(recv, JsValue::HostObject("tools")) {
+                let args = arg_exprs
+                    .iter()
+                    .map(|arg| self.eval_expr(arg))
+                    .collect::<EvalResult<Vec<_>>>()?;
+                return self.eval_tools_method(&key.to_js_string(), args);
+            }
+            self.get_index(&recv, &key)
+        } else {
+            self.eval_expr(callee)?
+        };
         let mut args = Vec::with_capacity(arg_exprs.len());
         for a in arg_exprs {
             args.push(self.eval_expr(a)?);
@@ -3573,6 +3597,9 @@ impl<'a> Vm<'a> {
 
     fn eval_tools_method(&mut self, method: &str, args: Vec<JsValue>) -> EvalResult<JsValue> {
         match method {
+            "then" => Err(EvalSignal::Fatal(
+                "TypeError: tools.then is not a function".into(),
+            )),
             "invoke" => {
                 let name = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 if name.is_empty() {
@@ -3983,6 +4010,51 @@ mod tests {
     use super::*;
 
     struct MockBridge;
+    #[test]
+    fn ptc_computed_tool_calls_share_dispatch_order_and_receipts() {
+        let code = r#"
+            const api = tools;
+            let i = 0;
+            const names = ["echo_num", "invoke"];
+            const [first, second] = await Promise.all([
+                api[names[i++]]({n: i}), tools[names[i++]]("echo_num", {n: i})
+            ]);
+            const orders = await tools['fetch_orders']({});
+            return [first.v, second.v, String(orders.items[0].id), i];
+        "#;
+        let res = execute_ptc_program(code, &MockBridge);
+        assert_eq!(res.status, "ok", "{:?}", res.error);
+        assert_eq!(res.value, json!([10, 20, "9007199254740993", 2]));
+        assert_eq!(res.stats.parallel_stages, 1);
+        assert_eq!(res.stats.tool_calls, 3);
+        assert_eq!(res.stats.successful_tool_calls, 3);
+        assert_eq!(res.child_calls[2]["name"], "fetch_orders");
+    }
+
+    #[test]
+    fn ptc_computed_calls_preserve_receiver_and_failure_boundaries() {
+        for code in [r#"await tools["then"]({});"#, "await tools.then({});"] {
+            let res = execute_ptc_program(code, &MockBridge);
+            assert_eq!(res.status, "error");
+            assert!(res.child_calls.is_empty());
+        }
+
+        let res = execute_ptc_program(
+            r#"const tools = [x => x + 1]; return tools[0](4);"#,
+            &MockBridge,
+        );
+        assert_eq!(res.value, json!(5), "{:?}", res.error);
+        assert!(res.child_calls.is_empty());
+
+        let res = execute_ptc_program(
+            r#"await tools["missing"]({}); return await tools.echo_num({n: 2});"#,
+            &MockBridge,
+        );
+        assert_eq!(res.status, "error");
+        assert_eq!(res.child_calls.len(), 1);
+        assert_eq!(res.child_calls[0]["name"], "missing");
+        assert_eq!(res.child_calls[0]["is_error"], true);
+    }
 
     impl PtcHostBridge for MockBridge {
         fn is_read_only(&self, tool_name: &str) -> bool {

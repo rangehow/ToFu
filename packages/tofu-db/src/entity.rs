@@ -27,7 +27,10 @@ use uuid::Uuid;
 
 #[path = "entity_page_codec.rs"]
 mod page_codec;
+#[path = "entity_scan.rs"]
+mod scan;
 use page_codec::LeafFrame;
+pub use scan::{EntityReadSnapshot, ScanDirection};
 
 const PAGE_MAGIC: &[u8; 8] = b"TDBENT01";
 const ROOT_MAGIC: &[u8; 8] = b"TDBROOT1";
@@ -1302,8 +1305,6 @@ impl EntityTransaction {
 pub(crate) type TombstoneCompactionHint = (Vec<u8>, Vec<u8>, u32);
 /// One staged write: key, value (None deletes) and its commit version.
 type VersionedWrite = (Vec<u8>, Option<Vec<u8>>, u64);
-/// A key-ordered source of (key, value-or-tombstone) pairs merged by range scans.
-type StagedEntries<'a> = Box<dyn Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + 'a>;
 
 #[allow(clippy::large_enum_variant)]
 enum EntityPersona {
@@ -5252,312 +5253,6 @@ impl<'a> Tree<'a> {
         }
         Ok(true)
     }
-
-    pub(crate) fn scan(
-        &self,
-        root: Option<BlockId>,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        dead_leaves: &mut u32,
-    ) -> io::Result<ScanResult> {
-        if start >= end || limit == 0 {
-            return Err(invalid_input("invalid or unbounded entity range"));
-        }
-        let mut rows = Vec::new();
-        let mut leaves = Vec::new();
-        if let Some(root) = root {
-            rows = self.scan_root(root, start, end, limit, &mut leaves, dead_leaves, 0, false)?;
-        }
-        Ok((rows, leaves))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_root(
-        &self,
-        root: BlockId,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        leaves: &mut Vec<BlockId>,
-        dead_leaves: &mut u32,
-        directory_depth: usize,
-        reverse: bool,
-    ) -> io::Result<Vec<(Vec<u8>, EntityValue)>> {
-        if directory_depth > MAX_TREE_DEPTH {
-            return Err(invalid_data("entity root directory exceeds maximum depth"));
-        }
-        let node = self.load_node(root)?;
-        match &*node {
-            RootNode::Page(_) => {
-                let mut rows = Vec::new();
-                if reverse {
-                    self.scan_page_reverse(
-                        root,
-                        start,
-                        end,
-                        limit,
-                        &mut rows,
-                        leaves,
-                        dead_leaves,
-                        0,
-                    )?;
-                } else {
-                    self.scan_page(root, start, end, limit, &mut rows, leaves, dead_leaves, 0)?;
-                }
-                Ok(rows)
-            }
-            RootNode::Directory(directory) => {
-                leaves
-                    .try_reserve(1)
-                    .map_err(crate::resource_exhaustion::reservation_error)?;
-                leaves.push(root);
-                let mut visible = BTreeMap::new();
-                if let Some(base_root) = directory.base_root {
-                    for (key, value) in self.scan_root(
-                        base_root,
-                        start,
-                        end,
-                        limit,
-                        leaves,
-                        dead_leaves,
-                        directory_depth + 1,
-                        reverse,
-                    )? {
-                        visible.insert(key, value);
-                    }
-                }
-                let mounts: Box<dyn Iterator<Item = &RangeMount>> = if reverse {
-                    Box::new(directory.mounts.iter().rev())
-                } else {
-                    Box::new(directory.mounts.iter())
-                };
-                for mount in mounts {
-                    // Limit-aware early exit (2026-09-22 retention deadlock):
-                    // mounts are stored in ascending, non-overlapping order
-                    // (RootDirectory::validate), and the merge answer is the
-                    // best `limit` keys of the union. Once the window is
-                    // full, a source whose whole range lies at or beyond the
-                    // window's current cut cannot displace any observable
-                    // row, and neither can any later source in the same
-                    // iteration order — scanning it would only grow the
-                    // witness despite lying outside the requested window,
-                    // which deadlocked bounded retention prunes against a
-                    // large mounted backlog. Equality is safe: a key equal
-                    // to the cut is the cut row's own duplicate, which
-                    // base_overrides / non-overlap already settle, and a
-                    // scan that returns fewer than `limit` rows never exits
-                    // early, so range-exhaustion proofs keep their full
-                    // witness. The traversal decision depends only on
-                    // content visible to both the recording and the
-                    // commit-time verification scan, so witness comparison
-                    // stays deterministic; a change beyond the observed
-                    // window cannot alter the top-`limit` answer.
-                    if visible.len() >= limit {
-                        let beyond = if reverse {
-                            visible
-                                .keys()
-                                .next()
-                                .is_some_and(|cut| mount.end.as_slice() <= cut.as_slice())
-                        } else {
-                            visible
-                                .keys()
-                                .next_back()
-                                .is_some_and(|cut| mount.start.as_slice() >= cut.as_slice())
-                        };
-                        if beyond {
-                            break;
-                        }
-                    }
-                    let mount_start = start.max(mount.start.as_slice());
-                    let mount_end = end.min(mount.end.as_slice());
-                    if mount_start >= mount_end {
-                        continue;
-                    }
-                    for (key, value) in self.scan_root(
-                        mount.root,
-                        mount_start,
-                        mount_end,
-                        limit,
-                        leaves,
-                        dead_leaves,
-                        directory_depth + 1,
-                        reverse,
-                    )? {
-                        let base_overrides = if let Some(base_root) = directory.base_root {
-                            self.get_root(base_root, &key, directory_depth + 1)?
-                                .is_some()
-                        } else {
-                            false
-                        };
-                        if !base_overrides {
-                            visible.insert(key, value);
-                        }
-                    }
-                    // Keep the merge window tight: rows outside the best
-                    // `limit` can never reach the caller, and a tight cut is
-                    // what unlocks the early exit above.
-                    while visible.len() > limit {
-                        if reverse {
-                            visible.pop_first();
-                        } else {
-                            visible.pop_last();
-                        }
-                    }
-                }
-                let iterator: Box<dyn Iterator<Item = (Vec<u8>, EntityValue)>> = if reverse {
-                    Box::new(visible.into_iter().rev())
-                } else {
-                    Box::new(visible.into_iter())
-                };
-                Ok(iterator.take(limit).collect())
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_page(
-        &self,
-        id: BlockId,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        rows: &mut Vec<(Vec<u8>, EntityValue)>,
-        leaves: &mut Vec<BlockId>,
-        dead_leaves: &mut u32,
-        depth: usize,
-    ) -> io::Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid_data("entity tree exceeds maximum depth"));
-        }
-        match &*self.load_node(id)? {
-            RootNode::Page(Page::Leaf(leaf)) => {
-                leaves
-                    .try_reserve(1)
-                    .map_err(crate::resource_exhaustion::reservation_error)?;
-                leaves.push(id);
-                let mut tombstones_in_range = 0_u32;
-                let mut live_in_range = 0_u32;
-                let (lo, hi) = leaf.range_bounds(start, end);
-                for index in lo..hi {
-                    if leaf.value_at(index).is_some() {
-                        live_in_range += 1;
-                        if rows.len() < limit {
-                            rows.push((leaf.key_at(index).to_vec(), leaf.entity_value_at(index)));
-                        }
-                    } else {
-                        tombstones_in_range += 1;
-                    }
-                }
-                // A leaf whose in-range entries are all tombstones is dead
-                // weight on every scan that crosses it; count it for the
-                // compaction-hint channel (L2).
-                if tombstones_in_range > 0 && live_in_range == 0 {
-                    *dead_leaves = dead_leaves.saturating_add(1);
-                }
-            }
-            RootNode::Page(Page::Internal(internal)) => {
-                let (lo, hi) = internal.overlap_range(start, end);
-                for index in lo..hi {
-                    if rows.len() == limit {
-                        break;
-                    }
-                    self.scan_page(
-                        internal.block_id_at(index),
-                        start,
-                        end,
-                        limit,
-                        rows,
-                        leaves,
-                        dead_leaves,
-                        depth + 1,
-                    )?;
-                }
-            }
-            RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn scan_reverse(
-        &self,
-        root: Option<BlockId>,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        dead_leaves: &mut u32,
-    ) -> io::Result<ScanResult> {
-        if start >= end || limit == 0 {
-            return Err(invalid_input("invalid or unbounded reverse entity range"));
-        }
-        let mut rows = Vec::new();
-        let mut leaves = Vec::new();
-        if let Some(root) = root {
-            rows = self.scan_root(root, start, end, limit, &mut leaves, dead_leaves, 0, true)?;
-        }
-        Ok((rows, leaves))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_page_reverse(
-        &self,
-        id: BlockId,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        rows: &mut Vec<(Vec<u8>, EntityValue)>,
-        leaves: &mut Vec<BlockId>,
-        dead_leaves: &mut u32,
-        depth: usize,
-    ) -> io::Result<()> {
-        if depth > MAX_TREE_DEPTH {
-            return Err(invalid_data("entity tree exceeds maximum depth"));
-        }
-        match &*self.load_node(id)? {
-            RootNode::Page(Page::Leaf(leaf)) => {
-                leaves
-                    .try_reserve(1)
-                    .map_err(crate::resource_exhaustion::reservation_error)?;
-                leaves.push(id);
-                let mut tombstones_in_range = 0_u32;
-                let mut live_in_range = 0_u32;
-                let (lo, hi) = leaf.range_bounds(start, end);
-                for index in (lo..hi).rev() {
-                    if leaf.value_at(index).is_some() {
-                        live_in_range += 1;
-                        if rows.len() < limit {
-                            rows.push((leaf.key_at(index).to_vec(), leaf.entity_value_at(index)));
-                        }
-                    } else {
-                        tombstones_in_range += 1;
-                    }
-                }
-                if tombstones_in_range > 0 && live_in_range == 0 {
-                    *dead_leaves = dead_leaves.saturating_add(1);
-                }
-            }
-            RootNode::Page(Page::Internal(internal)) => {
-                let (lo, hi) = internal.overlap_range(start, end);
-                for index in (lo..hi).rev() {
-                    if rows.len() == limit {
-                        break;
-                    }
-                    self.scan_page_reverse(
-                        internal.block_id_at(index),
-                        start,
-                        end,
-                        limit,
-                        rows,
-                        leaves,
-                        dead_leaves,
-                        depth + 1,
-                    )?;
-                }
-            }
-            RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
-        }
-        Ok(())
-    }
 }
 
 fn is_complete_root_record(payload: &[u8]) -> bool {
@@ -6383,11 +6078,46 @@ impl EntityDatabase {
         Ok(())
     }
 
+    fn resolve_point(
+        &self,
+        transaction: &EntityTransaction,
+        key: &EntityKey,
+    ) -> io::Result<Option<EntityValue>> {
+        let resolved = transaction
+            .overlay_view
+            .resolve_versioned(key.encoded(), transaction.snapshot.sequence);
+        crate::request_profile::work(
+            if resolved.is_some() {
+                crate::request_profile::Work::EntityOverlayRead
+            } else {
+                crate::request_profile::Work::EntityTreeRead
+            },
+            1,
+        );
+        match resolved {
+            Some((version, value)) => Ok(Some(EntityValue { version, value })),
+            None => self
+                .cow_tree()
+                .get(transaction.snapshot.root, key.encoded()),
+        }
+    }
+
     pub fn get(
         &self,
         transaction: &mut EntityTransaction,
         key: &EntityKey,
     ) -> io::Result<Option<Vec<u8>>> {
+        self.get_with(transaction, key, |value| value.map(<[u8]>::to_vec))
+    }
+
+    /// Borrow the staged or retained value for one projection. The original
+    /// version remains a commit witness, including for a missing key.
+    pub fn get_with<T>(
+        &self,
+        transaction: &mut EntityTransaction,
+        key: &EntityKey,
+        project: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> io::Result<T> {
         self.require_usable_authority()?;
         self.ensure_transaction_instance(transaction)?;
         ensure_scope(transaction, key)?;
@@ -6396,14 +6126,14 @@ impl EntityDatabase {
         let needs_witness = witness.is_none();
         if let Some(witness) = witness {
             if let Some(staged) = transaction.writes.get(key.encoded()) {
-                return Ok(staged.clone());
+                return Ok(project(staged.as_deref()));
             }
             if !matches!(witness.read, RetainedPointRead::NotRetained) {
                 crate::request_profile::work(crate::request_profile::Work::EntityReadReuse, 1);
             }
             match &witness.read {
-                RetainedPointRead::Missing => return Ok(None),
-                RetainedPointRead::Value(bytes) => return Ok(Some(bytes.to_vec())),
+                RetainedPointRead::Missing => return Ok(project(None)),
+                RetainedPointRead::Value(bytes) => return Ok(project(Some(bytes))),
                 RetainedPointRead::NotRetained => {}
             }
         }
@@ -6416,41 +6146,22 @@ impl EntityDatabase {
         if needs_witness {
             transaction.reserve_transaction_bytes(reservation_bytes)?;
         }
-        let staged = transaction.writes.get(key.encoded()).cloned();
+        let staged = transaction.writes.get(key.encoded());
         // A first read after put/delete still witnesses the original version,
         // including a pending WAL delta. The staged value wins only afterward.
         let resolving = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ENTITY_POINT_RESOLVE,
         );
-        let resolved = transaction
-            .overlay_view
-            .resolve_versioned(key.encoded(), transaction.snapshot.sequence);
-        crate::request_profile::work(
-            if resolved.is_some() {
-                crate::request_profile::Work::EntityOverlayRead
-            } else {
-                crate::request_profile::Work::EntityTreeRead
-            },
-            1,
-        );
-        let entity = match resolved {
-            Some((version, value)) => Some(EntityValue { version, value }),
-            None => match (Tree {
-                backend: self.backend(),
-                page_cache: Some(self.page_cache.as_ref()),
-            })
-            .get(transaction.snapshot.root, key.encoded())
-            {
-                Ok(entity) => entity,
-                Err(error) => {
-                    if needs_witness {
-                        transaction
-                            .snapshot_pin
-                            .release_transaction_bytes(reservation_bytes);
-                    }
-                    return Err(error);
+        let entity = match self.resolve_point(transaction, key) {
+            Ok(entity) => entity,
+            Err(error) => {
+                if needs_witness {
+                    transaction
+                        .snapshot_pin
+                        .release_transaction_bytes(reservation_bytes);
                 }
-            },
+                return Err(error);
+            }
         };
         drop(resolving);
         let _retaining = crate::fsync_stats::StageTimer::diagnostic(
@@ -6470,27 +6181,30 @@ impl EntityDatabase {
                 .expect("point witness checked above")
         };
         if let Some(staged) = staged {
-            return Ok(staged);
+            return Ok(project(staged.as_deref()));
         }
-        let value = entity.and_then(|value| value.value);
-        witness.read = match &value {
+        witness.read = match entity.and_then(|value| value.value) {
             None => RetainedPointRead::Missing,
             Some(bytes) => match transaction
                 .snapshot_pin
                 .reserve_transaction_bytes(bytes.len())
             {
                 Ok(()) => {
-                    let retained = bytes.clone().into_boxed_slice();
                     crate::request_profile::work(
                         crate::request_profile::Work::EntityPointRetainedBytes,
                         bytes.len() as u64,
                     );
-                    RetainedPointRead::Value(retained)
+                    RetainedPointRead::Value(bytes.into_boxed_slice())
                 }
                 Err(error) => return Err(error),
             },
         };
-        Ok(value)
+        drop(_retaining);
+        drop(_prepare);
+        Ok(project(match &witness.read {
+            RetainedPointRead::Value(bytes) => Some(bytes),
+            _ => None,
+        }))
     }
 
     pub fn scan(
@@ -6511,182 +6225,6 @@ impl EntityDatabase {
         limit: usize,
     ) -> io::Result<Vec<(EntityKey, Vec<u8>)>> {
         self.scan_visible(transaction, start, end, limit, true)
-    }
-
-    /// Merge ordered cursors without copying a matching overlay range. The
-    /// tree window grows only when masks consume it; the final exact tree
-    /// window remains the OCC witness, including range exhaustion.
-    fn scan_visible(
-        &self,
-        transaction: &mut EntityTransaction,
-        start: &EntityKey,
-        end: &EntityKey,
-        limit: usize,
-        reverse: bool,
-    ) -> io::Result<Vec<(EntityKey, Vec<u8>)>> {
-        self.require_usable_authority()?;
-        self.ensure_transaction_instance(transaction)?;
-        ensure_scan_scope(transaction, start, end)?;
-        if limit == 0 || limit > MAX_ENTITY_RANGE_ROWS {
-            return Err(invalid_input("invalid or unbounded entity range"));
-        }
-        let previous_witness_count = transaction.range_witnesses.len();
-        let mut reserved_bytes = 0_usize;
-        let result = (|| {
-            let tree = Tree {
-                backend: self.backend(),
-                page_cache: Some(self.page_cache.as_ref()),
-            };
-            let mut cursor_start = start.0.clone();
-            let mut cursor_end = end.0.clone();
-            let mut window_limit = limit;
-            let mut visible = Vec::with_capacity(limit);
-            let mut total_dead_leaves = 0_u32;
-            loop {
-                let mut dead_leaves = 0;
-                let (rows, leaf_ids) = if reverse {
-                    tree.scan_reverse(
-                        transaction.snapshot.root,
-                        &cursor_start,
-                        &cursor_end,
-                        window_limit,
-                        &mut dead_leaves,
-                    )?
-                } else {
-                    tree.scan(
-                        transaction.snapshot.root,
-                        &cursor_start,
-                        &cursor_end,
-                        window_limit,
-                        &mut dead_leaves,
-                    )?
-                };
-                total_dead_leaves = total_dead_leaves.saturating_add(dead_leaves);
-                let exhausted = rows.len() < window_limit;
-                let mut window_start = cursor_start.clone();
-                let mut window_end = cursor_end.clone();
-                if !exhausted {
-                    if let Some((cut, _)) = rows.last() {
-                        if reverse {
-                            window_start = cut.clone();
-                        } else {
-                            window_end = cut.clone();
-                            window_end.push(0);
-                        }
-                    }
-                }
-                {
-                    let overlay = transaction.overlay_view.range(
-                        &window_start,
-                        &window_end,
-                        transaction.snapshot.sequence,
-                        reverse,
-                    );
-                    let staged = transaction
-                        .writes
-                        .range(window_start.clone()..window_end.clone());
-                    let staged: StagedEntries<'_> = if reverse {
-                        Box::new(staged.rev())
-                    } else {
-                        Box::new(staged)
-                    };
-                    let mut sources: Vec<std::iter::Peekable<StagedEntries<'_>>> = vec![
-                        Box::new(rows.iter().map(|(key, value)| (key, &value.value)))
-                            as Box<dyn Iterator<Item = _>>,
-                        Box::new(overlay),
-                        staged,
-                    ]
-                    .into_iter()
-                    .map(Iterator::peekable)
-                    .collect();
-                    while visible.len() < limit {
-                        let next_key = sources
-                            .iter_mut()
-                            .filter_map(|source| source.peek().map(|(key, _)| *key))
-                            .min_by(|left, right| {
-                                if reverse {
-                                    right.cmp(left)
-                                } else {
-                                    left.cmp(right)
-                                }
-                            });
-                        let Some(key) = next_key else {
-                            break;
-                        };
-                        let mut value = None;
-                        // Later sources override earlier sources at an equal key.
-                        for source in &mut sources {
-                            if source
-                                .peek()
-                                .is_some_and(|(candidate, _)| *candidate == key)
-                            {
-                                if let Some((_, next_value)) = source.next() {
-                                    value = next_value.as_ref();
-                                }
-                            }
-                        }
-                        if let Some(value) = value {
-                            visible.push((EntityKey(key.clone()), value.clone()));
-                        }
-                    }
-                }
-                // Validation repeats this raw snapshot window before masking.
-                let witness = RangeWitness {
-                    start: cursor_start.clone(),
-                    end: cursor_end.clone(),
-                    leaf_ids,
-                    reverse,
-                    scan_limit: window_limit,
-                };
-                let bytes = range_witness_reservation_bytes(
-                    &witness.start,
-                    &witness.end,
-                    witness.leaf_ids.capacity(),
-                )?;
-                let next_reserved = reserved_bytes
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid_data("range scan byte accounting overflow"))?;
-                transaction.reserve_transaction_bytes(bytes)?;
-                reserved_bytes = next_reserved;
-                transaction
-                    .range_witnesses
-                    .try_reserve(1)
-                    .map_err(crate::resource_exhaustion::reservation_error)?;
-                transaction.range_witnesses.push(witness);
-                let interval_consumed = if reverse {
-                    window_start <= cursor_start
-                } else {
-                    window_end >= cursor_end
-                };
-                if visible.len() == limit || exhausted || interval_consumed {
-                    if total_dead_leaves >= COMPACTION_HINT_THRESHOLD_LEAVES {
-                        self.record_compaction_hint(
-                            start.encoded(),
-                            end.encoded(),
-                            total_dead_leaves,
-                        );
-                    }
-                    return Ok(visible);
-                }
-                // Move past consumed keys; do not re-read an expanding prefix.
-                if reverse {
-                    cursor_end = window_start;
-                } else {
-                    cursor_start = window_end;
-                }
-                window_limit = MAX_ENTITY_RANGE_ROWS;
-            }
-        })();
-        if result.is_err() {
-            transaction.range_witnesses.truncate(previous_witness_count);
-            if previous_witness_count == 0 {
-                transaction.range_witnesses = Vec::new();
-            }
-            transaction
-                .snapshot_pin
-                .release_transaction_bytes(reserved_bytes);
-        }
-        result
     }
 
     pub fn consolidate_one_range_mount(
@@ -7232,23 +6770,7 @@ impl EntityDatabase {
             ) {
                 return Err(conflict("entity overlay range witness changed"));
             }
-            let (_, current_leaves) = if witness.reverse {
-                tree.scan_reverse(
-                    head.root,
-                    &witness.start,
-                    &witness.end,
-                    witness.scan_limit,
-                    &mut 0,
-                )?
-            } else {
-                tree.scan(
-                    head.root,
-                    &witness.start,
-                    &witness.end,
-                    witness.scan_limit,
-                    &mut 0,
-                )?
-            };
+            let current_leaves = tree.witnessed_leaves(head.root, witness)?;
             let unchanged = if current_leaves != witness.leaf_ids {
                 !self
                     .tombstone_reclaim_override
@@ -7346,23 +6868,7 @@ impl EntityDatabase {
                 }
             }
             for witness in &transaction.range_witnesses {
-                let (_, current_leaves) = if witness.reverse {
-                    tree.scan_reverse(
-                        self.root,
-                        &witness.start,
-                        &witness.end,
-                        witness.scan_limit,
-                        &mut 0,
-                    )?
-                } else {
-                    tree.scan(
-                        self.root,
-                        &witness.start,
-                        &witness.end,
-                        witness.scan_limit,
-                        &mut 0,
-                    )?
-                };
+                let current_leaves = tree.witnessed_leaves(self.root, witness)?;
                 if current_leaves != witness.leaf_ids {
                     return Err(conflict("entity range witness changed"));
                 }
@@ -7565,6 +7071,13 @@ impl EntityDatabase {
     #[cfg(test)]
     pub(crate) fn set_overlay_budget_for_test(&mut self, bytes: usize) {
         self.overlay_budget_bytes = bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_background_merge_entries_for_test(&self, entries: usize) {
+        assert!((Self::MERGE_CHUNK_ENTRIES_MIN..=Self::MERGE_CHUNK_ENTRIES).contains(&entries));
+        self.background_merge_chunk_entries_adaptive
+            .store(entries, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn overlay_drain_signal(&self) -> Arc<crate::entity_overlay::OverlayDrainSignal> {

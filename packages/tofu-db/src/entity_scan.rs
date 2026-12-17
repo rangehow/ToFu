@@ -39,6 +39,29 @@ impl Tree<'_> {
         limit: usize,
         dead_leaves: &mut u32,
     ) -> io::Result<ScanResult> {
+        self.scan_ordered(root, start, end, limit, dead_leaves, ScanDirection::Forward)
+    }
+
+    pub(crate) fn scan_reverse(
+        &self,
+        root: Option<BlockId>,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        dead_leaves: &mut u32,
+    ) -> io::Result<ScanResult> {
+        self.scan_ordered(root, start, end, limit, dead_leaves, ScanDirection::Reverse)
+    }
+
+    fn scan_ordered(
+        &self,
+        root: Option<BlockId>,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+        dead_leaves: &mut u32,
+        direction: ScanDirection,
+    ) -> io::Result<ScanResult> {
         if start >= end || limit == 0 {
             return Err(invalid_input("invalid or unbounded entity range"));
         }
@@ -55,37 +78,7 @@ impl Tree<'_> {
                     dead: dead_leaves,
                 },
                 0,
-                false,
-            )?;
-        }
-        Ok((rows, leaves))
-    }
-
-    pub(crate) fn scan_reverse(
-        &self,
-        root: Option<BlockId>,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-        dead_leaves: &mut u32,
-    ) -> io::Result<ScanResult> {
-        if start >= end || limit == 0 {
-            return Err(invalid_input("invalid or unbounded reverse entity range"));
-        }
-        let mut rows = Vec::new();
-        let mut leaves = Vec::new();
-        if let Some(root) = root {
-            rows = self.scan_root(
-                root,
-                start,
-                end,
-                limit,
-                &mut ScanTrace {
-                    leaves: Some(&mut leaves),
-                    dead: dead_leaves,
-                },
-                0,
-                true,
+                direction == ScanDirection::Reverse,
             )?;
         }
         Ok((rows, leaves))

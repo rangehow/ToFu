@@ -940,6 +940,11 @@ pub struct ResourceOpportunity {
     pub action_target: Option<String>,
 }
 
+/// External CLI subscription provider prefix, mirroring
+/// `tofu_model_routing::subscriptions::LOCAL_CLI_PROVIDER_PREFIX` (kept here
+/// without introducing a `tofu-model-routing` dependency).
+pub const LOCAL_CLI_PROVIDER_PREFIX: &str = "local_cli:";
+
 /// Detect whether a model offering is zero-marginal-cost (`:free`, `$0`, or known free tier).
 pub fn is_zero_cost_offering(
     provider_id: &str,
@@ -952,7 +957,7 @@ pub fn is_zero_cost_offering(
     if mid.ends_with(":free") || mid.ends_with("-free") || mid.contains("/free:") {
         return true;
     }
-    if pid == "local_cli:opencode" || pid == "opencode" {
+    if pid.strip_prefix(LOCAL_CLI_PROVIDER_PREFIX) == Some("opencode") || pid == "opencode" {
         return mid.contains("free");
     }
     if let (Some(inp), Some(out)) = (input_price, output_price) {
@@ -964,8 +969,15 @@ pub fn is_zero_cost_offering(
 }
 
 /// Detect whether a provider runs locally on Home or a paired node (zero egress + zero marginal cost).
+///
+/// External CLI subscriptions (`local_cli:*`) are explicitly excluded even though
+/// their prefix starts with `local_`, because they invoke remote cloud accounts
+/// through a local CLI binary rather than local zero-egress inference.
 pub fn is_local_hosted_provider(provider_id: &str, base_url: Option<&str>) -> bool {
     let pid = provider_id.trim().to_ascii_lowercase();
+    if pid.starts_with(LOCAL_CLI_PROVIDER_PREFIX) {
+        return false;
+    }
     if matches!(
         pid.as_str(),
         "local_serve" | "ollama" | "vllm" | "lmstudio" | "llama_cpp" | "local"
@@ -1189,5 +1201,26 @@ mod tests {
         assert!(!ledger.is_admissible("cred:bailian_token_plan:cred-1", now_ms + 3_600_000));
         assert!(!ledger.is_admissible("cred:bailian_token_plan:cred-1", reset_at_ms - 1));
         assert!(ledger.is_admissible("cred:bailian_token_plan:cred-1", reset_at_ms));
+    }
+
+    #[test]
+    fn is_local_hosted_provider_excludes_local_cli_subscriptions() {
+        assert!(!is_local_hosted_provider("local_cli:antigravity", None));
+        assert!(!is_local_hosted_provider("local_cli:opencode", None));
+        assert!(!is_local_hosted_provider(" local_cli:antigravity ", None));
+        assert!(!is_local_hosted_provider(
+            "LOCAL_CLI:Antigravity",
+            Some("http://127.0.0.1:8080"),
+        ));
+        assert!(is_local_hosted_provider("local_ollama", None));
+        assert!(is_local_hosted_provider("ollama", None));
+        assert!(is_local_hosted_provider(
+            "custom_node",
+            Some("http://127.0.0.1:11434"),
+        ));
+        assert!(!is_local_hosted_provider(
+            "openrouter",
+            Some("https://openrouter.ai/api/v1"),
+        ));
     }
 }

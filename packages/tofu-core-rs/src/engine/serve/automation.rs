@@ -35,7 +35,7 @@ fn namespace(name: &str) -> &'static Value {
 }
 
 pub(super) fn execute_run(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) {
-    let cancel = CancelToken::new();
+    let (cancel, _shutdown_guard) = ctx.linked_shutdown_cancel();
     let _lease = HeartbeatGuard::start(
         Arc::clone(&ctx.client),
         id.to_owned(),

@@ -25,6 +25,7 @@ import {loadServerConfig, type CoreServerConfig} from './server-config-reader';
 import {renderSettingsDesktopCard, renderSettingsClientInfo} from './client-downloads';
 import { _i18nLang, t } from '../../i18n';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
+import { ensureSettingsModalMounted } from './modal-mount';
 
 interface ProjectedModelEntry {
   model: ModelRoutingModelRow & {
@@ -245,6 +246,7 @@ function switchSettingsTab(tabId: string): void {
     goToWorkspace('knowledge');
     return;
   }
+  ensureSettingsModalMounted();
   // Chat platforms are sections of the 消息平台 tab; their old tab ids (deep links) open it there.
   if (isMessagingPlatform(tabId)) {
     switchSettingsTab('messaging');
@@ -333,6 +335,7 @@ function refreshSubscriptionModelCatalog(session = currentSettingsReadSession())
 }
 
 function openSettings(): void {
+  ensureSettingsModalMounted();
   // These fields are populated by this opening's miscellaneous-config read.
   // Keep prior-opening values inert until they represent the loaded config.
   const session = beginSettingsReadSession(configSections

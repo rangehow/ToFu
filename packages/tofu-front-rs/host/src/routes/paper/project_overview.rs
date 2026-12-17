@@ -10,17 +10,604 @@
 //! production `.unwrap()`s.
 
 use super::*;
-use crate::routes::{is_personal_deployment, normalize_project_path, projects, router};
+use crate::routes::{
+    is_personal_deployment, normalize_project_path, projects, router, tenant_id_str,
+};
 use base64::Engine as _;
 use http::header::{HeaderName, CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+use sha2::{Digest, Sha256};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use tofu_paper::project_overview::{
-    analyze_paper_project, analyze_paper_project_summary, paper_asset_mime_type, stable_project_id,
-    CachedReviewHint, PaperOverviewInput, PaperProjectOverview, PaperProjectSummary,
-    RetainedBuildHint,
+    analyze_paper_project_summary_with_manifest, analyze_paper_project_with_manifest,
+    apply_cached_review_hint, digest_watched_stamps, paper_asset_mime_type, stable_project_id,
+    watched_stamps_unchanged, CachedReviewHint, PaperFileStamp, PaperOverviewInput,
+    PaperProjectOverview, PaperProjectSummary, ProjectWatchManifest, RetainedBuildHint,
+    PAPER_GIT_PATHSPECS,
 };
 
 const MAX_PROJECT_ID_CHARS: usize = 4096;
 const MAX_ASSET_REL_CHARS: usize = 1024;
+const MAX_GIT_POINTER_BYTES: usize = 4096;
+// Evict-only retention bounds (AGENTS.md Principle 3 — never admission limits).
+const PAPER_PROJECT_CACHE_CAP: usize = 256;
+const PAPER_TEXT_HASH_CACHE_CAP: usize = 256;
+const REVIEW_VENUES: [&str; 7] = ["neurips", "iclr", "icml", "acl", "emnlp", "cvpr", "generic"];
+
+fn next_paper_cache_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn read_small_text_line(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_GIT_POINTER_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_GIT_POINTER_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    Some(text.lines().next().unwrap_or("").trim().to_owned())
+}
+
+fn stamp_following_symlinks(path: &Path) -> Option<PaperFileStamp> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| PaperFileStamp::from_metadata(&meta))
+}
+
+fn resolve_git_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = canon_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.file_type().is_dir() {
+        dot_git
+    } else if meta.file_type().is_file() {
+        let line = read_small_text_line(&dot_git)?;
+        let raw = line.strip_prefix("gitdir:")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(raw);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            canon_root.join(candidate)
+        }
+    } else {
+        return None;
+    };
+    let common_dir = match read_small_text_line(&git_dir.join("commondir")) {
+        Some(raw) if !raw.is_empty() => {
+            let candidate = PathBuf::from(&raw);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                git_dir.join(candidate)
+            }
+        }
+        _ => git_dir.clone(),
+    };
+    Some((git_dir, common_dir))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitHeadIndexStamp {
+    git_entry_stamp: PaperFileStamp,
+    git_dir: Option<PathBuf>,
+    head_stamp: Option<PaperFileStamp>,
+    head_ref_name: Option<String>,
+    head_ref_stamp: Option<PaperFileStamp>,
+    common_head_ref_stamp: Option<PaperFileStamp>,
+    packed_refs_stamp: Option<PaperFileStamp>,
+    index_stamp: Option<PaperFileStamp>,
+    gitignore_stamp: Option<PaperFileStamp>,
+    info_exclude_stamp: Option<PaperFileStamp>,
+}
+
+fn capture_git_head_index_stamp(canon_root: &Path) -> Option<GitHeadIndexStamp> {
+    let dot_git = canon_root.join(".git");
+    let git_entry_stamp = PaperFileStamp::from_symlink_path(&dot_git)?;
+    let Some((git_dir, common_dir)) = resolve_git_dirs(canon_root) else {
+        return Some(GitHeadIndexStamp {
+            git_entry_stamp,
+            git_dir: None,
+            head_stamp: None,
+            head_ref_name: None,
+            head_ref_stamp: None,
+            common_head_ref_stamp: None,
+            packed_refs_stamp: None,
+            index_stamp: None,
+            gitignore_stamp: stamp_following_symlinks(&canon_root.join(".gitignore")),
+            info_exclude_stamp: None,
+        });
+    };
+    let head_path = git_dir.join("HEAD");
+    let head_stamp = stamp_following_symlinks(&head_path);
+    let head_ref_name = read_small_text_line(&head_path)
+        .and_then(|line| line.strip_prefix("ref:").map(|r| r.trim().to_owned()))
+        .filter(|r| !r.is_empty());
+    let (head_ref_stamp, common_head_ref_stamp) = match head_ref_name.as_deref() {
+        Some(ref_name) => (
+            stamp_following_symlinks(&git_dir.join(ref_name)),
+            if common_dir != git_dir {
+                stamp_following_symlinks(&common_dir.join(ref_name))
+            } else {
+                None
+            },
+        ),
+        None => (None, None),
+    };
+    Some(GitHeadIndexStamp {
+        git_entry_stamp,
+        head_stamp,
+        head_ref_name,
+        head_ref_stamp,
+        common_head_ref_stamp,
+        packed_refs_stamp: stamp_following_symlinks(&common_dir.join("packed-refs")),
+        index_stamp: stamp_following_symlinks(&git_dir.join("index")),
+        gitignore_stamp: stamp_following_symlinks(&canon_root.join(".gitignore")),
+        info_exclude_stamp: stamp_following_symlinks(&common_dir.join("info/exclude")),
+        git_dir: Some(git_dir),
+    })
+}
+
+fn git_untracked_paper_files_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(canon_root)
+        .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
+        .args(PAPER_GIT_PATHSPECS)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| Sha256::digest(&output.stdout).into())
+}
+
+fn git_status_porcelain_digest(canon_root: &Path) -> Option<[u8; 32]> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(canon_root)
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| Sha256::digest(&output.stdout).into())
+}
+
+fn digest_retained_builds(retained_builds: &[RetainedBuildHint]) -> [u8; 32] {
+    if retained_builds.is_empty() {
+        return Sha256::digest(b"[]").into();
+    }
+    let bytes = serde_json::to_vec(retained_builds).unwrap_or_default();
+    Sha256::digest(&bytes).into()
+}
+
+type PaperProjectSlotKey = (i64, String, PathBuf);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaperProjectFingerprint {
+    owner_id: i64,
+    tenant_id: String,
+    canon_path: PathBuf,
+    project_id: String,
+    project_name: String,
+    asset_url_prefix: String,
+    git_head_and_index_stamp: Option<GitHeadIndexStamp>,
+    sorted_matched_files_stat_digest: [u8; 32],
+    watched_dirs_stat_digest: [u8; 32],
+    nested_git_markers_digest: [u8; 32],
+    untracked_files_digest: Option<[u8; 32]>,
+    git_status_digest: Option<[u8; 32]>,
+    retained_builds_digest: [u8; 32],
+    primary_pdf_stamp: Option<PaperFileStamp>,
+}
+
+struct CachedPaperSnapshot<T> {
+    fingerprint: PaperProjectFingerprint,
+    manifest: ProjectWatchManifest,
+    value: Arc<T>,
+}
+
+struct CachedPaperSlot<T> {
+    snapshot: Arc<CachedPaperSnapshot<T>>,
+    access_seq: AtomicU64,
+}
+
+fn paper_summary_cache(
+) -> &'static RwLock<HashMap<PaperProjectSlotKey, CachedPaperSlot<Option<PaperProjectSummary>>>> {
+    static CACHE: OnceLock<
+        RwLock<HashMap<PaperProjectSlotKey, CachedPaperSlot<Option<PaperProjectSummary>>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn paper_overview_cache(
+) -> &'static RwLock<HashMap<PaperProjectSlotKey, CachedPaperSlot<PaperProjectOverview>>> {
+    static CACHE: OnceLock<
+        RwLock<HashMap<PaperProjectSlotKey, CachedPaperSlot<PaperProjectOverview>>>,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+#[cfg(test)]
+fn bump_test_counter(
+    map: &'static OnceLock<std::sync::Mutex<HashMap<PaperProjectSlotKey, u64>>>,
+    slot: &PaperProjectSlotKey,
+) {
+    let mut guard = map
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard.entry(slot.clone()).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+static TEST_SUMMARY_SCAN_RUNS: OnceLock<std::sync::Mutex<HashMap<PaperProjectSlotKey, u64>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_OVERVIEW_SCAN_RUNS: OnceLock<std::sync::Mutex<HashMap<PaperProjectSlotKey, u64>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static TEST_PDF_HASH_RUNS: OnceLock<std::sync::Mutex<HashMap<PaperTextHashSlotKey, u64>>> =
+    OnceLock::new();
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot_is_valid<T>(
+    snapshot: &CachedPaperSnapshot<T>,
+    owner_id: i64,
+    tenant_id: &str,
+    canon_path: &Path,
+    project_id: &str,
+    project_name: &str,
+    asset_url_prefix: &str,
+    retained_builds_digest: [u8; 32],
+    include_git_status: bool,
+) -> bool {
+    let fp = &snapshot.fingerprint;
+    if fp.owner_id != owner_id
+        || fp.tenant_id != tenant_id
+        || fp.canon_path != canon_path
+        || fp.project_id != project_id
+        || fp.project_name != project_name
+        || fp.asset_url_prefix != asset_url_prefix
+        || fp.retained_builds_digest != retained_builds_digest
+    {
+        return false;
+    }
+    if capture_git_head_index_stamp(canon_path) != fp.git_head_and_index_stamp {
+        return false;
+    }
+    let current_primary_pdf_stamp = snapshot
+        .manifest
+        .primary_pdf
+        .as_deref()
+        .and_then(PaperFileStamp::from_symlink_path);
+    if current_primary_pdf_stamp != fp.primary_pdf_stamp {
+        return false;
+    }
+    if !watched_stamps_unchanged(&snapshot.manifest.watched_files)
+        || !watched_stamps_unchanged(&snapshot.manifest.watched_dirs)
+        || !watched_stamps_unchanged(&snapshot.manifest.nested_git_markers)
+    {
+        return false;
+    }
+    if snapshot.manifest.used_git
+        && git_untracked_paper_files_digest(canon_path) != fp.untracked_files_digest
+    {
+        return false;
+    }
+    if include_git_status
+        && snapshot.manifest.captured_git_snapshot
+        && git_status_porcelain_digest(canon_path) != fp.git_status_digest
+    {
+        return false;
+    }
+    true
+}
+
+fn insert_paper_cache<T>(
+    cache: &RwLock<HashMap<PaperProjectSlotKey, CachedPaperSlot<T>>>,
+    slot_key: PaperProjectSlotKey,
+    snapshot: Arc<CachedPaperSnapshot<T>>,
+) {
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&slot_key) && guard.len() >= PAPER_PROJECT_CACHE_CAP {
+        if let Some(evict_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.access_seq.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(
+        slot_key,
+        CachedPaperSlot {
+            snapshot,
+            access_seq: AtomicU64::new(next_paper_cache_seq()),
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_paper_fingerprint(
+    owner_id: i64,
+    tenant_id: String,
+    input: &PaperOverviewInput,
+    manifest: &ProjectWatchManifest,
+    git_head_and_index_stamp: Option<GitHeadIndexStamp>,
+    untracked_files_digest: Option<[u8; 32]>,
+    git_status_digest: Option<[u8; 32]>,
+    retained_builds_digest: [u8; 32],
+) -> PaperProjectFingerprint {
+    let primary_pdf_stamp = manifest.primary_pdf.as_ref().and_then(|pdf| {
+        manifest
+            .watched_files
+            .binary_search_by(|(p, _)| p.cmp(pdf))
+            .ok()
+            .and_then(|idx| manifest.watched_files[idx].1)
+            .or_else(|| PaperFileStamp::from_symlink_path(pdf))
+    });
+    PaperProjectFingerprint {
+        owner_id,
+        tenant_id,
+        canon_path: input.project_path.clone(),
+        project_id: input.project_id.clone(),
+        project_name: input.project_name.clone(),
+        asset_url_prefix: input.asset_url_prefix.clone(),
+        git_head_and_index_stamp,
+        sorted_matched_files_stat_digest: digest_watched_stamps(&manifest.watched_files),
+        watched_dirs_stat_digest: digest_watched_stamps(&manifest.watched_dirs),
+        nested_git_markers_digest: digest_watched_stamps(&manifest.nested_git_markers),
+        untracked_files_digest: manifest
+            .used_git
+            .then_some(untracked_files_digest)
+            .flatten(),
+        git_status_digest: manifest
+            .captured_git_snapshot
+            .then_some(git_status_digest)
+            .flatten(),
+        retained_builds_digest,
+        primary_pdf_stamp,
+    }
+}
+
+fn load_or_analyze_paper_summary_sync(
+    owner_id: i64,
+    tenant_id: String,
+    input: PaperOverviewInput,
+) -> Arc<Option<PaperProjectSummary>> {
+    let retained_digest = digest_retained_builds(&input.retained_builds);
+    let slot_key = (owner_id, tenant_id.clone(), input.project_path.clone());
+    let candidate = {
+        let guard = paper_summary_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&slot_key).map(|slot| {
+            slot.access_seq
+                .store(next_paper_cache_seq(), Ordering::Relaxed);
+            Arc::clone(&slot.snapshot)
+        })
+    };
+    if let Some(snapshot) = candidate {
+        if snapshot_is_valid(
+            &snapshot,
+            owner_id,
+            &tenant_id,
+            &input.project_path,
+            &input.project_id,
+            &input.project_name,
+            &input.asset_url_prefix,
+            retained_digest,
+            false,
+        ) {
+            return Arc::clone(&snapshot.value);
+        }
+    }
+    #[cfg(test)]
+    bump_test_counter(&TEST_SUMMARY_SCAN_RUNS, &slot_key);
+    // Capture git metadata before scanning so concurrent edits trigger a miss next time.
+    let git_stamp = capture_git_head_index_stamp(&input.project_path);
+    let untracked_digest = git_stamp
+        .as_ref()
+        .and_then(|_| git_untracked_paper_files_digest(&input.project_path));
+    let (summary, manifest) = analyze_paper_project_summary_with_manifest(&input);
+    let fingerprint = build_paper_fingerprint(
+        owner_id,
+        tenant_id,
+        &input,
+        &manifest,
+        git_stamp,
+        untracked_digest,
+        None,
+        retained_digest,
+    );
+    let value = Arc::new(summary);
+    insert_paper_cache(
+        paper_summary_cache(),
+        slot_key,
+        Arc::new(CachedPaperSnapshot {
+            fingerprint,
+            manifest,
+            value: Arc::clone(&value),
+        }),
+    );
+    value
+}
+
+fn load_or_analyze_paper_overview_sync(
+    owner_id: i64,
+    tenant_id: String,
+    input: PaperOverviewInput,
+) -> Arc<PaperProjectOverview> {
+    let retained_digest = digest_retained_builds(&input.retained_builds);
+    let slot_key = (owner_id, tenant_id.clone(), input.project_path.clone());
+    let candidate = {
+        let guard = paper_overview_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&slot_key).map(|slot| {
+            slot.access_seq
+                .store(next_paper_cache_seq(), Ordering::Relaxed);
+            Arc::clone(&slot.snapshot)
+        })
+    };
+    if let Some(snapshot) = candidate {
+        if snapshot_is_valid(
+            &snapshot,
+            owner_id,
+            &tenant_id,
+            &input.project_path,
+            &input.project_id,
+            &input.project_name,
+            &input.asset_url_prefix,
+            retained_digest,
+            true,
+        ) {
+            return Arc::clone(&snapshot.value);
+        }
+    }
+    #[cfg(test)]
+    bump_test_counter(&TEST_OVERVIEW_SCAN_RUNS, &slot_key);
+    let git_stamp = capture_git_head_index_stamp(&input.project_path);
+    let untracked_digest = git_stamp
+        .as_ref()
+        .and_then(|_| git_untracked_paper_files_digest(&input.project_path));
+    let status_digest = git_stamp
+        .as_ref()
+        .and_then(|_| git_status_porcelain_digest(&input.project_path));
+    let (overview, manifest) = analyze_paper_project_with_manifest(&input);
+    let fingerprint = build_paper_fingerprint(
+        owner_id,
+        tenant_id,
+        &input,
+        &manifest,
+        git_stamp,
+        untracked_digest,
+        status_digest,
+        retained_digest,
+    );
+    let value = Arc::new(overview);
+    insert_paper_cache(
+        paper_overview_cache(),
+        slot_key,
+        Arc::new(CachedPaperSnapshot {
+            fingerprint,
+            manifest,
+            value: Arc::clone(&value),
+        }),
+    );
+    value
+}
+
+type PaperTextHashSlotKey = (i64, String, PathBuf, PathBuf);
+
+struct CachedPaperTextHash {
+    stamp: PaperFileStamp,
+    hash: Option<String>,
+    access_seq: AtomicU64,
+}
+
+fn paper_text_hash_cache() -> &'static RwLock<HashMap<PaperTextHashSlotKey, CachedPaperTextHash>> {
+    static CACHE: OnceLock<RwLock<HashMap<PaperTextHashSlotKey, CachedPaperTextHash>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn regular_pdf_stamp_under_root(canon_root: &Path, pdf_path: &Path) -> Option<PaperFileStamp> {
+    let rel = pdf_path.strip_prefix(canon_root).ok()?;
+    let mut cursor = canon_root.to_path_buf();
+    let mut last_meta: Option<std::fs::Metadata> = None;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cursor.push(seg);
+                let meta = std::fs::symlink_metadata(&cursor).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                last_meta = Some(meta);
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let meta = last_meta?;
+    meta.file_type()
+        .is_file()
+        .then(|| PaperFileStamp::from_metadata(&meta))
+}
+
+fn cached_pdf_paper_text_hash_sync(
+    owner_id: i64,
+    tenant_id: String,
+    canon_root: &Path,
+    pdf_path: &Path,
+) -> Option<String> {
+    let slot_key = (
+        owner_id,
+        tenant_id,
+        canon_root.to_path_buf(),
+        pdf_path.to_path_buf(),
+    );
+    let stamp = regular_pdf_stamp_under_root(canon_root, pdf_path);
+    if let Some(current_stamp) = stamp {
+        let guard = paper_text_hash_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&slot_key) {
+            if entry.stamp == current_stamp {
+                entry
+                    .access_seq
+                    .store(next_paper_cache_seq(), Ordering::Relaxed);
+                return entry.hash.clone();
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let mut guard = TEST_PDF_HASH_RUNS
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(slot_key.clone()).or_insert(0) += 1;
+    }
+    let bytes = read_paper_source_bytes(canon_root, pdf_path, None).ok()?;
+    let (_, text) = tofu_paper::pdf_text::extract_pdf_text(&bytes);
+    let computed = (!text.trim().is_empty()).then(|| paper_text_hash(&text));
+    if let Some(current_stamp) = stamp {
+        let mut guard = paper_text_hash_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&slot_key) && guard.len() >= PAPER_TEXT_HASH_CACHE_CAP {
+            if let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.access_seq.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(
+            slot_key,
+            CachedPaperTextHash {
+                stamp: current_stamp,
+                hash: computed.clone(),
+                access_seq: AtomicU64::new(next_paper_cache_seq()),
+            },
+        );
+    }
+    computed
+}
 
 #[derive(Clone, Debug)]
 struct OwnedProject {
@@ -161,6 +748,24 @@ async fn resolve_owned_projects(routes: &NativeRoutes, owner_id: i64) -> Vec<Own
     .unwrap_or_default()
 }
 
+fn owned_project_from_canon(canon: PathBuf, is_owned: bool) -> OwnedProject {
+    let display_path = canon.to_string_lossy().into_owned();
+    let norm = normalize_project_path(&display_path);
+    let id = stable_project_id(&norm);
+    let asset_token = if is_owned {
+        id.clone()
+    } else {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&display_path)
+    };
+    OwnedProject {
+        id,
+        asset_token,
+        name: project_display_name(&canon),
+        canon_path: canon,
+        display_path,
+    }
+}
+
 async fn resolve_authorized_project(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -170,24 +775,58 @@ async fn resolve_authorized_project(
     req_path: &str,
     request_id: &str,
 ) -> Result<OwnedProject, Response<BoxBody>> {
-    let owned = resolve_owned_projects(routes, owner_id).await;
+    let raw_paths = collect_owned_project_paths(routes, owner_id).await;
 
-    // 1. Direct match against owned project stable ID.
+    // 1. Direct lexical match against owned project stable ID (canonicalizes only the match).
     let trimmed_id = project_id_param.trim();
-    if !trimmed_id.is_empty() && trimmed_id != "by-path" && trimmed_id != "active" {
-        if let Some(found) = owned.iter().find(|p| p.id == trimmed_id) {
-            return Ok(found.clone());
+    let wants_id_lookup =
+        !trimmed_id.is_empty() && trimmed_id != "by-path" && trimmed_id != "active";
+    if wants_id_lookup {
+        if let Some(raw_match) = raw_paths
+            .iter()
+            .find(|p| stable_project_id(&normalize_project_path(p)) == trimmed_id)
+            .cloned()
+        {
+            let target_id = trimmed_id.to_owned();
+            if let Ok(Ok(canon)) = crate::spawn_blocking(move || paper_root_dir(&raw_match)).await {
+                let candidate = owned_project_from_canon(canon, true);
+                if candidate.id == target_id {
+                    return Ok(candidate);
+                }
+            }
         }
     }
 
     // 2. Explicit `?path=...` query or decoded `{project_id}` path.
+    let decoded_id_path = decode_project_id_as_path(trimmed_id);
     let candidate_raw = query_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| decode_project_id_as_path(trimmed_id));
+        .or_else(|| decoded_id_path.clone());
 
     let Some(raw) = candidate_raw else {
+        // Fallback: resolve unnormalized owned paths (e.g. `~` or `..`) only when no
+        // lexical ID match and no explicit path were supplied.
+        if wants_id_lookup && !raw_paths.is_empty() {
+            let target_id = trimmed_id.to_owned();
+            let found = crate::spawn_blocking(move || {
+                for p in raw_paths {
+                    if let Ok(canon) = paper_root_dir(&p) {
+                        let proj = owned_project_from_canon(canon, true);
+                        if proj.id == target_id {
+                            return Some(proj);
+                        }
+                    }
+                }
+                None
+            })
+            .await
+            .unwrap_or(None);
+            if let Some(proj) = found {
+                return Ok(proj);
+            }
+        }
         return Err(v4_not_found(
             method,
             "Project not found",
@@ -215,12 +854,68 @@ async fn resolve_authorized_project(
     let canon = match resolved {
         Ok(dir) => dir,
         Err(err) => {
+            // Preserve step-1 precedence when a stable ID matched an unnormalized owned path.
+            if wants_id_lookup && decoded_id_path.is_none() && !raw_paths.is_empty() {
+                let target_id = trimmed_id.to_owned();
+                if let Ok(Some(proj)) = crate::spawn_blocking(move || {
+                    for p in raw_paths {
+                        if let Ok(c) = paper_root_dir(&p) {
+                            let proj = owned_project_from_canon(c, true);
+                            if proj.id == target_id {
+                                return Some(proj);
+                            }
+                        }
+                    }
+                    None
+                })
+                .await
+                {
+                    return Ok(proj);
+                }
+            }
             return Err(v4_not_found(method, &err.message, req_path, request_id));
         }
     };
 
-    if let Some(found) = owned.iter().find(|p| p.canon_path == canon) {
-        return Ok(found.clone());
+    let display_path = canon.to_string_lossy().into_owned();
+    let norm = normalize_project_path(&display_path);
+    let canon_id = stable_project_id(&norm);
+    let check_unnormalized_id =
+        wants_id_lookup && decoded_id_path.is_none() && canon_id != trimmed_id;
+    let lexically_owned = raw_paths.iter().any(|p| normalize_project_path(p) == norm);
+    if lexically_owned && !check_unnormalized_id {
+        return Ok(owned_project_from_canon(canon, true));
+    }
+
+    if !raw_paths.is_empty() && (!lexically_owned || check_unnormalized_id) {
+        let target_id = check_unnormalized_id.then(|| trimmed_id.to_owned());
+        let target_canon = canon.clone();
+        let matched = crate::spawn_blocking(move || {
+            let mut path_match: Option<OwnedProject> = None;
+            for p in raw_paths {
+                let Ok(c) = paper_root_dir(&p) else {
+                    continue;
+                };
+                if let Some(ref tid) = target_id {
+                    let proj = owned_project_from_canon(c.clone(), true);
+                    if proj.id == *tid {
+                        return Some(proj);
+                    }
+                }
+                if path_match.is_none() && c == target_canon {
+                    path_match = Some(owned_project_from_canon(c, true));
+                    if target_id.is_none() {
+                        return path_match;
+                    }
+                }
+            }
+            path_match
+        })
+        .await
+        .unwrap_or(None);
+        if let Some(proj) = matched {
+            return Ok(proj);
+        }
     }
 
     // Enterprise seam (`AGENTS.md` Principle 1): multi-user deployments require
@@ -236,16 +931,7 @@ async fn resolve_authorized_project(
         ));
     }
 
-    let display_path = canon.to_string_lossy().into_owned();
-    let norm = normalize_project_path(&display_path);
-    let asset_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&display_path);
-    Ok(OwnedProject {
-        id: stable_project_id(&norm),
-        asset_token,
-        name: project_display_name(&canon),
-        canon_path: canon,
-        display_path,
-    })
+    Ok(owned_project_from_canon(canon, false))
 }
 
 async fn collect_retained_build_hints(
@@ -344,29 +1030,32 @@ async fn collect_retained_build_hints(
 async fn lookup_cached_review_hint(
     routes: &NativeRoutes,
     owner_id: i64,
+    tenant_id: &str,
     overview_pdf_path: Option<&Path>,
     project_root: &Path,
 ) -> Option<CachedReviewHint> {
     let pdf_path = overview_pdf_path?.to_path_buf();
     let root = project_root.to_path_buf();
+    let tenant_owned = tenant_id.to_owned();
     let paper_hash = crate::spawn_blocking(move || {
-        let bytes = read_paper_source_bytes(&root, &pdf_path, None).ok()?;
-        let (_, text) = tofu_paper::pdf_text::extract_pdf_text(&bytes);
-        if text.trim().is_empty() {
-            return None;
-        }
-        Some(paper_text_hash(&text))
+        cached_pdf_paper_text_hash_sync(owner_id, tenant_owned, &root, &pdf_path)
     })
     .await
     .ok()??;
 
-    for venue in ["neurips", "iclr", "icml", "acl", "emnlp", "cvpr", "generic"] {
-        let lang_key = format!("review:{venue}:en");
+    let report_futs = REVIEW_VENUES.iter().map(|&venue| {
         let mut q = Map::new();
         q.insert("user_id".to_owned(), Value::from(owner_id));
         q.insert("paper_hash".to_owned(), Value::String(paper_hash.clone()));
-        q.insert("lang".to_owned(), Value::String(lang_key));
-        if let Ok(Value::Object(row)) = routes.query("paper.report.get", q).await {
+        q.insert(
+            "lang".to_owned(),
+            Value::String(format!("review:{venue}:en")),
+        );
+        routes.query("paper.report.get", q)
+    });
+    let results = futures_util::future::join_all(report_futs).await;
+    for (&venue, result) in REVIEW_VENUES.iter().zip(results) {
+        if let Ok(Value::Object(row)) = result {
             if let Some(body) = row
                 .get("content")
                 .or_else(|| row.get("report"))
@@ -421,6 +1110,7 @@ pub(super) async fn handle_project_paper_overview(
         Err(resp) => return resp,
     };
 
+    let tenant_id = tenant_id_str(principal);
     let retained_builds =
         collect_retained_build_hints(routes, owner_id, &project.display_path).await;
     let now_ms = now_millis();
@@ -430,21 +1120,27 @@ pub(super) async fn handle_project_paper_overview(
         project_id: project.id.clone(),
         project_path: project.canon_path.clone(),
         project_name: project.name.clone(),
-        asset_url_prefix: asset_url_prefix.clone(),
-        retained_builds: retained_builds.clone(),
+        asset_url_prefix,
+        retained_builds,
         cached_review: None,
         now_ms,
     };
 
-    let first_pass = match crate::spawn_blocking(move || analyze_paper_project(&input)).await {
+    let tenant_for_task = tenant_id.clone();
+    let first_pass = match crate::spawn_blocking(move || {
+        load_or_analyze_paper_overview_sync(owner_id, tenant_for_task, input)
+    })
+    .await
+    {
         Ok(ov) => ov,
         Err(_) => {
             return v4_internal_error(method, "Paper project analysis failed", path, request_id);
         }
     };
 
-    // If a primary PDF exists and no local review receipt was found, check cached Paper Mode reviews.
-    let overview: PaperProjectOverview = if let Some(primary) = first_pass.manuscripts.first() {
+    // If a primary PDF exists and no local review receipt was found, patch any cached
+    // Paper Mode review directly into `first_pass` without running a second full scan.
+    let patched_overview = if let Some(primary) = first_pass.manuscripts.first() {
         if primary.check_health.review_score.is_none() {
             let primary_pdf = primary
                 .pdf_rel_path
@@ -453,34 +1149,27 @@ pub(super) async fn handle_project_paper_overview(
             if let Some(review_hint) = lookup_cached_review_hint(
                 routes,
                 owner_id,
+                &tenant_id,
                 primary_pdf.as_deref(),
                 &project.canon_path,
             )
             .await
             {
-                let enriched_input = PaperOverviewInput {
-                    project_id: project.id.clone(),
-                    project_path: project.canon_path.clone(),
-                    project_name: project.name.clone(),
-                    asset_url_prefix,
-                    retained_builds,
-                    cached_review: Some(review_hint),
-                    now_ms,
-                };
-                crate::spawn_blocking(move || analyze_paper_project(&enriched_input))
-                    .await
-                    .unwrap_or(first_pass)
+                let mut patched = (*first_pass).clone();
+                apply_cached_review_hint(&mut patched, &review_hint);
+                Some(patched)
             } else {
-                first_pass
+                None
             }
         } else {
-            first_pass
+            None
         }
     } else {
-        first_pass
+        None
     };
 
-    let Ok(payload) = serde_json::to_value(&overview) else {
+    let overview_ref = patched_overview.as_ref().unwrap_or(&first_pass);
+    let Ok(payload) = serde_json::to_value(overview_ref) else {
         return v4_internal_error(
             method,
             "Failed to serialize paper overview",
@@ -511,10 +1200,12 @@ pub(super) async fn handle_paper_projects_list(
         );
     }
 
+    let tenant_id = tenant_id_str(principal);
     let owned = resolve_owned_projects(routes, owner_id).await;
     let now_ms = now_millis();
 
     let scan_tasks = owned.into_iter().map(|project| {
+        let tenant_for_task = tenant_id.clone();
         let input = PaperOverviewInput {
             project_id: project.id.clone(),
             project_path: project.canon_path.clone(),
@@ -524,12 +1215,14 @@ pub(super) async fn handle_paper_projects_list(
             cached_review: None,
             now_ms,
         };
-        crate::spawn_blocking(move || analyze_paper_project_summary(&input))
+        crate::spawn_blocking(move || {
+            load_or_analyze_paper_summary_sync(owner_id, tenant_for_task, input)
+        })
     });
     let mut summaries: Vec<PaperProjectSummary> = futures_util::future::join_all(scan_tasks)
         .await
         .into_iter()
-        .filter_map(|res| res.ok().flatten())
+        .filter_map(|res| res.ok().and_then(|arc| (*arc).clone()))
         .collect();
     summaries.sort_by_key(|s| std::cmp::Reverse(s.compiled_at_ms.unwrap_or(0)));
 
@@ -629,4 +1322,311 @@ pub(super) async fn handle_paper_project_asset(
         request_id,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    fn sample_pdf(pages: usize, marker: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n/Type /Pages\n".to_vec();
+        for i in 1..=pages {
+            out.extend_from_slice(format!("/Type /Page\n({marker} page {i})\n").as_bytes());
+        }
+        out
+    }
+
+    fn summary_runs(owner: i64, tenant: &str, canon: &Path) -> u64 {
+        TEST_SUMMARY_SCAN_RUNS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .get(&(owner, tenant.to_owned(), canon.to_path_buf()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn overview_runs(owner: i64, tenant: &str, canon: &Path) -> u64 {
+        TEST_OVERVIEW_SCAN_RUNS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .get(&(owner, tenant.to_owned(), canon.to_path_buf()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn pdf_hash_runs(owner: i64, tenant: &str, canon: &Path, pdf: &Path) -> u64 {
+        TEST_PDF_HASH_RUNS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap()
+            .get(&(
+                owner,
+                tenant.to_owned(),
+                canon.to_path_buf(),
+                pdf.to_path_buf(),
+            ))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn paper_summary_and_overview_cache_hit_and_invalidate_on_tex_and_pdf_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            canon.join("main.tex"),
+            "\\documentclass{article}\n\\title{Initial Title}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+
+        let make_input = || PaperOverviewInput {
+            project_id: "proj-1".to_owned(),
+            project_path: canon.clone(),
+            project_name: "demo".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let owner = 8_200_001;
+
+        // Summary cold -> hit -> edit `.tex` -> add `.pdf` -> add new `.tex`.
+        let s1 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(s1.as_ref().as_ref().unwrap().title, "Initial Title");
+        assert_eq!(summary_runs(owner, "t1", &canon), 1);
+
+        let s2 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(summary_runs(owner, "t1", &canon), 1);
+
+        // Tenant isolation: same owner & path, different tenant must not share entry.
+        let s_t2 = load_or_analyze_paper_summary_sync(owner, "t2".to_owned(), make_input());
+        assert!(!Arc::ptr_eq(&s1, &s_t2));
+        assert_eq!(summary_runs(owner, "t2", &canon), 1);
+
+        std::fs::write(
+            canon.join("main.tex"),
+            "\\documentclass{article}\n\\title{Updated Longer Title}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+        let s3 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(s3.as_ref().as_ref().unwrap().title, "Updated Longer Title");
+        assert_eq!(summary_runs(owner, "t1", &canon), 2);
+
+        std::fs::write(canon.join("main.pdf"), sample_pdf(4, "alpha")).unwrap();
+        let s4 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(s4.as_ref().as_ref().unwrap().compile_status, "compiled");
+        assert_eq!(s4.as_ref().as_ref().unwrap().page_count, 4);
+        assert_eq!(summary_runs(owner, "t1", &canon), 3);
+
+        std::fs::create_dir_all(canon.join("sub")).unwrap();
+        std::fs::write(
+            canon.join("sub/second.tex"),
+            "\\documentclass{article}\n\\title{Second Paper}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+        let s5 = load_or_analyze_paper_summary_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(s5.as_ref().as_ref().unwrap().manuscript_count, 2);
+        assert_eq!(summary_runs(owner, "t1", &canon), 4);
+
+        // Full overview cold -> hit -> modify PDF invalidates immediately.
+        let o1 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        let o2 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&o1, &o2));
+        assert_eq!(overview_runs(owner, "t1", &canon), 1);
+
+        std::fs::write(canon.join("main.pdf"), sample_pdf(6, "beta-updated")).unwrap();
+        let o3 = load_or_analyze_paper_overview_sync(owner, "t1".to_owned(), make_input());
+        assert_eq!(o3.manuscripts[0].page_count, 6);
+        assert_eq!(overview_runs(owner, "t1", &canon), 2);
+    }
+
+    #[test]
+    fn paper_summary_cache_handles_git_repo_and_untracked_subdir_tex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let git_ok = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::create_dir_all(canon.join("empty_sub")).unwrap();
+        std::fs::write(
+            canon.join("main.tex"),
+            "\\documentclass{article}\n\\title{Git Paper}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["add", "main.tex"])
+            .status();
+
+        let make_input = || PaperOverviewInput {
+            project_id: "git-1".to_owned(),
+            project_path: canon.clone(),
+            project_name: "gitdemo".to_owned(),
+            asset_url_prefix: "/a?file=".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 1,
+        };
+        let owner = 8_200_002;
+        let s1 = load_or_analyze_paper_summary_sync(owner, "".to_owned(), make_input());
+        let s2 = load_or_analyze_paper_summary_sync(owner, "".to_owned(), make_input());
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(summary_runs(owner, "", &canon), 1);
+
+        // Dropping an untracked `.tex` inside a pre-existing empty directory invalidates immediately.
+        std::fs::write(
+            canon.join("empty_sub/extra.tex"),
+            "\\documentclass{article}\n\\title{Untracked Extra}\n\\begin{document}Hi\\end{document}\n",
+        )
+        .unwrap();
+        let s3 = load_or_analyze_paper_summary_sync(owner, "".to_owned(), make_input());
+        assert_eq!(s3.as_ref().as_ref().unwrap().manuscript_count, 2);
+        assert_eq!(summary_runs(owner, "", &canon), 2);
+    }
+
+    #[test]
+    fn paper_text_hash_cache_hits_on_unchanged_pdf_and_invalidates_on_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        let pdf = canon.join("paper.pdf");
+        std::fs::write(&pdf, sample_pdf(2, "first text")).unwrap();
+        let owner = 8_200_003;
+
+        let h1 = cached_pdf_paper_text_hash_sync(owner, "".to_owned(), &canon, &pdf).unwrap();
+        let h2 = cached_pdf_paper_text_hash_sync(owner, "".to_owned(), &canon, &pdf).unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(pdf_hash_runs(owner, "", &canon, &pdf), 1);
+
+        std::fs::write(&pdf, sample_pdf(2, "second different text")).unwrap();
+        let h3 = cached_pdf_paper_text_hash_sync(owner, "".to_owned(), &canon, &pdf).unwrap();
+        assert_ne!(h1, h3);
+        assert_eq!(pdf_hash_runs(owner, "", &canon, &pdf), 2);
+    }
+
+    #[tokio::test]
+    async fn handle_project_paper_overview_patches_cached_review_without_rescan() {
+        struct ReviewStore {
+            project_path: String,
+            queried_langs: Mutex<Vec<String>>,
+        }
+
+        impl crate::routes::ApiStoragePort for ReviewStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "project.recent.list" => Ok(json!([{"path": self.project_path}])),
+                    "record.list" => Ok(json!({"items": []})),
+                    "paper.report.get" => {
+                        let lang = payload
+                            .get("lang")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        self.queried_langs.lock().unwrap().push(lang.clone());
+                        if lang == "review:iclr:en" {
+                            return Ok(json!({
+                                "content": format!(
+                                    "# Review\n\n{}\n\n## Quantitative Scores\n- **Overall Rating**: 8\n",
+                                    tofu_paper::review::SCORECARD_SEPARATOR_EN
+                                )
+                            }));
+                        }
+                        if lang == "review:generic:en" {
+                            return Ok(json!({
+                                "content": format!(
+                                    "# Review\n\n{}\n\n## Quantitative Scores\n- **Overall Rating**: 3\n",
+                                    tofu_paper::review::SCORECARD_SEPARATOR_EN
+                                )
+                            }));
+                        }
+                        Ok(Value::Null)
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(
+            canon.join("main.tex"),
+            "\\documentclass{article}\n\\title{Single Pass Paper}\n\\begin{document}\\section{Intro}Body.\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(canon.join("main.pdf"), sample_pdf(3, "reviewable body")).unwrap();
+        let canon_str = canon.to_string_lossy().into_owned();
+        let project_id = stable_project_id(&normalize_project_path(&canon_str));
+        let store = Arc::new(ReviewStore {
+            project_path: canon_str.clone(),
+            queried_langs: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(tmp.path().join("data"));
+        let owner = 8_200_004;
+        let principal = AuthContext {
+            key_id: "k".to_owned(),
+            name: "n".to_owned(),
+            scopes: BTreeSet::from(["admin".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: true,
+            owner_user_id: Some(owner),
+            account_user_id: format!("u{owner}"),
+            tenant_id: None,
+        };
+        let query = format!("path={}", percent_encode_component(&canon_str));
+        let resp = handle_project_paper_overview(
+            &routes,
+            &project_id,
+            &Method::GET,
+            &format!("/api/v4/projects/{project_id}/paper-overview"),
+            Some(&query),
+            &HeaderMap::new(),
+            Some(&principal),
+            "req-ov",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let health = &body["data"]["manuscripts"][0]["check_health"];
+        assert_eq!(health["review_score"], "8");
+        assert_eq!(health["review_venue"], "ICLR");
+        assert!(
+            body["data"]["manuscripts"][0]["reading_guide"][4]["summary"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("ICLR 8")
+        );
+        // Analyzed strictly ONCE (patched `CachedReviewHint` instead of second full pass).
+        assert_eq!(overview_runs(owner, "", &canon), 1);
+        // All 7 venue lookups issued concurrently, and `iclr` won over `generic`.
+        assert_eq!(
+            store.queried_langs.lock().unwrap().len(),
+            REVIEW_VENUES.len()
+        );
+    }
 }

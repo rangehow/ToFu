@@ -72,14 +72,40 @@ On Windows, the launcher and lifecycle manager use native Win32 primitives:
   on supervised stdin EOF before forced termination; the tray posts `WM_QUIT`
   and drops its notification icon before exit.
 - Read-only installs (such as `C:\Program Files\Tofu`) automatically fall back
-  to `%LOCALAPPDATA%\Tofu` (`data/` and `logs/`), and `Create-Tofu-Shortcut.ps1`
-  creates Desktop/Start Menu shortcuts and optional `HKCU\...\Run` autostart.
+  to `%LOCALAPPDATA%\Tofu` (`data/` and `logs/`); run `Create-Tofu-Shortcut.ps1`
+  once as Administrator to materialize the `bin\` runtime aliases inside a
+  read-only folder (and optionally create Desktop/Start Menu shortcuts or
+  `HKCU\...\Run` autostart).
+- **Single-copy deduplicated Windows ZIP**: ZIP archives cannot store hardlinks
+  (and would otherwise inflate every multicall and `target/release/` alias into
+  a full duplicate `.exe`, ~5.4× larger). `scripts/stage_native_bundle.sh`
+  (automatically for `.exe`, or via `--no-hardlink-dups`) and
+  `scripts/build_desktop_bundle.sh` omit `target/release/`, move `bin/tofu.exe`
+  to `Tofu.exe`, store each unique `.exe` once, and write `bin/hardlinks.tsv`
+  (`alias<TAB>target`). `tofu-cli` (`Tofu.exe` / `bin/tofu.exe`) and
+  `Create-Tofu-Shortcut.ps1` materialize those aliases idempotently via NTFS
+  hardlinks (no Administrator privileges required, with atomic copy fallback on
+  non-NTFS drives), while Unix `.tar.gz`/`.tar.zst` bundles keep POSIX
+  hardlinks directly in the archive. The multi-resolution Windows icon lives at
+  `static/icons/tofu.ico` (16/32/48/256 px PNG-compressed RGBA frames);
+  `packages/tofu-cli/build.rs` embeds it into the Windows `tofu` binary when
+  `llvm-rc`, `rc.exe`, or `windres` is present without adding crates to
+  `Cargo.lock`.
 - The desktop download index (`packages/tofu-front-rs/host/src/routes/devices/distribution.rs`)
-  serves both portable `.zip` archives and legacy `.exe` artifacts and normalizes
-  `aarch64` manifests to `arm64`.
+  serves only attested `rust-native` artifacts (portable `.zip` on Windows),
+  quarantines legacy pre-Rust `.exe` installers (which had broken NSIS BMP
+  wizard resources), and normalizes `aarch64` manifests to `arm64`.
+- `POST /api/v4/desktop/build` (`packages/tofu-front-rs/host/src/routes/devices/desktop_release.rs`)
+  returns `501 Not Implemented` (`code: "desktop_builder_unavailable"`,
+  `in_process_builder: false`, `execution_mode: "external_workflow"`) without
+  writing a phantom `queued` entry to `desktop_dist/manifest.json`, because no
+  in-process builder exists.
 
 Linux and macOS artifacts plus the unsigned Windows portable ZIP are built by
-`scripts/build_desktop_bundle.sh` and verified by `.github/workflows/desktop.yml`
+`scripts/build_desktop_bundle.sh` (which packages Windows ZIPs via .NET
+`ZipFile` with forward-slash entries and asserts `.tofu-prebuilt`,
+`static/icons/tofu.ico`, `bin/hardlinks.tsv`, and zero duplicate `.exe` SHA-256
+digests) and verified by `.github/workflows/desktop.yml`
 (which builds `tofu-manager` alongside the multicall binaries and runs a
 post-archive binary + frontend digest smoke check). Windows has no NSIS
 installer or Authenticode code-signing step.

@@ -7,7 +7,7 @@ import { createEndpointPorts } from './ports';
 import { createBootstrapEndpoints } from './bootstrap';
 import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
-import { createConversationsEndpoints } from './conversations';
+import type { createConversationsEndpoints } from './conversations';
 import { createActivityEndpoints } from './activity';
 import type { createClientErrorEndpoints } from './client-error';
 import type { createArtifactsEndpoints } from './artifacts';
@@ -81,11 +81,21 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     bootstrap: createBootstrapEndpoints(ports),
     folders: createFoldersEndpoints(ports),
     users: createUsersEndpoints(ports),
-    conversations: createConversationsEndpoints(ports),
     activity: createActivityEndpoints(ports),
   };
 
   registry.tasks = createLazyAsyncDomain(registry, ports, 'tasks', () => import('./tasks').then(m => m.createTasksEndpoints));
+  // Preserve synchronous exportMarkdownUrl without ports._resolve (matches conversations.ts).
+  registry.conversations = createLazyAsyncDomain(
+    registry,
+    ports,
+    'conversations',
+    () => import('./conversations').then(m => m.createConversationsEndpoints),
+    {
+      exportMarkdownUrl: (convId: string) =>
+        `/api/v4/conversations/${encodeURIComponent(convId)}/export?format=markdown`,
+    },
+  );
   registry.translate = createLazyAsyncDomain(registry, ports, 'translate', () => import('./translate').then(m => m.createTranslateEndpoints));
   // Preserve bindTaskAffinity's synchronous string return before ./chat loads.
   registry.chat = createLazyAsyncDomain(

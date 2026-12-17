@@ -213,13 +213,243 @@ describe('frontend-backend wire-contract parity', () => {
     });
 
     monitor.reportUnavailable('database_unavailable');
+    await vi.waitFor(() => {
+      expect(document.getElementById('storage-warning-banner')).not.toBeNull();
+    });
     const banner = document.getElementById('storage-warning-banner');
-    expect(banner).not.toBeNull();
     expect(banner?.textContent).toContain('database_unavailable');
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)?.contains(banner)).toBe(true);
 
     // Explicit recovery check clears the warning once storage is ready again.
     await monitor.check();
     expect(document.getElementById('storage-warning-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
     monitor.destroy();
+  });
+});
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createFakeSchedule() {
+  let now = 1_000_000;
+  let nextId = 1;
+  const timers = new Map<number, { cb: () => void; delay: number; active: boolean }>();
+  const add = (cb: () => void, delay: number) => {
+    const id = nextId++;
+    timers.set(id, { cb, delay, active: true });
+    return id;
+  };
+  const clear = (id: number) => {
+    const entry = timers.get(id);
+    if (entry) entry.active = false;
+  };
+  return {
+    port: { now: () => now, setTimeout: add, clearTimeout: clear, setInterval: add, clearInterval: clear },
+    fire(delay: number) {
+      const entry = [...timers.values()].reverse().find((t) => t.active && t.delay === delay);
+      if (!entry) return false;
+      entry.active = false;
+      entry.cb();
+      return true;
+    },
+    advance(ms: number) { now += ms; },
+  };
+}
+
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+};
+
+const flushTask = () => new Promise<void>((resolve) => {
+  globalThis.setTimeout(resolve, 0);
+});
+
+describe('lazy connectivity-banner-host loading in availability monitors', () => {
+  afterEach(() => {
+    vi.doUnmock('../connectivity-banner-host');
+    vi.resetModules();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  it('skips importing connectivity-banner-host when storage monitor never warns and ignores stale mounts racing clear/destroy', async () => {
+    vi.resetModules();
+    let loads = 0;
+    let shouldFailFirst = false;
+    let deferLoad = false;
+    const gate = createDeferred<{
+      mountConnectivityBanner: typeof mountConnectivityBanner;
+      cleanupConnectivityHostIfEmpty: typeof cleanupConnectivityHostIfEmpty;
+    }>();
+    const mountSpy = vi.fn((doc: Document, banner: HTMLElement) => mountConnectivityBanner(doc, banner));
+    const cleanupSpy = vi.fn((doc: Document) => cleanupConnectivityHostIfEmpty(doc));
+    vi.doMock('../connectivity-banner-host', () => {
+      loads += 1;
+      if (shouldFailFirst) {
+        shouldFailFirst = false;
+        return Promise.reject(new Error('offline banner chunk'));
+      }
+      return deferLoad
+        ? gate.promise
+        : { mountConnectivityBanner: mountSpy, cleanupConnectivityHostIfEmpty: cleanupSpy };
+    });
+
+    const { createStorageAvailabilityMonitor: createFreshStorage } = await import('../storage-availability-monitor');
+    expect(loads).toBe(0);
+    deferLoad = true;
+    const warn = vi.fn();
+    const schedule = createFakeSchedule();
+    const makeMonitor = () => createFreshStorage({
+      document,
+      schedule: schedule.port,
+      log: { debug: () => {}, info: () => {}, warn, error: () => {} },
+      warningIconHtml: () => '!',
+      isVisible: () => true,
+      probeHealth: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ storage: { ready: true } }),
+      }),
+      copy: {
+        unavailableTitle: () => 'Storage unavailable',
+        unavailableDescription: () => 'Writes paused',
+        unavailableSince: () => '12:00',
+        restartRequired: () => 'Restart needed',
+        dismiss: () => 'Dismiss',
+      },
+    });
+
+    const healthy = makeMonitor();
+    await healthy.check();
+    healthy.destroy();
+    await flushTask();
+    expect(loads).toBe(0);
+
+    // Import rejection is caught cleanly without latching the monitor broken.
+    shouldFailFirst = true;
+    const m1 = makeMonitor();
+    m1.reportUnavailable('first_failure');
+    await vi.waitFor(() => {
+      expect(loads).toBe(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+    expect(document.getElementById('storage-warning-banner')).toBeNull();
+
+    // Coalescing updates pending detail; destroy racing an in-flight import suppresses mount.
+    m1.reportUnavailable('racing_failure');
+    m1.reportUnavailable('updated_cause');
+    await vi.waitFor(() => expect(loads).toBe(2));
+    expect(document.getElementById('storage-warning-banner')).toBeNull();
+    m1.destroy();
+    gate.resolve({ mountConnectivityBanner: mountSpy, cleanupConnectivityHostIfEmpty: cleanupSpy });
+    await flushTask();
+    await flushMicrotasks();
+    expect(mountSpy).not.toHaveBeenCalled();
+    expect(cleanupSpy).not.toHaveBeenCalled();
+    expect(document.getElementById('storage-warning-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
+
+    // Once resolved, a subsequent report mounts with detail and recovery clears banner and host.
+    const m2 = makeMonitor();
+    m2.reportUnavailable('recovered_then_down');
+    await vi.waitFor(() => {
+      expect(document.getElementById('storage-warning-banner')).not.toBeNull();
+    });
+    expect(document.getElementById('storage-warning-banner')?.textContent).toContain('recovered_then_down');
+    await m2.check();
+    expect(document.getElementById('storage-warning-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
+    m2.destroy();
+  });
+
+  it('skips importing connectivity-banner-host when backend monitor stays online and ignores stale mounts racing snooze/destroy', async () => {
+    vi.resetModules();
+    let loads = 0;
+    let deferLoad = false;
+    const gate = createDeferred<{
+      mountConnectivityBanner: typeof mountConnectivityBanner;
+      cleanupConnectivityHostIfEmpty: typeof cleanupConnectivityHostIfEmpty;
+    }>();
+    const mountSpy = vi.fn((doc: Document, banner: HTMLElement) => mountConnectivityBanner(doc, banner));
+    const cleanupSpy = vi.fn((doc: Document) => cleanupConnectivityHostIfEmpty(doc));
+    vi.doMock('../connectivity-banner-host', () => {
+      loads += 1;
+      return deferLoad
+        ? gate.promise
+        : { mountConnectivityBanner: mountSpy, cleanupConnectivityHostIfEmpty: cleanupSpy };
+    });
+
+    const { createBackendAvailabilityMonitor: createFreshBackend } = await import('../backend-availability-monitor');
+    expect(loads).toBe(0);
+    deferLoad = true;
+    const schedule = createFakeSchedule();
+    const pushListeners = new Set<(reading: { connected: boolean; everConnected: boolean; downReason: string }) => void>();
+    const monitor = createFreshBackend({
+      document,
+      browserEvents: new EventTarget(),
+      schedule: schedule.port,
+      log: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      offlineIconHtml: () => '',
+      isVisible: () => true,
+      isNetworkOnline: () => true,
+      probeHealth: async () => ({ ok: false, status: 503 }),
+      subscribePushReading: (listener) => {
+        pushListeners.add(listener as never);
+        return () => pushListeners.delete(listener as never);
+      },
+      subscribePushReconnect: () => () => {},
+      nudgePushConnection: () => {},
+      probeStuckStreams: () => {},
+      recoverOfflineConversations: () => {},
+      revalidateOnResume: () => {},
+      notifyRecovery: () => {},
+      copy: new Proxy({}, { get: () => () => '' }) as never,
+    });
+
+    monitor.start();
+    monitor.destroy();
+    await flushTask();
+    expect(loads).toBe(0);
+
+    monitor.start();
+    for (const listener of pushListeners) {
+      listener({ connected: false, everConnected: true, downReason: 'dropped' });
+    }
+    await flushMicrotasks();
+    await flushTask();
+    expect(loads).toBe(0);
+    expect(schedule.fire(4_000)).toBe(true);
+    await flushMicrotasks();
+    expect(monitor.snapshot().phase).toBe('offline');
+    await vi.waitFor(() => expect(loads).toBe(1));
+    expect(document.getElementById('backend-offline-banner')).toBeNull();
+
+    // Snooze before import resolves cancels the pending banner mount.
+    monitor.snooze();
+    gate.resolve({ mountConnectivityBanner: mountSpy, cleanupConnectivityHostIfEmpty: cleanupSpy });
+    await flushTask();
+    await flushMicrotasks();
+    expect(mountSpy).not.toHaveBeenCalled();
+    expect(cleanupSpy).not.toHaveBeenCalled();
+    expect(document.getElementById('backend-offline-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
+
+    // After snooze expires, the now-cached host mounts the banner and destroy cleans up.
+    schedule.advance(60_000);
+    expect(schedule.fire(1_000)).toBe(true);
+    await vi.waitFor(() => {
+      expect(document.getElementById('backend-offline-banner')).not.toBeNull();
+    });
+    monitor.destroy();
+    expect(document.getElementById('backend-offline-banner')).toBeNull();
+    expect(document.getElementById(CONNECTIVITY_HOST_ID)).toBeNull();
   });
 });

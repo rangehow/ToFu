@@ -285,6 +285,82 @@ fn emit_stage(push_hub: Option<&Arc<PushHub>>, task_id: &str, owner_id: &str, fr
     }
 }
 
+fn create_update_staging_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn open_download_part_file(part_path: &Path, append: bool) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let mode_flag = if append {
+            OFlags::APPEND
+        } else {
+            OFlags::TRUNC
+        };
+        let fd = open(
+            part_path,
+            OFlags::CREATE
+                | OFlags::WRONLY
+                | mode_flag
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::LOOP => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "download part path must not be a symlink",
+            ),
+            rustix::io::Errno::ISDIR | rustix::io::Errno::NXIO => std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "download part path must be a regular file",
+            ),
+            other => other.into(),
+        })?;
+        fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if let Ok(meta) = fs::symlink_metadata(part_path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "download part path must not be a symlink",
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "download part path must be a regular file",
+                ));
+            }
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(part_path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download part path must be a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 async fn download_streaming_resumable(
     urls: &[String],
     choice: &DownloadChoice,
@@ -379,14 +455,12 @@ async fn download_streaming_resumable(
             continue;
         }
         let append = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0;
-        let mut out = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(&part_path)
+        let open_path = part_path.clone();
+        let std_out = crate::spawn_blocking(move || open_download_part_file(&open_path, append))
             .await
+            .map_err(|e| format!("open {}: {e}", part_path.display()))?
             .map_err(|e| format!("open {}: {e}", part_path.display()))?;
+        let mut out = tokio::fs::File::from_std(std_out);
 
         let mut loaded = if append { resume_from } else { 0 };
         let total = choice.size.max(resp.content_length().unwrap_or(0) + loaded);
@@ -570,9 +644,7 @@ pub(crate) async fn apply_signed_release(
         } => {
             let choice = frontend.select(true);
             let urls = verified.manifest.artifact_urls(&choice.file, &[]);
-            let tmp = tempfile::Builder::new()
-                .prefix("tofu-web-update-fe-")
-                .tempdir()
+            let tmp = create_update_staging_dir("tofu-web-update-fe-")
                 .map_err(|e| ("Update failed".to_owned(), e.to_string()))?;
             let archive_path = tmp.path().join(&choice.file);
 
@@ -706,9 +778,7 @@ pub(crate) async fn apply_signed_release(
         } => {
             let choice = platform.select(true);
             let urls = verified.manifest.artifact_urls(&choice.file, &[]);
-            let tmp = tempfile::Builder::new()
-                .prefix("tofu-web-update-")
-                .tempdir()
+            let tmp = create_update_staging_dir("tofu-web-update-")
                 .map_err(|e| ("Update failed".to_owned(), e.to_string()))?;
             let archive_path = tmp.path().join(&choice.file);
 
@@ -1133,5 +1203,149 @@ mod tests {
         assert_eq!(fetch_small_bytes(&url, 5).await.unwrap(), b"12345");
         let err = fetch_small_bytes(&url, 4).await.unwrap_err();
         assert!(err.contains("exceeds 4-byte bound"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn update_staging_dir_is_0700_and_part_open_hardens_mode_and_specials() {
+        for prefix in ["tofu-web-update-fe-", "tofu-web-update-"] {
+            let dir = create_update_staging_dir(prefix).expect("create staging dir");
+            let path = dir.path().to_path_buf();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("utf-8 staging dir name");
+            assert!(name.starts_with(prefix), "unexpected prefix: {name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::symlink_metadata(&path)
+                    .expect("stat staging dir")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o700, "staging dir {prefix} must be 0o700");
+            }
+            drop(dir);
+            assert!(!path.exists(), "staging dir must be removed on drop");
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let part = tmp.path().join("release.part");
+        let std_file = open_download_part_file(&part, false).expect("create part");
+        #[cfg(unix)]
+        {
+            use rustix::fs::{fcntl_getfl, OFlags};
+            use rustix::io::{fcntl_getfd, FdFlags};
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = fs::symlink_metadata(&part)
+                .expect("stat part")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "part file must be created with 0o600");
+            assert!(
+                fcntl_getfl(&std_file)
+                    .expect("getfl")
+                    .contains(OFlags::NONBLOCK),
+                "part file must be opened with O_NONBLOCK"
+            );
+            assert!(
+                fcntl_getfd(&std_file)
+                    .expect("getfd")
+                    .contains(FdFlags::CLOEXEC),
+                "part file must be opened with O_CLOEXEC"
+            );
+        }
+        let mut async_file = tokio::fs::File::from_std(std_file);
+        async_file.write_all(b"hello").await.expect("write part");
+        async_file.flush().await.expect("flush part");
+        drop(async_file);
+        assert_eq!(fs::read(&part).expect("read part"), b"hello");
+
+        let mut append_file =
+            tokio::fs::File::from_std(open_download_part_file(&part, true).expect("append part"));
+        append_file
+            .write_all(b"-world")
+            .await
+            .expect("append write");
+        append_file.flush().await.expect("append flush");
+        drop(append_file);
+        assert_eq!(fs::read(&part).expect("read appended"), b"hello-world");
+
+        let mut trunc_file =
+            tokio::fs::File::from_std(open_download_part_file(&part, false).expect("trunc part"));
+        trunc_file.write_all(b"reset").await.expect("trunc write");
+        trunc_file.flush().await.expect("trunc flush");
+        drop(trunc_file);
+        assert_eq!(fs::read(&part).expect("read truncated"), b"reset");
+
+        let dir_part = tmp.path().join("dir.part");
+        fs::create_dir(&dir_part).expect("mkdir dir.part");
+        assert!(open_download_part_file(&dir_part, false).is_err());
+        assert!(open_download_part_file(&dir_part, true).is_err());
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{open, Mode, OFlags};
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let target = tmp.path().join("victim.bin");
+            fs::write(&target, b"keep-me").expect("write target");
+            let live = tmp.path().join("live.part");
+            std::os::unix::fs::symlink(&target, &live).expect("symlink live");
+            assert!(
+                open_download_part_file(&live, false).is_err(),
+                "live symlink truncate open must be rejected"
+            );
+            assert!(
+                open_download_part_file(&live, true).is_err(),
+                "live symlink append open must be rejected"
+            );
+            assert_eq!(
+                fs::read(&target).expect("read target"),
+                b"keep-me",
+                "symlink target must not be truncated or modified"
+            );
+
+            let missing = tmp.path().join("missing.bin");
+            let dangling = tmp.path().join("dangling.part");
+            std::os::unix::fs::symlink(&missing, &dangling).expect("symlink dangling");
+            assert!(open_download_part_file(&dangling, false).is_err());
+            assert!(!missing.exists(), "dangling target must not be created");
+
+            // FIFO without reader and with reader must both be rejected without blocking.
+            let fifo = tmp.path().join("pipe.part");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+            for append in [false, true] {
+                let fifo_path = fifo.clone();
+                let (tx, rx) = mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send(open_download_part_file(&fifo_path, append));
+                });
+                let res = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("open_download_part_file must not block on FIFO");
+                let _ = handle.join();
+                assert!(res.is_err(), "FIFO without reader must be rejected");
+            }
+            let _reader = open(
+                &fifo,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open fifo reader");
+            for append in [false, true] {
+                assert!(
+                    open_download_part_file(&fifo, append).is_err(),
+                    "FIFO with reader must be rejected"
+                );
+            }
+        }
     }
 }

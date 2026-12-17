@@ -119,25 +119,32 @@ fn citation_group(args: &str) -> Option<&str> {
     Some(keys.captures(args)?.get(1)?.as_str())
 }
 
+// Notes and keys can extend past the command search window.
+fn citation_groups(
+    text: &str,
+    window: std::ops::Range<usize>,
+) -> impl Iterator<Item = (regex::Match<'_>, &str)> {
+    re_cite_command()
+        .find_iter(&text[..window.end])
+        .filter(move |command| command.start() >= window.start && command.as_str() != r"\\")
+        .filter_map(|command| Some((command, citation_group(&text[command.end()..])?)))
+}
+
 /// Literal citation keys and their command's one-based line in comment-stripped TeX.
 pub(crate) fn citation_keys(text: &str) -> impl Iterator<Item = (&str, usize)> {
     let mut line = 1;
     let mut previous = 0;
-    re_cite_command()
-        .find_iter(text)
-        .filter(|command| command.as_str() != r"\\")
-        .filter_map(|command| Some((command.start(), citation_group(&text[command.end()..])?)))
-        .flat_map(move |(start, group)| {
-            line += text[previous..start].matches('\n').count();
-            previous = start;
-            group
-                .split(',')
-                .map(str::trim)
-                .filter(|key| {
-                    !key.is_empty() && key.chars().count() <= 256 && !re_macro_param().is_match(key)
-                })
-                .map(move |key| (key, line))
-        })
+    citation_groups(text, 0..text.len()).flat_map(move |(command, group)| {
+        line += text[previous..command.start()].matches('\n').count();
+        previous = command.start();
+        group
+            .split(',')
+            .map(str::trim)
+            .filter(|key| {
+                !key.is_empty() && key.chars().count() <= 256 && !re_macro_param().is_match(key)
+            })
+            .map(move |key| (key, line))
+    })
 }
 
 fn re_ref() -> &'static Regex {
@@ -1307,6 +1314,29 @@ fn plan_bib_entries(
     }))
 }
 
+fn already_cited_near(text: &str, start: usize, end: usize, key: &str) -> bool {
+    if !re_cite_command().is_match(&text[start..end]) {
+        return false;
+    }
+    // A comment or escaped command can start before the search window.
+    // Map both original boundaries before looking for visible citations.
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let source = &text[line_start..];
+    let cleaned;
+    let (source, window) = if source.contains('%') {
+        let start = strip_tex_comments(&text[line_start..start]).len();
+        let end = strip_tex_comments(&text[line_start..end]).len();
+        cleaned = strip_tex_comments(source);
+        (cleaned.as_str(), start..end)
+    } else {
+        (source, start - line_start..end - line_start)
+    };
+    let mut groups = citation_groups(source, window);
+    groups.any(|(command, group)| {
+        command.as_str() != r"\nocite" && group.split(',').any(|entry| entry.trim() == key)
+    })
+}
+
 pub fn plan_insert_cite(
     tex_text: &str,
     rel_path: &str,
@@ -1332,13 +1362,14 @@ pub fn plan_insert_cite(
             format!("Anchor must be {MIN_ANCHOR_CHARS}-{MAX_ANCHOR_CHARS} characters"),
         ));
     }
-    let occurrences = tex_text.matches(anchor).count();
-    if occurrences == 0 {
+    let mut matches = tex_text.match_indices(anchor);
+    let Some((at, _)) = matches.next() else {
         return Err(PaperError::build_error(
             "anchor_not_found",
             format!("Anchor text does not appear in {rel}"),
         ));
-    }
+    };
+    let occurrences = 1 + matches.count();
     if occurrences > 1 {
         return Err(PaperError::build_error(
             "anchor_ambiguous",
@@ -1347,20 +1378,20 @@ pub fn plan_insert_cite(
             ),
         ));
     }
-    let pos_norm = if position.eq_ignore_ascii_case("before") {
-        "before"
-    } else {
-        "after"
-    };
-    let Some(at) = tex_text.find(anchor) else {
+    let after = !position.eq_ignore_ascii_case("before");
+    let insertion = if after { at + anchor.len() } else { at };
+    let line_prefix = tex_text[..insertion]
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default();
+    if line_prefix.contains('%') && strip_tex_comments(line_prefix).len() != line_prefix.len() {
         return Err(PaperError::build_error(
             "anchor_not_found",
-            format!("Anchor text does not appear in {rel}"),
+            format!("Citation would fall inside a TeX comment in {rel}. Choose an anchor in the manuscript text."),
         ));
-    };
-    let (start, end) = if pos_norm == "after" {
-        let end = slice_chars_end(tex_text, at + anchor.len(), 160);
-        (at, end)
+    }
+    let (start, end) = if after {
+        (at, slice_chars_end(tex_text, insertion, 160))
     } else {
         // Walk back up to 160 chars before `at`
         let start = tex_text[..at]
@@ -1371,17 +1402,7 @@ pub fn plan_insert_cite(
             .unwrap_or(0);
         (start, at + anchor.len())
     };
-    // BibTeX keys can contain punctuation. Compare complete list entries
-    // instead of treating punctuation as a word boundary.
-    static CITE: OnceLock<Regex> = OnceLock::new();
-    if CITE
-        .get_or_init(|| Regex::new(r"\\\\|\\cite\w*\*?").expect("static regex"))
-        .find_iter(&tex_text[start..end])
-        .filter(|command| command.as_str() != r"\\")
-        // A command near the anchor can have a list ending beyond the search window.
-        .filter_map(|command| citation_group(&tex_text[start + command.end()..]))
-        .any(|group| group.split(',').any(|entry| entry.trim() == key))
-    {
+    if already_cited_near(tex_text, start, end, &key) {
         return Ok(json!({
             "already_cited": true,
             "path": rel,
@@ -1390,7 +1411,7 @@ pub fn plan_insert_cite(
         }));
     }
     let citation = format!("\\cite{{{key}}}");
-    let replace = if pos_norm == "after" {
+    let replace = if after {
         format!("{anchor}{citation}")
     } else {
         format!("{citation}{anchor}")
@@ -3646,6 +3667,57 @@ mod deep_pass2_tests {
         );
         assert_eq!(missing[0]["line"], 2);
         assert!(!rows.iter().any(|row| row["code"] == "unused_bib_entries"));
+    }
+
+    #[test]
+    fn citation_insertion_ignores_commented_out_citations() {
+        let tex = r"Example text % \cite{smith}";
+        let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "after").unwrap();
+        assert_eq!(plan["already_cited"], false);
+        assert_eq!(plan["replace"], r"Example text\cite{smith}");
+    }
+
+    #[test]
+    fn citation_insertion_refuses_a_position_inside_a_comment() {
+        for position in ["before", "after"] {
+            let err = plan_insert_cite(
+                r"Draft \\% Example text\cite{smith}",
+                "main.tex",
+                "Example text",
+                "smith",
+                position,
+            )
+            .unwrap_err();
+            assert_eq!(err.code.as_deref(), Some("anchor_not_found"));
+        }
+        let tex = r"50\% Example text\Citet*{smith}";
+        let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "after").unwrap();
+        assert_eq!(plan["already_cited"], true);
+    }
+
+    #[test]
+    fn citation_insertion_keeps_the_source_window_and_requires_a_visible_cite() {
+        let before = format!("% {}\\cite{{smith}}\nExample text", "文".repeat(160));
+        let after = format!("Example text % {}\n\\cite{{smith}}", "文".repeat(160));
+        for (text, position) in [
+            (before.as_str(), "before"),
+            (after.as_str(), "after"),
+            (r"Example text\nocite{smith}", "after"),
+            (r"Example text\\cite{smith}", "after"),
+        ] {
+            let plan =
+                plan_insert_cite(text, "main.tex", "Example text", "smith", position).unwrap();
+            assert_eq!(plan["already_cited"], false, "{text}");
+        }
+    }
+
+    #[test]
+    fn citation_insertion_recognizes_existing_biblatex_citations() {
+        let tex = r"\parencite[see] % earlier edition
+            [p.~7]{other, smith} Example text";
+        let plan = plan_insert_cite(tex, "main.tex", "Example text", "smith", "before").unwrap();
+        assert_eq!(plan["already_cited"], true);
+        assert_eq!(plan["replace"], "");
     }
 
     #[test]

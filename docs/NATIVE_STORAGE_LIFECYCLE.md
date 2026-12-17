@@ -893,6 +893,11 @@ the same engine deployment path used by rollback. The deployment is audited as
 line. The publisher verifies the staged bytes against the approved digest
 before replacing the deployed executable, its pins and the build receipt.
 Configured external engines remain under their owner's publication path.
+The store-feature gate checks the data directory selected for the launch.
+It also checks packaged engines when checkout sources are absent. The resident
+rechecks the planned store immediately before launching, to catch features
+written after preparation. Automatic TofuDB rollback uses the failed resident's
+recorded root or derives it from the authority directory in older plans.
 When preparation uses a separate committed source snapshot, preflight uses
 that snapshot's storage contract. An older engine can be kept
 only if its digest is bound to that contract by its deployment receipt or a

@@ -253,6 +253,7 @@ stage_binary tofu-db
 stage_binary tofu-sql-authority
 stage_binary tofu-overleaf-mcp
 stage_binary tofu-node
+stage_binary tofu-fabric
 
 # Prefer standalone `tofu-manager` when built in BIN_DIR as a distinct binary;
 # when absent or byte-identical to `tofu` (e.g. `make build-native` multicall

@@ -17,9 +17,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -33,6 +35,7 @@ use super::manifest::{
 };
 use super::platform::HostPlatform;
 use super::version::parse_semver;
+use crate::network_auth::sync_http::MAX_HEADER_BYTES;
 
 pub const RELEASE_SLOT_SCHEMA: &str = "tofu.release-slot/v1";
 pub const RELEASE_STATE_SCHEMA: &str = "tofu.release-state/v1";
@@ -910,48 +913,164 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-fn run_bounded_version_probe(binary: &Path, slot_dir: &Path) -> Result<(), ReleaseError> {
-    let mut child = Command::new(binary)
-        .args(["--version", "--project"])
-        .arg(slot_dir)
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+type PipeDrainer = (JoinHandle<()>, mpsc::Receiver<Vec<u8>>);
+
+fn drain_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut retained = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(retained.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    retained.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    retained
+}
+
+fn spawn_pipe_drainer<R: Read + Send + 'static>(reader: R) -> io::Result<PipeDrainer> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::Builder::new().spawn(move || {
+        let _ = tx.send(drain_pipe_bounded(reader, MAX_HEADER_BYTES));
+    })?;
+    Ok((handle, rx))
+}
+
+fn join_pipe_drainer(drainer: Option<PipeDrainer>, deadline: Instant) -> Vec<u8> {
+    let Some((handle, rx)) = drainer else {
+        return Vec::new();
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let received = if remaining.is_zero() {
+        rx.try_recv().map_err(|err| match err {
+            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+        })
+    } else {
+        rx.recv_timeout(remaining)
+    };
+    match received {
+        Ok(bytes) => {
+            let _ = handle.join();
+            bytes
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            Vec::new()
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Detach the reader thread rather than blocking indefinitely if a
+            // leaked grandchild still holds the pipe write end open.
+            drop(handle);
+            Vec::new()
+        }
+    }
+}
+
+/// Execute a probe subprocess with `stdin` forced to `Stdio::null()`, concurrent
+/// stdout/stderr draining capped at [`MAX_HEADER_BYTES`] retained bytes per stream
+/// (excess drained to EOF so full OS pipe buffers never deadlock), and a bounded
+/// wall-clock `timeout`.
+///
+/// On timeout or wait error, kills and reaps the direct child and detaches pipe
+/// reader threads without blocking on leaked grandchildren holding pipe fds.
+pub(super) fn run_bounded_probe_command(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<Output> {
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "subprocess timeout exceeds representable Instant",
+        )
+    })?;
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
+        .stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdout_drainer = match child.stdout.take().map(spawn_pipe_drainer).transpose() {
+        Ok(drainer) => drainer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    let stderr_drainer = match child.stderr.take().map(spawn_pipe_drainer).transpose() {
+        Ok(drainer) => drainer,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_drainer);
+            return Err(err);
+        }
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_drainer);
+                    drop(stderr_drainer);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "subprocess timed out",
+                    ));
+                }
+                thread::sleep(remaining.min(PROBE_POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout_drainer);
+                drop(stderr_drainer);
+                return Err(err);
+            }
+        }
+    };
+    let stdout = join_pipe_drainer(stdout_drainer, deadline);
+    let stderr = join_pipe_drainer(stderr_drainer, deadline);
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_bounded_version_probe(binary: &Path, slot_dir: &Path) -> Result<(), ReleaseError> {
+    let mut command = Command::new(binary);
+    command.args(["--version", "--project"]).arg(slot_dir);
+    let output = run_bounded_probe_command(&mut command, PREFLIGHT_TIMEOUT).map_err(|err| {
+        if err.kind() == io::ErrorKind::TimedOut {
+            ReleaseError::Slot("preflight `tofu --version` timed out".to_owned())
+        } else {
             ReleaseError::Slot(format!(
                 "preflight failed to execute {} (possible ABI/arch mismatch): {err}",
                 binary.display()
             ))
-        })?;
-    let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                let output = child.wait_with_output().ok();
-                let stderr = output
-                    .as_ref()
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
-                    .unwrap_or_default();
-                return Err(ReleaseError::Slot(format!(
-                    "preflight `tofu --version` exited {status}: {stderr}"
-                )));
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ReleaseError::Slot(
-                    "preflight `tofu --version` timed out".to_owned(),
-                ));
-            }
         }
+    })?;
+    if output.status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(ReleaseError::Slot(format!(
+        "preflight `tofu --version` exited {}: {stderr}",
+        output.status
+    )))
 }
 
 pub fn read_slot_metadata(slot_dir: &Path) -> Result<ReleaseSlotMetadata, ReleaseError> {
@@ -1657,5 +1776,88 @@ mod tests {
             fs::read_to_string(slot1.join("index.html")).unwrap(),
             "<html>v0.30.0</html>"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_command_drains_caps_kills_and_closes_stdin() {
+        let cap = crate::network_auth::sync_http::MAX_HEADER_BYTES;
+
+        // 1. `cat` gets immediate EOF on stdin even if caller asked for `Stdio::piped()`.
+        let mut cat_cmd = Command::new("/bin/sh");
+        cat_cmd.args(["-c", "cat"]).stdin(Stdio::piped());
+        let cat_out = run_bounded_probe_command(&mut cat_cmd, Duration::from_secs(2))
+            .expect("cat must receive immediate EOF on stdin");
+        assert!(cat_out.status.success());
+        assert!(cat_out.stdout.is_empty());
+        assert!(cat_out.stderr.is_empty());
+
+        // 2. Child emitting >256 KiB on both stdout and stderr neither deadlocks nor exceeds cap.
+        let mut chatty = Command::new("/bin/sh");
+        chatty.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'o'; \
+             dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'e' >&2",
+        ]);
+        let chatty_out = run_bounded_probe_command(&mut chatty, Duration::from_secs(10))
+            .expect("chatty probe must not deadlock");
+        assert!(chatty_out.status.success());
+        assert_eq!(chatty_out.stdout.len(), cap);
+        assert_eq!(chatty_out.stderr.len(), cap);
+        assert!(chatty_out.stdout.iter().all(|&b| b == b'o'));
+        assert!(chatty_out.stderr.iter().all(|&b| b == b'e'));
+
+        // 3. Failing `run_bounded_version_probe` emitting >256 KiB does not deadlock and caps stderr.
+        let tmp = TempDir::new().unwrap();
+        let noisy_bin = tmp.path().join("noisy-tofu");
+        make_executable(
+            &noisy_bin,
+            "#!/bin/sh\n\
+             dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'o'\n\
+             dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\0' 'e' >&2\n\
+             exit 1\n",
+        );
+        let probe_err = run_bounded_version_probe(&noisy_bin, tmp.path())
+            .expect_err("non-zero version probe must fail");
+        let msg = probe_err.to_string();
+        assert!(
+            msg.contains("exited") && msg.len() <= cap + 256,
+            "unexpected version probe error length {}: {}",
+            msg.len(),
+            &msg[..msg.len().min(120)]
+        );
+
+        // 4. Hung child (including a leaked grandchild holding pipe fds) is killed promptly.
+        let mut hung = Command::new("/bin/sh");
+        hung.args(["-c", "sleep 5 & sleep 5"]);
+        let start = Instant::now();
+        let err = run_bounded_probe_command(&mut hung, Duration::from_millis(100))
+            .expect_err("hung child must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "hung child/grandchild blocked timeout return for {:?}",
+            start.elapsed()
+        );
+
+        // 4b. Normal-exit child leaving a leaked grandchild holding pipe fds stays bounded by timeout.
+        let mut leaked = Command::new("/bin/sh");
+        leaked.args(["-c", "sleep 5 & exit 0"]);
+        let leaked_start = Instant::now();
+        let leaked_out = run_bounded_probe_command(&mut leaked, Duration::from_millis(100))
+            .expect("exited child with leaked grandchild must still return");
+        assert!(leaked_out.status.success());
+        assert!(
+            leaked_start.elapsed() < Duration::from_secs(3),
+            "leaked grandchild blocked pipe drain for {:?}",
+            leaked_start.elapsed()
+        );
+
+        // 5. Overflowing timeout is rejected without panicking.
+        let mut noop = Command::new("/bin/sh");
+        noop.args(["-c", "true"]);
+        let overflow_err = run_bounded_probe_command(&mut noop, Duration::MAX)
+            .expect_err("Duration::MAX timeout must be rejected");
+        assert_eq!(overflow_err.kind(), io::ErrorKind::InvalidInput);
     }
 }

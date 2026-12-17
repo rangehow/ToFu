@@ -872,36 +872,27 @@ where
 }
 
 fn open_install_lock(path: &Path) -> io::Result<File> {
-    #[cfg(target_os = "linux")]
+    crate::instance_lock::open_lockfile_nofollow(path)
+}
+
+fn write_staged_binary(staged: &Path, payload: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        use rustix::fs::{open, Mode, OFlags};
-        open(
-            path,
-            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map(File::from)
-        .map_err(io::Error::from)
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "install lock path is not a regular file",
-                ));
-            }
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(path)
+    let mut file = options
+        .open(staged)
+        .map_err(|e| format!("Failed to write staged binary: {e}"))?;
+    if let Err(e) = file.write_all(payload) {
+        drop(file);
+        let _ = fs::remove_file(staged);
+        return Err(format!("Failed to flush staged binary: {e}"));
     }
+    file.sync_all().ok();
+    Ok(())
 }
 
 fn create_staging_dir(bin_dir: &Path, prefix: &str) -> io::Result<TempDir> {
@@ -1399,11 +1390,7 @@ where
             })?
         } else {
             let staged = scratch.path().join("cloudflared.staged");
-            let mut file =
-                File::create(&staged).map_err(|e| format!("Failed to write staged binary: {e}"))?;
-            file.write_all(&payload)
-                .map_err(|e| format!("Failed to flush staged binary: {e}"))?;
-            file.sync_all().ok();
+            write_staged_binary(&staged, &payload)?;
             staged
         };
         #[cfg(unix)]
@@ -3070,5 +3057,147 @@ mod tests {
             assert_eq!(lock_mode, 0o600, "{lock_name} must be 0o600");
             assert_eq!(stage_mode, 0o700, "{prefix}* staging dir must be 0o700");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_install_lock_rejects_fifo_without_blocking() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join(".cloudflared-install.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let fifo_clone = fifo.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_install_lock(&fifo_clone).map(|_| ()));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("open_install_lock blocked on FIFO");
+            }
+        };
+        assert!(res.is_err(), "FIFO install lock must be rejected");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_from_url_refuses_preexisting_staged_file_and_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let mut payload = b"\x7fELF".to_vec();
+        payload.resize(64, b'B');
+        let digest = sha256_hex(&payload);
+        let client = no_redirect_client();
+
+        for kind in ["regular", "symlink", "dangling"] {
+            let (base, server) = spawn_http_script(vec![("HTTP/1.1 200 OK\r\n", payload.clone())]);
+            let data_dir = tempfile::tempdir().expect("tempdir");
+            let bin_dir = data_dir.path().join("bin");
+            let victim = data_dir.path().join("victim");
+            if kind == "symlink" {
+                fs::write(&victim, b"victim").expect("write victim");
+            }
+
+            let inner = test_fetcher(client.clone());
+            let plant_bin = bin_dir.clone();
+            let plant_victim = victim.clone();
+            let fetch = move |url: String, timeout: Duration| -> FetchHopFuture {
+                let scratch_dir = fs::read_dir(&plant_bin)
+                    .expect("read bin_dir")
+                    .filter_map(Result::ok)
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|name| name.starts_with("cloudflared-"))
+                    })
+                    .expect("staging dir must exist")
+                    .path();
+                let staged = scratch_dir.join("cloudflared.staged");
+                match kind {
+                    "regular" => fs::write(&staged, b"existing").expect("write staged"),
+                    "symlink" | "dangling" => symlink(&plant_victim, &staged).expect("symlink"),
+                    _ => unreachable!(),
+                }
+                inner(url, timeout)
+            };
+
+            let res = install_from_url(
+                data_dir.path().to_path_buf(),
+                &format!("{base}/cloudflared"),
+                false,
+                &digest,
+                16,
+                1024,
+                Duration::from_secs(5),
+                true,
+                fetch,
+            )
+            .await;
+            let _ = server.join();
+
+            assert_eq!(
+                res["status"], "failed",
+                "pre-existing staged {kind} must fail: {res}"
+            );
+            assert!(
+                res["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("Failed to write staged binary")),
+                "unexpected detail for {kind}: {res}"
+            );
+            assert!(!bin_dir.join("cloudflared").exists());
+            if kind == "symlink" {
+                assert_eq!(fs::read(&victim).expect("read victim"), b"victim");
+            } else if kind == "dangling" {
+                assert!(!victim.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_staged_binary_uses_mode_0600_and_refuses_existing() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("cloudflared.staged");
+        write_staged_binary(&staged, b"\x7fELFpayload").expect("fresh staged write");
+        let mode = fs::symlink_metadata(&staged)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "staged binary must be created 0o600");
+        assert_eq!(fs::read(&staged).expect("read staged"), b"\x7fELFpayload");
+
+        assert!(
+            write_staged_binary(&staged, b"overwrite").is_err(),
+            "existing regular file must not be overwritten"
+        );
+        assert_eq!(fs::read(&staged).expect("read staged"), b"\x7fELFpayload");
+
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep").expect("write victim");
+        let link = dir.path().join("link.staged");
+        symlink(&victim, &link).expect("symlink");
+        assert!(
+            write_staged_binary(&link, b"overwrite").is_err(),
+            "existing symlink must not be followed"
+        );
+        assert_eq!(fs::read(&victim).expect("read victim"), b"keep");
     }
 }

@@ -5,7 +5,7 @@
 //! official installer uses and Tofu's CLI discovery already searches).
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     future::Future,
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
@@ -152,20 +152,9 @@ fn prepare_at(
     find_installed: impl FnOnce() -> Option<PathBuf>,
 ) -> InstallResult<Preparation> {
     fs::create_dir_all(bin).map_err(|_| "install_failed")?;
-    let mut lock_opts = OpenOptions::new();
-    lock_opts
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        lock_opts.mode(0o600);
-    }
-    let lock = lock_opts
-        .open(bin.join(".tofu-opencode-install.lock"))
-        .map_err(|_| "install_failed")?;
+    let lock =
+        crate::instance_lock::open_lockfile_nofollow(&bin.join(".tofu-opencode-install.lock"))
+            .map_err(|_| "install_failed")?;
     fs2::FileExt::lock_exclusive(&lock).map_err(|_| "install_failed")?;
     if let Some(existing) = find_installed() {
         return Ok(Preparation::Existing(existing));
@@ -797,5 +786,69 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700, "opencode scratch dir must be 0o700");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_at_rejects_symlink_and_fifo_locks() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+
+        for existing in [true, false] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let bin = root.path().join("bin");
+            fs::create_dir_all(&bin).expect("mkdir bin");
+            let target = root.path().join("victim");
+            if existing {
+                fs::write(&target, b"keep").expect("write victim");
+            }
+            symlink(&target, bin.join(".tofu-opencode-install.lock")).expect("symlink");
+            let mut called = false;
+            let err = match prepare_at(root.path(), &bin, || {
+                called = true;
+                None
+            }) {
+                Ok(_) => panic!("symlink lock must be rejected (existing={existing})"),
+                Err(err) => err,
+            };
+            assert_eq!(err, "install_failed");
+            assert!(!called);
+            if existing {
+                assert_eq!(fs::read(&target).expect("read victim"), b"keep");
+            } else {
+                assert!(!target.exists());
+            }
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).expect("mkdir bin");
+        let fifo = bin.join(".tofu-opencode-install.lock");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let data_dir = root.path().to_path_buf();
+        let bin_dir = bin.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = prepare_at(&data_dir, &bin_dir, || None).map(|_| ());
+            let _ = tx.send(res);
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(target_os = "linux")]
+                let _unblock = rustix::fs::open(
+                    &fifo,
+                    rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NONBLOCK,
+                    rustix::fs::Mode::empty(),
+                );
+                panic!("opencode prepare_at blocked on FIFO lock");
+            }
+        };
+        assert_eq!(res, Err("install_failed"), "FIFO lock must be rejected");
     }
 }

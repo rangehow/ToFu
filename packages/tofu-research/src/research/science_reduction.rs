@@ -119,7 +119,9 @@ impl ScientificReceiptReducer {
         }
 
         let audit = pobj.get("scientific_audit").and_then(Value::as_object);
-        let needs_numeric = explicit && self.numeric_rule;
+        // A measurement cannot disappear from a frozen decision by omitting its label.
+        let needs_numeric =
+            self.numeric_rule && (explicit || pobj.contains_key("scientific_observations"));
         let mut refs = self.refs.clone();
         if self.receipt_refs {
             if let Some(ar) = robj.get("artifact_ref").and_then(Value::as_str) {
@@ -355,6 +357,32 @@ pub fn bound_receipt_evidence(run: &Value, protocol: Option<&Value>) -> Option<V
 mod tests {
     use super::*;
     use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+    #[test]
+    fn numeric_protocol_cannot_silently_drop_an_unlabelled_measurement() {
+        let (protocol, _, good) =
+            sample_protocol_and_observation(&[0.90, 0.91], &[0.7, 0.72], "r1");
+        let (_, mut observed, mut other) =
+            sample_protocol_and_observation(&[0.7, 0.72], &[0.90, 0.91], "r2");
+        observed
+            .as_object_mut()
+            .unwrap()
+            .remove("scientific_outcome");
+        other["result_excerpt"] = json!(observed.to_string());
+        for pair in [[&good, &other], [&other, &good]] {
+            let report = reduce_scientific_receipts(
+                &pair.map(Clone::clone),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into(), "r2".into()],
+                None,
+            );
+            assert_eq!(report["scientific_outcome"], "inconclusive");
+            assert_eq!(report["outcome_consistent"], false);
+            for check in CHECKS {
+                assert_eq!(report["checks"][check], false);
+            }
+        }
+    }
 
     #[test]
     fn reducer_accepts_consistent_observations_and_rejects_mismatched_outcomes() {

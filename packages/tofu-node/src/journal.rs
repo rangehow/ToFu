@@ -3,7 +3,7 @@
 //! Port of `packages/tofu-node/src`, on the same directory
 //! (`<config path without extension>.calls`) and record format. Before a
 //! command whose tier is not read/control starts, the node writes `started`
-//! for its id; on completion it writes the outcome (Codex/egress retain only a
+//! for its id; on completion it writes the outcome (Codex, egress and desktop steps retain only a
 //! sensitive_done marker, never result/error). A command id that reaches
 //! the node again — also after a node restart — is answered from the journal
 //! (the recorded outcome, or a typed `device_unavailable` refusal when the node
@@ -26,7 +26,7 @@ pub const SENSITIVE_OUTCOME: &str = "device_unavailable: sensitive result was no
 fn sensitive(cmd_type: &str) -> bool {
     matches!(
         cmd_type,
-        "codex_login_read" | "egress_http" | "egress_http_stream"
+        "desktop_step" | "codex_login_read" | "egress_http" | "egress_http_stream"
     )
 }
 
@@ -272,7 +272,12 @@ mod tests {
 
     #[test]
     fn sensitive_success_failure_retry_and_reopen() {
-        for kind in ["codex_login_read", "egress_http", "egress_http_stream"] {
+        for kind in [
+            "desktop_step",
+            "codex_login_read",
+            "egress_http",
+            "egress_http_stream",
+        ] {
             for failed in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let journal = CallJournal::open(Some(dir.path().to_path_buf())).unwrap();

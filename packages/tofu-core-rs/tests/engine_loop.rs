@@ -501,6 +501,113 @@ fn a_steer_committed_during_the_last_request_is_requeued_on_completion() {
 }
 
 #[test]
+fn cancellation_while_awaiting_approval_fences_the_entire_unstarted_batch() {
+    use tofu_core_rs::engine::ports::{
+        ApprovalDecision, ApprovalGatePort, HarnessHook, HookDecision,
+    };
+    use tofu_core_rs::engine::session::{run_with_runtime, RuntimeOptions};
+
+    #[derive(Default)]
+    struct RecordEntry(Mutex<Vec<String>>);
+    impl ToolPort for RecordEntry {
+        fn effect_class(&self, name: &str) -> EffectClass {
+            if name == "read_files" {
+                EffectClass::ReadOnly
+            } else {
+                EffectClass::Mutating
+            }
+        }
+        fn run(&self, call: &ToolCall, _: &CancelToken) -> ToolRun {
+            self.0.lock().unwrap().push(call.id.clone());
+            ToolRun::Finished {
+                output: "entered".into(),
+                is_error: false,
+            }
+        }
+    }
+
+    struct CancelOnApproval(ApprovalDecision);
+    impl HarnessHook for CancelOnApproval {
+        fn before_tool(&self, _: u32, call: &ToolCall) -> HookDecision {
+            assert_eq!(call.id, "ready", "hook invoked after Stop");
+            HookDecision::Continue
+        }
+    }
+    impl ApprovalGatePort for CancelOnApproval {
+        fn requires_approval(&self, call: &ToolCall) -> bool {
+            call.name == "computer_use"
+        }
+        fn await_approval(&self, _: &str, _: &ToolCall, cancel: &CancelToken) -> ApprovalDecision {
+            cancel.cancel("user_abort");
+            self.0.clone()
+        }
+    }
+
+    // The owner may stop the Turn at the same time an approval is delivered.
+    for decision in [ApprovalDecision::Cancelled, ApprovalDecision::Approved] {
+        let gate = Arc::new(CancelOnApproval(decision));
+        let provider = Script(Mutex::new(vec![calls(&[
+            ("ready", "read_files"),
+            ("gate", "computer_use"),
+            ("write", "write_file"),
+            ("later", "computer_use"),
+        ])]));
+        let store = MemoryStore::new();
+        let sink = Published(Mutex::new(Vec::new()));
+        let tools = RecordEntry::default();
+        let outcome = run_with_runtime(
+            &config(),
+            vec![Message::text(Role::User, "go")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &ExactValueRedactor::new([]),
+                pause: &|_| {},
+            },
+            &RuntimeOptions {
+                approval_gate: Some(gate.as_ref()),
+                hooks: vec![gate.clone()],
+                ..RuntimeOptions::default()
+            },
+            &CancelToken::new(),
+        );
+        let approvals = sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "approval_required")
+            .count();
+        let entered = tools.0.into_inner().unwrap();
+        let intents = store.intents();
+        assert!(
+            entered.is_empty() && intents.is_empty() && approvals == 1,
+            "entered={entered:?}, intents={intents:?}, approvals={approvals}"
+        );
+        assert_eq!(
+            outcome
+                .tools
+                .iter()
+                .map(|t| t.call.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ready", "gate", "write", "later"]
+        );
+        for record in &outcome.tools {
+            assert_eq!(
+                record.effect.as_ref().unwrap().state.as_str(),
+                "not_started"
+            );
+            let receipt: Value = serde_json::from_str(&record.result).unwrap();
+            assert_eq!(receipt["code"], "tool_execution_cancelled");
+            assert_eq!(receipt["retryable"], false);
+        }
+    }
+}
+
+#[test]
 fn cancelled_entered_writes_expose_the_nonretryable_unknown_receipt() {
     struct Interrupted;
     impl ToolPort for Interrupted {

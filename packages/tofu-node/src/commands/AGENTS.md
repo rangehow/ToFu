@@ -34,8 +34,9 @@ implementation executed locally on a paired Tofu node
   (reads/listings stay inside share roots via `project::shared_path`).
 - `exec.rs` — `desktop_run_command` and shared supervised process runner
   (`tofu node __supervise` process-group + Linux subreaper tree teardown).
-- `gui.rs` + `gui/{keys,locate,macos,scaling,windows,x11}.rs` (+ `gui_tests.rs`) —
-  `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
+- `gui.rs` + `gui/{keys,locate,macos,scaling,step,windows,x11}.rs` (+ `gui_tests.rs`) —
+  `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard` and frame-checked
+  `desktop_step`. Use the shared `tofu_contracts::desktop_step` validator before input.
 - `egress.rs` + `egress/wire.rs` — `egress_http`, `egress_http_stream`, and
   public-page helpers (hardcoded subscription-provider host allowlist).
 - `adapter.rs` — pinned SHA-256 loopback CLIProxyAPI sidecar (`adapter_*`).

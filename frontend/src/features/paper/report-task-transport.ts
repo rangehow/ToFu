@@ -8,6 +8,7 @@ import {
   paperAttachPush, paperDetachPush, paperIngestEvent, taskReplayIngestPage,
 } from './push-transport';
 import { setReportBody, type ReportStreamState } from './report-events';
+import { clearLitContainer } from './lit-render';
 import { destroyReportArticles } from './report-article';
 import { destroyReportReaders } from './report-reader';
 import {
@@ -53,8 +54,16 @@ export function resetAllReportViews(): void {
     throw new Error('Paper report snapshot-reset port is unavailable');
   }
   resetSnapshots();
+  destroyReportArticles();
+  destroyReportReaders();
   for (const kind of ['report', 'review', 'rebuttal']) {
-    resetReportLocalState(reportView(kind));
+    const view = reportView(kind);
+    if (!view) continue;
+    resetReportLocalState(view);
+    // The retained presenter owns these caches through its view accessors.
+    view.cache = '';
+    const panel = document.getElementById(view.containerId);
+    if (panel) clearLitContainer(panel);
   }
   setPaperRebuttalInputText('');
 }

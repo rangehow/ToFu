@@ -966,6 +966,27 @@ fn tofu_chat_server_mode_streams_sse_and_preserves_multiturn_history() {
 #[cfg(unix)]
 #[test]
 fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
+    // SIGINT disposition is process-wide. A concurrent chat test could own
+    // HeadlessSignalGuard and lose a request its mock server is waiting for.
+    const CHILD: &str = "TOFU_TEST_CHAT_SIGINT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let current = thread::current();
+        let test = current.name().expect("named libtest thread");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated SIGINT test");
+        assert!(
+            output.status.success(),
+            "isolated SIGINT test exited with {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
     // Drive `run_chat_cli_with_reader` where Turn 1 stalls on the upstream provider,
     // receives a real OS `SIGINT` (`libc::raise(libc::SIGINT)`), cancels ONLY Turn 1
     // via `HeadlessSignalGuard`, returns cleanly to the prompt, and completes Turn 2!
@@ -1020,13 +1041,12 @@ fn single_turn_ctrl_c_sigint_cancels_only_active_turn_and_returns_to_prompt() {
     let sig_sender = thread::spawn(move || {
         for _ in 0..200 {
             if turn1_entered.load(Ordering::Acquire) {
-                unsafe {
-                    libc::raise(libc::SIGINT);
-                }
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
                 return;
             }
             thread::sleep(Duration::from_millis(10));
         }
+        panic!("first Turn never reached the provider to receive SIGINT");
     });
 
     struct ScriptedReader {

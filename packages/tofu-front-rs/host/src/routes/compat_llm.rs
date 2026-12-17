@@ -454,6 +454,11 @@ fn extract_routing_hints<'a>(
 }
 
 fn extract_upstream_error_detail(status: u16, body: &[u8]) -> String {
+    // Provider diagnostics can include private routing or account data. The
+    // failover classifier reads the raw body separately, before publication.
+    if map_upstream_status(status) == StatusCode::BAD_GATEWAY {
+        return format!("Upstream HTTP {status}");
+    }
     if let Ok(val) = serde_json::from_slice::<Value>(body) {
         if let Some(msg) = val
             .get("error")

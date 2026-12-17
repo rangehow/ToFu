@@ -6776,7 +6776,8 @@
                 "conv_id": "clone-source",
                 "user_id": 11,
                 "title": "Source",
-                "settings": {"folderId": "folder-a", "activeTaskId": "live-task"}
+                "settings": {"folderId": "folder-a", "activeTaskId": "live-task",
+                    "desktopEnabled": true, "desktopControlEnabled": true}
             }),
             Some("clone-source-create"),
         );

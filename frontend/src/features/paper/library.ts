@@ -9,6 +9,8 @@ import {
   openProjectInPaperMode,
 } from './project-bridge';
 import {
+  buildManuscriptContextText,
+  type PaperManuscriptOverview,
   fetchPaperProjectsList,
   fetchProjectPaperOverview,
   getCachedPaperProjects,
@@ -104,7 +106,8 @@ type PaperLibraryWindow = Window & {
   _paperParsedText?: string;
   _paperArxivId?: string;
   _paperQAHistory?: JsonObject[];
-  _paperQAAbort?: AbortController | null;
+  _destroyPaperQA?: () => void;
+  _destroyPaperPdfViewer?: () => void;
   _paperReportCache?: string;
   _paperReportMeta?: unknown;
   _paperReviewCache?: string;
@@ -575,7 +578,9 @@ export function setActivePaperId(id?: string | null): void {
   const value = id || '';
   paperSelectionRevision += 1;
   const shared = state();
-  if (String(shared._activePaperId || '') !== value) {
+  // An empty library ID can also mean a different project manuscript.
+  if (!value || String(shared._activePaperId || '') !== value) {
+    shared._destroyPaperQA?.();
     destroyPodcastRuntime();
     destroyVideoRuntime();
     shared._destroyFulltextRuntime?.();
@@ -585,6 +590,34 @@ export function setActivePaperId(id?: string | null): void {
   shared._activePaperId = value;
   if (value) writeBrowserStorage(ACTIVE_KEY, value);
   else removeBrowserStorage(ACTIVE_KEY);
+}
+
+/** Project manuscripts share the empty library ID. A handoff, selection or
+ * refresh replaces the source, even if its ID or PDF path is unchanged. */
+export function bindProjectManuscript(ms: PaperManuscriptOverview | null): void {
+  openGeneration += 1;
+  const shared = state();
+  // A new compilation may replace the PDF at precisely the same project URL.
+  if (ms?.pdf_url || !ms) shared._destroyPaperPdfViewer?.();
+  shared._resetAllReportViews?.();
+  setActivePaperId('');
+  shared._paperQAHistory = [];
+  shared._paperReportCache = '';
+  shared._paperReviewCache = '';
+  shared._paperReviewVenue = '';
+  shared._paperImages = [];
+  shared._paperArxivId = '';
+  shared._paperHash = '';
+  shared._paperFileName = ms
+    ? formatManuscriptDisplay(ms, getActiveProjectPaper()?.overview.project_name).title : '';
+  shared._paperPdfUrl = ms?.pdf_url || '';
+  shared._paperPdfFilename = ms?.pdf_rel_path || '';
+  shared._paperTotalPages = ms?.page_count || 0;
+  shared._paperParsedText = ms ? buildManuscriptContextText(ms) : '';
+  const qa = document.getElementById('paperQAMessages');
+  if (qa) clearLitContainer(qa);
+  shared._updatePaperTitles?.();
+  shared._renderPaperLibrary?.();
 }
 
 export function newPaperEntryId(): string {
@@ -926,8 +959,6 @@ export async function openPaperEntry(entry: PaperEntry): Promise<void> {
   }
   const shared = state();
   if (previousActive?.id !== entry.id) void saveActivePaperState();
-  try { shared._paperQAAbort?.abort(); } catch { /* best-effort prior stream */ }
-  shared._paperQAAbort = null;
   shared._resetAllReportViews?.();
   setActivePaperId(entry.id);
   shared._paperPdfUrl = entry.pdfUrl || '';

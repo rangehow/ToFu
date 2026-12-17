@@ -60,7 +60,7 @@ take over a host and twins can share one file.
   the pairing. The local link (`--local-server`) has no relay and keeps
   retrying on refusal. Home relaying is later work.
 - At-most-once side effects: non-read commands are journaled before they run
-  (`src/journal.rs`). Codex-login and egress completions retain only a
+  (`src/journal.rs`). Desktop step, Codex-login and egress completions retain only a
   `sensitive_done` tombstone, not results/errors: retries explicitly refuse
   rather than reveal the old result or silently execute again. The Python
   journal uses the same format. Legacy sensitive records are redacted on
@@ -85,6 +85,20 @@ Every command of `desktop_node_v1` is implemented
 to the Home exactly when the node's switch allows it.
 
 ## GUI
+
+`desktop_step` (`src/commands/gui/step.rs`) negotiates version 1 on each poll.
+Both the local GUI switch and an explicit Home GUI grant are required. Use
+`{"action":"observe"}` for an initial JPEG. Pass its `frame_id` with one click,
+double-click, move, drag, scroll, key combination or text entry, using coordinates
+in that JPEG. The node serializes display input across its Home links and checks
+the original pixels, display geometry and pointer against the supplied SHA-256
+fingerprint. A changed frame returns a fresh JPEG with `stale:true` and
+`applied:false` without injecting input. The corner fail-safe remains active.
+
+Successful input returns the next capture in the same reply, immediately after
+flushing events. This only confirms event delivery. An application may still
+be updating, and even a blinking caret may invalidate a frame. Observe again
+to inspect uncertain results. Never repeat input to recover a lost image.
 
 `desktop_screenshot`, `desktop_gui_action` and `desktop_clipboard`
 (`src/commands/gui.rs`) are the port of `packages/tofu-node/src` and

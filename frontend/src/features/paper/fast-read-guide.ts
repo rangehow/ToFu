@@ -49,6 +49,8 @@ import {
   localizedGuideStepTitle,
   mountVisualAssetPreview,
   normalizeCheckIssues,
+  emptyChecksLabel,
+  paperCheckStatus,
   presentGuideStep,
 } from './project-paper-presenter';
 import { getPaperPdfOutline, goToPaperDestination, goToPaperPage } from './pdf-viewer';
@@ -260,24 +262,14 @@ function renderProjectBanner(
   }
   if (ms.check_health.review_score) {
     const chip = el('span', 'pfr-metric', metrics);
-    chip.dataset.tone = 'good';
     chip.textContent = ms.check_health.review_venue
       ? `${ms.check_health.review_venue} ${ms.check_health.review_score}`
       : ms.check_health.review_score;
   }
-  if (ms.check_health.open_blocker_count > 0) {
-    const chip = el('span', 'pfr-metric', metrics);
-    chip.dataset.tone = 'bad';
-    chip.textContent = t('paper.showcase.healthBlockers', { count: ms.check_health.open_blocker_count });
-  } else if (ms.check_health.warning_count > 0) {
-    const chip = el('span', 'pfr-metric', metrics);
-    chip.dataset.tone = 'warn';
-    chip.textContent = t('paper.showcase.healthWarnings', { count: ms.check_health.warning_count });
-  } else {
-    const chip = el('span', 'pfr-metric', metrics);
-    chip.dataset.tone = 'good';
-    chip.textContent = t('paper.showcase.healthPass');
-  }
+  const health = paperCheckStatus(ms);
+  const healthChip = el('span', 'pfr-metric', metrics);
+  healthChip.dataset.tone = health.tone;
+  healthChip.textContent = health.label;
   const quiet = formatQuietStats(ms);
   if (quiet.length) {
     el('span', 'pfr-stats-text', metrics).textContent = quiet.join(' · ');
@@ -339,7 +331,7 @@ function renderRoadmapView(
   let highlightedEl: HTMLElement | null = null;
   for (const step of ms.reading_guide) {
     const isDone = state.completedSteps.has(step.id);
-    const presented = presentGuideStep(step);
+    const presented = presentGuideStep(step, ms);
     const li = el('li', 'pfr-step-card', list);
     li.dataset.stepId = step.id;
     li.dataset.status = step.status;
@@ -701,7 +693,6 @@ function renderChecksView(
   const summary = el('div', 'pfr-checks-summary', parent);
   if (ms.check_health.review_score) {
     const scoreChip = el('span', 'pfr-metric', summary);
-    scoreChip.dataset.tone = 'good';
     scoreChip.textContent = ms.check_health.review_venue
       ? `${ms.check_health.review_venue} · ${ms.check_health.review_score}`
       : ms.check_health.review_score;
@@ -733,7 +724,7 @@ function renderChecksView(
   }
 
   if (!issues.length) {
-    el('div', 'pfr-empty', parent).textContent = t('paper.fastRead.noIssues');
+    el('div', 'pfr-empty', parent).textContent = emptyChecksLabel(ms);
     return;
   }
 

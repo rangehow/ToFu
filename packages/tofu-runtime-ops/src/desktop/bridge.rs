@@ -166,7 +166,9 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         | "desktop_open_app"
         | "project_run_command"
         | "paper_build" => Some("exec"),
-        "desktop_gui_action" | "desktop_screenshot" | "desktop_clipboard" => Some("gui"),
+        "desktop_gui_action" | "desktop_screenshot" | "desktop_step" | "desktop_clipboard" => {
+            Some("gui")
+        }
         "egress_http"
         | "egress_http_stream"
         | "resource_public_page_stream"
@@ -1893,6 +1895,10 @@ fn settle_lost_claims_plan(payload: &Value) -> OpsResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_step_needs_gui_permission() {
+        assert_eq!(required_tier("desktop_step", None), Some("gui"));
+    }
 
     #[test]
     fn take_pending_plan_prioritizes_control_enforces_ttl_tiers_batch_and_ack_dedup() {

@@ -42,12 +42,18 @@ pub(in crate::engine) struct Binding {
     pub allow_selector: bool,
 }
 
+#[derive(Default)]
+pub(in crate::engine) struct Capabilities {
+    pub wait: bool,
+    pub control: bool,
+}
+
 pub(in crate::engine) fn enabled(
     client: &tofu_storage_client::StorageV2Client,
     owner: u64,
     conversation: &str,
     config: &Map<String, Value>,
-) -> bool {
+) -> Capabilities {
     if conversation.is_empty()
         || !ProductionToolPort::permits_owner_conversation_tools(config)
         || config
@@ -55,20 +61,25 @@ pub(in crate::engine) fn enabled(
             .or_else(|| config.get("plan_mode"))
             .is_some_and(|value| value == true)
     {
-        return false;
+        return Capabilities::default();
     }
     let payload = json!({"user_id":owner,"conv_id":conversation,"derive_messages":false});
     client
         .query("conversation.get", payload.as_object(), None, None)
         .ok()
-        .and_then(|record| record["metadata"]["settings"].as_object().cloned())
-        .is_some_and(|settings| {
-            waits::permits_ordinary_desktop_conversation(conversation, &settings)
+        .and_then(|record| {
+            let settings = record["metadata"]["settings"].as_object()?;
+            let wait = waits::permits_ordinary_desktop_conversation(conversation, settings)
                 && config.get("project_remote").is_none_or(Value::is_null)
                 && config
                     .get("_projectDispatchAdmission")
-                    .is_none_or(Value::is_null)
+                    .is_none_or(Value::is_null);
+            Some(Capabilities {
+                wait,
+                control: wait && tofu_contracts::desktop_step::permitted(conversation, settings),
+            })
         })
+        .unwrap_or_default()
 }
 
 pub(super) fn execute(
@@ -91,7 +102,7 @@ pub(super) fn execute(
         Ok(parsed) => parsed,
         Err(error) => return refused(format!("Invalid await_device arguments: {error}")),
     };
-    let agents = match registered_devices(ctx, cancel) {
+    let agents = match registered_devices(ctx, cancel, None) {
         Ok(agents) => agents,
         Err(failure) => return failure,
     };
@@ -165,9 +176,10 @@ pub(super) fn execute(
     }
 }
 
-fn registered_devices(
+pub(super) fn registered_devices(
     ctx: &StorageToolContext<'_>,
     cancel: &CancelToken,
+    kind: Option<&str>,
 ) -> Result<Vec<Value>, ToolRun> {
     let owner = ctx.owner_user_id;
     let prefix = format!("{owner}:");
@@ -205,7 +217,7 @@ fn registered_devices(
             if key != format!("{owner}:{id}") || node["owner"] != owner || node["version"] != 1 {
                 return Err(invalid());
             }
-            if node["state"] == "active" {
+            if node["state"] == "active" && kind.is_none_or(|k| node["kind"] == k) {
                 agents.push(json!({"agent_id":id,"name":node["name"]}));
             }
             after = key.to_owned();

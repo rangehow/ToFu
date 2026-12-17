@@ -2714,6 +2714,9 @@ fn build_reading_guide(
     )
     .or_else(|| sections.iter().find(|s| s.level == 1 && s.index > 1));
 
+    // A theory paper can end with analysis, conclusions or acknowledgments
+    // without reporting an experiment. Only anchor this step to results
+    // sections or an actual table, never an arbitrary final section.
     let results_sec = match_section_by_keywords(
         sections,
         &[
@@ -2723,15 +2726,12 @@ fn build_reading_guide(
             "empirical",
             "benchmark",
             "ablation",
-            "analysis",
-            "conclusion",
             "实验",
             "评测",
             "结果",
-            "结论",
+            "消融",
         ],
-    )
-    .or_else(|| sections.iter().rev().find(|s| s.level == 1));
+    );
 
     // Step 1: Problem & Contributions (Abstract TL;DR)
     let claims = extract_contribution_bullets(sources, abstract_text);
@@ -2988,8 +2988,10 @@ fn build_reading_guide(
         line: top_issue.and_then(|i| i.line),
         page_hint: top_issue.and_then(|i| i.page_hint),
         asset_urls: Vec::new(),
-        status: if check_health.open_blocker_count > 0 {
+        status: if check_health.open_blocker_count > 0 || check_health.warning_count > 0 {
             "attention".to_owned()
+        } else if !check_health.passed_checks {
+            "empty".to_owned()
         } else {
             "clean".to_owned()
         },
@@ -3441,7 +3443,7 @@ fn analyze_tex_manuscript(
         review_summary,
         open_blocker_count,
         warning_count,
-        passed_checks: open_blocker_count == 0,
+        passed_checks: open_blocker_count == 0 && compile_status != "error",
         issues,
     };
 
@@ -3569,7 +3571,8 @@ fn analyze_pdf_only_manuscript(
         review_summary,
         open_blocker_count,
         warning_count,
-        passed_checks: open_blocker_count == 0,
+        // A PDF and even a reviewer rating cannot establish source checks.
+        passed_checks: false,
         issues: review_issues,
     };
 
@@ -4216,6 +4219,49 @@ FlashPaper & 2.8 min \\
         assert_eq!(ms.reading_guide[4].status, "attention");
         assert_eq!(ms.check_health.review_score.as_deref(), Some("7/10"));
         assert!(ms.check_health.open_blocker_count >= 1);
+    }
+
+    #[test]
+    fn guide_does_not_invent_checks_or_experiments() {
+        let tmp = TempDir::new().unwrap();
+        let input = PaperOverviewInput {
+            project_id: "guide".to_owned(),
+            project_path: tmp.path().to_path_buf(),
+            project_name: "guide".to_owned(),
+            asset_url_prefix: "/assets/".to_owned(),
+            retained_builds: Vec::new(),
+            cached_review: None,
+            now_ms: 0,
+        };
+        fs::write(tmp.path().join("paper.pdf"), sample_pdf_bytes(4)).unwrap();
+        fs::write(tmp.path().join("refs.bib"), "").unwrap();
+        let pdf = analyze_paper_project(&input);
+        let paper = &pdf.manuscripts[0];
+        assert!(!paper.check_health.passed_checks);
+        assert_eq!(paper.reading_guide[4].status, "empty");
+
+        let write = |body: &str| {
+            let tex = format!("\\documentclass{{article}}\n\\title{{Theory}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+            fs::write(tmp.path().join("paper.tex"), tex).unwrap();
+            analyze_paper_project(&input)
+        };
+        let theory = write(
+            r"\section{Introduction} A conjecture.
+\section{Theoretical Analysis} A proof.
+\section{Conclusion} No experiments.
+\section{Acknowledgments} We thank readers.",
+        );
+        let results = &theory.manuscripts[0].reading_guide[2];
+        assert_eq!(results.status, "empty");
+        assert!(results.section_title.is_empty() && results.summary.is_empty());
+
+        let empirical = write(
+            r"\section{Theoretical Analysis} A proof.
+\section{Experiments} Measurements.",
+        );
+        let results = &empirical.manuscripts[0].reading_guide[2];
+        assert_eq!(results.status, "ready");
+        assert_eq!(results.section_title, "Experiments");
     }
 
     #[test]

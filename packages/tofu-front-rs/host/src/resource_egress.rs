@@ -10,9 +10,10 @@ use std::time::Duration;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebRead, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
-    socket_address, WorkspaceDispatch, COMMAND_NETWORK_FRAME, COMMAND_WEB_CHECK_FRAME,
-    HOME_COMMAND_TCP_FRAME, PLACEMENT_FRAME, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS,
-    RESOURCE_OBSERVATION_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP, WORKSPACE_UPLOAD_FRAME,
+    socket_address, DesktopStepReply, DesktopStepRequest, WorkspaceDispatch, COMMAND_NETWORK_FRAME,
+    COMMAND_WEB_CHECK_FRAME, DESKTOP_STEP_FRAME, HOME_COMMAND_TCP_FRAME, PLACEMENT_FRAME,
+    PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS, RESOURCE_OBSERVATION_FRAME,
+    WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP, WORKSPACE_UPLOAD_FRAME,
 };
 use tofu_resource_fabric::observations::ObservationRequest;
 use tofu_resource_fabric::placement_advice::AdviceRequest;
@@ -75,6 +76,7 @@ enum Request {
     Execute(WorkspaceExecRequest),
     Placement(Box<AdviceRequest>),
     Observations(ObservationRequest),
+    DesktopStep(DesktopStepRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -134,6 +136,11 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
             .map(Request::Observations)
             .map_err(io::Error::other);
     }
+    if bytes.first() == Some(&DESKTOP_STEP_FRAME) {
+        return serde_json::from_slice(&bytes[1..])
+            .map(Request::DesktopStep)
+            .map_err(|_| io::ErrorKind::InvalidInput.into());
+    }
     if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
         return serde_json::from_slice(&bytes[1..])
             .map(Request::Execute)
@@ -162,6 +169,19 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
     // The currently authenticated execution authority is a personal Home.
     // Tenant-bound pairings need a trusted tenant on this process port.
     match request {
+        Request::DesktopStep(request) => {
+            // Dropping dispatch retires an unclaimed command immediately.
+            // After pickup, cancellation cannot prove an input was undone.
+            let reply = tokio::select! {
+                biased;
+                _ = stream.read_u8() => return,
+                result = tokio::time::timeout(ttl, routes.desktop_step(owner, request)) =>
+                    result.unwrap_or(DesktopStepReply::Unknown),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                let _ = stream.write_all(&bytes).await;
+            }
+        }
         Request::PublicPage(page) => {
             let reply = tokio::select! {
                 reply = routes.read_shared_public_page(owner, &page) => reply.unwrap_or(PublicWebRead::Unavailable),

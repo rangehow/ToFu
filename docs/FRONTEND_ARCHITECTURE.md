@@ -1038,25 +1038,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   `runtimeScope`, while the lazy presenter is the sole writer, preserving drop
   arbitration without a browser global or captured state.
 - The Project folder workbench is the manifest-owned, demand-loaded `project-presenters` runtime behind `frontend/src/features/project.ts`. Core project state, bar rendering, restore/SSE reconciliation, and background rescan remain retained because they run without the modal. A conversation restore carries its primary recent-path intent inside the same `setPaths` request; an explicit workbench apply carries a primary-first prefix of at most 32 selected roots without truncating the authoritative project list. The browser owns no second recent-path write, and background/status reconciliation omits the optional intent. Write approvals, subprocess stdin, and apply-code confirmation remain in the small retained `execution-interactions.js` section, so coding actions neither wait for nor retain the folder browser. The generated presenter imports its typed browse coordinator, the shared folder browser (`features/project/folder-browser.ts`) and static icon owner only on demand; the section only binds the staged workspace, drop zone and remote-device group to that browser. Mutable conversation/project authority crosses one frozen `ProjectPresentationShellState` live accessor object; individual values must not be captured through `featureRegistry`. The retained clear path probes the optional `ProjectModalPresentation` cleanup owner and never invokes the open/close feature stub, preventing an idle clear from fetching the workspace.
-- **Computer control has no browser surface (owner decision 2026-11-17).**
-  Problem: the "Local Control" (本机控制) surface framed device control as
-  local, while Tofu is moving to seamless, consistent connections with many
-  kinds of devices; its pairing, node list, Settings → Devices tab and
-  Project-panel remote-device picker would have to be relearned under the new
-  design. Decision: remove every frontend entry point for computer control —
-  the composer Extras and mobile rows, the dialog with its desktop switch,
-  pairing, node list, diagnostics inbox and browser-assisted SSO poll relay,
-  the Settings → Devices tab and its `setting:devices` jump target, and the
-  Project-panel remote-device group — removed, not flag-hidden, with the copy
-  that only served them. Device tools, the deep link and Settings → Devices
-  now belong to the Devices workspace below. The backend (desktop wire,
-  node protocol, pairing, device waits, remote worktrees and their HTTP
-  routes) is unchanged, and conversations already bound to a `remote:` path
-  still restore. Where multi-device connectivity lives in the UI is decided by
-  the multi-device design in [remote execution](modules/remote_execution.md).
-  Alternatives rejected: hiding the surface behind a feature flag (dead code
-  that still ships and drifts) and keeping the desktop half under a new name
-  (pre-empts the multi-device design).
+- **Computer control is scoped to a single chat.** The previous global Local Control dialog mixed pairing and access. Device setup belongs to the Devices workspace. The composer uses the same consent controller on desktop and mobile, with an explicit confirmation, a visible revoke action and a send pause during an uncertain settings write. A draft or copied chat cannot inherit access. See [remote execution](modules/remote_execution.md).
 - **One pairing flow and a first-use extension CTA (owner decision 2026-11-24).**
   Problem: the add-device wizard offered five radio "device kinds" even though
   the Home mints ONE pairing (`POST /api/v4/desktop/pair-code` returns a link, a

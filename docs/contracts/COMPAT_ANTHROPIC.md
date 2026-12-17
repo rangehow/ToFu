@@ -72,3 +72,10 @@ data: {"type":"message_stop"}
 * Accepts both `Authorization: Bearer tofu_live_…` (RFC 6750) and `x-api-key: tofu_live_…` (Anthropic SDK / Claude Code convention). Requires scope `chat` or `admin`.
 * Enforces per-key `rate_limit_rpm` and `rate_limit_tpd` (`packages/tofu-front-rs/host/src/rate_limit.rs`), returning Anthropic error JSON with `Retry-After` and `X-RateLimit-*` headers on HTTP 429.
 * Records real usage to `<config_dir>/usage.json` (visible via `GET /api/v4/usage`).
+
+A streaming request waits for an upstream success before committing the SSE
+response. If every route fails before that point, the client receives the
+ordinary HTTP error envelope. Upstream responses mapped to HTTP 502 expose
+the upstream status and omit the provider's private diagnostic text. Failover
+still classifies the original response internally. After the stream opens,
+provider error events use the selected dialect’s stream framing and a generic message.

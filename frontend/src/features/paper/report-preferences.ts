@@ -2,11 +2,7 @@
  * Bounded paper report/review preferences, snapshots, rebuttal drafts,
  * reconstructible reading anchors, and shared runtime state helpers.
  */
-import {
-  featureRegistry,
-  readLiveRuntimeBinding,
-  writeLiveRuntimeBinding,
-} from '../../feature-registry';
+import { featureRegistry } from '../../feature-registry';
 import { _i18nLang } from '../../i18n';
 import { BoundedMap } from '../../core/bounded-map';
 
@@ -43,11 +39,11 @@ export function globals(): ReportWindow {
 }
 
 export function activePaperHash(): string {
-  return String(readLiveRuntimeBinding('_paperHash') || '').trim();
+  return String(globals()._paperHash || '').trim();
 }
 
 export function setActivePaperHash(value: unknown): void {
-  writeLiveRuntimeBinding('_paperHash', String(value || ''));
+  globals()._paperHash = String(value || '');
 }
 
 export function paperApi(): LooseObject | undefined {

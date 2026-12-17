@@ -141,6 +141,7 @@ import { createConversationCatalogRevisionGate } from '../conversation/applicati
 
 import { createFolderPresetMutations, folderPresetWorkspace } from '../conversation/application/folder-presets';
 
+import { createDesktopControl } from '../conversation/ui/desktop-control';
 import { holdComposerModelNotice, renderComposerModelNotice } from '../conversation/ui/composer-model-notice';
 
 // Temporary shell badge port; remove with the retained new-chat presentation.

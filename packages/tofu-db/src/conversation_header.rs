@@ -1824,6 +1824,7 @@ pub(crate) fn clone_conversation(
         .ok_or_else(|| invalid_data("source conversation settings are malformed"))?;
     settings.remove("activeTaskId");
     settings.remove("_activeAttemptId");
+    tofu_contracts::desktop_step::clear_consent(&mut settings);
     settings.insert(
         "clonedFrom".to_owned(),
         Value::String(request.source_conversation_id.clone()),

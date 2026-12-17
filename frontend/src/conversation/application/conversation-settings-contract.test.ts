@@ -44,7 +44,7 @@ const storedComposerChoices: Settings = {
   externalRuntime: { runtime: 'acp', subscription: 'antigravity' },
   workerRuntime: { runtime: 'opencode_acp', subscription: 'opencode' },
   thinkingDepth: 'high', searchMode: 'single',
-  fetchEnabled: false, codeExecEnabled: true, browserEnabled: true, desktopEnabled: true,
+  fetchEnabled: false, codeExecEnabled: true, browserEnabled: true, desktopEnabled: true, desktopControlEnabled: true,
   memoryEnabled: false, schedulerEnabled: true, autopilotEnabled: true, activeFlow: 'review',
   imageGenEnabled: true, imageGenMode: true, imageGenModel: 'image-a',
   imageGenProviderId: 'image-provider', imageGenCount: 3, imageGenAspect: '16:9',

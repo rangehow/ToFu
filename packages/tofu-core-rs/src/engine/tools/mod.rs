@@ -29,6 +29,7 @@ pub(super) mod command_background_wait;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_wake;
 pub(super) mod command_services;
+pub(super) mod computer_use;
 pub(in crate::engine) mod file_effect_inspection;
 #[cfg(unix)]
 pub(in crate::engine) mod managed_file_write;
@@ -162,6 +163,7 @@ pub struct ProductionToolPort {
     /// board/report refusal can name the conversation, attempt, state found, and fix.
     coordinator_binding_refusal: Option<String>,
     device_wait: Option<device_wait::Binding>,
+    computer_use: Option<Mutex<computer_use::Session>>,
     timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
@@ -267,6 +269,7 @@ impl ProductionToolPort {
             coordinator_report: None,
             coordinator_binding_refusal: None,
             device_wait: None,
+            computer_use: None,
             timer_creation: None,
             client_tools: HashMap::new(),
             command_stdin: false,
@@ -3049,6 +3052,8 @@ impl ProductionToolPort {
                         coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), args, cancel)
                     })
                 }
+                #[cfg(target_os="linux")]
+                computer_use::NAME => self.run_storage_tool(call, |ctx| self.desktop_step(ctx,args,cancel)),
                 device_wait::NAME => {
                     let Some(binding) = &self.device_wait else {
                         return ToolRun::RefusedBeforeEntry {

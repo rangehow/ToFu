@@ -293,6 +293,7 @@ function updateMobileSheet() {
     mobileTranslate: "translateToggle",
     mobileImageGen: "imageGenToggle",
     mobileHumanGuidance: "humanGuidanceToggle",
+    mobileDesktop: "desktopToggle",
   };
   let activeCount = agentMode === 'standard' && !activeFlow ? 0 : 1;
   for (const [mobileId, desktopId] of Object.entries(map)) {

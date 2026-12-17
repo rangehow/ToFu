@@ -7,6 +7,39 @@ fn tiers() -> Value {
 }
 
 #[test]
+fn a_concurrent_retry_cannot_replace_a_live_command_or_steal_its_result() {
+    use crate::desktop_domain::state::{DesktopEngine, NewCommand};
+
+    let engine = DesktopEngine::default();
+    let command = |agent: &str| NewCommand {
+        cmd_type: "desktop_step".into(),
+        params: json!({"action":"observe"}),
+        target_agent_id: Some(agent.into()),
+        user_id: "owner".into(),
+        cmd_id: "same-invocation".into(),
+        ttl: None,
+        stream_limits: None,
+        fire_and_forget: false,
+        now: 1.0,
+    };
+    // A previous permission read may finish after the user revoked access.
+    assert!(engine.enqueue_command(command("unreserved")).is_err());
+    {
+        let _guard = engine.reserve_desktop_step("same-invocation").unwrap();
+        engine.withdraw_desktop_steps("owner", "same-");
+        assert!(engine.reserve_desktop_step("same-invocation").is_none());
+        assert!(engine.enqueue_command(command("revoked")).is_err());
+    }
+    let _guard = engine.reserve_desktop_step("same-invocation").unwrap();
+    engine.enqueue_command(command("first")).unwrap();
+    assert!(engine.enqueue_command(command("other")).is_err());
+    assert_eq!(
+        engine.command_snapshot("same-invocation", false)["target_agent_id"],
+        "first"
+    );
+}
+
+#[test]
 fn pending_count_is_scoped_to_the_current_agent_bindings() {
     use crate::desktop_domain::state::{DesktopEngine, NewCommand};
 

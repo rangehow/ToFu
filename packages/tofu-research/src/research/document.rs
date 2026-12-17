@@ -1547,8 +1547,26 @@ pub fn outline_errors(outline: &Value) -> Vec<String> {
     errors
 }
 
-/// Dossier gate: every fact carries text and a source reference; numbers in
-/// fact text trace to that named source's text (when supplied).
+/// Evidence and claims are plain text. Match numeral tokens including signs,
+/// scales and percent units exactly. LaTeX layout exemptions, rounding and
+/// inferred statistics belong only to the subsequent typesetting gate.
+fn claim_numerals(text: &str) -> impl Iterator<Item = &str> {
+    static NUMERAL: OnceLock<Regex> = OnceLock::new();
+    NUMERAL
+        .get_or_init(|| {
+            Regex::new(
+        r"[+−-]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+−-]?[0-9]+)?(?:[kKMB]|%|％)?"
+    ).expect("static scientific numeral pattern")
+        })
+        .find_iter(text)
+        .map(|m| m.as_str())
+}
+
+fn nonblank<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+    row[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Only literal source spans enter the dossier. A bibliography is metadata.
 pub fn dossier_errors(
     facts: &Value,
     sources: &std::collections::HashMap<String, String>,
@@ -1560,25 +1578,101 @@ pub fn dossier_errors(
     if rows.is_empty() {
         errors.push("dossier has no facts".to_string());
     }
+    let mut ids = HashSet::new();
+    let numerals: BTreeMap<_, HashSet<_>> = sources
+        .iter()
+        .map(|(name, text)| (name.as_str(), claim_numerals(text).collect()))
+        .collect();
     for (index, fact) in rows.iter().enumerate() {
-        let text = fact["text"].as_str().unwrap_or("");
-        let source = fact["source"].as_str().unwrap_or("");
-        if text.trim().is_empty() {
+        if !nonblank(fact, "id").is_some_and(|id| ids.insert(id)) {
+            errors.push(format!("fact {index} needs a unique nonempty id"));
+        }
+        let Some(text) = nonblank(fact, "text") else {
             errors.push(format!("fact {index} has no text"));
-        }
-        if source.trim().is_empty() {
-            errors.push(format!("fact {index} has no source"));
             continue;
-        }
-        if let Some(source_text) = sources.get(source) {
-            for unsourced in unsourced_numbers(text, std::slice::from_ref(source_text)) {
-                errors.push(format!(
-                    "fact {index} number {unsourced} not in source {source}"
-                ));
-            }
+        };
+        let source = fact["source"].as_str().unwrap_or("");
+        if !matches!(source, "results" | "survey")
+            || !sources.get(source).is_some_and(|s| s.contains(text))
+        {
+            errors.push(format!("fact {index} must quote a contiguous span of results or survey from its named source"));
+        } else if claim_numerals(text).any(|n| !numerals[source].contains(n)) {
+            errors.push(format!(
+                "fact {index} has a partial number or unit in {source}"
+            ));
         }
     }
     errors
+}
+
+/// Bind only to previously checked dossier results. Keep proposed experiments
+/// distinct so that future work never becomes input to the findings table.
+pub fn ground_claims(facts: &Value, claims: &Value) -> Value {
+    let mut results = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut findings = Vec::new();
+    let mut requests = Vec::new();
+    for fact in facts.as_array().into_iter().flatten() {
+        if fact["source"] == "results" {
+            if let (Some(id), Some(text)) = (nonblank(fact, "id"), nonblank(fact, "text")) {
+                if results.insert(id, text).is_some() {
+                    errors.push(format!("ambiguous result id {id}"));
+                }
+            }
+        }
+    }
+    for (index, row) in claims.as_array().into_iter().flatten().enumerate() {
+        let Some(claim) = nonblank(row, "claim") else {
+            errors.push(format!("row {index} has no claim"));
+            continue;
+        };
+        match row["strength"].as_str() {
+            Some("strong" | "moderate") => {
+                let mut seen = HashSet::new();
+                let spans: Option<Vec<_>> = row["fact_ids"].as_array().and_then(|ids| {
+                    ids.iter()
+                        .map(|id| {
+                            let id = id.as_str()?;
+                            if !seen.insert(id) {
+                                return None;
+                            }
+                            results.get(id).copied()
+                        })
+                        .collect()
+                });
+                let Some(spans) = spans.filter(|v| !v.is_empty()) else {
+                    errors.push(format!("row {index} needs distinct fact_ids from results"));
+                    continue;
+                };
+                let evidence = spans.join("\n");
+                let tokens: HashSet<_> = claim_numerals(&evidence).collect();
+                if let Some(n) = claim_numerals(claim).find(|n| !tokens.contains(n)) {
+                    errors.push(format!("row {index} number {n} absent from linked results"));
+                    continue;
+                }
+                findings.push(json!({"claim":claim,"strength":row["strength"],"fact_ids":row["fact_ids"],"evidence":evidence}));
+            }
+            Some("none" | "weak") => {
+                let exp = &row["experiment"];
+                if let (Some(comparison), Some(metric), Some(falsifier)) = (
+                    nonblank(exp, "comparison"),
+                    nonblank(exp, "metric"),
+                    nonblank(exp, "falsifier"),
+                ) {
+                    requests.push(json!({"claim":claim,"comparison":comparison,"metric":metric,"falsifier":falsifier}));
+                } else {
+                    errors.push(format!(
+                        "row {index} needs an experiment with comparison, metric and falsifier"
+                    ));
+                }
+            }
+            _ => errors.push(format!("row {index} needs an evidence strength")),
+        }
+    }
+    if findings.is_empty() {
+        errors.push("no supported result, including negative or null findings".to_owned());
+    }
+    json!({"claims":findings,"experiment_requests":requests,"errors":errors})
 }
 
 /// Lexicographic badness for monotonic revision:
@@ -1883,6 +1977,53 @@ pub fn parse_xy_csv(text: &str) -> Vec<(String, f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn evidence_uses_only_linked_results_and_routes_gaps_to_experiments() {
+        let facts = json!([
+            {"id":"main","source":"results","text":"Held-out accuracy fell from 86.71 to 81.32."},
+            {"id":"other","source":"survey","text":"Earlier work reports 97.54."}
+        ]);
+        let finding =
+            json!({"claim":"Accuracy fell to 81.32.","fact_ids":["main"],"strength":"strong"});
+        let gap = json!({"claim":"Generalizes to other domains","strength":"none","fact_ids":[],"experiment":{"comparison":"new method vs frozen baseline","metric":"accuracy","falsifier":"no gain under matched budgets"}});
+        let audit = ground_claims(&facts, &json!([finding, gap]));
+        assert_eq!(audit["errors"], json!([]), "{audit}");
+        assert_eq!(audit["claims"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["claims"][0]["evidence"], facts[0]["text"]);
+        assert_eq!(audit["experiment_requests"][0]["claim"], gap["claim"]);
+        for invalid in [
+            json!({"strength":"strong"}),
+            json!({"claim":"Result","strength":"moderate","fact_ids":["missing"]}),
+            json!({"claim":"Claim 97.54","strength":"strong","fact_ids":["other"]}),
+            json!({"claim":"Claim 97.54","strength":"strong","fact_ids":["main"]}),
+            json!({"claim":"Claim","strength":"weak","fact_ids":[]}),
+        ] {
+            let bad = ground_claims(&facts, &json!([finding, invalid]));
+            assert!(!bad["errors"].as_array().unwrap().is_empty(), "{invalid}");
+        }
+        assert!(!ground_claims(&facts, &json!([gap]))["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dossier_refuses_fictional_sources_duplicate_ids_and_out_of_context_numbers() {
+        let facts = json!([{"id":"f","source":"results","text":"Accuracy 88.72"}]);
+        let sources = std::collections::HashMap::from([(
+            "results".into(),
+            "Run A: Accuracy 88.72. Run B: Recall 97.36.".into(),
+        )]);
+        assert_eq!(dossier_errors(&facts, &sources), Vec::<String>::new());
+        for bad in [
+            json!([{"id":"f","source":"imaginary","text":"Accuracy 97.36"}]),
+            json!([facts[0], facts[0]]),
+            json!([{"id":"f","source":"results","text":"Accuracy 97.36"}]),
+            json!([{"source":"results","text":"Accuracy 88.72"}]),
+        ] {
+            assert!(!dossier_errors(&bad, &sources).is_empty(), "{bad}");
+        }
+    }
     use serde_json::json;
 
     #[test]

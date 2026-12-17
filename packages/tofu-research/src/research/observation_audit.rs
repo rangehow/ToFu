@@ -9,7 +9,7 @@ use crate::json_util::{
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const AUDIT_VERSION: i64 = 7;
+pub const AUDIT_VERSION: i64 = 8;
 pub const FORMAT: &str = "tofu.scientific-observations/v1";
 pub const IDENTIFIED_FORMAT: &str = "tofu.scientific-observations/v2";
 pub const CHECKS: [&str; 4] = [

@@ -6,6 +6,12 @@ struct FakeDesktop {
     size: (i32, i32),
     pointer: (i32, i32),
     events: Vec<String>,
+    pixels: Option<RgbImage>,
+    captures: usize,
+    fail_key: Option<(Key, bool)>,
+    fail_after_input: bool,
+    flushed: bool,
+    stop_on_char: Option<crate::util::Stop>,
 }
 
 impl FakeDesktop {
@@ -14,6 +20,22 @@ impl FakeDesktop {
             size: (1920, 1080),
             pointer: (100, 100),
             events: Vec::new(),
+            pixels: None,
+            captures: 0,
+            fail_key: None,
+            fail_after_input: false,
+            flushed: false,
+            stop_on_char: None,
+        }
+    }
+
+    fn small() -> Self {
+        Self {
+            size: (100, 80),
+            pointer: (5, 7),
+            // A display with two physical pixels per logical point.
+            pixels: Some(RgbImage::new(200, 160)),
+            ..Self::new()
         }
     }
 }
@@ -23,6 +45,13 @@ impl Desktop for FakeDesktop {
         Ok(self.size)
     }
     fn capture(&mut self) -> Result<RgbImage, String> {
+        self.captures += 1;
+        if self.fail_after_input && self.flushed {
+            return Err("display disappeared".into());
+        }
+        if let Some(img) = &self.pixels {
+            return Ok(img.clone());
+        }
         let mut img = RgbImage::from_pixel(
             self.size.0 as u32,
             self.size.1 as u32,
@@ -63,13 +92,177 @@ impl Desktop for FakeDesktop {
     fn key(&mut self, key: &Key, down: bool) -> Result<(), String> {
         self.events
             .push(format!("{key:?} {}", if down { "down" } else { "up" }));
+        if self.fail_key == Some((*key, down)) {
+            return Err("key event failed".into());
+        }
         Ok(())
     }
     fn type_char(&mut self, c: char) -> Result<(), String> {
         self.events.push(format!("type {c}"));
+        if let Some(stop) = &self.stop_on_char {
+            stop.set();
+        }
         Ok(())
     }
     fn sleep(&mut self, _duration: Duration) {}
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.flushed = true;
+        Ok(())
+    }
+}
+
+fn observe(desktop: &mut FakeDesktop) -> Value {
+    step::execute(desktop, &json!({"action":"observe"})).unwrap()
+}
+
+#[test]
+fn desktop_step_observe_click_and_immediate_observation_share_display_geometry() {
+    let mut desktop = FakeDesktop::small();
+    let first = observe(&mut desktop);
+    assert_eq!(first["applied"], false);
+    assert_eq!(first["stale"], false);
+    assert_eq!(first["action"], "observe");
+    assert_eq!(first["frame_id"].as_str().unwrap().len(), 64);
+    assert_eq!(first["width"], 200);
+    assert_eq!(first["height"], 160);
+    assert_eq!(first["format"], "jpeg");
+    assert!(first["base64"].is_string());
+    assert!(desktop.events.is_empty());
+    let clicked = step::execute(
+        &mut desktop,
+        &json!({
+            "action":"click", "frame_id":first["frame_id"], "x":120, "y":159
+        }),
+    )
+    .unwrap();
+    assert!(desktop.flushed);
+    assert_eq!(desktop.events, ["move 60,79", "Left down", "Left up"]);
+    assert_eq!(clicked["action"], "click");
+    assert_eq!(clicked["applied"], true);
+    assert_eq!(clicked["stale"], false);
+    assert_ne!(clicked["frame_id"], first["frame_id"]);
+    assert_eq!(desktop.captures, 3);
+    assert_eq!(clicked["frame_id"], observe(&mut desktop)["frame_id"]);
+}
+
+#[test]
+fn desktop_step_stale_frame_returns_the_current_capture_without_input() {
+    for change in ["pixel", "pointer", "geometry"] {
+        let mut desktop = FakeDesktop::small();
+        let first = observe(&mut desktop);
+        match change {
+            "pixel" => desktop
+                .pixels
+                .as_mut()
+                .unwrap()
+                .put_pixel(0, 0, image::Rgb([0, 0, 1])),
+            "pointer" => desktop.pointer.1 += 1,
+            _ => desktop.size.0 += 1,
+        }
+        let result = step::execute(
+            &mut desktop,
+            &json!({
+                "action":"type", "text":"private", "frame_id":first["frame_id"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["applied"], false);
+        assert_eq!(result["stale"], true);
+        assert!(!result.to_string().contains("private"));
+        assert_ne!(result["frame_id"], first["frame_id"]);
+        assert!(desktop.events.is_empty());
+        assert_eq!(desktop.captures, 2);
+        assert_eq!(result["frame_id"], observe(&mut desktop)["frame_id"]);
+    }
+}
+
+#[test]
+fn desktop_step_refuses_invalid_requests_and_corner_abort_before_injecting() {
+    let mut desktop = FakeDesktop::small();
+    let first = observe(&mut desktop);
+    for mut args in [
+        json!({"action":"click","x":0}),
+        json!({"action":"click","x":0,"y":0,"scale":1}),
+        json!({"action":"click","x":0,"y":0,"button":3}),
+        json!({"action":"doubleclick","x":200,"y":10}),
+        json!({"action":"moveto","x":2,"y":-1}),
+        json!({"action":"drag","x1":20,"y1":0,"x2":12,"y2":160}),
+        json!({"action":"scroll","x":0,"y":0,"amount":32768}),
+        json!({"action":"scroll","x":0,"y":0,"amount":0}),
+        json!({"action":"type","text":""}),
+        json!({"action":"hotkey","keys":[]}),
+        json!({"action":"hotkey","keys":["ctrl","bogus"]}),
+        json!({"action":"observe"}),
+        json!({"action":"locate"}),
+    ] {
+        args["frame_id"] = first["frame_id"].clone();
+        assert!(step::execute(&mut desktop, &args).is_err(), "{args}");
+    }
+    for args in [
+        json!({"action":"click","x":0,"y":0}),
+        json!({"action":"type","text":"hi","frame_id":"bad"}),
+    ] {
+        assert!(step::execute(&mut desktop, &args).is_err());
+    }
+    desktop.pointer = (0, 0);
+    let corner = observe(&mut desktop);
+    let error = step::execute(
+        &mut desktop,
+        &json!({"action":"click","x":10,"y":5,"frame_id":corner["frame_id"]}),
+    )
+    .unwrap_err();
+    assert!(error.contains(FAIL_SAFE));
+    assert!(desktop.events.is_empty());
+}
+
+#[test]
+fn desktop_step_rechecks_local_control_while_typing_and_before_returning_pixels() {
+    let mut desktop = FakeDesktop::small();
+    let first = observe(&mut desktop);
+    let request = json!({"action":"type", "text":"don't continue", "frame_id":first["frame_id"]});
+    let stop = crate::util::Stop::new();
+    desktop.stop_on_char = Some(stop.clone());
+    let result = step::execute_guarded(&mut desktop, &request, &|| !stop.is_set());
+    assert!(result.unwrap_err().contains("partial"));
+    assert_eq!(desktop.events, ["type d"]);
+    assert!(desktop.flushed);
+    let active = std::cell::Cell::new(true);
+    let err = step::execute_guarded(&mut desktop, &json!({"action":"observe"}), &|| {
+        active.replace(false)
+    })
+    .unwrap_err();
+    assert!(err.contains("permission_denied"));
+}
+
+#[test]
+fn desktop_step_never_hides_partial_input_on_capture_or_key_failure() {
+    let mut desktop = FakeDesktop::small();
+    let first = observe(&mut desktop);
+    desktop.fail_after_input = true;
+    let err = step::execute(
+        &mut desktop,
+        &json!({
+            "action":"type", "text":"你好", "frame_id":first["frame_id"]
+        }),
+    )
+    .unwrap_err();
+    assert!(err.contains("applied"), "{err}");
+    assert_eq!(desktop.events, ["type 你", "type 好"]);
+    for down in [true, false] {
+        let mut desktop = FakeDesktop::small();
+        desktop.fail_key = Some((keys::parse("t").unwrap(), down));
+        let err = step::execute(
+            &mut desktop,
+            &json!({
+                "action":"hotkey", "keys":["ctrl","t"], "frame_id":first["frame_id"]
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("partial"), "{err}");
+        assert_eq!(desktop.events.last().unwrap(), "Named(Ctrl) up");
+        assert!(desktop.flushed);
+    }
 }
 
 fn act(desktop: &mut FakeDesktop, params: Value) -> Value {

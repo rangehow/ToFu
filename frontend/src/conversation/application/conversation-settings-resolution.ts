@@ -25,6 +25,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly codeExecEnabled?: unknown;
   readonly browserEnabled?: unknown;
   readonly desktopEnabled?: unknown;
+  readonly desktopControlEnabled?: unknown;
   readonly memoryEnabled?: unknown;
   readonly schedulerEnabled?: unknown;
   readonly autopilotEnabled?: unknown;
@@ -129,6 +130,7 @@ export function buildConversationSettingsSnapshot(
     codeExecEnabled: source.codeExecEnabled,
     browserEnabled: source.browserEnabled,
     desktopEnabled: source.desktopEnabled,
+    desktopControlEnabled: source.desktopControlEnabled,
     memoryEnabled: source.memoryEnabled,
     schedulerEnabled: source.schedulerEnabled,
     autopilotEnabled: source.autopilotEnabled,
@@ -211,17 +213,23 @@ export function createConversationSettingsResolution(
     conversationId: string,
     inputs: ConversationSettingsInputs,
   ): Promise<ConversationSettingsResponse> => {
+    // Only a deliberate consent change can write desktop access. A delayed
+    // toolbar save in another tab must never undo a revocation.
+    const settings = { ...inputs.conv_settings };
+    delete settings.desktopEnabled;
+    delete settings.desktopControlEnabled;
+    const ordinary = { ...inputs, conv_settings: settings };
     if (resolvedWriteSupported) {
       const response = await ports.patchResolvedSettings(
-        conversationId, inputs,
+        conversationId, ordinary,
       );
       if (response.ok || response.status !== 404) return response;
       resolvedWriteSupported = false;
     }
-    return ports.patchSettings(
-      conversationId,
-      await resolveSettings(inputs),
-    );
+    const resolved = await resolveSettings(ordinary);
+    delete resolved.desktopEnabled;
+    delete resolved.desktopControlEnabled;
+    return ports.patchSettings(conversationId, resolved);
   };
 
   return Object.freeze({

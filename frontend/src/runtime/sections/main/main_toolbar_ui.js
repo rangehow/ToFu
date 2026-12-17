@@ -644,7 +644,40 @@ document.addEventListener("click", e => {
   if (!e.target.closest(".toolbar-submenu")) _closeToolbarSubmenus();
 });
 
+// Remove this adapter with retained composer actions. The typed control owns
+// consent and the settings PATCH, while the catalog owns the selected shell.
+const desktopControl = createDesktopControl({
+  document, current: () => getActiveConv(), t: (key) => t(key),
+  checkpoint: () => _projectConversationNavigation.checkpoint(),
+  eligible: () => !isBootSendBlocked() && !imageGenMode && !activeFlow
+    && resolveAgentMode(planMode, autopilotEnabled, delegateMode) === 'standard'
+    && !runtimeScope.isCoordinatorConversation?.(activeConvId)
+    && !(_agentInteractionChangeBlocked() || (activeConvId && !getActiveConv()))
+    && !_composerSubmissionGate.isPending(activeConvId || _NEW_CONVERSATION_SUBMISSION_LANE),
+  confirm: () => showConfirm(t('toolbar.desktopConfirm'), { okText: t('toolbar.desktopAllow') }),
+  create: () => Api.conversations.createEmptyChat(),
+  adopt: (id) => {
+    const conv = getConvById(id) || _newCatalogShell({ id, title: 'New Chat' });
+    Object.assign(conv, _conversationProjectController.captureDraftIdentity());
+    if (!getConvById(id)) conversations.unshift(conv);
+    activeConvId = id;
+    try { sessionStorage.setItem('tofu_activeConvId', id); } catch (_) {}
+    captureActiveConversationSettings();
+    renderConversationList();
+    return conv;
+  },
+  patch: (id, updates) => Api.conversations.patchSettings(id, updates),
+  warn: () => showToast(t('toolbar.desktopFailed'), 'error'),
+  changed: () => updateSubmenuCounts(),
+});
+function toggleDesktopControl() {
+  _closeToolbarSubmenus();
+  closeMobileSheet();
+  return desktopControl.toggle();
+}
+
 function updateSubmenuCounts() {
+  desktopControl.paint();
   /* Track whether any count pill's VISIBILITY flipped (display:none ↔
    * inline-block).  That pill is the only thing here that changes the
    * toolbar's natural content width — when it appears, the box must be
@@ -669,7 +702,7 @@ function updateSubmenuCounts() {
   // (Scheduler, Swarm and Browser are default tools — no toggles — so they
   // don't count.)
   const extrasCount = (autoTranslate ? 1 : 0) + (humanGuidanceEnabled ? 1 : 0)
-    + (imageGenEnabled ? 1 : 0);
+    + (imageGenEnabled ? 1 : 0) + (desktopControl.granted(getActiveConv()) ? 1 : 0);
   _setCount(document.getElementById("submenuExtrasCount"), extrasCount);
   const extrasTrigger = document.querySelector("#submenuExtras .submenu-trigger");
   if (extrasTrigger) extrasTrigger.classList.toggle("has-active", extrasCount > 0);

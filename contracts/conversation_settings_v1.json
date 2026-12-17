@@ -29,6 +29,7 @@
     "codeExecEnabled": {"author": "composer", "adopt": true, "cache": true},
     "browserEnabled": {"author": "composer", "adopt": true, "cache": true},
     "desktopEnabled": {"author": "composer", "adopt": true, "cache": true},
+    "desktopControlEnabled": {"author": "composer", "adopt": true, "cache": true, "clearWhenAbsent": true},
     "memoryEnabled": {"author": "composer", "adopt": true, "cache": true},
     "schedulerEnabled": {"author": "composer", "adopt": true, "cache": true},
     "autopilotEnabled": {"author": "composer", "adopt": true, "cache": true},

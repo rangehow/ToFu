@@ -12,13 +12,9 @@ import {
   renderLibraryPdfQuickNav,
   renderProjectFastReadGuide,
 } from './fast-read-guide';
-import { getActiveProjectManuscript, getActiveProjectPaper } from './project-bridge';
-import {
-  buildManuscriptContextText,
-  type PaperManuscriptOverview,
-  type PaperProjectOverview,
-} from './project-overview-client';
-import { formatManuscriptDisplay } from './project-paper-presenter';
+import { cancelProjectPaperRefresh, getActiveProjectManuscript } from './project-bridge';
+import { bindProjectManuscript } from './library';
+import type { PaperManuscriptOverview } from './project-overview-client';
 
 type State = Record<string, any>;
 const state = (): State => featureRegistry as unknown as State;
@@ -91,30 +87,20 @@ export function renderPaperWorkbench(failed = false): void {
   const shared = state(); const view = shared._reportView?.('report');
   const hasSource = Boolean(shared._paperHash || shared._paperParsedText || shared._paperPdfUrl);
   const fragment = document.createDocumentFragment();
-  const applyProjectManuscriptToViewer = (ms: PaperManuscriptOverview) => {
-    const projName = getActiveProjectPaper()?.overview.project_name || '';
-    const display = formatManuscriptDisplay(ms, projName);
-    shared._paperFileName = display.title;
-    shared._paperPdfUrl = ms.pdf_url || '';
-    shared._paperPdfFilename = ms.pdf_rel_path || '';
-    shared._paperTotalPages = ms.page_count || 0;
-    shared._paperParsedText = buildManuscriptContextText(ms);
-    shared._updatePaperTitles?.();
-    shared._renderPaperLibrary?.();
-    if (ms.pdf_url) void shared._loadPaperPdf?.(ms.pdf_url);
-    else shared._showProjectSourceOnlyLanding?.(ms);
+  const applyProjectManuscriptToViewer = (ms: PaperManuscriptOverview | null) => {
+    generation += 1;
+    bindProjectManuscript(ms);
+    if (ms?.pdf_url) void shared._loadPaperPdf?.(ms.pdf_url);
+    else if (ms) shared._showProjectSourceOnlyLanding?.(ms);
+    else shared._showPaperLanding?.();
     renderPaperWorkbench();
   };
   const projectRendered = renderProjectFastReadGuide(fragment, {
-    onRerender: () => renderPaperWorkbench(failed),
-    onSwitchManuscript: ms => applyProjectManuscriptToViewer(ms),
-    onRefreshed: (ov: PaperProjectOverview) => {
-      const next = getActiveProjectManuscript()
-        ?? ov.manuscripts.find(m => m.id === ov.primary_manuscript_id)
-        ?? ov.manuscripts[0];
-      if (next) applyProjectManuscriptToViewer(next);
-      else renderPaperWorkbench();
+    onRerender: () => {
+      if (shared.paperMode && shared._paperActiveTab === 'overview') renderPaperWorkbench(failed);
     },
+    onSwitchManuscript: applyProjectManuscriptToViewer,
+    onRefreshed: () => applyProjectManuscriptToViewer(getActiveProjectManuscript()),
   });
 
   const overviewTabBtn = tabs?.el.querySelector<HTMLElement>('[role="tab"][data-paper-tab="overview"]');
@@ -303,5 +289,6 @@ export async function openPaperWorkbench(load: () => Promise<void>): Promise<voi
 
 export function leavePaperWorkbench(): void {
   generation += 1;
+  cancelProjectPaperRefresh();
   disposeProjectFastReadGuide();
 }

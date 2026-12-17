@@ -40,6 +40,26 @@ Object.defineProperties(runtimeScope, {
     get: () => _paperHash,
     set: (value) => { _paperHash = String(value || ''); },
   },
+  _paperReviewVenue: {
+    configurable: true,
+    get: () => _paperReviewVenue,
+    set: (value) => { _paperReviewVenue = String(value || ''); },
+  },
+  _paperPdfFilename: {
+    configurable: true,
+    get: () => _paperPdfFilename,
+    set: (value) => { _paperPdfFilename = String(value || ''); },
+  },
+  _paperImages: {
+    configurable: true,
+    get: () => _paperImages,
+    set: (value) => { _paperImages = Array.isArray(value) ? value : []; },
+  },
+  _paperArxivId: {
+    configurable: true,
+    get: () => _paperArxivId,
+    set: (value) => { _paperArxivId = String(value || ''); },
+  },
   _paperFileName: {
     configurable: true,
     get: () => _paperFileName,
@@ -67,7 +87,6 @@ var _paperQAHistory = [];
 var _paperLoading = false;
 var _paperQAStreaming = false;
 var _paperQAAbort = null;
-var _paperQAAbortRequested = false;  // set by the Stop button to break the QA poll loop
 var _paperReportModel = '';  // user-selected model for report generation
 var _paperImages = [];  // [{url, caption, page, source, width, height}] — for embedding in report
 var _paperPdfFilename = '';  // server-side PDF filename — handed back from /api/paper/upload and /api/paper/fetch-arxiv-stream
@@ -629,7 +648,9 @@ async function _ensurePaperText() {
   if (!fname) return false;
   try {
     debugLog('[Paper] Re-parsing PDF to recover text…', 'info');
+    var selection = runtimeScope._getPaperSelectionRevision?.();
     var data = await Api.paper.reparse(fname);
+    if (selection !== runtimeScope._getPaperSelectionRevision?.()) return false;
     if (!data || !data.ok || !data.text) {
       debugLog('[Paper] Re-parse failed: ' + (data.error || 'empty text'), 'warning');
       return false;

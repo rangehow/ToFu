@@ -41,7 +41,11 @@ Turn vocabulary is generated from `contracts/events_v1.json` and
    model dispatch, and at settlement.
 4. `tofu-core-rs::engine::session` runs provider rounds and tool rounds. Tool
    effects carry intents; settlement publishes the canonical result after the
-   effect owner accepts it.
+   effect owner accepts it. A Stop during approval suppresses later approval
+   prompts and intent commits. The engine checks Stop before dispatching
+   each wave, including the first, and again at handler entry. Unstarted
+   calls settle as `not_started` in declaration order. Interrupted writes
+   that already entered retain their uncertain outcome.
 5. The terminal path writes Turn settlement, task events and artifact
    projections through the shared durable store, then releases the live task
    control plane.
@@ -96,6 +100,19 @@ live `run_command` to the background uses `tofu-server`'s command registry
 claim the process, the accepted transfer returns a background command id, and
 the process remains under server shutdown supervision. A composition without
 that registry returns a typed refusal; it never fabricates a background id.
+
+## Reading command logs
+
+Spilled experiments can run past the byte budget of a single tool response.
+For local `read_file` and `read_files` ranges, `tools/fs_ops.rs` opens one
+confined descriptor, skips earlier lines in a buffered stream and bounds
+the selected page by the existing byte and line limits. The descriptor's
+initial length bounds the scan even while a command appends output.
+An unfinished line stays available on the next page. A single oversized
+record gets an explicit incomplete-line notice. Registered workspaces
+expose a file prefix, so the reader reports unavailable ranges and only
+states a line total when it has reached EOF. Reading a fixed prefix for
+every local range would make the rest of a log unreachable.
 
 ## Persistence discipline
 

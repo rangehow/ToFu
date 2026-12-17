@@ -14,8 +14,9 @@ use tofu_contracts::research_document as doc_contract;
 pub(in crate::engine) fn specification() -> Value {
     json!({"type":"function","function":{
         "name":"research_document",
-        "description":"Run the fixed native paper pipeline (intake -> dossier -> evidence -> novelty -> outline -> draft -> critique -> monotonic revise -> render -> blind A/B -> deliver) for one accepted research idea. Requires the accepted idea object, survey text, experiment results text, verified references.bib content, a page limit, and a judge_model different from the calling (writer) model. Returns a task_id; progress is polled from the record. Delivery is refused when any gate fails (unsourced numbers, unresolved citations, page limit, or the final draft does not beat the first draft in both blind orders).",
+        "description":"Start a paper from title, direction, accepted idea, survey_md, sources_text (experiment results), verified references_bib, page_limit and judge_model distinct from the writer. Or supply only a returned task_id to read progress, evidence, missing experiments and delivery. Treat proposed experiments as untested. Inspect gate failures before starting a corrected run.",
         "parameters":{"type":"object","properties":{
+            "task_id":{"type":"string","description":"Only for checking an existing paper run. Omit every other parameter."},
             "title":{"type":"string"},"direction":{"type":"string"},
             "idea":{"type":"object"},"survey_md":{"type":"string"},
             "sources_text":{"type":"string"},"references_bib":{"type":"string"},
@@ -32,8 +33,22 @@ pub(in crate::engine) fn specification() -> Value {
             "writer_provider_id":{"type":"string"},
             "judge_provider_id":{"type":"string"},
             "judge_model":{"type":"string"}
-        },"required":["title","direction","idea","survey_md","sources_text","references_bib","page_limit","judge_model"],"additionalProperties":false}
+        },"required":[],"additionalProperties":false}
     }})
+}
+
+fn progress(record: &Value, owner: u64, task: &str) -> Option<Value> {
+    if record["task_id"] != task || record["owner_user_id"] != owner {
+        return None;
+    }
+    let artifacts = &record["artifacts"];
+    let stage = record["stage"].as_str()?;
+    Some(
+        json!({"ok":true,"task_id":task,"stage":stage,"status":record["status"],
+        "error":record["error"],"errors":artifacts[stage]["errors"],
+        "claims":artifacts["evidence"]["claims"],"experiment_requests":artifacts["evidence"]["experiment_requests"],
+        "delivery":artifacts["deliver"]["dir"]}),
+    )
 }
 
 pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -> ToolRun {
@@ -44,6 +59,29 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
         output: json!({"ok":false,"detail":reason}).to_string(),
         is_error: true,
     };
+    if let Some(task) = args.get("task_id") {
+        let Some(task) = task
+            .as_str()
+            .filter(|t| !t.is_empty() && args.as_object().is_some_and(|o| o.len() == 1))
+        else {
+            return error("Use only task_id to check progress".into());
+        };
+        let owner = ctx.owner_user_id;
+        let payload = json!({"namespace":doc_contract::NAMESPACE,"key":format!("{owner}:{task}"),"user_id":owner});
+        return match ctx
+            .client
+            .query("record.get", payload.as_object(), None, None)
+        {
+            Ok(row) => match progress(&row["value"], owner, task) {
+                Some(view) => ToolRun::Finished {
+                    output: view.to_string(),
+                    is_error: false,
+                },
+                None => error("Paper run unavailable".into()),
+            },
+            Err(e) => error(e.message),
+        };
+    }
     for field in [
         "title",
         "direction",
@@ -159,5 +197,26 @@ pub(super) fn produce(ctx: &StorageToolContext<'_>, model: &str, args: &Value) -
             "Research document enqueue failed: {}",
             storage_error.message
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_document_progress_exposes_open_experiments_only_to_the_owner() {
+        let record = json!({"task_id":"research-doc-id","owner_user_id":5,
+            "stage":"evidence","status":"stage_failed","brief":{"sources_text":"private"},
+            "artifacts":{"evidence":{"claims":[],"experiment_requests":[{"comparison":"matched control"}],"errors":["no supported result"]}}});
+        assert!(progress(&record, 4, "research-doc-id").is_none());
+        assert!(progress(&record, 5, "missing").is_none());
+        let view = progress(&record, 5, "research-doc-id").unwrap();
+        assert_eq!(
+            view["experiment_requests"][0]["comparison"],
+            "matched control"
+        );
+        assert_eq!(view["errors"][0], "no supported result");
+        assert!(!view.to_string().contains("private"));
     }
 }

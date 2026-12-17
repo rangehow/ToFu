@@ -241,6 +241,24 @@ describe('send workspace boundary', () => {
     expect(result.config).toMatchObject(expected);
     expect(result.settings).toMatchObject(expected);
   });
+  it('keeps explicit desktop consent out of both automatic write paths', async () => {
+    const source = { desktopEnabled: true, desktopControlEnabled: true, model: 'model' };
+    const service = createConversationSettingsResolution({
+      resolveConfig: async () => ({}),
+      resolveSettings: async () => ({ ...source }),
+      patchResolvedSettings: async (_, inputs) => {
+        expect(inputs.conv_settings).toEqual({ model: 'model' });
+        return { ok: false, status: 404 };
+      },
+      patchSettings: async (_, settings) => {
+        expect(settings).not.toHaveProperty('desktopEnabled');
+        expect(settings).not.toHaveProperty('desktopControlEnabled');
+        return { ok: true, status: 200 };
+      },
+    });
+    await service.persist('a', { conv_settings: source, overrides: {} });
+    expect(source.desktopControlEnabled).toBe(true);
+  });
   it('legacy resolved-settings fallback cannot persist ambient roots', async () => {
     const empty = { conv_settings: { projectPath: '' }, overrides: {} };
     let persisted: Record<string, unknown> | undefined;

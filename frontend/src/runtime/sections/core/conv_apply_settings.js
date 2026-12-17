@@ -41,6 +41,8 @@ function _applySettingsToConv(conv, settings, projection = 'partial') {
   ]) {
     if (settings[key] !== undefined) conv[key] = settings[key];
   }
+  if (projection === 'full' || settings.desktopControlEnabled !== undefined)
+    conv.desktopControlEnabled = settings.desktopControlEnabled ?? null;
   if (settings.planMode !== undefined) conv.planMode = settings.planMode === true;
   if (settings.delegateMode !== undefined) conv.delegateMode = settings.delegateMode === true;
   if (settings.disabledTools !== undefined) {

@@ -513,7 +513,14 @@ fn run_command_preserves_tail_spills_to_scratch_readable_by_read_file_and_format
 
     // 3. Oversized (> 512 KiB) output preserves the TAIL error line, spills complete stream to
     //    session scratch file, AND `read_file` can inspect earlier lines directly!
-    let big_cmd = "python3 -c \"print('HEAD_LINE_0001'); [print(f'mid-{i:06d}-' + 'x'*64) for i in range(9000)]; print('TAIL_COMPILER_ERROR_FINAL')\"";
+    let row = format!("{}\n", "x".repeat(64));
+    let rows = tofu_core_rs::engine::tools::fs_ops::HARD_READ_MAX_BYTES / row.len() + 1;
+    let log = format!(
+        "HEAD_LINE_0001\n{}TAIL_COMPILER_ERROR_FINAL\n",
+        row.repeat(rows)
+    );
+    std::fs::write(ws.join("experiment.log"), log).unwrap();
+    let big_cmd = "cat experiment.log";
     let big_run = port.run(
         &ToolCall {
             id: "c-big".into(),
@@ -571,6 +578,23 @@ fn run_command_preserves_tail_spills_to_scratch_readable_by_read_file_and_format
     assert!(
         spill_head.contains("HEAD_LINE_0001"),
         "spilled file must preserve full head output for read_file inspection: {spill_head}"
+    );
+    let read_tail = port.run(
+        &ToolCall {
+            id: "c-read-spill-tail".into(),
+            name: "read_file".into(),
+            arguments: json!({
+                "path": spill_file.to_string_lossy(),
+                "start_line": rows + 2,
+                "limit": 1,
+            })
+            .to_string(),
+        },
+        &cancel,
+    );
+    assert!(
+        matches!(&read_tail, ToolRun::Finished { output, is_error: false } if output.contains("TAIL_COMPILER_ERROR_FINAL")),
+        "read_file must reach the spilled tail beyond the prefix ceiling: {read_tail:?}"
     );
 
     let _ = std::fs::remove_dir_all(&ws);

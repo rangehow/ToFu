@@ -1547,3 +1547,14 @@ and validates every settlement with zero redundant settled-binding RPCs, saving
 not wall-clock or RSS evidence. Full reconciliation remains linear in owned
 history, with the same 16-row page and two-candidate bounds. No worker, cache,
 persistent record or execution authority is added.
+
+### Numeric receipt consistency at experiment settlement
+
+An outcome label could previously survive settlement even when the measured
+values contradicted it. The experiment record action now uses the same
+`ScientificReceiptReducer` as the decision gates. With a frozen numeric rule,
+a receipt containing measurements must pass the audit even if its outcome
+label is missing. Missing labels can no longer hide counterevidence behind
+another receipt. The run may have completed while the scientific conclusion
+remains inconclusive. A consistent refutation stays a refutation. Audit
+version 8 invalidates prior aggregate status under the existing replay rules.

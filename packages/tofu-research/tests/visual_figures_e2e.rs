@@ -895,6 +895,14 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     let fig_stacked = figures::render_stacked_bar_tex(&sample_stacked_bar());
     let fig_radar = figures::render_radar_chart_tex(&sample_radar_chart());
     let fig_case = figures::render_qualitative_case_tex(&sample_qualitative_case());
+    assert!(
+        fig_case.contains(r"\ifdim\linewidth<"),
+        "case must reflow to the actual column"
+    );
+    assert!(
+        fig_case.contains("qbase.south west"),
+        "stack the second answer under the first"
+    );
     let fig_composite = figures::render_composite_tex(&sample_composite_teaser()).unwrap();
     let algo_main = figures::render_algorithm_tex(&sample_algorithm());
     let takeaway_box = figures::render_takeaway_box_tex(&sample_takeaway_box());
@@ -1176,6 +1184,14 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
           \\begin{{figure}}[t]\n\
           \\centering\n\
           \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
+          \\input{{figures/fig_case.tex}}\n\
+          \\end{{adjustbox}}\n\
+          \\caption{{Qualitative 128K multi-hop error analysis. Hard eviction discards the quiet bridge clause at token 41K, whereas \\textsc{{SpecFold}} preserves its Gram subspace and retrieves Annex IX-b verbatim.}}\n\
+          \\label{{fig:case}}\n\
+          \\end{{figure}}\n\n\
+          \\begin{{figure}}[t]\n\
+          \\centering\n\
+          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
           \\input{{figures/fig_stacked.tex}}\n\
           \\end{{adjustbox}}\n\
           \\caption{{Per-token decode latency breakdown at 128K context. KV HBM transfer drops from 24.0~ms to 4.1~ms.}}\n\
@@ -1189,14 +1205,6 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
           \\caption{{Normalized six-axis capability profile across QA, Code, NIAH, Multi-Hop, Throughput, and Memory Efficiency.}}\n\
           \\label{{fig:radar}}\n\
           \\end{{figure}}\n\n\
-          \\begin{{figure*}}[t]\n\
-          \\centering\n\
-          \\begin{{adjustbox}}{{max width=\\linewidth}}\n\
-          \\input{{figures/fig_case.tex}}\n\
-          \\end{{adjustbox}}\n\
-          \\caption{{Qualitative 128K multi-hop error analysis. Hard eviction discards the quiet bridge clause at token 41K, whereas \\textsc{{SpecFold}} preserves its Gram subspace and retrieves Annex IX-b verbatim.}}\n\
-          \\label{{fig:case}}\n\
-          \\end{{figure*}}\n\n\
          \\section{{Conclusion}}\n\
          We introduced \\textsc{{SpecFold}}, a streaming spectral-folding operator that preserves the evicted key-value Gram matrix $\\mathbf{{K}}_e^\\top \\mathbf{{V}}_e$ with $\\mathcal{{O}}(d r)$ per-token cost. \
          Across LongBench-128K and RULER at a 12.5\\% KV memory budget, \\textsc{{SpecFold}} eliminates the 64K retrieval cliff (+18.7 points QA over SnapKV) while achieving $2.9\\times$ faster decoding than Full-KV attention.\n\n\

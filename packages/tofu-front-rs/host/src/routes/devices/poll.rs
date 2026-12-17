@@ -174,6 +174,7 @@ mod tests {
 
     struct PollStore {
         key: Mutex<&'static str>,
+        gui: std::sync::atomic::AtomicBool,
     }
 
     impl ApiStoragePort for PollStore {
@@ -182,18 +183,25 @@ mod tests {
             operation: &str,
             payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
-            assert_eq!(operation, "record.get");
             assert_eq!(payload["user_id"], 1);
+            if operation == "conversation.get" {
+                assert_eq!(payload["derive_messages"], false);
+                return Ok(json!({"metadata":{"settings":{
+                    "desktopEnabled":payload["conv_id"]!="off",
+                    "desktopControlEnabled":payload["conv_id"]!="legacy"
+                }}}));
+            }
+            assert_eq!(operation, "record.get");
             match payload["namespace"].as_str().unwrap() {
                 super::super::NODE_REGISTRY_NAMESPACE => Ok(json!({
                     "version": 1,
                     "value": {"version":1,"owner":1,"nodeId":"gpu-01","state":"active",
-                        "credentialId": *self.key.lock().unwrap(),"name":"GPU"}
+                        "credentialId": *self.key.lock().unwrap(),"name":"GPU","kind":"computer"}
                 })),
                 super::super::DEVICE_POLICY_NAMESPACE => {
                     let mut policy = super::super::empty_policy_record(1);
                     policy.get_mut("ceilings").unwrap()["gpu-01"] = json!({
-                        "write": false, "exec": true, "gui": false, "egress": false, "codex_login": false
+                        "write": false, "exec": true, "gui": self.gui.load(std::sync::atomic::Ordering::Relaxed), "egress": false, "codex_login": false
                     });
                     Ok(json!({"version":1,"value":policy}))
                 }
@@ -231,7 +239,8 @@ mod tests {
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
         let mut envelope = json!({
             "agent": {"agent_id":"gpu-01", "protocol_version":3, "execution_slots":0,
-                "protocol_features":{"resource_manifest":1}, "capabilities":{"exec":true,"codex_login":true},
+                "protocol_features":{"resource_manifest":1,"desktop_step":1},
+                "capabilities":{"exec":true,"codex_login":true,"gui":batches["gui"]==true},
                 "active_command_ids":batches["active"].as_array().cloned().unwrap_or_default()},
             "results": batches["results"].as_array().cloned().unwrap_or_default(),
             "streams": batches["streams"].as_array().cloned().unwrap_or_default(),
@@ -333,10 +342,124 @@ mod tests {
         assert_eq!(reply["commands"][0]["id"], "process-cmd");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn desktop_step_checks_consent_and_both_gui_gates_before_the_bound_poll() {
+        use std::{io, net::Shutdown, sync::atomic::Ordering, time::Duration};
+        use tofu_resource_fabric::network::relay_socket::{connect, request_desktop_step};
+
+        let store = Arc::new(PollStore {
+            key: Mutex::new("bridge-1"),
+            gui: false.into(),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let engine = &routes.desktop_commands.engine;
+        let dir = tempfile::tempdir().unwrap();
+        let _server =
+            crate::resource_egress::Listener::bind(dir.path(), 1, routes.clone(), |pid| {
+                pid == std::process::id()
+            })
+            .unwrap();
+        let ttl = Duration::from_secs_f64(crate::desktop_domain::config::command_ttl_s());
+        let start = |conv: &'static str, node: &'static str, action: Value| {
+            let mut client = connect(dir.path(), ttl).unwrap();
+            let cancel = client.try_clone().unwrap();
+            let call = tokio::task::spawn_blocking(move || {
+                request_desktop_step(&mut client, 1, conv, "attempt:call", node, &action)
+            });
+            (call, cancel)
+        };
+        let enabled = json!({"gui":true});
+        let observe = json!({"action":"observe"});
+        let denied = |conv, node, action| {
+            let (call, _) = start(conv, node, action);
+            async move {
+                assert_eq!(
+                    call.await.unwrap().unwrap_err().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(engine.pending_commands_count(), 0);
+            }
+        };
+        poll(&routes, "bridge-1", "", enabled.clone()).await;
+        denied("chat", "gpu-01", observe.clone()).await; // Home ceiling
+        store.gui.store(true, Ordering::Relaxed);
+        poll(&routes, "bridge-1", "", json!({})).await;
+        denied("chat", "gpu-01", observe.clone()).await; // device switch
+        poll(&routes, "bridge-1", "", enabled.clone()).await;
+        denied("off", "gpu-01", observe.clone()).await;
+        denied("legacy", "gpu-01", observe.clone()).await;
+        denied("worker-1", "gpu-01", observe.clone()).await;
+        denied("chat", "other", observe.clone()).await;
+        denied("chat", "gpu-01", json!({"action":"click","x":1,"y":2})).await;
+        *store.key.lock().unwrap() = "bridge-2";
+        denied("chat", "gpu-01", observe.clone()).await;
+        *store.key.lock().unwrap() = "bridge-1";
+
+        let await_pending = |count| async move {
+            tokio::time::timeout(ttl, async {
+                while engine.pending_commands_count() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let (call, cancel) = start("chat", "gpu-01", observe.clone());
+        await_pending(1).await;
+        cancel.shutdown(Shutdown::Both).unwrap();
+        assert!(call.await.unwrap().is_err());
+        await_pending(0).await;
+        assert_eq!(
+            poll(&routes, "bridge-1", "", enabled.clone()).await["commands"],
+            json!([])
+        );
+
+        let (call, _) = start("chat", "gpu-01", observe.clone());
+        await_pending(1).await;
+        routes
+            .desktop_commands
+            .revoke_desktop_steps(1, "another-chat");
+        assert_eq!(engine.pending_commands_count(), 1);
+        routes.desktop_commands.revoke_desktop_steps(1, "chat");
+        assert_eq!(
+            call.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            poll(&routes, "bridge-1", "", enabled.clone()).await["commands"],
+            json!([])
+        );
+
+        let (call, _) = start("chat", "gpu-01", observe.clone());
+        await_pending(1).await;
+        assert_eq!(
+            poll(&routes, "bridge-1", "other", enabled.clone()).await["commands"],
+            json!([])
+        );
+        let pickup = poll(&routes, "bridge-1", "", enabled).await;
+        let command = &pickup["commands"][0];
+        assert_eq!(command["type"], "desktop_step");
+        assert_eq!(command["home_tiers"]["gui"], true);
+        assert_eq!(command["target_agent_id"], "gpu-01");
+        assert_eq!(command["params"], observe);
+        let result = json!({"frame_id":"a".repeat(64),"applied":false,"stale":false});
+        poll(
+            &routes,
+            "bridge-1",
+            "",
+            json!({"gui":true,"results":[{"id":command["id"],"result":result}]}),
+        )
+        .await;
+        assert_eq!(call.await.unwrap().unwrap(), result);
+        assert_eq!(engine.pending_commands_count(), 0);
+    }
+
     #[tokio::test]
     async fn http_poll_replays_and_settles_only_the_bound_desktop() {
         let store = Arc::new(PollStore {
             key: Mutex::new("bridge-1"),
+            gui: false.into(),
         });
         let routes = NativeRoutes::with_store(store.clone());
         let binding = CommandBinding::new(1, "tenant-1", "gpu-01", "bridge-1");

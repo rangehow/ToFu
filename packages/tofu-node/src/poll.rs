@@ -285,6 +285,24 @@ fn repair_route(current: &str, candidates: &[String]) -> Option<String> {
     None
 }
 
+fn transport_result(cmd_type: &str, result: Value) -> Value {
+    let encoded = serde_json::to_string(&result).unwrap_or_default();
+    if encoded.len() <= RESULT_TRANSPORT_BYTES {
+        return result;
+    }
+    if cmd_type == "desktop_step" {
+        // A truncated frame cannot be observed. Never expose partial pixels
+        // or encourage the caller to retry input just to recover a screenshot.
+        let status = match result["applied"].as_bool() {
+            Some(true) => "input applied",
+            Some(false) => "no input",
+            None => "input status unknown",
+        };
+        return json!({"error":format!("Desktop step: {status}. Observation too large for transport. Do not replay. Observe again.")});
+    }
+    json!({"error": "Result too large for transport", "partial": crate::util::truncate_chars(&encoded, 100_000)})
+}
+
 struct Executor {
     runtime: RuntimeState,
     journal: Arc<CallJournal>,
@@ -338,6 +356,12 @@ impl Executor {
         if let Some(recorded) = self.journal.begin(&cmd_id, &cmd_type, &params) {
             return self.complete(None, recorded);
         }
+        // Every linked Home addresses the same physical pointer and keyboard.
+        // Hold the display across the frame check, input and follow-up capture.
+        // Check the live local switch *after* any wait behind another action.
+        static DISPLAY: Mutex<()> = Mutex::new(());
+        let display = matches!(cmd_type.as_str(), "desktop_gui_action" | "desktop_step")
+            .then(|| DISPLAY.lock().unwrap_or_else(|e| e.into_inner()));
         let refusal = permission_refusal(
             &cmd_type,
             &params,
@@ -359,7 +383,7 @@ impl Executor {
         let delegated_web = cmd_type == PROBE_COMMAND
             || (matches!(cmd_type.as_str(), "egress_http" | STREAM_COMMAND)
                 && params["delegated"] == true);
-        let mut result = if delegated_web
+        let result = if delegated_web
             && !crate::config::delegates_public_web(
                 &crate::config::load(),
                 workspace_link.0,
@@ -408,12 +432,17 @@ impl Executor {
                 self.runtime.stop.clone(),
             )
         } else {
-            commands::dispatch(&cmd_type, &params)
+            commands::dispatch_with_gui_control(&cmd_type, &params, &|| {
+                !self.runtime.stop.is_set()
+                    && self
+                        .permissions
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .allows("gui")
+            })
         };
-        let encoded = serde_json::to_string(&result).unwrap_or_default();
-        if encoded.len() > RESULT_TRANSPORT_BYTES {
-            result = json!({"error": "Result too large for transport", "partial": crate::util::truncate_chars(&encoded, 100_000)});
-        }
+        drop(display);
+        let result = transport_result(&cmd_type, result);
         let error = result.get("error").cloned().unwrap_or(Value::Null);
         self.complete(
             Some((&cmd_type, &params)),
@@ -856,6 +885,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_step_omits_partial_pixels_and_reports_if_input_was_applied() {
+        for applied in [true, false] {
+            let result = transport_result(
+                "desktop_step",
+                json!({
+                    "base64":"a".repeat(RESULT_TRANSPORT_BYTES), "applied":applied,
+                }),
+            );
+            assert_eq!(result.as_object().unwrap().len(), 1);
+            let reason = result["error"].as_str().unwrap();
+            assert!(
+                reason.contains(if applied { "input applied" } else { "no input" }),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn frame_is_a_valid_agent_registration() {
         let frame = agent_frame(
             "node-1",
@@ -874,6 +921,7 @@ mod tests {
             let sys_errors = contract::validate_definition(&schema, "SystemFacts", system);
             assert!(sys_errors.is_empty(), "{sys_errors:?}");
         }
+        assert_eq!(frame["protocol_features"]["desktop_step"], json!(1));
         assert_eq!(frame["capabilities"]["write"], json!(true));
         assert_eq!(frame["capabilities"]["exec"], json!(false));
         assert_eq!(frame["version"], json!(env!("TOFU_PRODUCT_VERSION")));

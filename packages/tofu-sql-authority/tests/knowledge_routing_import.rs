@@ -8,6 +8,25 @@ use serde_json::{json, Value};
 
 use common::Harness;
 
+#[test]
+fn conversation_clone_keeps_preferences_but_drops_desktop_authority() {
+    let harness = Harness::new();
+    harness.command(
+        "conversation.create",
+        json!({"user_id":11, "conv_id":"original", "title":"Source", "updated_at":1,
+            "settings":{"folderId":"folder-a","desktopEnabled":true,"desktopControlEnabled":true}}),
+    );
+    let clone = harness
+        .command("conversation.clone", json!({"user_id":11, "conv_id":"original", "destination_conv_id":"copy"}));
+    assert_eq!(clone["cloned"], true);
+    let settings = |id: &str| {
+        harness.query("conversation.get", json!({"user_id":11, "conv_id":id}))["metadata"]["settings"].clone()
+    };
+    assert_eq!(settings("original")["desktopEnabled"], true);
+    assert_eq!(settings("original")["desktopControlEnabled"], true);
+    assert_eq!(settings("copy"), json!({"folderId":"folder-a","clonedFrom":"original"}));
+}
+
 fn sample_knowledge_doc(doc_id: &str, scope: &str, seed: &str, with_asset: bool) -> Value {
     let sha = Harness::sha256_hex(seed);
     let asset_sha = Harness::sha256_hex(&format!("{seed}-asset"));

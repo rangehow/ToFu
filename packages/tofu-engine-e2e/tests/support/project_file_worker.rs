@@ -203,9 +203,10 @@ fn exercise_file_grant(sqlite: bool, setup: ProjectSetup) {
                     )
                 } else if call + 1 == file_rounds - 1 {
                     if prepare {
+                        let numbered = format!("   1\t{read_text}[Showing lines 1-1 of 1]");
                         assert!(messages.iter().any(|message| message["role"] == "tool"
                             && message["tool_call_id"] == "file-read"
-                            && message["content"] == read_text));
+                            && message["content"] == numbered));
                     } else {
                         assert_eq!(messages.len(), 1);
                     }

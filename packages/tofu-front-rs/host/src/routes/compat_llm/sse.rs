@@ -988,12 +988,7 @@ pub(super) async fn relay_opened(
                 || event_type == "error"
                 || event_type == "response.failed"
             {
-                let msg = value["error"]["message"]
-                    .as_str()
-                    .or_else(|| value["response"]["error"]["message"].as_str())
-                    .or_else(|| value["message"].as_str())
-                    .unwrap_or(PROVIDER_ERROR);
-                error = Some(msg.to_owned());
+                error = Some(PROVIDER_ERROR.to_owned());
                 break 'relay;
             }
             let finished = match provider {

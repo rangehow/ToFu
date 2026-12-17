@@ -62,6 +62,7 @@ interface SessionStats {
 
 type PaperXPWindow = Window & {
   _activePaperId?: string;
+  _getPaperSelectionRevision?: () => number;
   _paperHash?: string;
   _i18nLang?: string;
   t?: (key: string, params?: Readonly<Record<string, unknown>>) => string;
@@ -119,7 +120,7 @@ const viewSources = new WeakMap<XPView, { source: string; names: Set<string> }>(
 function xpKey(view: XPView | null | undefined): string {
   try {
     const state = globals();
-    const source = JSON.stringify([state._activePaperId || '', state._paperHash || '']);
+    const source = JSON.stringify([state._activePaperId || '', state._paperHash || '', state._getPaperSelectionRevision?.()]);
     if (storeSource !== source) { for (const key of Object.keys(store)) delete store[key]; storeSource = source; }
     const lang = typeof view?.langKey === 'function' ? view.langKey() : '';
     return `${state._activePaperId || ''}::${view?.kind || ''}::${lang}`;

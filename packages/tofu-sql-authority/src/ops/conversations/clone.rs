@@ -236,6 +236,7 @@ pub fn conversation_clone(session: &Session<'_>, payload: &Payload, source_id: &
     }
     let mut task_ids: HashMap<String, String> = HashMap::new();
     let mut settings = settings_without_live_runtime(source.get("settings_json"))?;
+    tofu_contracts::desktop_step::clear_consent(&mut settings);
     settings.insert("clonedFrom".into(), Value::String(source_id.to_owned()));
     let main_count = source_turns.iter().filter(|turn| str_or(turn.get("lane_id"), "main") == "main").count() as i64;
     let messages = source.get("messages_json");

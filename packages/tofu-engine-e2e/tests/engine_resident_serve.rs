@@ -669,7 +669,7 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         (
             "summary-accepted",
             "COMPLETE-SOURCE",
-            16_000,
+            32_000,
             "completed",
             330,
             2,
@@ -677,7 +677,7 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         (
             "summary-declined",
             "INCOMPLETE-SOURCE",
-            16_000,
+            32_000,
             "failed",
             241,
             1,
@@ -2120,9 +2120,23 @@ fn resident_serve_manager_supervision_state_file_lease_and_pipe_eof_drain() {
     );
     drop(probe_after);
 
-    // 7. Live Turn drained cleanly with completed checkpoint.
+    // 7. Supervised EOF is a planned restart. The old attempt is interrupted,
+    // while the same Turn has a queued continuation for the replacement.
     let turn = read_turn_record(&client, OWNER_ID, "conv-mgr-eof", &turn_id).unwrap();
-    assert_eq!(turn["status"], "interrupted");
+    assert_eq!(turn["status"], "pending");
+    let successor_id = turn["currentAttemptId"].as_str().unwrap();
+    assert_ne!(successor_id, attempt_id);
+    let interrupted = read_attempt(&client, OWNER_ID, &attempt_id, true).unwrap();
+    assert_eq!(interrupted["status"], "interrupted");
+    let successor = read_attempt(&client, OWNER_ID, successor_id, true).unwrap();
+    assert_eq!(successor["status"], "pending");
+    assert_eq!(successor["operation"], "continue");
+    let source = &successor["config"]["_resumeSource"];
+    assert_eq!(source["attemptId"], attempt_id);
+    assert_eq!(source["status"], "interrupted");
+    let queued = read_worker_job(&client, successor["taskId"].as_str().unwrap());
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["payload"]["attemptId"], successor_id);
     let ckpt = read_checkpoint_archive(
         &client,
         OWNER_ID,
@@ -3285,21 +3299,15 @@ fn exercise_resident_local_background(
         .recv_timeout(WATCHDOG)
         .expect("command receipt before gate opened");
     let pending = pending.as_str().unwrap();
-    if handoff_enabled {
-        assert!(pending.contains("[backgrounded: command_id="), "{pending}");
-    } else {
-        assert!(pending.contains("\"exitCode\":\"background\""), "{pending}");
-    }
+    let (command_id, pid) = pending
+        .strip_prefix("[backgrounded: command_id=")
+        .and_then(|receipt| receipt.strip_suffix(']'))
+        .and_then(|receipt| receipt.split_once(" pid="))
+        .unwrap_or_else(|| panic!("invalid background receipt: {pending}"));
+    let pid: u32 = pid.parse().expect("background receipt PID");
     if elapsed {
         assert!(handoff_clock_started.elapsed() >= Duration::from_secs(120));
     }
-    let command_id = pending
-        .split_once("command_id=")
-        .unwrap()
-        .1
-        .split_whitespace()
-        .next()
-        .unwrap();
     let start_poll = |conversation: &str, tool: &str, key: &str| {
         let prompt = format!("{tool} the detached command {command_id} ({key})");
         let (turn, _, task) = enqueue_turn(
@@ -3352,6 +3360,7 @@ fn exercise_resident_local_background(
         .clone();
     assert_eq!(launches.len(), 1);
     assert_eq!(launches[0]["command_id"], command_id);
+    assert_eq!(launches[0]["pid"], pid);
     assert_eq!(launches[0]["conv_id"], conversation);
     assert_eq!(activity(OWNER_ID + 1)["backgroundCommands"], json!([]));
     let list = |client: &StorageV2Client| {
@@ -3669,6 +3678,19 @@ fn exercise_resident_local_background(
         None
     };
     fs::write(&gate.0, []).unwrap();
+    const CAPTURED: &str = "captured-stdout\ncaptured-stderr";
+    let assert_wake_output = |resumed: &Value| {
+        let messages = &resumed["messages"];
+        assert!(
+            messages.as_array().unwrap().iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(CAPTURED))
+            }),
+            "{messages}"
+        );
+        assert_eq!(resumed["temperature"], 0.31);
+    };
     if let Some((prompt, turn, _)) = waiting {
         let deadline = Instant::now() + Duration::from_secs(15);
         let reply = wait_until("event-driven foreground poll result", || {
@@ -3682,7 +3704,7 @@ fn exercise_resident_local_background(
                 .map(|(_, reply)| reply)
         });
         assert!(
-            reply.contains("captured-stdoutcaptured-stderr") && reply.contains("[exit code: 7]"),
+            reply.contains(CAPTURED) && reply.contains("[exit code: 7]"),
             "{reply}"
         );
         wait_until("poll Turn settled after receiving command results", || {
@@ -3713,10 +3735,7 @@ fn exercise_resident_local_background(
     assert_eq!(completion["exitCode"], 7);
     assert_eq!(completion["timedOut"], false);
     let result = completion["resultPreview"].as_str().unwrap();
-    assert!(
-        result.contains("captured-stdoutcaptured-stderr"),
-        "{result}"
-    );
+    assert!(result.contains(CAPTURED), "{result}");
     assert!(
         !result.contains("outside-preview"),
         "receipt preview included the output tail"
@@ -3728,18 +3747,13 @@ fn exercise_resident_local_background(
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
     if handoff_enabled {
         assert!(
-            result.contains("before-handoffcaptured-stdoutcaptured-stderr"),
+            result.contains(&format!("before-handoff{CAPTURED}")),
             "{result}"
         );
         let resumed = wake_rx
             .recv_timeout(WATCHDOG)
             .expect("manual handoff woke the origin");
-        let messages = resumed["messages"].to_string();
-        assert!(
-            messages.contains("captured-stdoutcaptured-stderr"),
-            "{messages}"
-        );
-        assert_eq!(resumed["temperature"], 0.31);
+        assert_wake_output(&resumed);
         wait_until("manual handoff wake settled", || {
             let original =
                 json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
@@ -3799,12 +3813,7 @@ fn exercise_resident_local_background(
         let resumed = wake_rx
             .recv_timeout(Duration::from_secs(15))
             .expect("replacement resident resumed the owner conversation after completion");
-        let messages = resumed["messages"].to_string();
-        assert!(
-            messages.contains("captured-stdoutcaptured-stderr"),
-            "{messages}"
-        );
-        assert_eq!(resumed["temperature"], 0.31);
+        assert_wake_output(&resumed);
         wait_until("collective Wake Turn settled", || {
             let scope = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
             let state = client
@@ -3846,7 +3855,7 @@ fn exercise_resident_local_background(
             "{polled}"
         );
         assert!(
-            polled.contains("captured-stdoutcaptured-stderr") && polled.contains("outside-preview"),
+            polled.contains(CAPTURED) && polled.contains("outside-preview"),
             "{polled}"
         );
         let other = "conv-background-unrelated";
@@ -3856,7 +3865,7 @@ fn exercise_resident_local_background(
             "{denied}"
         );
         assert!(
-            !denied.contains("captured-stdoutcaptured-stderr"),
+            !denied.contains("captured-stdout") && !denied.contains("captured-stderr"),
             "{denied}"
         );
         let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});

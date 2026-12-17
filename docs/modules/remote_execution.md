@@ -37,7 +37,31 @@ the same thing; the tool field keeps the name `device`.
 | Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
 | Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
 | Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices/`, `devices/distribution.rs` |
-| Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
+| Browser control | Per-chat consent in `frontend/src/conversation/ui/desktop-control.ts`. Pairing remains in the Devices workspace. |
+
+## Attended computer control
+
+Waiting for a computer to reconnect gives no authority to see its screen.
+The composer requests separate consent for the current conversation. Both
+`desktopEnabled` and `desktopControlEnabled` must be true in saved settings.
+Cloning clears consent. An ordinary owner chat on a Linux Home with a vision
+model can use `computer_use` on direct human turns. Select a registered computer
+with `list`, call `observe`, then send one input with the latest opaque frame
+handle. Each result includes a JPEG for model vision and structured metadata.
+The node checks original pixels, display geometry and pointer before input.
+A different view returns `stale` with a new observation, even when a blinking
+caret caused the change. A successful input confirms event injection only.
+
+`tools/computer_use.rs` uses the existing private Home resource relay and
+v3 device queue. The Home checks owner, attempt, credential, current consent,
+GUI policy and the negotiated `desktop_step` capability. The node also requires
+local GUI permission. This avoids a second command transport or permission store.
+Revoking consent withdraws unclaimed commands. A command already picked up
+may have run. Inspect uncertain outcomes before issuing any further input.
+The node journal stores a tombstone. Screens go to the model and typed text
+is tool input, so keep sensitive windows closed and enter secrets yourself.
+There is no continuous screen stream. Ordinary speech input still follows
+the conversation transcription path.
 
 ## Trust and identity
 
@@ -78,7 +102,7 @@ restart fails outstanding bridge calls honestly and durable jobs reconcile via t
 completion there retained Codex access tokens and egress response bodies (and
 possibly secrets in errors) in plaintext.
 
-**Decision.** `codex_login_read`, `egress_http` and `egress_http_stream` retain
+**Decision.** `desktop_step`, `codex_login_read`, `egress_http` and `egress_http_stream` retain
 only an id/type/time and `sensitive_done` tombstone, never the result or error.
 The original completion is delivered normally. A repeat of that call ID,
 including after switching node implementations or restarting, returns an

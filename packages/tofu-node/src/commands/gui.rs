@@ -1,4 +1,4 @@
-//! GUI automation: `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
+//! GUI automation: `desktop_step`, `desktop_screenshot`, `desktop_gui_action`, `desktop_clipboard`.
 //!
 //! Port of `packages/tofu-node/src` (`cmd_screenshot_desktop`,
 //! `cmd_gui_action`, `cmd_clipboard`) with the Python node's params and result
@@ -18,6 +18,7 @@
 mod keys;
 mod locate;
 mod scaling;
+mod step;
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -100,6 +101,13 @@ pub fn screenshot(params: &Value) -> Value {
     outcome(platform::open().and_then(|mut desktop| screenshot_with(&mut desktop, params)))
 }
 
+pub(super) fn desktop_step(params: &Value, gui_enabled: &dyn Fn() -> bool) -> Value {
+    outcome(
+        platform::open()
+            .and_then(|mut desktop| step::execute_guarded(&mut desktop, params, gui_enabled)),
+    )
+}
+
 pub fn gui_action(params: &Value) -> Value {
     let action = params.get("action").and_then(Value::as_str).unwrap_or("");
     if !ACTIONS.contains(&action) {
@@ -157,6 +165,10 @@ fn screenshot_with(desktop: &mut dyn Desktop, params: &Value) -> Result<Value, S
     if let Some(region) = region {
         img = crop(&img, region);
     }
+    encode_screenshot(img, max_dimension)
+}
+
+fn encode_screenshot(mut img: RgbImage, max_dimension: Option<f64>) -> Result<Value, String> {
     let (real_w, real_h) = (i64::from(img.width()), i64::from(img.height()));
     let (mut scaled_w, mut scaled_h, mut scale) = scaling::scaled_dimensions(real_w, real_h);
     if let Some(max_dim) = max_dimension.filter(|m| *m != 0.0) {
@@ -346,6 +358,21 @@ fn gui_action_with(
     action: &str,
     params: &Value,
 ) -> Result<Value, String> {
+    let result = apply_action(desktop, action, params, &|| Ok(()))?;
+    // Only the legacy API promises a fixed settle delay. A desktop step
+    // flushes events and returns the current observation immediately.
+    if action != "locate" {
+        desktop.sleep(PYAUTOGUI_PAUSE);
+    }
+    Ok(result)
+}
+
+fn apply_action(
+    desktop: &mut dyn Desktop,
+    action: &str,
+    params: &Value,
+    check_control: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let scale = match params.get("scale") {
         Some(value) => scale_override(value),
         None => {
@@ -390,6 +417,7 @@ fn gui_action_with(
             };
             fail_safe(desktop)?;
             for c in text.chars() {
+                check_control()?;
                 desktop.type_char(c)?;
                 if interval > 0.0 {
                     desktop.sleep(Duration::from_secs_f64(interval));
@@ -409,12 +437,20 @@ fn gui_action_with(
                 .map(|name| keys::parse(name).ok_or_else(|| format!("Unknown key: {name}")))
                 .collect::<Result<Vec<Key>, String>>()?;
             fail_safe(desktop)?;
+            let mut pressed = 0;
+            let mut result = Ok(());
             for key in &parsed {
-                desktop.key(key, true)?;
+                result = check_control().and_then(|()| desktop.key(key, true));
+                if result.is_err() {
+                    break;
+                }
+                pressed += 1;
             }
-            for key in parsed.iter().rev() {
-                desktop.key(key, false)?;
+            // Keep releasing modifiers even when another key fails.
+            for key in parsed[..pressed].iter().rev() {
+                result = result.and(desktop.key(key, false));
             }
+            result?;
             json!({"action": "hotkey", "keys": keys_param, "success": true})
         }
         "moveto" => {
@@ -451,7 +487,6 @@ fn gui_action_with(
         }
         other => return Err(format!("Unknown GUI action: {other}")),
     };
-    desktop.sleep(PYAUTOGUI_PAUSE);
     Ok(value)
 }
 

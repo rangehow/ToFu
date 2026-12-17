@@ -108,7 +108,7 @@ fn validate_png(bytes: &[u8], dimensions: (u64, u64)) -> CoreUtilsResult<()> {
     Ok(())
 }
 
-fn validate_jpeg(bytes: &[u8], dimensions: (u64, u64)) -> CoreUtilsResult<()> {
+pub fn validate_jpeg(bytes: &[u8], dimensions: (u64, u64)) -> CoreUtilsResult<()> {
     use zune_jpeg::{zune_core::options::DecoderOptions, JpegDecoder};
 
     let mut reader = Cursor::new(bytes);

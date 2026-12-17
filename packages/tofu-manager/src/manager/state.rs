@@ -276,6 +276,14 @@ impl LifecycleManager {
             .map(|composition| composition.environment)
     }
 
+    pub(super) fn server_args(s: &Inner) -> Vec<String> {
+        s.state
+            .get("serverArgs")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().map(value_text).collect())
+            .unwrap_or_default()
+    }
+
     pub(super) fn server_env(s: &Inner) -> Env {
         env_from_value(s.state.get("serverEnv"))
     }

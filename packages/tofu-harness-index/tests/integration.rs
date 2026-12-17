@@ -738,6 +738,58 @@ fn multi_tenant_scope_isolation_and_selective_filtered_hnsw_search() {
 }
 
 #[test]
+fn filtered_exact_scan_releases_the_transaction_before_metadata_reads() {
+    use std::cell::RefCell;
+    use tofu_harness_index::KvScanVisitor;
+
+    struct Transaction(RefCell<MemKv>);
+    impl KvRead for Transaction {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
+            self.0
+                .try_borrow_mut()
+                .map_err(|_| IndexError::Storage("nested transaction read".into()))?
+                .get(key)
+        }
+
+        fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
+            self.0.borrow_mut().scan_prefix(prefix)
+        }
+
+        fn scan_prefix_each(&self, prefix: &[u8], f: KvScanVisitor<'_>) -> Result<(), IndexError> {
+            self.0.borrow_mut().scan_prefix_each(prefix, f)
+        }
+    }
+
+    let index = HybridIndex::cosine(IndexScope::for_tenant("acme", "docs").unwrap());
+    let mut kv = MemKv::new();
+    for (id, visible) in [("b", true), ("a", true), ("0", false)] {
+        index
+            .upsert(
+                &mut kv,
+                HybridDoc {
+                    id: id.into(),
+                    embedding: Some(vec![1.0, 0.0]),
+                    text: "shared".into(),
+                    metadata: json!({"visible": visible}),
+                    namespace: "notes".into(),
+                    created_at_ms: 0,
+                },
+            )
+            .unwrap();
+    }
+    let mut query = HybridQuery::vector(vec![1.0, 0.0], 2);
+    query.metadata_eq.insert("visible".into(), json!(true));
+    let expected = index
+        .search_cached(&kv, &HybridReadCache::new(), kv.root_fingerprint(), &query)
+        .unwrap();
+    let hits = index
+        .search(&Transaction(RefCell::new(kv)), &query)
+        .unwrap();
+    assert_eq!(hits, expected);
+    assert_eq!([&hits[0].doc_id, &hits[1].doc_id], ["a", "b"]);
+}
+
+#[test]
 fn filtered_exact_scan_checks_unexamined_candidates_and_preserves_rrf_ties() {
     let index = HybridIndex::cosine(IndexScope::for_tenant("acme", "filtered").unwrap());
     let mut kv = MemKv::new();

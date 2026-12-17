@@ -533,6 +533,11 @@
       "featureEntry": "frontend/src/features/paper.ts"
     },
     {
+      "path": "03-paper-guide-prose.css",
+      "responsibility": "Shared paper excerpt language controls and typeset mathematics",
+      "featureEntry": "frontend/src/features/paper/guide-prose.ts"
+    },
+    {
       "path": "03-paper-workbench.css",
       "responsibility": "Demand-loaded Paper workbench tabs, Fast-Read Guide rail, and project switcher",
       "featureEntry": "frontend/src/features/paper.ts"

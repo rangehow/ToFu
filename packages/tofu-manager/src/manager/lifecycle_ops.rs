@@ -166,12 +166,7 @@ impl LifecycleManager {
             s.state.insert("serverArgs".into(), json!(cleaned));
         }
         if server_env.is_some() {
-            s.project_env = project_environment.unwrap_or_default();
-            s.state.insert("serverEnv".into(), env_value(&forwarded));
-            let overrides = envpolicy::operator_overrides(&forwarded, &s.project_env);
-            s.state
-                .insert("serverEnvOverrides".into(), env_value(&overrides));
-            s.state.insert("environmentQuarantine".into(), json!({}));
+            Self::set_server_environment(s, project_environment.unwrap_or_default(), &forwarded);
         }
         if server_args.is_some() || server_env.is_some() {
             self.refresh_port(s);
@@ -228,6 +223,15 @@ impl LifecycleManager {
             Some(prepared) => self.spawn(s, source, Some(prepared), explicit, false),
             None => self.spawn(s, source, None, explicit, explicit),
         }
+    }
+
+    fn set_server_environment(s: &mut Inner, project: Env, forwarded: &Env) {
+        s.project_env = project;
+        s.state.insert("serverEnv".into(), env_value(forwarded));
+        let overrides = envpolicy::operator_overrides(forwarded, &s.project_env);
+        s.state
+            .insert("serverEnvOverrides".into(), env_value(&overrides));
+        s.state.insert("environmentQuarantine".into(), json!({}));
     }
 
     pub(super) fn refresh_port(&self, s: &mut Inner) {
@@ -301,8 +305,13 @@ impl LifecycleManager {
         format!("stopped with {outcome}")
     }
 
-    pub(super) fn terminate(&self, s: &Inner, status: &Object) -> (bool, bool, String) {
-        let timeout = self.worker_shutdown_hard_seconds(s) + WORKER_TERMINATE_TIMEOUT_MARGIN;
+    pub(super) fn terminate(
+        &self,
+        s: &Inner,
+        status: &Object,
+        shutdown_hard_seconds: f64,
+    ) -> (bool, bool, String) {
+        let timeout = shutdown_hard_seconds + WORKER_TERMINATE_TIMEOUT_MARGIN;
         let Some(pid) = status.i64_of("pid").filter(|_| status.truthy("running")) else {
             return (true, false, "nothing running".into());
         };
@@ -426,7 +435,8 @@ impl LifecycleManager {
 
     pub fn stop(&self, source: &str) -> Object {
         let mut s = self.lock();
-        self.stop_locked(&mut s, source, false)
+        let drain = self.worker_drain(&s);
+        self.stop_locked(&mut s, source, false, drain)
     }
 
     pub(super) fn stop_locked(
@@ -434,8 +444,8 @@ impl LifecycleManager {
         s: &mut Inner,
         source: &str,
         keep_desired_running: bool,
+        (mut status, shutdown_hard_seconds): (Object, f64),
     ) -> Object {
-        let mut status = self.lock_status(s);
         let foreign_owner = if status.truthy("running") {
             String::new()
         } else {
@@ -504,7 +514,7 @@ impl LifecycleManager {
                 self.state_path.display()
             );
         }
-        let (mut ok, killed, mut message) = self.terminate(s, &status);
+        let (mut ok, killed, mut message) = self.terminate(s, &status, shutdown_hard_seconds);
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
                 ok = false;
@@ -542,6 +552,42 @@ impl LifecycleManager {
             ),
             self.status_locked(s, false),
         )
+    }
+
+    pub(super) fn worker_drain(&self, s: &Inner) -> (Object, f64) {
+        (self.lock_status(s), self.worker_shutdown_hard_seconds(s))
+    }
+
+    // Stop persists replacement settings for recovery. Bind the lock and
+    // shutdown budget to the worker that will actually receive the signal.
+    pub(super) fn prepare_restart_drain(
+        &self,
+        s: &Inner,
+        forwarded: &Env,
+    ) -> Result<(Object, f64), String> {
+        let dotenv = envpolicy::read_dotenv(&self.project.join(".env")).unwrap_or_default();
+        let directory =
+            |env: &Env| crate::datapaths::worker_data_directory(&self.project, &dotenv, env);
+        let outgoing = directory(&Self::server_env(s));
+        let status = crate::lockstatus::read_lock_status(&self.project, &outgoing);
+        if !status.truthy("running") {
+            let foreign = Self::foreign_owner(s, &status);
+            if !foreign.is_empty() {
+                return Err(foreign);
+            }
+        }
+        let target = directory(forwarded);
+        if target != outgoing {
+            let lock = crate::lockstatus::read_lock_status(&self.project, &target);
+            let foreign = Self::foreign_owner(s, &lock);
+            if !foreign.is_empty() {
+                return Err(foreign);
+            }
+            if lock.truthy("running") {
+                return Err("The replacement data directory already has a running worker".into());
+            }
+        }
+        Ok((status, self.worker_shutdown_hard_seconds(s)))
     }
 
     /// Replace the application; storage follows only a prepared engine.
@@ -909,6 +955,10 @@ impl LifecycleManager {
             verified.duration_since(frontend_prepared).as_secs_f64(),
             persisted.duration_since(verified).as_secs_f64(),
         );
+        let drain = match self.prepare_restart_drain(&s, &forwarded) {
+            Ok(drain) => drain,
+            Err(error) => return self.refuse_restart(&mut s, "admission", &error, Object::new()),
+        };
         if server_args.is_some() {
             s.state.insert("serverArgs".into(), json!(preparation_args));
         }
@@ -949,16 +999,11 @@ impl LifecycleManager {
                 );
             }
         }
-        s.project_env = project_environment.unwrap_or_default();
-        s.state.insert("serverEnv".into(), env_value(&forwarded));
-        let overrides = envpolicy::operator_overrides(&forwarded, &s.project_env);
-        s.state
-            .insert("serverEnvOverrides".into(), env_value(&overrides));
-        s.state.insert("environmentQuarantine".into(), json!({}));
+        Self::set_server_environment(&mut s, project_environment.unwrap_or_default(), &forwarded);
         self.refresh_port(&mut s);
         // The commit point.
         let stop_started = Instant::now();
-        let stopped = self.stop_locked(&mut s, source, true);
+        let stopped = self.stop_locked(&mut s, source, true, drain);
         let stop_finished = Instant::now();
         if !stopped.truthy("ok") {
             let message = if stopped.str_of("message").is_empty() {

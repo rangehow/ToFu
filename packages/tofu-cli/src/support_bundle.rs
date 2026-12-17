@@ -4,6 +4,7 @@
 //! Builds a bounded, credential-redacted diagnostic JSON artifact without
 //! opening the application database or contacting external hosts.
 
+use crate::bounded_exec;
 use crate::ctl::CtlConfig;
 use crate::doctor::{self, DoctorMode, DoctorOptions, DEFAULT_PROBE_TIMEOUT_SECS};
 use serde_json::{json, Map, Value};
@@ -14,6 +15,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tofu_manager::envpolicy::{self, Env};
 use tofu_manager::json::python_pretty;
 use tofu_manager::timing;
@@ -510,18 +512,29 @@ fn utc_iso_now() -> String {
 }
 
 fn git_state(project: &Path) -> Value {
-    let run = |args: &[&str]| -> String {
-        Command::new("git")
+    let run = |args: &[&str]| -> Option<bounded_exec::RawCommandOutput> {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "core.fsmonitor=false"])
             .args(args)
             .current_dir(project)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .unwrap_or_default()
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        bounded_exec::run_command_output(
+            cmd,
+            Duration::from_secs_f64(DEFAULT_PROBE_TIMEOUT_SECS),
+            None,
+            bounded_exec::OUTPUT_LIMIT,
+            bounded_exec::OUTPUT_LIMIT,
+        )
+        .ok()
+        .filter(bounded_exec::RawCommandOutput::success)
     };
-    let rev = run(&["rev-parse", "--short=12", "HEAD"]);
-    let dirty = !run(&["status", "--porcelain", "--untracked-files=no"]).is_empty();
+    let rev = run(&["rev-parse", "--short=12", "HEAD"])
+        .filter(|out| !out.stdout_truncated)
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let dirty = run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| {
+        out.stdout_truncated || !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    });
     json!({
         "revision": if rev.is_empty() { Value::Null } else { json!(rev) },
         "trackedFilesModified": dirty,
@@ -1115,5 +1128,43 @@ mod tests {
         let err = write_support_bundle(&target, &bundle).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_state_reports_non_git_clean_and_dirty_repo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_eq!(
+            git_state(root),
+            json!({ "revision": Value::Null, "trackedFilesModified": false })
+        );
+
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@test.local"])
+                .args(args);
+            let out = bounded_exec::run_command_output(
+                cmd,
+                Duration::from_secs(5),
+                None,
+                bounded_exec::OUTPUT_LIMIT,
+                bounded_exec::OUTPUT_LIMIT,
+            )
+            .expect("git");
+            assert!(out.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(root.join("f.txt"), "one\n").expect("write");
+        run(&["add", "f.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let clean = git_state(root);
+        assert!(clean["revision"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(clean["trackedFilesModified"], false);
+
+        fs::write(root.join("f.txt"), "two\n").expect("modify");
+        let dirty = git_state(root);
+        assert_eq!(dirty["trackedFilesModified"], true);
     }
 }

@@ -248,8 +248,10 @@ A lost acknowledgment for a project message can leave a gap that blocks later
 arrivals. Within the [mailbox contract](../contracts/project_messages_v1.json)
 CAS budget, a retryable ticket or locator write error sends the writer back
 to the message locator. It follows a committed claim or replays the same
-ticket command. The shared counter may already belong to another sender.
-Only the validated original message confirms the append.
+ticket command. If a retryable arrival write leaves the claimed slot empty,
+the writer rechecks the locator within that same budget. A later sender may
+already have advanced the counter. Only the validated original message
+confirms the append.
 
 ## Deliverables indexing and coordination route resilience (2026-12-08)
 

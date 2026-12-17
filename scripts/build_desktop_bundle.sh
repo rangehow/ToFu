@@ -55,6 +55,17 @@ fi
 STAGE="$OUT/desktop/Tofu"
 STAGE_ARGS=(--profile "${PROFILE:-release}")
 [[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
+HOST_OS="$(uname -s)"
+case "$HOST_OS" in
+  MINGW*|MSYS*|CYGWIN*)
+    case "$(uname -m)" in
+      x86_64|amd64) ARCH=x86_64 ;;
+      aarch64|arm64) ARCH=aarch64 ;;
+      *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
+    esac
+    STAGE_ARGS+=(--platform "windows-$ARCH")
+    ;;
+esac
 scripts/stage_native_bundle.sh "${STAGE_ARGS[@]}" "$STAGE" "$VERSION"
 
 SERVER_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
@@ -132,7 +143,7 @@ else
   chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
 fi
 
-case "$(uname -s)" in
+case "$HOST_OS" in
   Linux)
     case "$(uname -m)" in
       x86_64|amd64) ARCH=x86_64 ;;
@@ -244,11 +255,6 @@ PLIST
     fi
     ;;
   MINGW*|MSYS*|CYGWIN*)
-    case "$(uname -m)" in
-      x86_64|amd64) ARCH=x86_64 ;;
-      aarch64|arm64) ARCH=aarch64 ;;
-      *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
-    esac
     # A portable ZIP must not silently omit a production binary, contract, icon,
     # or built frontend manifest, and must store each unique `.exe` once
     # (aliases live in `bin/hardlinks.tsv` and `target/release/` is omitted).
@@ -280,12 +286,11 @@ PLIST
       exit 1
     fi
     if command -v node >/dev/null 2>&1; then
-      node - "$STAGE" "$ARCH" <<'NODE'
+      node - "$STAGE" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const root = process.argv[2];
-const machine = { x86_64: 0x8664, aarch64: 0xaa64 }[process.argv[3]];
 
 function isSafeRel(rel) {
   if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes(":")) return false;
@@ -350,16 +355,7 @@ function walk(dir) {
     }
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".exe")) continue;
     const rel = path.relative(root, full).split(path.sep).join("/");
-    const bytes = fs.readFileSync(full);
-    // DOS e_lfanew points to the PE signature, COFF header and PE32+ optional header.
-    const pe = bytes.length >= 0x40 ? bytes.readUInt32LE(0x3c) : 0;
-    if (bytes.toString("latin1", 0, 2) !== "MZ" || pe < 0x40 || pe + 26 > bytes.length ||
-        bytes.readUInt32LE(pe) !== 0x4550 || bytes.readUInt16LE(pe + 4) !== machine ||
-        bytes.readUInt16LE(pe + 20) < 2 || pe + 24 + bytes.readUInt16LE(pe + 20) > bytes.length ||
-        (bytes.readUInt16LE(pe + 22) & 0x2002) !== 0x0002 || bytes.readUInt16LE(pe + 24) !== 0x20b) {
-      throw new Error(`invalid PE executable for ${process.argv[3]}: ${rel}`);
-    }
-    const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+    const digest = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
     const prev = digests.get(digest);
     if (prev) {
       throw new Error(`duplicate .exe payload in Windows stage: ${prev} and ${rel} (${digest})`);

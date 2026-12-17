@@ -19,16 +19,21 @@
 # - On Unix tar/DMG bundles, maintains `target/release/` compatibility hardlinks
 #   to `bin/` so desktop launchers and legacy invocations resolve seamlessly.
 #
-# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>
+# Usage: scripts/stage_native_bundle.sh [--platform KEY] [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>
 set -euo pipefail
 
 PROFILE="release"
+PLATFORM=""
 BIN_DIR=""
 EXE_SUFFIX_OVERRIDE=""
 DEDUP_HARDLINKS=0
 POSITIONAL=()
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
+    --platform)
+      PLATFORM="${2:?--platform requires a target platform key}"
+      shift 2
+      ;;
     --profile)
       PROFILE="${2:?--profile requires release or dist}"
       shift 2
@@ -57,7 +62,7 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 if [[ "${#POSITIONAL[@]}" -ne 2 ]]; then
-  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>" >&2
+  echo "usage: scripts/stage_native_bundle.sh [--platform KEY] [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] [--no-hardlink-dups] <stage-dir> <version>" >&2
   exit 2
 fi
 
@@ -79,7 +84,9 @@ if [[ -z "$BIN_DIR" ]]; then
 fi
 
 EXE_SUFFIX=""
-if [[ -n "$EXE_SUFFIX_OVERRIDE" ]]; then
+if [[ "$PLATFORM" == windows-* ]]; then
+  EXE_SUFFIX=".exe"
+elif [[ -n "$EXE_SUFFIX_OVERRIDE" ]]; then
   EXE_SUFFIX="$EXE_SUFFIX_OVERRIDE"
 else
   case "$(uname -s)" in
@@ -290,12 +297,20 @@ fi
 # valid .bmp/.ico binary headers, and (when deduplicated) valid hardlinks.tsv
 # with zero duplicate .exe payloads.
 if command -v node >/dev/null 2>&1; then
-  node - "$STAGE" "$DEDUP_HARDLINKS" <<'NODE'
+  node - "$STAGE" "$DEDUP_HARDLINKS" "$PLATFORM" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const root = process.argv[2];
 const dedupMode = process.argv[3] === "1";
+const platform = process.argv[4];
+const windows = platform.startsWith("windows-");
+const mac = platform.startsWith("darwin-") || platform.startsWith("macos-");
+const arch = platform.slice(platform.indexOf("-") + 1);
+const arm = arch === "arm64" || arch === "aarch64";
+if ((windows || mac) && !arm && arch !== "x86_64") {
+  throw new Error(`unsupported native platform: ${platform}`);
+}
 const forbiddenDirs = new Set(["_internal", "__pycache__"]);
 const forbiddenFiles = new Set([
   "welcome.bmp",
@@ -307,6 +322,33 @@ const forbiddenFiles = new Set([
 ]);
 const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const exeDigests = new Map();
+
+function verifyPE(bytes, rel) {
+  // DOS e_lfanew points to the PE signature, COFF header and PE32+ optional header.
+  const machine = arm ? 0xaa64 : 0x8664;
+  const pe = bytes.length >= 0x40 ? bytes.readUInt32LE(0x3c) : 0;
+  if (bytes.toString("latin1", 0, 2) !== "MZ" || pe < 0x40 || pe + 26 > bytes.length ||
+      bytes.readUInt32LE(pe) !== 0x4550 || bytes.readUInt16LE(pe + 4) !== machine ||
+      bytes.readUInt16LE(pe + 20) < 2 || pe + 24 + bytes.readUInt16LE(pe + 20) > bytes.length ||
+      (bytes.readUInt16LE(pe + 22) & 0x2002) !== 0x0002 || bytes.readUInt16LE(pe + 24) !== 0x20b) {
+    throw new Error(`invalid PE executable for ${platform}: ${rel}`);
+  }
+}
+
+function verifyMachO(full, rel) {
+  // Apple release targets are thin, little-endian MH_EXECUTE files, one per architecture.
+  const header = Buffer.alloc(32); // mach_header_64
+  const cpu = arm ? 0x0100000c : 0x01000007;
+  const fd = fs.openSync(full, "r");
+  try {
+    if (fs.readSync(fd, header) !== header.length || header.readUInt32LE(0) !== 0xfeedfacf ||
+        header.readUInt32LE(4) !== cpu || header.readUInt32LE(12) !== 2) {
+      throw new Error(`invalid Mach-O executable for ${platform}: ${rel}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 function isSafeRel(rel) {
   if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes(":")) return false;
@@ -326,6 +368,7 @@ function walk(dir) {
       continue;
     }
     if (!entry.isFile()) continue;
+    if (mac && rel.startsWith("bin/") && rel !== "bin/hardlinks.tsv") verifyMachO(full, rel);
     if (forbiddenFiles.has(lower) || lower.endsWith(".pyc") || lower.endsWith(".nsi")) {
       throw new Error(`legacy pre-Rust file found in staged bundle: ${rel}`);
     }
@@ -365,7 +408,9 @@ function walk(dir) {
         }
       }
     } else if (dedupMode && lower.endsWith(".exe")) {
-      const digest = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      const bytes = fs.readFileSync(full);
+      if (windows) verifyPE(bytes, rel);
+      const digest = crypto.createHash("sha256").update(bytes).digest("hex");
       const prev = exeDigests.get(digest);
       if (prev) {
         throw new Error(`duplicate .exe payload in deduplicated staged bundle: ${prev} and ${rel} (${digest})`);

@@ -35,15 +35,18 @@ const REQUIRED_PROBES = {
   'command-palette': ['cmd-palette-dialog', 'cmd-palette-active-item'],
   'shortcuts-help': ['sh-dialog', 'sh-title'],
   'resource-hub': ['resource-hub-card', 'resource-hub-search'],
-  settings: ['settings-panel', 'settings-save'],
+  settings: ['settings-panel', 'settings-language', 'settings-save'],
   onboarding: ['onboarding-modal', 'onboarding-skip'],
   'modals-parity': ['memory-modal', 'memory-title', 'modal-primary-btn'],
   'paper-empty': ['paper-search'],
   'paper-progress': ['paper-quote', 'paper-falsifier'],
+  'desktop-enabled': ['desktop-revoke'],
+  'desktop-uncertain': ['desktop-revoke'],
   'world-empty': ['world-empty'],
 };
 const DEFAULT_SCENES = Object.keys(REQUIRED_PROBES);
-const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'resource-hub', 'settings', 'onboarding', 'modals-parity', 'paper-progress']);
+const DESKTOP_CONSENT = new Set(['desktop-enabled', 'desktop-uncertain']);
+const MOBILE_SCENES = new Set(['shell-welcome', 'shell-active', 'agent-harness', 'harness-execution', 'resource-hub', 'settings', 'onboarding', 'modals-parity', 'paper-progress', ...DESKTOP_CONSENT]);
 const DEFAULT_THEMES = ['tofu', 'dark', 'light'];
 
 const CONTENT_TYPES = {
@@ -272,7 +275,8 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   await mkdir(opts.out, { recursive: true });
   const chromium = resolveChromium();
-  const dynamic = opts.scenes.some(scene => scene === 'modals-parity' || scene === 'paper-progress');
+  const dynamic = opts.scenes.some(scene =>
+    DESKTOP_CONSENT.has(scene) || ['modals-parity', 'paper-progress', 'settings', 'settings-subpanels'].includes(scene));
   const { server, port: staticPort } = await startStaticServer(dynamic ? await buildSurfaces() : new Map());
   const cdpPort = 9400 + Math.floor(Math.random() * 500);
   const chrome = spawn(chromium, [
@@ -331,6 +335,20 @@ async function main() {
         throw new Error(`Expected ${slug}, received ${report.scene} / ${report.theme}`);
       }
       const visible = new Set(report.elements.map(el => el.name));
+      if (DESKTOP_CONSENT.has(job.scene) && visible.has('desktop-revoke')) {
+        const { x, y, w, h } = report.elements.find(el => el.name === 'desktop-revoke').rect;
+        const expected = job.scene === 'desktop-enabled' ? 'true' : 'mixed';
+        const state = async () => (await cdp.send('Runtime.evaluate', {
+          expression: `document.querySelector('#desktopControlNotice').hidden + '/' +
+            ['desktopToggle','mobileDesktop'].map(id => document.getElementById(id).getAttribute('aria-pressed')).join('/')`,
+          returnByValue: true,
+        })).result?.value;
+        if (await state() !== `false/${expected}/${expected}`) warnings.push('DESKTOP_CONSENT_STATE');
+        for (const type of ['mousePressed', 'mouseReleased']) {
+          await cdp.send('Input.dispatchMouseEvent', { type, x: x + w / 2, y: y + h / 2, button: 'left', clickCount: 1 });
+        }
+        if (await state() !== 'true/false/false') warnings.push('DESKTOP_REVOKE_FAILED');
+      }
       if (Object.hasOwn(REQUIRED_PROBES, job.scene)) {
         for (const name of REQUIRED_PROBES[job.scene]) {
           if (!visible.has(name)) warnings.push(`MISSING_PROBE: ${name}`);

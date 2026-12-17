@@ -3120,7 +3120,7 @@
           },
           "csv_text": {
             "type": "string",
-            "description": "Alternative to spec: CSV text (`series,x,y[,err]` or `method,score[,err]`)."
+            "description": "Alternative to spec: CSV with a header (`series,x,y[,err]` or `method,score[,err]`), at least two rows, distinct categories or series/x pairs and nonnegative errors."
           },
           "xlabel": {
             "type": "string"

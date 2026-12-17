@@ -12,8 +12,8 @@ export function createDesktopEndpoints(ports: EndpointPorts) {
      * an Apple Silicon Mac reports "Intel Mac OS X" in its UA, so without this
      * the server must offer BOTH DMGs rather than guess wrong. Omit it and the
      * ambiguous (correct, two-choice) answer comes back. */
-    status: (arch = '', options: Pick<RequestOptions, 'signal'> = {}) =>
-      get('/api/v4/desktop/status', {onError: 'null', query: arch ? {arch} : {}, ...options}),
+    status: (arch = '', {os, signal}: Pick<RequestOptions, 'signal'> & {os?: string} = {}) =>
+      get('/api/v4/desktop/status', {onError: 'null', signal, query: {...(arch ? {arch} : {}), ...(os ? {os} : {})}}),
   };
   return desktop;
 }

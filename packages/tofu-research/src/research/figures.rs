@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 /// Escape prose/label text strictly for LaTeX outside math mode (escapes `$` as `\$`).
 pub fn tex_escape(text: &str) -> String {
@@ -891,14 +891,17 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
             .points
             .iter()
             .any(|p| p.err.is_some_and(|e| e.is_finite() && e > 0.0));
-        if has_err {
+        // A single point has no interval to fill. Draw its uncertainty
+        // explicitly, even when another series on this axis has a band.
+        let single_error = has_err && s.points.len() == 1;
+        if has_err && !single_error {
             let hi_pts: Vec<String> = s
                 .points
                 .iter()
                 .filter(|p| p.x.is_finite() && p.y.is_finite())
                 .map(|p| {
                     let e = p.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
-                    format!("({},{})", fmt_num(p.x, 4), fmt_num(p.y + e, 4))
+                    format!("({},{})", p.x, p.y + e)
                 })
                 .collect();
             let lo_pts: Vec<String> = s
@@ -907,7 +910,7 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
                 .filter(|p| p.x.is_finite() && p.y.is_finite())
                 .map(|p| {
                     let e = p.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
-                    format!("({},{})", fmt_num(p.x, 4), fmt_num(p.y - e, 4))
+                    format!("({},{})", p.x, p.y - e)
                 })
                 .collect();
             plots.push(format!(
@@ -922,7 +925,14 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
             .points
             .iter()
             .filter(|p| p.x.is_finite() && p.y.is_finite())
-            .map(|p| format!("({},{})", fmt_num(p.x, 4), fmt_num(p.y, 4)))
+            .map(|p| {
+                let point = format!("({},{})", p.x, p.y);
+                if single_error {
+                    format!("{point} +- (0,{})", p.err.unwrap_or_default())
+                } else {
+                    point
+                }
+            })
             .collect();
         if coords.is_empty() {
             continue;
@@ -932,8 +942,13 @@ pub fn render_line_chart_tex(spec: &LineChartSpec) -> String {
         } else {
             tex_escape_math_aware(&s.name)
         };
+        let error_options = if single_error {
+            ", error bars/.cd, y dir=both, y explicit"
+        } else {
+            ""
+        };
         plots.push(format!(
-            "\\addplot[color={color}, line width={lw}{style_extra}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}, draw=white, line width=0.45pt}}] coordinates {{{}}};\n\
+            "\\addplot[color={color}, line width={lw}{style_extra}, mark={mark}, mark size={ms}, mark options={{solid, fill={color}, draw=white, line width=0.45pt}}{error_options}] coordinates {{{}}};\n\
              {}",
             coords.join(" "),
             if show_legend {
@@ -1441,11 +1456,11 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
             .enumerate()
             .filter(|(_, d)| d.y.is_finite())
             .map(|(cidx, d)| {
-                let yv = fmt_num(d.y, 3);
+                let yv = d.y;
                 let e = d.err.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
                 if spec.show_values {
                     let top_val = d.y + e;
-                    let val_txt = fmt_num(d.y, 1);
+                    let val_txt = yv.to_string();
                     if spec.horizontal {
                         // Avoid intersecting a vertical reference line on horizontal bars.
                         let mut anchor_val = top_val;
@@ -1460,7 +1475,7 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
                         value_label_nodes.push(format!(
                             "\\node[anchor=west, xshift={xshift_pt:.1}pt, yshift={:.2}pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=0.9pt, rounded corners=1pt] at (axis cs:{},{cidx}) {{{val_txt}}};",
                             -bar_shift_pt,
-                            fmt_num(anchor_val, 3)
+                            anchor_val
                         ));
                     } else {
                         // Place each bar's label strictly above THAT bar's error cap,
@@ -1490,18 +1505,18 @@ pub fn render_bar_chart_tex(spec: &BarChartSpec) -> String {
                         placed_cat_labels[cidx].push((bar_shift_pt, eff_pt));
                         value_label_nodes.push(format!(
                             "\\node[anchor=south, xshift={bar_shift_pt:.2}pt, yshift={yshift_pt:.1}pt, font=\\sffamily\\scriptsize, color=tofuInk, fill=white, fill opacity=0.92, text opacity=1, inner sep=0.8pt, rounded corners=1pt] at (axis cs:{cidx},{}) {{{val_txt}}};",
-                            fmt_num(anchor_y, 3)
+                            anchor_y
                         ));
                     }
                 }
                 if spec.horizontal {
                     if has_err {
-                        format!("({yv},{cidx}) +- ({},0)", fmt_num(e, 3))
+                        format!("({yv},{cidx}) +- ({e},0)")
                     } else {
                         format!("({yv},{cidx})")
                     }
                 } else if has_err {
-                    format!("({cidx},{yv}) +- (0,{})", fmt_num(e, 3))
+                    format!("({cidx},{yv}) +- (0,{e})")
                 } else {
                     format!("({cidx},{yv})")
                 }
@@ -4660,132 +4675,14 @@ fn format_ranked_cell(
 
 // ── 8. Smart CSV Auto-Figure Generator ───────────────────────────────────
 
-/// Parse a flexible results CSV into a publication-grade multi-series pgfplots chart.
-/// Supports:
-/// - `series,x,y[,err]` -> multi-series line chart with optional shaded CI bands!
-/// - `method,score[,err]` (2-3 cols where col 1 is non-numeric category, col 2 numeric) -> bar chart!
+mod results_csv;
+pub use results_csv::{render_results_csv, ResultsChart};
+
+/// Compatibility for preview callers. Publishing requires the checked result and receipt.
 pub fn render_csv_auto_figure(csv_text: &str, xlabel: &str, ylabel: &str) -> Option<String> {
-    let raw_lines: Vec<&str> = csv_text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if raw_lines.len() < 2 {
-        return None;
-    }
-
-    let first_parts: Vec<&str> = raw_lines[0].split(',').map(str::trim).collect();
-    let has_header = first_parts.len() >= 2 && first_parts[1].parse::<f64>().is_err();
-    let data_lines = if has_header {
-        &raw_lines[1..]
-    } else {
-        &raw_lines[..]
-    };
-    let inferred_x = if has_header && first_parts.len() >= 3 && !first_parts[1].is_empty() {
-        first_parts[1]
-    } else {
-        xlabel
-    };
-    let inferred_y = if has_header && first_parts.len() >= 3 && !first_parts[2].is_empty() {
-        first_parts[2]
-    } else if has_header && first_parts.len() == 2 && !first_parts[1].is_empty() {
-        first_parts[1]
-    } else {
-        ylabel
-    };
-
-    let mut series_map: BTreeMap<String, Vec<LinePoint>> = BTreeMap::new();
-    let mut series_order: Vec<String> = Vec::new();
-    for line in data_lines {
-        let p: Vec<&str> = line.split(',').map(str::trim).collect();
-        if p.len() >= 3 {
-            if let (Ok(x), Ok(y)) = (p[1].parse::<f64>(), p[2].parse::<f64>()) {
-                if x.is_finite() && y.is_finite() {
-                    let err = p
-                        .get(3)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .filter(|e| e.is_finite() && *e >= 0.0);
-                    let name = p[0].to_string();
-                    if !series_map.contains_key(&name) {
-                        series_order.push(name.clone());
-                    }
-                    series_map
-                        .entry(name)
-                        .or_default()
-                        .push(LinePoint { x, y, err });
-                }
-            }
-        }
-    }
-    let total_line_pts: usize = series_map.values().map(Vec::len).sum();
-    let multi_x = series_map.values().any(|pts| pts.len() >= 2);
-    if total_line_pts >= 2 && multi_x {
-        let series: Vec<LineSeries> = series_order
-            .into_iter()
-            .filter_map(|name| {
-                let points = series_map.remove(&name)?;
-                let lc = name.to_lowercase();
-                let is_ours = lc.contains("ours") || lc.contains("proposed");
-                Some(LineSeries {
-                    name,
-                    points,
-                    is_ours,
-                    dashed: false,
-                })
-            })
-            .collect();
-        return Some(render_line_chart_tex(&LineChartSpec {
-            xlabel: inferred_x.to_string(),
-            ylabel: inferred_y.to_string(),
-            title: None,
-            log_x: false,
-            reference_line: None,
-            vertical_marker: None,
-            annotations: Vec::new(),
-            series,
-            width_cm: None,
-            height_cm: None,
-            palette: None,
-        }));
-    }
-
-    let mut cats = Vec::new();
-    let mut vals = Vec::new();
-    for line in data_lines {
-        let p: Vec<&str> = line.split(',').map(str::trim).collect();
-        if p.len() >= 2 {
-            if let Ok(y) = p[1].parse::<f64>() {
-                if y.is_finite() {
-                    let err = p
-                        .get(2)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .filter(|e| e.is_finite() && *e >= 0.0);
-                    cats.push(p[0].to_string());
-                    vals.push(BarDatum { y, err });
-                }
-            }
-        }
-    }
-    if cats.len() >= 2 {
-        return Some(render_bar_chart_tex(&BarChartSpec {
-            categories: cats,
-            ylabel: inferred_y.to_string(),
-            title: None,
-            ymin: Some(0.0),
-            reference_line: None,
-            series: vec![BarSeries {
-                name: inferred_y.to_string(),
-                values: vals,
-                is_ours: true,
-            }],
-            show_values: true,
-            horizontal: false,
-            width_cm: None,
-            height_cm: None,
-            palette: None,
-        }));
-    }
-    None
+    render_results_csv(csv_text, xlabel, ylabel)
+        .ok()
+        .map(|chart| chart.tex)
 }
 
 /// Supported figure archetype kinds accepted by `render_figure_spec_json`.
@@ -4949,6 +4846,44 @@ mod tests {
     }
 
     #[test]
+    fn csv_chart_respects_the_declared_roles_even_for_one_point_per_method() {
+        let tex =
+            render_csv_auto_figure("series,x,y\nBaseline,10,70\nVariant,10,86", "x", "y").unwrap();
+        assert!(
+            tex.contains("title={x = 10}") && tex.contains("(0,70)") && tex.contains("(1,86)"),
+            "{tex}"
+        );
+        let line =
+            render_csv_auto_figure("series,x,y\nBaseline,10,70\nVariant,12,86", "x", "y").unwrap();
+        assert!(
+            line.contains("(10,70)") && line.contains("(12,86)"),
+            "{line}"
+        );
+        let bars =
+            render_csv_auto_figure("method,score,std\nBaseline,70,3\nVariant,86,1", "x", "y")
+                .unwrap();
+        assert!(
+            bars.contains("ylabel={score}") && bars.contains("ybar"),
+            "{bars}"
+        );
+    }
+
+    #[test]
+    fn csv_chart_never_drops_bad_observations_or_coerces_error_columns() {
+        for bad in [
+            "Variant,NaN,1",
+            "Variant,86,-1",
+            "Variant,86,NA",
+            "Variant,86",
+            "Variant,86,1,2",
+            ",86,1",
+        ] {
+            let csv = format!("method,score,err\nBaseline,70,3\n{bad}\nOther,79,2");
+            assert!(render_csv_auto_figure(&csv, "x", "y").is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn multi_series_csv_renders_exact_coordinates_ci_bounds_and_balanced_envs() {
         let csv = "method,tokens,acc,std\nBaseline,1,68.2,1.1\nBaseline,4,71.5,0.9\nOurs,1,74.1,0.7\nOurs,4,82.4,0.5\n";
         let tex = render_csv_auto_figure(csv, "x", "y").unwrap();
@@ -4969,7 +4904,7 @@ mod tests {
         );
         // Exact CI band upper/lower envelope points (y +/- std)
         assert!(
-            tex.contains("(1,69.3)") && tex.contains("(1,67.1)"),
+            tex.contains("(1,69.3)") && tex.contains(&format!("(1,{})", 68.2_f64 - 1.1)),
             "{tex}"
         );
         assert!(

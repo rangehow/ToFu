@@ -698,6 +698,7 @@ impl DeferredBlockInput<'_> {
 struct LooseShardBatch {
     payloads: Vec<(BlockId, Arc<Vec<u8>>)>,
     sync_only: Vec<BlockId>,
+    notify_gc: bool,
 }
 
 /// WAL-backed blocks not yet owned by an ordinary file or indexed history.
@@ -2470,13 +2471,13 @@ impl BlockStore {
         ids
     }
 
-    fn note_publication_window_write(&self, id: BlockId) {
+    fn note_publication_window_writes(&self, blocks: impl Iterator<Item = BlockId> + Clone) {
         let mut windows = self
             .publication_windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for ids in windows.open.values_mut() {
-            ids.insert(id);
+            ids.extend(blocks.clone());
         }
     }
 
@@ -2621,6 +2622,56 @@ impl BlockStore {
         self.put_loose_with_gc_notify(payload, true)
     }
 
+    /// Publish physical loose copies, including blocks that already exist in
+    /// a segment. Register the entire set before any worker can rename a file.
+    /// On failure all pending copies stay available. A retry verifies any
+    /// surviving names and repeats their directory barriers.
+    pub(crate) fn put_loose_batch(&self, inputs: &[(BlockId, Arc<Vec<u8>>)]) -> io::Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let mut unique = BTreeMap::new();
+        for (id, payload) in inputs {
+            if payload.len() > MAX_BLOCK_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "block exceeds 4 MiB",
+                ));
+            }
+            if BlockId::for_payload(payload) != *id {
+                return Err(invalid_data(
+                    "loose batch payload does not match its block ID",
+                ));
+            }
+            if unique
+                .insert(*id, payload)
+                .is_some_and(|prior| prior != payload)
+            {
+                return Err(invalid_data("content-addressed block collision"));
+            }
+        }
+        self.note_publication_window_writes(unique.keys().copied());
+        let sync_only = {
+            let pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            unique
+                .keys()
+                .copied()
+                .filter(|id| pending.sync_only.contains(id))
+                .collect()
+        };
+        self.publish_loose_selection(
+            unique
+                .into_iter()
+                .map(|(id, payload)| (id, Arc::clone(payload))),
+            sync_only,
+            None,
+            true,
+        )
+    }
+
     pub(crate) fn put_loose_with_gc_notify(
         &self,
         payload: &[u8],
@@ -2628,7 +2679,7 @@ impl BlockStore {
     ) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
         // Before the file can appear, so no scan lists an unregistered one.
-        self.note_publication_window_write(id);
+        self.note_publication_window_writes(std::iter::once(id));
         match self.loose_metadata(id)? {
             // An online-GC hold may unlink a redundant copy between the stat
             // and the open of a writer off the mutex: publish it again.
@@ -4209,24 +4260,30 @@ impl BlockStore {
         if payloads.is_empty() && sync_only.is_empty() {
             return Ok(());
         }
+        self.publish_loose_selection(payloads, sync_only, stop, false)
+    }
+
+    fn publish_loose_selection(
+        &self,
+        payloads: impl IntoIterator<Item = (BlockId, Arc<Vec<u8>>)>,
+        sync_only: Vec<BlockId>,
+        stop: Option<&AtomicBool>,
+        notify_gc: bool,
+    ) -> io::Result<()> {
         let mut shards: BTreeMap<PathBuf, LooseShardBatch> = BTreeMap::new();
         let mut materialized = BTreeSet::new();
         for (id, payload) in payloads {
             if materialized.insert(id) {
-                shards
-                    .entry(self.shard_directory(id))
-                    .or_default()
-                    .payloads
-                    .push((id, payload));
+                let shard = shards.entry(self.shard_directory(id)).or_default();
+                shard.notify_gc = notify_gc;
+                shard.payloads.push((id, payload));
             }
         }
-        let mut flushed = materialized.clone();
-        for id in sync_only {
+        for &id in &sync_only {
             // A marked block that is also a payload still needs its mark
             // synced: the payload path no longer fsyncs verified existing
             // copies, so deduping the mark away would drop the only sync
             // a legacy unsynced file receives.
-            flushed.insert(id);
             shards
                 .entry(self.shard_directory(id))
                 .or_default()
@@ -4244,7 +4301,11 @@ impl BlockStore {
         // just because its mark was synced would lose the only copy when an
         // incremental checkpoint step defers it to a later batch.
         pending.retire_staged(&materialized);
-        pending.sync_only.retain(|id| !flushed.contains(id));
+        // PendingBlocks::remove also clears marks on the materialized IDs.
+        // A metadata batch should not walk unrelated recovery marks.
+        for id in sync_only {
+            pending.sync_only.remove(&id);
+        }
         self.sync_pending_count(&pending);
         Ok(())
     }
@@ -4372,6 +4433,9 @@ impl BlockStore {
                     let (encoded_len, written) = self.write_loose_placed(*id, payload)?;
                     self.blocks_written.fetch_add(1, Ordering::Relaxed);
                     self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
+                    if batch.notify_gc {
+                        self.note_loose_mutation();
+                    }
                     published_in(&written);
                 }
             }

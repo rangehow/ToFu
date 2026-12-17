@@ -190,6 +190,12 @@ point at a board row, but it cannot create a second progress ledger. The
 browser reads the board projection; the Coordinator writes through the
 dispatch service.
 
+After a full board read, a Coordinator can repeat a title in `remove_titles`
+to remove that many rows in board order. If any row with a requested title
+has changed, appeared, disappeared or moved relative to its namesakes, the
+patch returns `TaskBoardChanged`. Unrelated changes allow cleanup to proceed.
+Edits through `changes` still require a unique title.
+
 When Worker evidence shows an orphaned assignment, the progress read flags
 pending tasks assigned to it or waiting on it as idle. A queued or active
 Worker clears those flags on the next read. The board keeps the same task

@@ -1374,6 +1374,24 @@ fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Valu
     Ok(matches.first().copied())
 }
 
+// remove_titles consumes occurrences in board order. Compare that order within
+// each requested title so unrelated board edits cannot block cleanup.
+fn removal_rows<'a>(board: &'a Value, titles: &HashSet<&str>) -> HashMap<&'a str, Vec<&'a Value>> {
+    let mut rows = HashMap::<_, Vec<_>>::new();
+    let Some(tasks) = board.get("tasks").and_then(Value::as_array) else {
+        return rows;
+    };
+    for task in tasks {
+        let Some(title) = task.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        if titles.contains(title) {
+            rows.entry(title).or_default().push(task);
+        }
+    }
+    rows
+}
+
 enum Desired<'a> {
     NoIntent,
     Missing,
@@ -1440,21 +1458,9 @@ pub fn check_board_patch_conflict(
         }
     }
     if let Some(removals) = request.get("remove_titles").and_then(Value::as_array) {
-        let mut checked: HashSet<&str> = HashSet::new();
-        for item in removals {
-            let Some(title) = item.as_str() else {
-                continue;
-            };
-            if !checked.insert(title) {
-                continue;
-            }
-            let old = find_unique_task(before, title)?;
-            let new = find_unique_task(current, title)?;
-            if let (Some(old_t), Some(new_t)) = (old, new) {
-                if old_t != new_t {
-                    return Err(crate::error::task_board_changed("TaskBoardChanged"));
-                }
-            }
+        let titles: HashSet<_> = removals.iter().filter_map(Value::as_str).collect();
+        if !titles.is_empty() && removal_rows(before, &titles) != removal_rows(current, &titles) {
+            return Err(crate::error::task_board_changed("TaskBoardChanged"));
         }
     }
     Ok(())
@@ -1836,6 +1842,57 @@ mod tests {
                 &current_deleted,
                 &json!({"changes": [{"title": "T1", "status": "completed"}]})
             ),
+            Err(crate::error::task_board_changed("TaskBoardChanged"))
+        );
+    }
+
+    #[test]
+    fn removal_after_read_keeps_the_live_task_key_and_assignment() {
+        let before = json!({"summary": "Retrying", "tasks": [
+            {"title": "Build", "status": "cancelled", "reason": "Worker failed"},
+            {"title": "Build", "status": "cancelled", "reason": "Retry interrupted"},
+            {"title": "Build", "status": "in_progress",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "replacement"}}
+        ]});
+        let patch = json!({"remove_titles": ["Build", "Build"]});
+        assert_eq!(check_board_patch_conflict(&before, &before, &patch), Ok(()));
+        let edit = json!({"changes": [{"title": "Build", "status": "completed"}]});
+        assert_eq!(
+            check_board_patch_conflict(&before, &before, &edit),
+            Err(crate::error::task_board_changed("TaskBoardChanged"))
+        );
+        let after = board_from_update(&before, &patch).unwrap();
+        assert_eq!(after["tasks"], json!([before["tasks"][2]]));
+        let keys = ["failed", "interrupted", "live"].map(String::from);
+        assert_eq!(
+            crate::task_history::plan_transition_match_existing(&before, &keys, &after),
+            [Some(keys[2].clone())]
+        );
+
+        let mut reordered = before.clone();
+        reordered["tasks"].as_array_mut().unwrap().swap(0, 2);
+        assert_eq!(
+            check_board_patch_conflict(&before, &reordered, &patch),
+            Err(crate::error::task_board_changed("TaskBoardChanged"))
+        );
+    }
+
+    #[test]
+    fn removal_after_read_refuses_a_newly_dispatched_task() {
+        let before = json!({"summary": "Retrying", "tasks": [
+            {"title": "Prepare", "status": "completed"}
+        ]});
+        let current = json!({"summary": "Retrying", "tasks": [
+            before["tasks"][0],
+            {"title": "Build", "status": "in_progress",
+             "blocker": {"kind": "active_dispatch", "assignmentId": "replacement"}}
+        ]});
+        assert_eq!(
+            check_board_patch_conflict(&before, &current, &json!({"remove_titles": ["Prepare"]})),
+            Ok(())
+        );
+        assert_eq!(
+            check_board_patch_conflict(&before, &current, &json!({"remove_titles": ["Build"]})),
             Err(crate::error::task_board_changed("TaskBoardChanged"))
         );
     }

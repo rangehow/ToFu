@@ -10,13 +10,18 @@ use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::compositor::FrameRate;
+use super::{
+    run_command_bounded, MEDIA_PROBE_TIMEOUT, MEDIA_RENDER_TIMEOUT, PIPE_CAPTURE_MAX_BYTES,
+    RAW_VIDEO_CAPTURE_MAX_BYTES,
+};
 
 pub const SCORE_CONTRACT_VERSION: &str = "motion-audio-v2";
 
@@ -194,6 +199,24 @@ pub fn load_audio_file(
     ffmpeg: Option<&Path>,
     target_sr: Option<u32>,
 ) -> io::Result<AudioBuffer> {
+    load_audio_file_bounded(
+        path,
+        ffmpeg,
+        target_sr,
+        MEDIA_PROBE_TIMEOUT,
+        RAW_VIDEO_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+    )
+}
+
+fn load_audio_file_bounded(
+    path: &Path,
+    ffmpeg: Option<&Path>,
+    target_sr: Option<u32>,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> io::Result<AudioBuffer> {
     if path
         .extension()
         .and_then(|e| e.to_str())
@@ -217,28 +240,41 @@ pub fn load_audio_file(
         )
     })?;
     let sr = target_sr.unwrap_or(48000);
-    let out = Command::new(ff)
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-f",
-            "f32le",
-            "-acodec",
-            "pcm_f32le",
-            "-ac",
-            "2",
-            "-ar",
-            &sr.to_string(),
-            "pipe:1",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let mut cmd = Command::new(ff);
+    cmd.args(["-v", "error", "-i"]).arg(path).args([
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "2",
+        "-ar",
+        &sr.to_string(),
+        "pipe:1",
+    ]);
+    let out = run_command_bounded(
+        &mut cmd,
+        timeout,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        "cinema::load_audio_file",
+    )?;
     if !out.status.success() {
+        let suffix = if out.stderr_truncated {
+            " [truncated]"
+        } else {
+            ""
+        };
         return Err(io::Error::other(format!(
-            "ffmpeg audio decode failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "ffmpeg audio decode failed: {}{suffix}",
+            String::from_utf8_lossy(&out.stderr).trim()
         )));
+    }
+    if out.stdout_truncated {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ffmpeg decoded audio exceeded {max_stdout_bytes} byte limit"),
+        ));
     }
     let samples = out
         .stdout
@@ -2437,19 +2473,54 @@ fn run_iterative_loudnorm(
     target_lufs: f64,
     true_peak_db: f64,
 ) -> io::Result<Option<f64>> {
+    run_iterative_loudnorm_bounded(
+        ffmpeg,
+        wav_path,
+        target_lufs,
+        true_peak_db,
+        MEDIA_PROBE_TIMEOUT,
+        MEDIA_RENDER_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+    )
+}
+
+fn run_iterative_loudnorm_bounded(
+    ffmpeg: &Path,
+    wav_path: &Path,
+    target_lufs: f64,
+    true_peak_db: f64,
+    probe_timeout: Duration,
+    apply_timeout: Duration,
+    max_pipe_bytes: usize,
+) -> io::Result<Option<f64>> {
     let tmp_path = wav_path.with_extension("loudnorm.tmp.wav");
     let mut last_measured: Option<f64> = None;
 
     for _pass in 0..3 {
         let filter_measure =
             format!("loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:print_format=json");
-        let probe = Command::new(ffmpeg)
-            .args(["-v", "info", "-i"])
+        let mut probe_cmd = Command::new(ffmpeg);
+        probe_cmd
+            .args(["-hide_banner", "-nostats", "-v", "info", "-i"])
             .arg(wav_path)
-            .args(["-af", &filter_measure, "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()?;
+            .args(["-af", &filter_measure, "-f", "null", "-"]);
+        let probe = run_command_bounded(
+            &mut probe_cmd,
+            probe_timeout,
+            max_pipe_bytes,
+            max_pipe_bytes,
+            "cinema::run_iterative_loudnorm::probe",
+        )?;
+        if probe.stderr_truncated {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ffmpeg loudnorm probe stderr exceeded {max_pipe_bytes} byte limit"),
+            ));
+        }
+        if !probe.status.success() {
+            break;
+        }
         let stderr = String::from_utf8_lossy(&probe.stderr);
         let Some((mi, mtp, mlra, mthresh, offset)) = parse_loudnorm_json(&stderr) else {
             break;
@@ -2461,17 +2532,29 @@ fn run_iterative_loudnorm(
         let filter_apply = format!(
             "loudnorm=I={target_lufs:.2}:TP={true_peak_db:.2}:LRA=11:measured_I={mi:.2}:measured_TP={mtp:.2}:measured_LRA={mlra:.2}:measured_thresh={mthresh:.2}:offset={offset:.2}:linear=true"
         );
-        let apply = Command::new(ffmpeg)
+        let mut apply_cmd = Command::new(ffmpeg);
+        apply_cmd
             .args(["-y", "-v", "error", "-i"])
             .arg(wav_path)
             .args(["-af", &filter_apply, "-ar", "48000", "-c:a", "pcm_s16le"])
-            .arg(&tmp_path)
-            .output()?;
+            .arg(&tmp_path);
+        let apply = run_command_bounded(
+            &mut apply_cmd,
+            apply_timeout,
+            max_pipe_bytes,
+            max_pipe_bytes,
+            "cinema::run_iterative_loudnorm::apply",
+        )
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
         if !apply.status.success() {
             let _ = std::fs::remove_file(&tmp_path);
             break;
         }
-        std::fs::rename(&tmp_path, wav_path)?;
+        std::fs::rename(&tmp_path, wav_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
     }
     let _ = std::fs::remove_file(&tmp_path);
     Ok(last_measured)
@@ -2500,5 +2583,210 @@ fn resolve_path(base_dir: &Path, raw: &str) -> std::path::PathBuf {
         p.to_path_buf()
     } else {
         base_dir.join(p)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod score_subprocess_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_test_root(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-score-subproc-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test root");
+        dir
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod script");
+    }
+
+    fn run_with_watchdog<T: Send + 'static>(
+        pidfile: &Path,
+        label: &str,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                if let Ok(raw) = std::fs::read_to_string(pidfile) {
+                    let pid = raw.trim();
+                    if !pid.is_empty() {
+                        let _ = Command::new("kill").args(["-9", pid]).status();
+                    }
+                }
+                drop(handle);
+                panic!("{label} did not finish within watchdog");
+            }
+        }
+    }
+
+    #[test]
+    fn load_audio_file_times_out_hanging_ffmpeg() {
+        let root = make_test_root("load-hang");
+        let stub = root.join("ffmpeg");
+        let pidfile = root.join("ff.pid");
+        let input = root.join("clip.mp3");
+        std::fs::write(&input, b"fake").expect("write dummy input");
+        write_script(
+            &stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+                pidfile.display()
+            ),
+        );
+        let input_c = input.clone();
+        let stub_c = stub.clone();
+        let err = run_with_watchdog(&pidfile, "load_audio_file", move || {
+            load_audio_file_bounded(
+                &input_c,
+                Some(&stub_c),
+                Some(48000),
+                Duration::from_millis(80),
+                1024,
+                1024,
+            )
+        })
+        .expect_err("hanging ffmpeg must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_audio_file_rejects_truncated_pcm_stdout() {
+        let root = make_test_root("load-trunc");
+        let stub = root.join("ffmpeg");
+        let input = root.join("clip.mp3");
+        std::fs::write(&input, b"fake").expect("write dummy input");
+        write_script(
+            &stub,
+            "#!/bin/sh\ndd if=/dev/zero bs=256 count=1 2>/dev/null\n",
+        );
+        let err = load_audio_file_bounded(
+            &input,
+            Some(&stub),
+            Some(48000),
+            Duration::from_secs(2),
+            64,
+            1024,
+        )
+        .expect_err("oversized PCM stdout must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err={err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_iterative_loudnorm_times_out_hanging_probe_and_apply() {
+        let root = make_test_root("loudnorm-hang");
+        let wav = root.join("master.wav");
+        std::fs::write(&wav, b"RIFF").expect("write dummy wav");
+
+        let probe_stub = root.join("ff-probe-hang");
+        let probe_pid = root.join("probe.pid");
+        write_script(
+            &probe_stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 30\n",
+                probe_pid.display()
+            ),
+        );
+        let wav_c = wav.clone();
+        let stub_c = probe_stub.clone();
+        let err = run_with_watchdog(&probe_pid, "loudnorm probe", move || {
+            run_iterative_loudnorm_bounded(
+                &stub_c,
+                &wav_c,
+                -14.0,
+                -1.0,
+                Duration::from_millis(80),
+                Duration::from_secs(2),
+                4096,
+            )
+        })
+        .expect_err("hanging loudnorm probe must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+
+        let apply_stub = root.join("ff-apply-hang");
+        let apply_pid = root.join("apply.pid");
+        let tmp_wav = wav.with_extension("loudnorm.tmp.wav");
+        write_script(
+            &apply_stub,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *print_format=json*)\n    printf '{{\"input_i\":\"-20.0\",\"input_tp\":\"-2.0\",\"input_lra\":\"5.0\",\"input_thresh\":\"-30.0\",\"target_offset\":\"0.0\"}}\\n' >&2\n    exit 0\n    ;;\n  *)\n    printf '%s' \"$$\" > '{}'\n    touch '{}'\n    exec sleep 30\n    ;;\nesac\n",
+                apply_pid.display(),
+                tmp_wav.display()
+            ),
+        );
+        let wav_c = wav.clone();
+        let stub_c = apply_stub.clone();
+        let err = run_with_watchdog(&apply_pid, "loudnorm apply", move || {
+            run_iterative_loudnorm_bounded(
+                &stub_c,
+                &wav_c,
+                -14.0,
+                -1.0,
+                Duration::from_secs(2),
+                Duration::from_millis(80),
+                4096,
+            )
+        })
+        .expect_err("hanging loudnorm apply must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
+        assert!(
+            !tmp_wav.exists(),
+            "loudnorm tmp file leaked on apply timeout"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_iterative_loudnorm_rejects_truncated_probe_stderr_and_passes_quiet_flags() {
+        let root = make_test_root("loudnorm-trunc");
+        let wav = root.join("master.wav");
+        let args_log = root.join("args.txt");
+        let stub = root.join("ff-chatty");
+        std::fs::write(&wav, b"RIFF").expect("write dummy wav");
+        write_script(
+            &stub,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\ndd if=/dev/zero bs=256 count=1 2>/dev/null | tr '\\0' 'x' >&2\nprintf '{{\"input_i\":\"-14.0\",\"input_tp\":\"-1.0\",\"input_lra\":\"5.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.0\"}}\\n' >&2\n",
+                args_log.display()
+            ),
+        );
+        let err = run_iterative_loudnorm_bounded(
+            &stub,
+            &wav,
+            -14.0,
+            -1.0,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            64,
+        )
+        .expect_err("truncated loudnorm probe stderr must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "err={err}");
+        let args = std::fs::read_to_string(&args_log).expect("read probe args");
+        assert!(args.contains("-hide_banner"), "args={args}");
+        assert!(args.contains("-nostats"), "args={args}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

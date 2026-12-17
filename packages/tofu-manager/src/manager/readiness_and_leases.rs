@@ -17,6 +17,7 @@ use crate::resource_policy::RESOURCE_BUDGET_POLICY_ENV;
 use crate::timing::{now, sleep, Deadline};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Instant;
 
 impl LifecycleManager {
@@ -155,10 +156,14 @@ impl LifecycleManager {
 
     /// Let a just-stopped worker's child sidecar release its OS lease.
     pub(super) fn wait_for_stopped_sidecar_release(&self, s: &Inner) -> Object {
+        self.wait_for_stopped_sidecar_release_at(&self.storage_data_dir(s))
+    }
+
+    pub(super) fn wait_for_stopped_sidecar_release_at(&self, data_dir: &Path) -> Object {
         let started = Instant::now();
         let deadline = Deadline::after(DEFAULT_SIDECAR_LEASE_RELEASE_WAIT);
         loop {
-            let lease = self.active_storage_lease(s);
+            let lease = lockstatus::read_storage_lease_status(data_dir);
             if self.storage.owns_lease(&lease) {
                 return lease;
             }
@@ -174,13 +179,13 @@ impl LifecycleManager {
             }
             if deadline.expired() {
                 mlog!(Warning, "stopped storage sidecar still holds its lease after {DEFAULT_SIDECAR_LEASE_RELEASE_WAIT:.1}s");
-                return self.reap_orphaned_storage_authority_sql(s, lease);
+                return self.reap_orphaned_storage_authority_sql(data_dir, lease);
             }
             sleep(DEFAULT_STORAGE_LEASE_POLL_INTERVAL.min(deadline.remaining()));
         }
     }
 
-    pub(super) fn reap_orphaned_storage_authority_sql(&self, s: &Inner, lease: Object) -> Object {
+    fn reap_orphaned_storage_authority_sql(&self, data_dir: &Path, lease: Object) -> Object {
         if self.storage.owns_lease(&lease) {
             return lease;
         }
@@ -211,7 +216,7 @@ impl LifecycleManager {
             if unsafe { libc::kill(pid as i32, signal) } != 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::ESRCH) {
-                    return self.active_storage_lease(s);
+                    return lockstatus::read_storage_lease_status(data_dir);
                 }
                 mlog!(
                     Warning,
@@ -221,7 +226,7 @@ impl LifecycleManager {
             }
             let deadline = Deadline::after(wait);
             while !deadline.expired() {
-                let current = self.active_storage_lease(s);
+                let current = lockstatus::read_storage_lease_status(data_dir);
                 if !current.truthy("held") {
                     mlog!(
                         Info,
@@ -237,7 +242,7 @@ impl LifecycleManager {
             let _ = crate::win32::terminate_pid(pid as u32, 1);
             let deadline = Deadline::after(DEFAULT_ORPHAN_SIDECAR_REAP_WAIT);
             while !deadline.expired() {
-                let current = self.active_storage_lease(s);
+                let current = lockstatus::read_storage_lease_status(data_dir);
                 if !current.truthy("held") {
                     mlog!(
                         Info,
@@ -533,9 +538,10 @@ mod tests {
             .ends_with("refusing to start a second storage authority"));
 
         // Reaping refuses when holder PID does not have a sidecar command line (our own test PID!).
-        let returned = fx
-            .mgr
-            .reap_orphaned_storage_authority_sql(&s, foreign_lease.clone());
+        let returned = fx.mgr.reap_orphaned_storage_authority_sql(
+            &fx.mgr.storage_data_dir(&s),
+            foreign_lease.clone(),
+        );
         assert_eq!(returned, foreign_lease);
 
         // Unheld lease never blocks the worker.

@@ -9,9 +9,17 @@ use crate::mlog;
 use crate::procfs::{self, hostname};
 use crate::timing::now;
 use serde_json::{json, Value};
+use std::path::Path;
 
 impl LifecycleManager {
     // ── exit accounting ────────────────────────────────────────────────
+
+    fn remember_departed_data_directory(s: &mut Inner, worker: &Object) {
+        let directory = Path::new(worker.str_of("dataDirectory"));
+        if directory.is_absolute() {
+            Self::remember_replacement_data_directory(s, directory);
+        }
+    }
 
     pub(super) fn clean_exit_marker(&self, s: &Inner) -> Option<Object> {
         let worker = Self::worker(s);
@@ -186,6 +194,11 @@ impl LifecycleManager {
             return false;
         }
         let retired = Self::worker(s);
+        // A manager-initiated restart may already have committed new settings.
+        // Its automatic storage recovery callers pin their directory before stop.
+        if !recovery.is_empty() && recovery != "manager-restart" {
+            Self::remember_departed_data_directory(s, &retired);
+        }
         let planned = s.state.i64_of("plannedExitCount").unwrap_or(0) + 1;
         s.state.insert("plannedExitCount".into(), json!(planned));
         s.state.insert(
@@ -243,6 +256,7 @@ impl LifecycleManager {
         }
         let prior_error = s.state.str_of("lastError").to_owned();
         let retired = Self::worker(s);
+        Self::remember_departed_data_directory(s, &retired);
         let observation = Self::worker_exit_observation(s, &retired);
         s.state.insert(
             "lastWorkerProcessExit".into(),
@@ -525,8 +539,11 @@ mod tests {
     fn record_planned_exit_is_idempotent_and_preserves_failure_budget() {
         let fx = ScratchManager::new("planned-idempotent");
         let mut s = fx.mgr.lock();
-        s.state
-            .insert("worker".into(), json!({"pid": 7777, "host": hostname()}));
+        let data_dir = fx.dir.join("worker/data");
+        s.state.insert(
+            "worker".into(),
+            json!({"pid": 7777, "host": hostname(), "dataDirectory": data_dir}),
+        );
         let key = "7777:100.000000:restart";
 
         assert!(fx.mgr.record_planned_exit(
@@ -546,6 +563,7 @@ mod tests {
             "clean-restart-recovery"
         );
         assert!(s.state.obj_of("worker").is_empty());
+        assert_eq!(fx.mgr.worker_data_directory(&s), data_dir);
 
         // Duplicate consumption of the same marker key is a no-op.
         assert!(!fx.mgr.record_planned_exit(
@@ -574,9 +592,11 @@ mod tests {
         let exit_ticks = procfs::start_ticks(exit_pid).expect("child start ticks");
         let exit_pipe = exit_child.stdout.take().expect("stdout pipe");
         s.worker_process = Some(exit_child);
+        let data_dir = fx.dir.join("worker/data");
         s.state.insert(
             "worker".into(),
-            json!({"pid": exit_pid, "host": hostname(), "processStartTime": exit_ticks}),
+            json!({"pid": exit_pid, "host": hostname(), "processStartTime": exit_ticks,
+                   "dataDirectory": data_dir}),
         );
         wait_child_zombie(exit_pid, exit_pipe);
 
@@ -587,6 +607,7 @@ mod tests {
         assert_eq!(s.state["lastWorkerProcessExit"]["exitCode"], json!(7));
         assert_eq!(s.state.i64_of("workerFailureCount"), Some(1));
         assert_eq!(s.state.i64_of("restartCount"), Some(1));
+        assert_eq!(fx.mgr.worker_data_directory(&s), data_dir);
         LifecycleManager::reap_retired_worker(&mut s, &retired);
         assert!(s.worker_process.is_none());
 

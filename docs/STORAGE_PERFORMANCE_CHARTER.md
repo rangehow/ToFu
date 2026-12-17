@@ -74,7 +74,7 @@ Ordinary tests check read parity on 128 rows, updates and deletions across
 two commits on 256 rows, full checkpoints and repeated reopens on 256 rows,
 file size accounting, warmup exclusion and percentile arithmetic.
 For timings, set `TMPDIR` to a private directory on the volume under test.
-Run all five manual tests above or select one with
+Run all ten manual tests with the command above or select one with
 `-- --ignored --exact <test_name> --test-threads=1 --nocapture`.
 
 | Manual test | Rows | Operations after the initial load |
@@ -85,9 +85,22 @@ Run all five manual tests above or select one with
 | `measure_checkpointed_embedded_binary_keys` | 8,192 | Full checkpoint before close, first ordered scan, ten more reopens |
 | `measure_large_checkpointed_embedded_binary_keys` | 65,536 | Same checkpoint and reopen sequence after 512 strict insert batches |
 
+Each row has a second test with `pseudorandom_` immediately before
+`embedded_binary_keys` in its name. Select that set using
+`-- --ignored pseudorandom --test-threads=1 --nocapture`. Select the original
+set with `-- --ignored --skip pseudorandom --test-threads=1 --nocapture`.
+The original values repeat one big-endian row number sixteen times. The
+second set uses SplitMix64 on distinct consecutive word counters for
+the same 128 bytes. Both are prepared outside every timer. A short parity
+test pins the first word, checks disjoint words, identical keys, lengths
+and probes, and runs all three workloads with the second distribution.
+Report the distributions separately. A compressible corpus alone can hide
+duplicate value storage in history or change how many physical pages fit.
+
 Each test alternates engine order across six legs. Every leg starts with
 fresh databases. The header identifies the Tofu-DB source digest, SQLite
-version, volume, workload and row count. Raw timings retain the original
+version, volume, value distribution, workload and row count. Each summary
+and verification line also identifies the distribution. Raw timings retain the original
 `engine.metric elapsed ns` form. The fixture buffers them until both
 engines finish each leg to avoid charging terminal I/O to the workload.
 Summary lines give sample count, median and nearest-rank P95 in nanoseconds.
@@ -113,7 +126,7 @@ The final `verified` line requires all six legs to finish every assertion.
   also includes normal close, reopen without an explicit pre-close drain,
   and a read of every affected key against the expected final state.
 
-The two `Checkpoint` tests time a complete checkpoint on each side before
+The `Checkpoint` tests time a complete checkpoint on each side before
 the first close. Native `checkpoint` includes draining the overlay. The
 test checks for an empty active WAL before close and compares the returned
 sequence with the checkpoint and durable head on reopen. SQLite runs
@@ -134,8 +147,7 @@ this work.
   the final close, including retained history and any sidecars. The walk
   runs outside all timers. Raw sizes use `bytes`, with `median_bytes` and
   `p95_bytes` in the summary. Allocated disk blocks and cumulative write
-  traffic are separate quantities. The repeated 8-byte pattern in each
-  128-byte value makes this corpus highly compressible.
+  traffic are separate quantities.
 
 This is a local single-reader comparison. It excludes the application
 protocol, remote volumes, full-text search, concurrent writers, large

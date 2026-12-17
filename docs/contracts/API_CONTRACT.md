@@ -19,9 +19,24 @@ supply this policy to the front host. Hosts with pinned verification keys deny
 issuer operations even for admins. The export gate derives the feature from the
 kind and rejects a conflicting feature.
 
-Issuer responses use `Cache-Control: no-store`. The admin overview includes
-`as_of` (Unix seconds) and `afdian_configured` (settings present, with no
-credentials). `POST /api/v4/licensing/admin/mint` requires a positive finite
+Issuer responses use `Cache-Control: private, no-store`. An issuer requires
+private auth mode and an authenticated administrator with a valid owner.
+Open or multi-user hosts, synthetic open identities and process agents are
+denied before ledger access (403 `license_private_issuer_required`). A
+verification-only host returns 403 `license_issuer_disabled`. The overview
+includes `as_of` (Unix seconds), `preflight` (mode, signing identity,
+expected verification, merchant and SKU configuration) and `afdian_configured`
+(local checks only, with no credentials). A signing identity mismatch or
+untrusted public key blocks minting (409 `issuer_key_mismatch`).
+
+The `verification` value on licensing status and activation responses is
+`unrestricted`, `invalid`, or a source prefix (`embedded/` or `runtime/`)
+and a lowercase SHA-256 hex digest over the distinct decoded 32-byte
+public keys in bytewise sorted order. The merchant compares this value with
+`preflight.expected_verification` locally. A match identifies the configured
+set, without providing remote attestation or changing any access decision.
+
+`POST /api/v4/licensing/admin/mint` requires a positive finite
 term for paid orders. An optional `renew_license_id` selects the latest paid,
 unrevoked license of the same tenant, tier and seat count. A new order
 extends from the later of its predecessor's expiry and server time. The new

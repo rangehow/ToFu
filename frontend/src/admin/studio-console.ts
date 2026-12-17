@@ -8,6 +8,7 @@
  * revoke/restore keys, and walk through the zero-code launch checklist.
  */
 
+import { accessHelp, addPreflight, canSign, canLookup, type IssuerPreflight } from './preflight';
 import { filters, subscriptionLedger, type Fulfillment, type OrderFilter } from './subscriptions';
 import { apiTransport, ApiError } from '../api/transport';
 
@@ -88,6 +89,7 @@ export interface AdminStats {
 export interface AdminOverview {
   as_of?: number;
   afdian_configured?: boolean;
+  preflight?: IssuerPreflight;
   issuer: IssuerPublicSummary | null;
   trusted_public_keys: string[];
   revoked_ids: string[];
@@ -383,6 +385,7 @@ export function mountStudioAdminConsole(
   ports: StudioConsolePorts = defaultPorts(),
 ) {
   let overview: AdminOverview | null = null;
+  let blocked = '';
   let lastMinted: IssuedLicenseRecord[] = [];
   let activeSubTab: 'issuer' | 'orders' | 'deploy' = 'issuer';
   let renewal: IssuedLicenseRecord | null = null;
@@ -428,39 +431,84 @@ export function mountStudioAdminConsole(
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function clearOnDenial(error: unknown): boolean {
+    if (!(error instanceof ApiError)) return false;
+    const code = String(error.problem?.code ?? error.code);
+    if (![401, 403].includes(error.status) && !(error.status === 409 && code === 'issuer_key_mismatch')) return false;
+    blockConsole(accessHelp[code] ?? '访问已失效，请重新使用管理员凭据登录。');
+    return true;
+  }
+
+  function blockConsole(message: string): void {
+    blocked = message;
+    overview = null;
+    lastMinted = [];
+    confirmation = null;
+    draft = renewal = notice = null;
+    searchQuery = orderNumber = '';
+    render();
+  }
+
+  function acceptOverview(next: AdminOverview): boolean {
+    if (next.preflight?.auth_mode !== 'private') {
+      blockConsole('无法确认私有签发环境。请更新签发服务，在独立设备设置 TOFU_AUTH_MODE=private 后重新登录。');
+      return false;
+    }
+    overview = next;
+    return true;
+  }
+
   async function refresh(): Promise<boolean> {
     try {
-      overview = await ports.overview();
-      if (overview.issuer) {
-        checklist.key = true;
-        saveChecklist(checklist);
-      }
+      if (!acceptOverview(await ports.overview())) return true;
+      blocked = '';
+      lastMinted = [];
+      confirmation = null;
+      notice = null;
       render();
       return true;
-    } catch {
+    } catch (error) {
+      if (clearOnDenial(error)) return true;
+      if (overview) {
+        overview.preflight = undefined;
+        lastMinted = [];
+        notice = { tone:'error', text:'刷新失败，已暂停发码。请检查服务和 licensing 目录后重试。' };
+      } else {
+        blocked = '无法检查签发服务。请检查 licensing 目录的权限与密钥文件，恢复可信备份后重试。';
+      }
+      render();
       return false;
     }
   }
 
-  async function handleInitKey(rotate: boolean): Promise<void> {
+  async function recheck(): Promise<void> {
     if (busy) return;
     busy = true;
     render();
+    try { await refresh(); } finally { busy = false; render(); }
+  }
+
+  async function handleInitKey(rotate: boolean): Promise<void> {
+    if (busy || overview?.preflight?.auth_mode !== 'private' || (rotate && !canSign(overview))) return;
+    busy = true;
+    lastMinted = [];
+    render();
     try {
       const key = await ports.initKey(rotate);
-      overview = await ports.overview();
-      checklist.key = true;
-      saveChecklist(checklist);
+      if (!acceptOverview(await ports.overview())) return;
       notice = {
         tone: 'ok',
         text: rotate
           ? `已轮换签名密钥（${key.key_id}）。发行包请同时配置新旧公钥。`
-          : `已初始化 Ed25519 签名密钥（ID: ${key.key_id}）。请核对发行包公钥配置。`,
+          : `已登记 Ed25519 公钥（${key.key_id}）。请核对发行包公钥配置。`,
       };
     } catch (error: unknown) {
+      if (clearOnDenial(error)) return;
+      // A lost response can mean that the key changed on disk.
+      if (overview) overview.preflight = undefined;
       notice = {
         tone: 'error',
-        text: error instanceof ApiError ? error.message : error instanceof Error ? error.message : '初始化失败',
+        text: '无法确认密钥操作结果，已暂停发码。请重新检查密钥 ID 和公钥，确认前不要重复操作。',
       };
     } finally {
       busy = false;
@@ -516,7 +564,7 @@ export function mountStudioAdminConsole(
   }
 
   async function issue(payload: Parameters<StudioConsolePorts['mint']>[0]): Promise<void> {
-    if (busy) return;
+    if (busy || !overview || !canSign(overview) || ('afdian_order' in payload && !canLookup(overview))) return;
     busy = true;
     lastMinted = [];
     notice = null;
@@ -530,10 +578,12 @@ export function mountStudioAdminConsole(
       draft = null;
       orderNumber = '';
       notice = { tone: 'ok', text: `已签发 ${result.minted.length} 份授权。请通过已核实的原订单渠道交付。` };
-      try { overview = await ports.overview(); } catch {
+      try { if (!acceptOverview(await ports.overview())) return; } catch (error) {
+        if (clearOnDenial(error)) return;
         notice = { tone: 'error', text: '授权已签发，台账刷新失败。请保留本次授权，刷新后核对，勿重复发码。' };
       }
     } catch (error) {
+      if (clearOnDenial(error)) return;
       notice = { tone: 'error', text: error instanceof Error ? error.message : '签发失败，请先查台账再重试。' };
     } finally {
       busy = false;
@@ -546,17 +596,17 @@ export function mountStudioAdminConsole(
     busy = true;
     render();
     try {
-      const responseConfig = overview?.afdian_configured;
-      overview = currentlyRevoked
+      const result = currentlyRevoked
         ? await ports.unrevoke(licenseId)
         : await ports.revoke(licenseId);
-      if (responseConfig !== undefined) overview.afdian_configured = responseConfig;
+      if (!acceptOverview(result)) return;
       lastMinted = [];
       notice = {
         tone: 'ok',
         text: currentlyRevoked ? `已恢复授权 ${licenseId}` : `已吊销授权 ${licenseId}。离线客户需同步吊销列表，退款须在原渠道处理。`,
       };
     } catch (error: unknown) {
+      if (clearOnDenial(error)) return;
       notice = {
         tone: 'error',
         text: error instanceof Error ? error.message : '操作失败',
@@ -575,14 +625,13 @@ export function mountStudioAdminConsole(
     lastMinted = [];
     render();
     try {
-      const responseConfig = overview?.afdian_configured;
-      overview = await ports.fulfill(record.license_id, action);
+      if (!acceptOverview(await ports.fulfill(record.license_id, action))) return;
       if (renewal?.license_id === record.license_id) renewal = null;
-      if (responseConfig !== undefined) overview.afdian_configured = responseConfig;
       notice = {tone:'ok', text: action === 'delivered'
         ? '已记录交付时间。买家可在设置中粘贴激活码。'
         : '已记录全额退款并吊销授权。请同步吊销列表和会员服务台账。'};
     } catch (error) {
+      if (clearOnDenial(error)) return;
       notice = {tone:'error', text:error instanceof Error ? error.message : '记录失败。请刷新台账后核对。'};
     } finally {
       busy = false;
@@ -619,7 +668,7 @@ export function mountStudioAdminConsole(
         'p',
         'sc-card-desc',
         data.issuer
-          ? `当前签发密钥 ID：${data.issuer.key_id} · ${data.trusted_public_keys.includes(data.issuer.public_key_b64) ? "本机信任此密钥" : "本机只信任发行包指定的其他公钥"}`
+          ? `当前签发密钥 ID：${data.issuer.key_id} · ${canSign(data) ? "本机签发检查通过" : "签发已暂停，请查看开售检查"}`
           : '首次使用请点右侧「一键初始化密钥」—— 零命令行，私钥仅存于本机 0600 权限文件。',
       ),
     );
@@ -627,7 +676,7 @@ export function mountStudioAdminConsole(
     if (!data.issuer) {
       const initBtn = el('button', 'btn btn-primary', '一键初始化 Ed25519 签名密钥');
       initBtn.type = 'button';
-      initBtn.disabled = busy;
+      initBtn.disabled = busy || data.preflight?.auth_mode !== 'private' || data.preflight.issuer !== 'missing';
       initBtn.dataset.studioInitKey = 'true';
       initBtn.addEventListener('click', () => { void handleInitKey(false); });
       keyActions.append(initBtn);
@@ -641,12 +690,26 @@ export function mountStudioAdminConsole(
       const rotateBtn = el('button', 'btn btn-secondary btn-sm', '安全轮换密钥');
       rotateBtn.type = 'button';
       rotateBtn.disabled = busy;
-      rotateBtn.addEventListener('click', () => { void handleInitKey(true); });
-      keyActions.append(copyPub, rotateBtn);
+      rotateBtn.addEventListener('click', () => {
+        const warning = el('p', 'sc-card-desc',
+          '轮换会替换当前私钥。请先加密备份 licensing 目录，并确认能用新旧公钥重新构建客户安装包。仅补登记公钥无需轮换。');
+        const cancel = createButton({ label: '取消轮换', onClick: render }, doc);
+        const confirm = createButton({ label: '已备份，确认轮换', onClick: () => { void handleInitKey(true); } }, doc);
+        cancel.classList.add('btn', 'btn-secondary', 'btn-sm');
+        confirm.classList.add('btn', 'btn-primary', 'btn-sm');
+        keyActions.replaceChildren(warning, cancel, confirm);
+        cancel.focus();
+      });
+      if (canSign(data)) keyActions.append(copyPub, rotateBtn);
+      else if (data.preflight?.issuer === 'untrusted') {
+        const restore = createButton({label:'重新登记当前公钥', disabled:busy, onClick:() => { void handleInitKey(false); }},doc);
+        restore.classList.add('btn', 'btn-primary');
+        keyActions.append(restore);
+      }
     }
     keyHead.append(keyCopy, keyActions);
     keyCard.append(keyHead);
-    if (data.issuer) {
+    if (canSign(data)) {
       const pubBox = el('code', 'sc-key-preview', `TOFU_DISTRIBUTION_PUBLIC_KEYS=${data.trusted_public_keys.join(',')}`);
       keyCard.append(pubBox);
     }
@@ -671,7 +734,7 @@ export function mountStudioAdminConsole(
     number.required = true;
     number.classList.add('settings-input');
     const check = createButton({ label: busy ? '处理中…' : renewal ? '查单并续期 365 天' : '查单并签发 Pro 年卡', type: 'submit',
-      variant: 'primary', disabled: busy || !data.issuer }, doc);
+      variant: 'primary', disabled: busy || !canLookup(data) }, doc);
     check.classList.add('btn', 'btn-primary');
     check.dataset.verifyAfdian = 'true';
     const controls = el('div', 'sc-btn-row');
@@ -775,7 +838,7 @@ export function mountStudioAdminConsole(
     const submitRow = el('div', 'sc-btn-row');
     const submitBtn = el('button', 'btn btn-primary', data.issuer ? renewal ? '人工核款并续期' : '立即签发离线授权码' : '请先在上方初始化密钥');
     submitBtn.type = 'submit';
-    submitBtn.disabled = busy || !data.issuer;
+    submitBtn.disabled = busy || !canSign(data);
     submitBtn.dataset.studioMintSubmit = 'true';
     submitRow.append(submitBtn);
 
@@ -872,16 +935,7 @@ export function mountStudioAdminConsole(
     const reload = el('button','btn btn-secondary btn-sm','刷新台账');
     reload.type = 'button';
     reload.disabled = busy;
-    reload.onclick = async () => {
-      if (busy) return;
-      busy = true;
-      confirmation = null;
-      lastMinted = [];
-      render();
-      const ok = await refresh();
-      busy = false;
-      setNotice(ok ? null : 'error', ok ? '' : '刷新失败，当前显示上次查询结果。');
-    };
+    reload.onclick = () => { void recheck(); };
     choices.append(reload);
     ledgerCard.append(choices,el('p','sc-card-desc',
       '按签发机时间 ' + fmtDate(ledger.now) + ' 计算。先核实买家，再复制发货信息，通过原订单渠道交付。交付记录由商家确认，不能证明买家已激活。'));
@@ -1022,7 +1076,7 @@ export function mountStudioAdminConsole(
   }
 
   function renderDeployView(parent: HTMLElement): void {
-    const pubKeys = overview?.trusted_public_keys.join(',') || '<请先在发码台一键初始化密钥>';
+    const pubKeys = overview?.trusted_public_keys.join(',');
 
     const checkCard = el('section', 'sc-card sc-card--brass');
     checkCard.append(
@@ -1048,6 +1102,7 @@ export function mountStudioAdminConsole(
     checkCard.append(list);
     parent.append(checkCard);
 
+    if (!overview || !canSign(overview)) return;
     const envCard = el('section', 'sc-card');
     const envHead = el('div', 'sc-card-head');
     envHead.append(el('h3', 'sc-card-title', '受控服务器的运行时配置'));
@@ -1071,7 +1126,17 @@ export function mountStudioAdminConsole(
 
   function render(): void {
     container.replaceChildren();
-    if (!overview) return;
+    if (!overview) {
+      if (blocked) {
+        const panel = el('section','sc-card');
+        panel.append(el('h2','sc-title','ToFu Studio · 暂停签发'), el('p','sc-card-desc',blocked));
+        const retry = createButton({label:'重新检查',disabled:busy,onClick:() => {void recheck();}},doc);
+        retry.classList.add('btn','btn-secondary','btn-sm');
+        panel.append(retry);
+        container.append(panel);
+      }
+      return;
+    }
 
     const wrap = el('div', 'sc-root');
     const header = el('div', 'sc-header');
@@ -1102,6 +1167,7 @@ export function mountStudioAdminConsole(
       wrap.append(banner);
     }
 
+    addPreflight(wrap, overview, activeSubTab === 'deploy', () => { void recheck(); }, busy);
     if (activeSubTab === 'issuer') {
       renderIssuerView(wrap);
     } else if (activeSubTab === 'orders') {

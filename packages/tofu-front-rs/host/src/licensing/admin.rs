@@ -69,6 +69,8 @@ pub enum PaymentSource {
 pub enum AdminError {
     #[error("issuer signing key is not initialized yet; initialize key first")]
     IssuerNotInitialized,
+    #[error("Signing identity does not match the verification registry")]
+    IssuerMismatch,
     #[error("invalid mint parameter: {0}")]
     InvalidInput(String),
     #[error("Order already fulfilled. Search the issued license ledger for the original order.")]
@@ -86,6 +88,20 @@ struct StoredIssuerKey {
     public_key_b64: String,
     private_pkcs8_b64: String,
     created_at: u64,
+}
+
+impl StoredIssuerKey {
+    fn checked_pair(&self) -> Result<SigningKeypair, AdminError> {
+        let pair = SigningKeypair::from_pkcs8_b64(&self.private_pkcs8_b64)
+            .map_err(|e| AdminError::Crypto(e.to_string()))?;
+        if self.schema != ISSUER_KEY_SCHEMA
+            || self.public_key_b64 != pair.public_key_b64()
+            || self.key_id != pair.key_id()
+        {
+            return Err(AdminError::IssuerMismatch);
+        }
+        Ok(pair)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +168,8 @@ pub struct AdminStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminOverview {
+    #[serde(skip)]
+    pub(crate) issuer_valid: bool,
     pub as_of: u64,
     pub issuer: Option<IssuerPublicSummary>,
     pub trusted_public_keys: Vec<String>,
@@ -213,6 +231,24 @@ fn sanitize_slug(raw: &str, fallback: &str) -> String {
 /// `revoked.json` (plus `refunded_at`) governs whether a record is revoked.
 pub(super) fn is_revoked_record(record: &IssuedLicenseRecord, revoked: &HashSet<&str>) -> bool {
     record.refunded_at.is_some() || revoked.contains(record.license_id.as_str())
+}
+
+impl AdminOverview {
+    pub(crate) fn verification_check(&self) -> (&'static str, Option<String>) {
+        let Some(issuer) = &self.issuer else {
+            return ("missing", None);
+        };
+        if !self.issuer_valid {
+            return ("invalid", None);
+        }
+        if !self.trusted_public_keys.contains(&issuer.public_key_b64) {
+            return ("untrusted", None);
+        }
+        match super::distribution::fingerprint(&self.trusted_public_keys) {
+            Some(digest) => ("ready", Some(format!("embedded/{digest}"))),
+            None => ("invalid", None),
+        }
+    }
 }
 
 impl LicenseStore {
@@ -299,7 +335,11 @@ impl LicenseStore {
     /// Return the operator's commercial admin overview (keys, stats, issued ledger).
     /// Never exposes private key bytes.
     pub fn admin_overview(&self, now_unix: u64) -> Result<AdminOverview, StoreError> {
-        let issuer = self.read_issuer_key()?.map(|k| IssuerPublicSummary {
+        let stored = self.read_issuer_key()?;
+        let issuer_valid = stored
+            .as_ref()
+            .is_some_and(|key| key.checked_pair().is_ok());
+        let issuer = stored.map(|k| IssuerPublicSummary {
             key_id: k.key_id,
             public_key_b64: k.public_key_b64,
             created_at: k.created_at,
@@ -353,6 +393,7 @@ impl LicenseStore {
         };
 
         Ok(AdminOverview {
+            issuer_valid,
             as_of: now_unix,
             issuer,
             trusted_public_keys,
@@ -373,6 +414,7 @@ impl LicenseStore {
         let _file_lock = self.lock_registry()?;
         if !rotate {
             if let Some(existing) = self.read_issuer_key()? {
+                existing.checked_pair()?;
                 self.append_trusted_public_key(&existing.public_key_b64)?;
                 return Ok(IssuerPublicSummary {
                     key_id: existing.key_id,
@@ -446,8 +488,14 @@ impl LicenseStore {
         let stored_key = self
             .read_issuer_key()?
             .ok_or(AdminError::IssuerNotInitialized)?;
-        let kp = SigningKeypair::from_pkcs8_b64(&stored_key.private_pkcs8_b64)
-            .map_err(|e| AdminError::Crypto(e.to_string()))?;
+        let kp = stored_key.checked_pair()?;
+        // Read again under both mutation locks. The UI snapshot is advisory.
+        let registry = self.read_registry_list("public_keys.json")?;
+        if !registry.contains(&stored_key.public_key_b64)
+            || super::distribution::fingerprint(&registry).is_none()
+        {
+            return Err(AdminError::IssuerMismatch);
+        }
 
         let order_ref = req.order_ref.as_ref().map(|s| s.trim().to_owned());
         if order_ref.as_ref().is_some_and(|s| {
@@ -656,6 +704,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[test]
+    fn preflight_never_signs_without_matching_issuer_and_public_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LicenseStore::new(dir.path(), vec![]);
+        let key = store.init_issuer_key(false, 100).unwrap();
+        let registry = store.root_dir().join("public_keys.json");
+        let attempt = || {
+            let req = serde_json::from_value(serde_json::json!({
+                "tier":"pro","days":365,"order_ref":"DEMO","payment":{"currency":"CNY","amount_minor":19900}
+            })).unwrap();
+            store.admin_mint(req, 110)
+        };
+        for contents in [
+            serde_json::json!([]),
+            serde_json::json!([key.public_key_b64, "broken"]),
+        ] {
+            write_json_atomic(&registry, &contents).unwrap();
+            assert!(attempt().is_err());
+            assert!(!store.issued_registry_file().exists());
+        }
+        write_json_atomic(&registry, &Vec::<String>::new()).unwrap();
+        assert_eq!(
+            store.admin_overview(110).unwrap().verification_check(),
+            ("untrusted", None)
+        );
+        for _ in 0..2 {
+            let restored = store.init_issuer_key(false, 110).unwrap();
+            assert_eq!(restored.key_id, key.key_id);
+            assert_eq!(restored.created_at, key.created_at);
+            let report = store.admin_overview(110).unwrap();
+            assert_eq!(report.trusted_public_keys, vec![key.public_key_b64.clone()]);
+            let (status, verification) = report.verification_check();
+            assert_eq!(status, "ready");
+            assert!(verification.unwrap().starts_with("embedded/"));
+        }
+        let mut corrupted = store.read_issuer_key().unwrap().unwrap();
+        corrupted.key_id = "wrong".to_owned();
+        write_json_atomic(&store.issuer_key_file(), &corrupted).unwrap();
+        assert!(attempt().is_err());
+        assert!(store.init_issuer_key(false, 111).is_err());
+        assert_eq!(
+            store.admin_overview(111).unwrap().verification_check(),
+            ("invalid", None)
+        );
+        assert!(!store.issued_registry_file().exists());
     }
 
     #[test]

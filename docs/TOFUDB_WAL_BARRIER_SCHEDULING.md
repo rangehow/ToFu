@@ -35,6 +35,15 @@ The test seam is an empty closure in production and retains real VFS calls.
 
 ## Group commit
 
+The process-wide `durability.walAppend` metric counts validated submissions
+at `ActiveLog`. A single record or a durability group adds one attempt,
+including a submission refused by the writer. This covers reference commits,
+ordinary transactions and groups equally. Counting at the ordinary transaction
+caller missed reference-based entity commits and the entire group path.
+Queued frames, physical writes and synchronizations have separate counters.
+The [isolated accounting test](../packages/tofu-db/tests/wal_accounting.rs)
+keeps other tests' appends out of its measurements.
+
 Both tiers already group commits: commits wait outside the authority mutex,
 and the barrier worker (Strict: one vectored write plus one `fdatasync`) or
 the Normal writer (one vectored write) takes every frame queued so far as

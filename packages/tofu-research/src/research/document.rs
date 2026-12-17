@@ -2102,7 +2102,7 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
     static RE_BIB_ERR: OnceLock<Regex> = OnceLock::new();
     static RE_BODY_END: OnceLock<Regex> = OnceLock::new();
-    static RE_OVERVIEW: OnceLock<Regex> = OnceLock::new();
+    static RE_OVERVIEW: OnceLock<Option<Regex>> = OnceLock::new();
     static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
     static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
     static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
@@ -2259,9 +2259,8 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
     let overview_page = aux_text.and_then(|aux| {
         RE_OVERVIEW
-            .get_or_init(|| {
-                Regex::new(r"(?m)^\\newlabel\{fig:overview\}\{\{[^}]*\}\{(\d+)\}").unwrap()
-            })
+            .get_or_init(|| Regex::new(r"(?m)^\\newlabel\{fig:overview\}\{\{[^}]*\}\{(\d+)\}").ok())
+            .as_ref()?
             .captures(aux)?
             .get(1)?
             .as_str()

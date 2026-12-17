@@ -20,13 +20,16 @@ function isHiddenByWorldWorkspace(doc: Document, element: HTMLElement): boolean 
 export function installChromeGeometry(scope: LifecycleScope, document: Document, ports: ChromeGeometryPorts): void {
   let frame = 0;
   const chat = document.getElementById('chatContainer');
+  const wrapper = document.querySelector<HTMLElement>('.chat-wrapper');
   if (chat) scope.listen(chat, 'scroll', () => {
     if (!frame) frame = scope.frame(() => {
-      frame = 0; ports.updateActiveTurn(); ports.updateScrollButton();
+      frame = 0;
+      if (wrapper && isHiddenByWorldWorkspace(document, wrapper)) return;
+      ports.updateActiveTurn();
+      ports.updateScrollButton();
     });
   }, { passive: true });
   const area = document.querySelector<HTMLElement>('.input-area');
-  const wrapper = document.querySelector<HTMLElement>('.chat-wrapper');
   if (!area || !wrapper) return;
   const target = wrapper.ownerDocument?.getElementById('scrollToBottomBtn')
     ?? wrapper.querySelector<HTMLElement>('.scroll-to-bottom-btn')

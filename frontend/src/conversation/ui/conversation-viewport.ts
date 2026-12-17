@@ -142,6 +142,10 @@ export function createConversationViewportPort(
 
   const writeBottom = (knownClientHeight?: number): void => {
     if (disposed || !following) return;
+    if (isHiddenByWorldWorkspace(viewport)) {
+      needsResizePin = true;
+      return;
+    }
     needsResizePin = false;
     const scrollHeight = viewport.scrollHeight;
     const clientHeight = typeof knownClientHeight === 'number'
@@ -168,7 +172,7 @@ export function createConversationViewportPort(
   const pinOnResize = (height: number): void => {
     if (!following || !(options.canFollowLatest?.() ?? true)) return;
     writeBottom(height);
-    if (cancelScheduled && scheduledKind === 'follow') cancelLayout();
+    if (!needsResizePin && cancelScheduled && scheduledKind === 'follow') cancelLayout();
   };
   const Resize = viewport.ownerDocument.defaultView?.ResizeObserver;
   const paneResize = Resize ? new Resize((entries) => {

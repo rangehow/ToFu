@@ -41,7 +41,7 @@ export function installViewportHeightGuard(
   }
   function schedule() { if (!frame) frame = scope.frame(() => { frame = 0; apply(); }); }
   try {
-    apply(); schedule();
+    apply();
     scope.listen(ownerWindow, 'resize', schedule);
     if (ownerWindow.visualViewport) {
       scope.listen(ownerWindow.visualViewport, 'resize', schedule);

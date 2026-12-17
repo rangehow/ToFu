@@ -15,7 +15,7 @@ use crate::error::OAuthError;
 use crate::json_util::{as_finite_f64, constant_time_eq, round_dp, sha256_hex};
 use crate::jwt::{account_fingerprint, decode_jwt_payload, extract_codex_access_snapshot};
 
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const HOME_STORAGE_FULL_ISSUE: &str = "codex_home_storage_full";
 const HOME_UNAVAILABLE_ISSUE: &str = "codex_home_unavailable";
 
@@ -700,51 +700,76 @@ fn resolve_target(
     }
 }
 
+fn open_bounded_regular_file(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    #[cfg(unix)]
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        let link_meta = fs::symlink_metadata(path)?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        fs::File::open(path)?
+    };
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if info.len() > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok((file, info))
+}
+
+fn read_bounded_file(file: fs::File) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
+    if (data.len() as u64) > MAX_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(data)
+}
+
+/// Read a regular non-symlink file without blocking on FIFOs, bounded by [`MAX_FILE_BYTES`].
+///
+/// Intentionally omits UID and `0o022` mode checks for non-secret config and cache files;
+/// callers reading credentials must use [`read_private_file`].
+pub(crate) fn read_bounded_regular_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let (file, _) = open_bounded_regular_file(path)?;
+    read_bounded_file(file)
+}
+
 pub(crate) fn read_private_file(
     path: &Path,
     expected_uid: Option<u32>,
     is_windows: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    #[cfg(unix)]
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| {
-            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) {
-                "codex_credentials_unreadable"
-            } else if e.kind() == std::io::ErrorKind::NotFound {
-                "codex_not_signed_in"
-            } else {
-                "codex_credentials_unreadable"
-            }
-        })?;
-    #[cfg(not(unix))]
-    let file = {
-        let link_meta = fs::symlink_metadata(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "codex_not_signed_in"
-            } else {
-                "codex_credentials_unreadable"
-            }
-        })?;
-        if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-            return Err("codex_credentials_unreadable");
+    let (file, info) = open_bounded_regular_file(path).map_err(|e| {
+        #[cfg(unix)]
+        if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) {
+            return "codex_credentials_unreadable";
         }
-        fs::File::open(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "codex_not_signed_in"
-            } else {
-                "codex_credentials_unreadable"
-            }
-        })?
-    };
-    let info = file
-        .metadata()
-        .map_err(|_| "codex_credentials_unreadable")?;
-    if !info.is_file() || info.len() > MAX_FILE_BYTES {
-        return Err("codex_credentials_unreadable");
-    }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "codex_not_signed_in"
+        } else {
+            "codex_credentials_unreadable"
+        }
+    })?;
     #[cfg(unix)]
     if !is_windows {
         if let Some(uid) = expected_uid {
@@ -759,14 +784,7 @@ pub(crate) fn read_private_file(
     #[cfg(not(unix))]
     let _ = (expected_uid, is_windows);
 
-    let mut data = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| "codex_credentials_unreadable")?;
-    if (data.len() as u64) > MAX_FILE_BYTES {
-        return Err("codex_credentials_unreadable");
-    }
-    Ok(data)
+    read_bounded_file(file).map_err(|_| "codex_credentials_unreadable")
 }
 
 /// Minimal strict top-level TOML parser for Codex `config.toml`.
@@ -1471,6 +1489,95 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("read_private_file blocked on FIFO");
         assert_eq!(res, Err("codex_credentials_unreadable"));
+
+        let owner_uid = fs::metadata(&regular).unwrap().uid();
+        assert_eq!(
+            read_private_file(&regular, Some(owner_uid ^ 1), false),
+            Err("codex_credentials_unreadable")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_regular_file_allows_non_private_mode_and_rejects_special_or_oversized() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-oauth-codex-bounded-file-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let shared = dir.join("config.json");
+        fs::write(&shared, b"{\"ok\":true}").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&shared).unwrap(),
+            b"{\"ok\":true}".to_vec()
+        );
+
+        let exact = dir.join("exact.bin");
+        fs::write(&exact, vec![b'x'; MAX_FILE_BYTES as usize]).unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&exact).unwrap().len() as u64,
+            MAX_FILE_BYTES
+        );
+
+        let oversize = dir.join("oversize.bin");
+        fs::write(&oversize, vec![b'x'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&oversize).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        assert_eq!(
+            read_bounded_regular_file(&dir.join("missing.json"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let link = dir.join("link.json");
+        symlink(&shared, &link).unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&link).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("absent.json"), &dangling).unwrap();
+        let dangling_err = read_bounded_regular_file(&dangling).unwrap_err();
+        assert_eq!(dangling_err.raw_os_error(), Some(libc::ELOOP));
+        assert_ne!(dangling_err.kind(), std::io::ErrorKind::NotFound);
+
+        let subdir = dir.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(
+            read_bounded_regular_file(&subdir).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        let fifo = dir.join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status:?}");
+        let (tx, rx) = mpsc::channel();
+        let fifo_clone = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_bounded_regular_file(&fifo_clone));
+        });
+        let fifo_err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read_bounded_regular_file blocked on FIFO")
+            .unwrap_err();
+        assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
 
         let _ = fs::remove_dir_all(&dir);
     }

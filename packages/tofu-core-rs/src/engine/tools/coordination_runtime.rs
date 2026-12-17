@@ -1868,16 +1868,15 @@ fn prepare_worker_workspace_from_ref(
         .filter(|s| !s.is_empty())
         .unwrap_or("HEAD");
 
-    // Hold the shared per-repo admin lock ONLY for resolving the base commit
-    // and registering the linked worktree (`--no-checkout`). Materializing the
-    // working tree (`git checkout`) and bridging dependencies run unlocked so
-    // parallel workers on the same repository never serialize on disk I/O.
-    let repo_lock = worktree_repo_lock(project_path);
-    let base_sha = {
-        let _guard = repo_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let resolved_sha = match git_output(project_path, &["rev-parse", "--verify", target_ref])
-            .or_else(|_| git_output(project_path, &["rev-parse", "HEAD"]))
-        {
+    // Pin the immutable starting commit before contending for registration.
+    let base_sha =
+        match git_output(project_path, &["rev-parse", "--verify", target_ref]).or_else(|err| {
+            if target_ref == "HEAD" {
+                Err(err)
+            } else {
+                git_output(project_path, &["rev-parse", "HEAD"])
+            }
+        }) {
             Ok(sha) => sha,
             Err(err) => {
                 if !read_only {
@@ -1890,8 +1889,11 @@ fn prepare_worker_workspace_from_ref(
                 return Ok((project_path.to_path_buf(), None, None));
             }
         };
+    {
+        let repo_lock = worktree_repo_lock(project_path);
+        let _guard = repo_lock.lock().unwrap_or_else(|p| p.into_inner());
         if worktree_dir.exists() {
-            return Ok((worktree_dir, Some(branch), Some(resolved_sha)));
+            return Ok((worktree_dir, Some(branch), Some(base_sha)));
         }
         let wt_str = worktree_dir.to_string_lossy().into_owned();
         if let Err(err) = git_output(
@@ -1903,7 +1905,7 @@ fn prepare_worker_workspace_from_ref(
                 &wt_str,
                 "-b",
                 &branch,
-                &resolved_sha,
+                &base_sha,
             ],
         ) {
             if !read_only {
@@ -1913,10 +1915,9 @@ fn prepare_worker_workspace_from_ref(
                     project_path.display()
                 ));
             }
-            return Ok((project_path.to_path_buf(), None, Some(resolved_sha)));
+            return Ok((project_path.to_path_buf(), None, Some(base_sha)));
         }
-        resolved_sha
-    };
+    }
 
     if let Err(err) = git_output(&worktree_dir, &["checkout", "--force", "HEAD"]) {
         let _ = cleanup_managed_worker_worktree(

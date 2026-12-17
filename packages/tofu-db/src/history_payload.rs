@@ -328,24 +328,101 @@ impl SegmentIndex {
     }
 }
 
-pub(crate) fn persist_segment(
-    blocks: &BlockStore,
-    encoded: &[u8],
-    mut reference: HistorySegmentReference,
-) -> io::Result<(HistorySegmentReference, SegmentIndex)> {
-    let index = SegmentIndex::build(encoded, &reference)?;
-    blocks.put_loose(encoded)?;
-    // An index whose carried entries are empty must not persist on its
-    // referenced section alone: a manifest naming such an index requires
-    // a routing root, and a window of identifier-only segments has no
-    // locations to build one from (`HistoryManifest::validate_chain`).
-    // Those segments keep the decode fallback in GC marks.
-    reference.payload_index_block_id = if index.entries.is_empty() {
-        None
-    } else {
-        Some(blocks.put_loose(&index.encode()?)?)
-    };
-    Ok((reference, index))
+/// Synchronous checkpoints can publish independent files together. Keep the
+/// online rotation's streaming memory profile and reuse the existing checkpoint
+/// materialization bound when buffering, including for routing-page bytes.
+#[derive(Default)]
+pub(crate) struct HistoryWrites {
+    batch_limit: Option<u64>,
+    bytes: u64,
+    files: Vec<(BlockId, Arc<Vec<u8>>)>,
+}
+
+impl HistoryWrites {
+    pub(crate) fn batched(batch_limit: u64) -> Self {
+        Self {
+            batch_limit: Some(batch_limit),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_batched(&self) -> bool {
+        self.batch_limit.is_some()
+    }
+
+    /// A single manifest page has no child pages. It can share the last
+    /// immutable file batch. Multi-page manifests keep child-first barriers.
+    pub(crate) fn publish_manifest(
+        mut self,
+        blocks: &BlockStore,
+        manifest: &mut crate::history::HistoryManifest,
+        present: &BTreeSet<BlockId>,
+    ) -> io::Result<BlockId> {
+        if self.files.is_empty() {
+            return manifest.store_skipping_present(blocks, present);
+        }
+        let mut pages = manifest.encode_pages()?;
+        if pages.len() == 1 {
+            let root = self.put(blocks, pages.pop().expect("one manifest page"))?;
+            self.flush(blocks)?;
+            return Ok(root);
+        }
+        self.flush(blocks)?;
+        crate::history::HistoryManifest::publish_pages_skipping_present(&pages, blocks, present)
+    }
+
+    pub(crate) fn put(&mut self, blocks: &BlockStore, bytes: Vec<u8>) -> io::Result<BlockId> {
+        self.put_with_id(blocks, bytes, None)
+    }
+
+    fn put_with_id(
+        &mut self,
+        blocks: &BlockStore,
+        bytes: Vec<u8>,
+        verified_id: Option<BlockId>,
+    ) -> io::Result<BlockId> {
+        let Some(limit) = self.batch_limit else {
+            return blocks.put_loose(&bytes);
+        };
+        let size = bytes.len() as u64;
+        if self.bytes + size > limit {
+            self.flush(blocks)?;
+        }
+        let id = verified_id.unwrap_or_else(|| BlockId::for_payload(&bytes));
+        self.files.push((id, Arc::new(bytes)));
+        self.bytes += size;
+        Ok(id)
+    }
+
+    pub(crate) fn flush(&mut self, blocks: &BlockStore) -> io::Result<()> {
+        if !self.files.is_empty() {
+            blocks.put_loose_batch(&self.files)?;
+            self.files.clear();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn persist_segment(
+        &mut self,
+        blocks: &BlockStore,
+        encoded: Vec<u8>,
+        mut reference: HistorySegmentReference,
+    ) -> io::Result<(HistorySegmentReference, SegmentIndex)> {
+        let index = SegmentIndex::build(&encoded, &reference)?;
+        self.put_with_id(blocks, encoded, Some(index.source))?;
+        // An index whose carried entries are empty must not persist on its
+        // referenced section alone: a manifest naming such an index requires
+        // a routing root, and a window of identifier-only segments has no
+        // locations to build one from (`HistoryManifest::validate_chain`).
+        // Those segments keep the decode fallback in GC marks.
+        reference.payload_index_block_id = if index.entries.is_empty() {
+            None
+        } else {
+            Some(self.put(blocks, index.encode()?)?)
+        };
+        Ok((reference, index))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -807,6 +884,7 @@ fn decode_page(
 
 struct RunWriter<'a> {
     blocks: &'a BlockStore,
+    writes: Option<&'a mut HistoryWrites>,
     entries: Vec<(BlockId, PayloadLocation)>,
     run: Run,
 }
@@ -814,6 +892,7 @@ impl<'a> RunWriter<'a> {
     fn new(blocks: &'a BlockStore) -> Self {
         Self {
             blocks,
+            writes: None,
             entries: Vec::new(),
             run: Run {
                 entries: 0,
@@ -835,7 +914,10 @@ impl<'a> RunWriter<'a> {
         };
         let bytes = encode_page(&self.entries)?;
         self.run.pages.push(PageReference {
-            id: self.blocks.put_loose(&bytes)?,
+            id: match &mut self.writes {
+                Some(writes) => writes.put(self.blocks, bytes)?,
+                None => self.blocks.put_loose(&bytes)?,
+            },
             first,
             last,
             entries: self.entries.len() as u32,
@@ -1177,6 +1259,16 @@ impl RoutingRoot {
         entries: &BTreeMap<BlockId, PayloadLocation>,
         retained: &BTreeSet<BlockId>,
     ) -> io::Result<Self> {
+        self.append_with(blocks, entries, retained, &mut HistoryWrites::default())
+    }
+
+    pub(crate) fn append_with(
+        &self,
+        blocks: &BlockStore,
+        entries: &BTreeMap<BlockId, PayloadLocation>,
+        retained: &BTreeSet<BlockId>,
+        writes: &mut HistoryWrites,
+    ) -> io::Result<Self> {
         if entries.is_empty() {
             return Ok(self.clone());
         }
@@ -1190,6 +1282,7 @@ impl RoutingRoot {
             ));
         }
         let mut writer = RunWriter::new(blocks);
+        writer.writes = Some(writes);
         for (&id, &location) in entries {
             writer.push((id, location))?;
         }
@@ -1209,6 +1302,8 @@ impl RoutingRoot {
                 .levels
                 .resize_with(result.levels.len().max(level + 1), || None);
             if let Some(older) = result.levels[level].take() {
+                // merge_runs opens the freshly written run through BlockStore.
+                writes.flush(blocks)?;
                 run = merge_runs(blocks, &older, &run, retained)?;
                 level = (level + 1).max(size_level(run.entries));
             } else {
@@ -2401,7 +2496,9 @@ mod tests {
         // (with its complete referenced section) because carried entries
         // exist.
         let (encoded, reference, expected) = referenced_fixture();
-        let (reference, index) = persist_segment(&blocks, &encoded, reference).unwrap();
+        let (reference, index) = HistoryWrites::default()
+            .persist_segment(&blocks, encoded, reference)
+            .unwrap();
         assert!(index.referenced_complete);
         assert_eq!(
             index.referenced_ids,
@@ -2445,7 +2542,9 @@ mod tests {
             parent_hash: segment.parent_hash,
             terminal_hash: segment.terminal_hash,
         };
-        let (reference, index) = persist_segment(&blocks, &segment.encoded, reference).unwrap();
+        let (reference, index) = HistoryWrites::default()
+            .persist_segment(&blocks, segment.encoded, reference)
+            .unwrap();
         assert!(index.entries.is_empty());
         assert_eq!(index.referenced_ids, vec![beta]);
         assert_eq!(reference.payload_index_block_id, None);

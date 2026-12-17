@@ -7,6 +7,44 @@ worker, queue, durability mode or configurable resource cap is introduced.
 Online generation handover uses an explicit version-3 CONTROL descriptor;
 WAL framing and transaction codecs remain unchanged.
 
+## Embedded checkpoints
+
+An embedded writer that drains the overlay and calls the raw
+`Engine::checkpoint()` pays twice for carried tree pages. It publishes them
+in an independent block store and again in immutable transaction history.
+Opening a store without a checkpoint instead has to replay its active WAL.
+
+`EntityDatabase::checkpoint()` drains the overlay under exclusive ownership,
+then uses the rotation encoder and installer. It returns the covered sequence.
+With no new committed suffix and no overlay work it returns the current
+checkpoint without filesystem work. A live rotation, packer, publication or
+drain owner makes the call return `WouldBlock` before draining. Existing
+reader pins survive publication. Closing a handle retains its usual behavior.
+
+Each segment index witnesses the exact carried bytes through the transaction
+decoder. Pending blocks outside that coverage and recovery sync marks still
+require materialization. The raw engine entry point retains its independent
+store guarantee. The embedded path groups loose source, index and routing
+files under the existing checkpoint materialization budget. A merge flushes
+the new run before reading it. A single manifest page can join the final
+batch. Multi-page manifests retain child-before-parent publication.
+
+On a VFS that supports concurrent publication, creating the empty successor
+overlaps the last batch. Both operations finish before CONTROL can switch
+generations. An existing successor must be empty and is synced again.
+Directory barriers cover existing names inherited after failed publication.
+If a process died after writing a complete CONTROL slot and the predecessor
+still exists, recovery confirms an uncertain rotation with a file barrier
+before admitting writes. Otherwise a later power loss could select the
+predecessor after new commits reached the successor.
+
+[Checkpoint tests](../packages/tofu-db/src/entity_checkpoint_tests.rs)
+exercise the durable image after injected errors and short writes, a live
+reopen and retry followed by power loss, process death after a later commit,
+both durability modes, history compaction and incremental restore. The
+[comparison procedure](STORAGE_PERFORMANCE_CHARTER.md#embedded-binary-keys)
+counts drain, checkpoint, reopen, reads, scan, close and retained bytes.
+
 ## Problem
 
 The old driver encoded the covered prefix outside authority, then encoded and

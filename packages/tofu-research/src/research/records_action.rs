@@ -10,8 +10,8 @@ use crate::json_util::{
 };
 use crate::research::discovery_lit::{nonnegative_integer, scaffold_source_files};
 use crate::research::execution_observation::{
-    extract_execution_observation, iter_execution_states, normalize_execution_observation,
-    provider_scope_for_tool, reduce_execution_state,
+    command_stdout, error_body, extract_execution_observation, iter_execution_states,
+    normalize_execution_observation, provider_scope_for_tool, reduce_execution_state,
 };
 use crate::research::observation_audit::{
     decode_observation_json, normalize_decision_rule, observation_contract,
@@ -24,6 +24,7 @@ use crate::research::program::{
     PROGRAM_CONTRACT_VERSION,
 };
 use crate::research::quality_eval::aggregate_research_usage;
+use crate::research::science_reduction::{failed_observation_body, failed_scientific_marker};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -1509,27 +1510,14 @@ pub fn observed_tool_payload(
         let Some((exit_code, timed_out, interrupted)) = outcome else {
             return (None, Some("pending".to_string()));
         };
-        if exit_code != 0 || timed_out || interrupted {
+        // Keep a complete scientific report from a failed command even when
+        // it falls beyond the retained stdout preview. Exit status still wins.
+        let failed = exit_code != 0 || timed_out || interrupted;
+        command_state = Some(if failed { "error" } else { "done" }.to_string());
+        let Some(stdout) = command_stdout(content, display_command) else {
             return (None, Some("error".to_string()));
-        }
-        command_state = Some("done".to_string());
-        if let Some(disp) = display_command {
-            let header = format!("$ {disp}\n");
-            if !content.starts_with(&header) {
-                return (None, Some("error".to_string()));
-            }
-            body = &content[header.len()..];
-        } else if let Some((_, rest)) = content.split_once('\n') {
-            body = rest;
-        } else {
-            return (None, Some("error".to_string()));
-        }
-        if let Some(pos) = body.rfind("\n[exit code: ") {
-            body = &body[..pos];
-        }
-        if let Some((before_stderr, _)) = body.split_once("\n[stderr]\n") {
-            body = before_stderr;
-        }
+        };
+        body = stdout;
     }
     match decode_observation_json(body) {
         Ok(val) => (Some(val), command_state),
@@ -1613,17 +1601,7 @@ pub fn build_tool_receipts(
                         "error" | "failed" | "rejected"
                     )
             });
-        let excerpt_lower = excerpt.to_lowercase();
-        let prefix_error = [
-            "error:",
-            "error ",
-            "mcp tool error:",
-            "unknown tool:",
-            "failed:",
-            "failure:",
-        ]
-        .iter()
-        .any(|p| excerpt_lower.starts_with(p));
+        let prefix_error = error_body(&excerpt).is_some();
         let normalized_status = if status == "rejected" {
             "rejected"
         } else if command_state.as_deref() == Some("error")
@@ -1688,7 +1666,11 @@ pub fn build_tool_receipts(
         receipt.insert("result_excerpt".into(), Value::String(excerpt));
         receipt.insert("observed_at".into(), json!(observed_at));
 
-        let mut execution = structured.as_ref().and_then(extract_execution_observation);
+        let mut execution = if command_state.as_deref() == Some("error") {
+            None
+        } else {
+            structured.as_ref().and_then(extract_execution_observation)
+        };
         if execution.is_none() {
             if let Some(cs) = command_state.as_deref() {
                 let st = match cs {
@@ -1722,6 +1704,14 @@ pub fn build_tool_receipts(
                     receipt.insert("observation_incomplete".into(), json!(true));
                 }
             }
+        }
+        // A failed JSON decoder cannot supply a compact observation. Preserve
+        // the failure even when its scientific fields lie beyond the preview.
+        if matches!(normalized_status, "error" | "rejected")
+            && !receipt.contains_key("observation_excerpt")
+            && failed_observation_body(&content, dc).is_some_and(failed_scientific_marker)
+        {
+            receipt.insert("observation_incomplete".into(), json!(true));
         }
         receipts.push(Value::Object(receipt));
     }
@@ -2394,8 +2384,10 @@ pub fn apply_action_result_core(
                 Vec::new(),
                 false,
             );
-            for receipt in &evidence_receipts {
-                reducer.observe(receipt, None);
+            if execution_status == "completed" {
+                for (receipt, state) in &parsed_states {
+                    reducer.observe_execution(receipt, state, None);
+                }
             }
             let outcome = reducer.reported_outcome();
             let deps = dependency_digests(workspace)?;
@@ -2804,6 +2796,134 @@ pub fn normalize_and_dedup_pending_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_v9_failed_command_keeps_measurement_outside_the_log_preview() {
+        let content = format!(
+            "$ train\n{}\n[exit code: 1]",
+            json!({"log":"x".repeat(4100), "scientific_outcome":"refuted", "state":"completed"})
+        );
+        let receipts = build_tool_receipts(
+            &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+            10,
+            "run_command",
+            None,
+            Some(&[json!("train")]),
+        )
+        .unwrap();
+        let receipt = &receipts[0];
+        assert_eq!(receipt["status"], "error");
+        assert_eq!(receipt["execution_observation"]["state"], "failed");
+        assert_eq!(receipt["artifact_ref"], "");
+        assert_eq!(
+            receipt["observation_excerpt"],
+            r#"{"scientific_outcome":"refuted"}"#
+        );
+    }
+
+    #[test]
+    fn audit_v9_failed_command_marks_unreadable_science_before_truncating_the_log() {
+        let content = format!(
+            "$ train\n{}\n{{\"scientific_observations\":NaN}}\n[exit code: 1]",
+            "x".repeat(4100),
+        );
+        let rows = build_tool_receipts(
+            &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+            10,
+            "run_command",
+            None,
+            Some(&[json!("train")]),
+        )
+        .unwrap();
+        let receipt = &rows[0];
+        assert_eq!(receipt["status"], "error");
+        assert!(!receipt["result_excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("scientific"));
+        assert_eq!(receipt["observation_incomplete"], true);
+    }
+
+    #[test]
+    fn audit_v9_failed_measurements_cannot_be_selected_away_by_a_successful_retry() {
+        use crate::research::observation_audit::test_fixtures::sample_protocol_and_observation;
+        use crate::research::science_reduction::reduce_scientific_receipts;
+
+        let (protocol, _, good) = sample_protocol_and_observation(&[0.9, 0.91], &[0.7, 0.72], "r1");
+        let (_, _, mut failed) = sample_protocol_and_observation(&[0.7, 0.72], &[0.9, 0.91], "r2");
+        failed["call_id"] = json!("call-failed");
+        failed["result_digest"] = json!("c".repeat(64));
+        let workspace = json!({"protocol":protocol,"hypothesis":"Our approach improves accuracy."});
+        let apply = |prior: Value| {
+            let result = apply_action_result_core(
+                "experiment",
+                &workspace,
+                &json!({"run":{"status":"passed","id":"run-1","label":"paired"}}),
+                &[prior, good.clone()],
+                "exp-task-1",
+                &[],
+                10,
+                false,
+                None,
+                None,
+                None,
+                "run_command",
+            )
+            .unwrap();
+            result["runs"][0].clone()
+        };
+        for status in ["error", "done"] {
+            failed["status"] = json!(status);
+            failed["execution_observation"] = json!({"state":"failed"});
+            let run = apply(failed.clone());
+            assert_eq!(run["execution_status"], "completed");
+            assert_eq!(run["artifact_refs"], json!(["r1"]));
+            assert_eq!(run["scientific_outcome"], "inconclusive", "{status}");
+            let replay = reduce_scientific_receipts(
+                run["tool_receipts"].as_array().unwrap(),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            );
+            assert_eq!(replay["scientific_outcome"], "inconclusive");
+            assert_eq!(replay["outcome_consistent"], false);
+        }
+        // A failed setup command supplied no measurement to select away.
+        failed["status"] = json!("error");
+        failed["result_excerpt"] = json!("setup failed");
+        assert_eq!(apply(failed.clone())["scientific_outcome"], "supported");
+        failed["result_excerpt"] = json!(r#"unknown option "scientific_outcome""#);
+        assert_eq!(apply(failed.clone())["scientific_outcome"], "supported");
+        failed["result_excerpt"] = json!(r#"{"scientific_\u006futcome":"refuted"}"#);
+        assert_eq!(apply(failed)["scientific_outcome"], "inconclusive");
+
+        for body in [
+            r#"{"scientific_outcome":"refuted""#,
+            r#"{"scientific_outcome":"supported","scientific_outcome":"refuted"}"#,
+            "starting trial\n{\"scientific_observations\":NaN}",
+        ] {
+            let content = format!("$ train\n{body}\n[exit code: 1]");
+            let mut receipts = build_tool_receipts(
+                &[json!({"toolName":"run_command","toolContent":content,"status":"done"})],
+                10,
+                "run_command",
+                None,
+                None,
+            )
+            .unwrap();
+            let run = apply(receipts.remove(0));
+            assert_eq!(run["scientific_outcome"], "inconclusive", "{body}");
+            let replay = reduce_scientific_receipts(
+                run["tool_receipts"].as_array().unwrap(),
+                "supported",
+                protocol.clone(),
+                vec!["r1".into()],
+                None,
+            );
+            assert_eq!(replay["outcome_consistent"], false, "{body}");
+        }
+    }
 
     #[test]
     fn experiment_persists_only_recomputed_scientific_outcomes() {

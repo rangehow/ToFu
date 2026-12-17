@@ -3303,6 +3303,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fs2",
+ "hex",
  "hmac",
  "libc",
  "mimalloc",
@@ -3457,6 +3458,7 @@ dependencies = [
 name = "tofu-manager"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "libc",
  "rustls",
  "serde_json",
@@ -3472,6 +3474,7 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "getrandom 0.4.3",
+ "hex",
  "http",
  "libc",
  "process-wrap",
@@ -3714,6 +3717,7 @@ name = "tofu-resource-fabric"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hex",
  "regex",
  "rustix",
  "serde",

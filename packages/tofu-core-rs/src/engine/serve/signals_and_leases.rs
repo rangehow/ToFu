@@ -126,12 +126,7 @@ fn fingerprint_binary(mut file: impl Read) -> Option<RetainedSourceFingerprint> 
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex: String = hex::encode(hasher.finish().as_ref());
     Some(RetainedSourceFingerprint {
         source_sha256: hex,
         source_files: 1,

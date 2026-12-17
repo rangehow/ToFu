@@ -253,7 +253,7 @@ fn read_small_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
 /// (matches `checkpoint_git::shadow_store_dir`).
 pub fn shadow_workspace_hash(workspace: &str) -> String {
     let digest = Sha256::digest(workspace.as_bytes());
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(&digest[..16])
 }
 
 fn is_lower_hex(text: &str, len: usize) -> bool {

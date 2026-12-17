@@ -96,7 +96,7 @@ fn lock_store(store_dir: &Path) -> super::fs_ops::FileEditGuard<'static> {
 /// Stored strictly outside the workspace so `git status` is never polluted.
 pub fn shadow_store_dir(canonical_ws: &Path, store_root: Option<&Path>) -> PathBuf {
     let digest = Sha256::digest(canonical_ws.to_string_lossy().as_bytes());
-    let ws_hash: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let ws_hash: String = hex::encode(&digest[..16]);
     match store_root {
         Some(root) => root.join("shadow-checkpoints").join(ws_hash),
         None => std::env::temp_dir()

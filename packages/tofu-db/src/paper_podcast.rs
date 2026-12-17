@@ -110,10 +110,6 @@ fn active_key(tx: &AuthorityTransaction, owner: u64, key: &PodcastKey) -> io::Re
     )
 }
 
-fn hex(raw: &[u8]) -> String {
-    raw.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn read_count(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -292,7 +288,7 @@ fn load<T: for<'de> Deserialize<'de>>(
     owner: u64,
     maximum: usize,
 ) -> io::Result<Option<T>> {
-    let logical = hex(logical_key);
+    let logical = hex::encode(logical_key);
     let Some(raw) = versioned_document::get_value_with_blob_owner_bounded(
         db, tx, key, namespace, &logical, owner, maximum,
     )?
@@ -319,7 +315,7 @@ fn store<T: Serialize>(
     tx: &mut AuthorityTransaction,
     request: DocumentWrite<'_, T>,
 ) -> io::Result<()> {
-    let logical = hex(request.logical_key);
+    let logical = hex::encode(request.logical_key);
     let expected = db
         .entity_get(tx, &request.key)?
         .as_deref()

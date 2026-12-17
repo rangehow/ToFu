@@ -550,9 +550,7 @@ pub fn manifest_digest(rows: &[SourceRow]) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub(crate) use hex::encode as hex;
 
 fn copy_snapshot(
     root: &Path,

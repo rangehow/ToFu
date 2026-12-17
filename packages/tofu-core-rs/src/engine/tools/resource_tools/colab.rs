@@ -320,11 +320,7 @@ fn auto_resolve_allocation(
     std::fs::File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut rand_bytes))
         .map_err(|_| "Could not generate Colab allocation identifier.")?;
-    let mut hex = String::with_capacity(32);
-    for b in rand_bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    let allocation_id = format!("rch-{hex}");
+    let allocation_id = format!("rch-{}", hex::encode(rand_bytes));
     let record = ChangeRecord {
         owner: ctx.owner_user_id,
         id: allocation_id.clone(),

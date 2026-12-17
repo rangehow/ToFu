@@ -94,7 +94,7 @@ fn lru_range(transaction: &AuthorityTransaction) -> io::Result<(EntityKey, Entit
 
 fn lru_value(identity: &Identity, digest: &[u8; 32], expires_at_ms: u64) -> io::Result<Vec<u8>> {
     serde_json::to_vec(&json!({
-        "digest": hex_digest(digest),
+        "digest": hex::encode(digest),
         "expires_at_ms": expires_at_ms,
         "origin": identity.origin,
         "route_family": identity.route_family,
@@ -103,16 +103,24 @@ fn lru_value(identity: &Identity, digest: &[u8; 32], expires_at_ms: u64) -> io::
     .map_err(|_| invalid_input("browser site observation LRU value cannot be encoded"))
 }
 
+#[test]
+fn observation_digest_requires_exactly_32_bytes_of_hex() {
+    assert_eq!(decode_hex_digest(&"aF".repeat(32)).unwrap(), [0xaf; 32]);
+    for bad in [
+        "中".to_owned() + &"0".repeat(61),
+        "+1".repeat(32),
+        "aa".repeat(31),
+    ] {
+        assert_eq!(
+            decode_hex_digest(&bad).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
 fn decode_hex_digest(value: &str) -> io::Result<[u8; 32]> {
-    if value.len() != 64 {
-        return Err(invalid_data("browser site observation digest is malformed"));
-    }
-    let mut digest = [0_u8; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid_data("browser site observation digest is malformed"))?;
-    }
-    Ok(digest)
+    hex::FromHex::from_hex(value)
+        .map_err(|_| invalid_data("browser site observation digest is malformed"))
 }
 
 fn decode_document(bytes: &[u8], expected: Option<&Identity>) -> io::Result<Map<String, Value>> {
@@ -150,7 +158,7 @@ fn materialize(
         transaction,
         &key,
         LOGICAL_NAMESPACE,
-        &hex_digest(&digest),
+        &hex::encode(&digest),
     )?
     else {
         return Ok(None);
@@ -168,15 +176,6 @@ fn materialize(
     let bytes = serde_json::to_vec(value)
         .map_err(|_| invalid_data("browser site observation cannot be encoded"))?;
     Ok(Some((version, decode_document(&bytes, Some(identity))?)))
-}
-
-fn hex_digest(digest: &[u8; 32]) -> String {
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    encoded
 }
 
 fn public_document(document: &Map<String, Value>) -> io::Result<Value> {
@@ -502,7 +501,7 @@ fn delete_indexed_document(
         transaction,
         document_key,
         LOGICAL_NAMESPACE,
-        &hex_digest(&digest),
+        &hex::encode(&digest),
         None,
     )?;
     if deleted != br#"{"deleted":true}"# {
@@ -718,7 +717,7 @@ pub(crate) fn record(
         .map(|document| number(document, "last_observed_at_ms"))
         .transpose()?;
     let key = document_key(transaction, &digest)?;
-    let logical_key = hex_digest(&digest);
+    let logical_key = hex::encode(&digest);
     let value_json = serde_json::to_vec(&Value::Object(next.clone()))
         .map_err(|_| invalid_input("browser observation cannot be encoded"))?;
     if value_json.len() > MAX_BROWSER_SITE_OBSERVATION_STORED_BYTES {

@@ -2934,11 +2934,7 @@ fn error_response(
     // a client-side `database_protocol_error` can be matched to the exact
     // request and validation fence in the daemon log. Client logs only carry
     // what the wire sends; bare-code refusals would otherwise be anonymous.
-    let correlation_id: String = request
-        .correlation_id
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let correlation_id: String = hex::encode(&request.correlation_id);
     crate::engine_log::error(
         "request_error",
         &format!(

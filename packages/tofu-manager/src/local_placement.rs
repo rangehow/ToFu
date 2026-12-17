@@ -461,7 +461,7 @@ fn random_hex_16() -> String {
     if let Ok(mut f) = File::open("/dev/urandom") {
         let _ = f.read_exact(&mut bytes);
     }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(bytes)
 }
 
 pub fn measure_lookup_latency(directory: &Path, samples: usize) -> Option<f64> {

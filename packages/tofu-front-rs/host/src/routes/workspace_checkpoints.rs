@@ -294,7 +294,7 @@ impl Drop for StoreFileLock {
 
 fn shadow_store_dir(canonical_ws: &Path, data_dir: &Path) -> PathBuf {
     let digest = Sha256::digest(canonical_ws.to_string_lossy().as_bytes());
-    let ws_hash: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let ws_hash: String = hex::encode(&digest[..16]);
     data_dir.join("shadow-checkpoints").join(ws_hash)
 }
 

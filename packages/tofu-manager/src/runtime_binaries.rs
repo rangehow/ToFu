@@ -677,11 +677,7 @@ fn digest_tree_lines(domain: &[u8], lines: &[String]) -> String {
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(hasher.finalize())
 }
 
 fn compute_tree_fingerprints(
@@ -823,11 +819,7 @@ fn content_key_for(binaries: &[(&str, &str)]) -> String {
         hasher.update(sha.as_bytes());
         hasher.update([0u8]);
     }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hex: String = hex::encode(hasher.finalize());
     hex[..24].to_owned()
 }
 
@@ -1294,11 +1286,7 @@ fn generation_digest(revision: Option<&str>, binaries: &[(&str, &str)]) -> Strin
         hasher.update(b"=");
         hasher.update(sha.as_bytes());
     }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(hasher.finalize())
 }
 
 fn binary_record(binary: &PreparedBinary) -> Value {

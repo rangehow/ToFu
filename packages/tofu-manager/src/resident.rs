@@ -501,11 +501,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn configuration_sha256(environment: &Env) -> String {
@@ -535,10 +531,7 @@ fn configuration_sha256(environment: &Env) -> String {
         .map(|(key, value)| (key.clone(), Value::String(value.clone())))
         .collect();
     let encoded = crate::json::python_compact_sorted(&Value::Object(filtered));
-    Sha256::digest(encoded.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(encoded.as_bytes()))
 }
 
 fn prepare_rust_execution_plan(
@@ -1255,7 +1248,7 @@ fn new_service_id() -> Result<String, ServiceError> {
     })?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex::encode(bytes))
 }
 
 #[cfg(unix)]

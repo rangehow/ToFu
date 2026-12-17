@@ -20,6 +20,7 @@ name = "native_network"
 required-features = ["native-network"]
 
 [dependencies]
+hex.workspace = true
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-channels-router = { path = "../tofu-channels-router", optional = true, features = ["native-outbox"] }

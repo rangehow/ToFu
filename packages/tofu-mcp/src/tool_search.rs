@@ -208,11 +208,7 @@ pub fn query_profile(text: &str) -> (Vec<(String, usize)>, String) {
             }
         }
     }
-    let hex = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = hex::encode(digest.finalize());
     (counts, hex)
 }
 

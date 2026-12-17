@@ -15,6 +15,12 @@ their input bytes, namespace and output format. Existing MD5 wire and path
 identities share the block reader in `tofu-bytes-util`. It borrows full blocks
 and pads only the tail. Changing algorithms would invalidate stored identities.
 
+Binary digests and correlation IDs use the workspace `hex` encoder to avoid a
+temporary string for every byte. Fixed-width hex inputs use byte decoders.
+String slicing on byte offsets could panic on malformed UTF-8 boundaries.
+TofuDB rejects malformed observation digests as invalid data. The manager
+keeps an invalid percent escape literal and continues decoding query text.
+
 ## Non-negotiable invariants
 
 1. **Single default-deny access boundary.** Authentication and authorization are

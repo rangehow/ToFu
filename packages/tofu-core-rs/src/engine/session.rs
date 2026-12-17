@@ -5087,7 +5087,7 @@ fn model_error_text(error: &TypedToolError) -> String {
 /// never alias each other's effect evidence.
 fn operation_id(attempt_id: &str, round: u32, position: usize, call_id: &str) -> String {
     let digest = Sha256::digest(format!("{attempt_id}\0{round}\0{position}\0{call_id}").as_bytes());
-    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    hex::encode(&digest[..16])
 }
 
 fn build_repaired_meta(notes: &[String]) -> Value {

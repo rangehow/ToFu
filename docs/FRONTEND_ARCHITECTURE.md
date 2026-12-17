@@ -3103,7 +3103,9 @@ The browser card keeps the current proxy prefix or uses a server-advertised
 address when opened on loopback. On visibility it requests the existing
 remote-access status and displays a matching web QR. Copy and Windows URL
 or macOS webloc shortcuts open `#/resources` without session credentials.
-Opening Settings never mints a mobile login token.
+Opening Settings never mints a mobile login token. When the browser offers
+web app installation, `web-install.ts` retains that one-use prompt for an
+explicit click. The browser's regular install menu remains available.
 
 One desktop catalog read orders validated packages by visitor OS and CPU.
 Desktop rows use the proxy-aware authenticated route. The release index and

@@ -64,14 +64,15 @@ function addressActions(url: string): HTMLElement {
   return body;
 }
 
-export function renderClientAccess(session: SettingsReadSession): void {
+export function renderClientAccess(session: SettingsReadSession): (() => void) | undefined {
   const panel = document.getElementById('settingsClientAccess');
   if (!panel) return;
   const local = webBase(new URL(resolvePath('/'), location.origin).href);
   const show = (status?: RemoteAccessStatus) => {
     if (!session.isCurrent() || !panel.isConnected) return;
     const publicLink = status?.runtime?.state === 'running' ? status.connect : null;
-    const link = webBase(publicLink?.url) ? publicLink : status?.lan;
+    const link = local && local.href === webBase(status?.lan?.url)?.href
+      ? status?.lan : webBase(publicLink?.url) ? publicLink : status?.lan;
     const base = webBase(link?.url);
     // A reverse proxy may be the only reachable way into this Home. Preserve
     // its path, and never attach a QR for a different host to this address.
@@ -99,12 +100,20 @@ export function renderClientAccess(session: SettingsReadSession): void {
     const {createDevicesClient} = await import('../devices/client');
     if (!session.isCurrent()) return;
     const status = await createDevicesClient().remoteAccessStatus?.(session.scope.signal);
-    if (status?.lan || status?.connect) show(status);
+    show(status);
   };
   // Tunnel probes are only needed when the user reaches this card.
-  const read = () => void load().catch(() => { /* Browser access and manual connection remain usable. */ });
+  let pending = false;
+  const read = () => {
+    if (!session.isCurrent() || pending) return;
+    pending = true;
+    void load().catch(() => show()).finally(() => { pending = false; });
+  };
   const card = panel.closest('.stg-mobile-card');
-  if (!card || typeof IntersectionObserver === 'undefined') return read();
+  if (!card || typeof IntersectionObserver === 'undefined') {
+    read();
+    return read;
+  }
   const observer = new IntersectionObserver(entries => {
     if (!entries.some(entry => entry.isIntersecting)) return;
     observer.disconnect();
@@ -112,4 +121,5 @@ export function renderClientAccess(session: SettingsReadSession): void {
   });
   observer.observe(card);
   session.scope.add(() => observer.disconnect());
+  return read;
 }

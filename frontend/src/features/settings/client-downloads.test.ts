@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { featureRegistry } from '../../feature-registry';
+import { captureWebInstallPrompt } from '../../web-install';
 import general from '../../settings-panels/general.html?raw';
 import { beginSettingsReadSession, retireSettingsReads } from './panel-read-session';
 import { renderSettingsClientInfo, renderSettingsDesktopCard, stgDownloadLinks, type DesktopStatus } from './client-downloads';
@@ -48,6 +49,20 @@ afterEach(() => {
 });
 
 describe('Settings client downloads', () => {
+  it('uses the browser installation prompt only after an explicit click and only once', () => {
+    const prompt = vi.fn().mockResolvedValue(undefined);
+    const event = Object.assign(new Event('beforeinstallprompt'), {prompt});
+    captureWebInstallPrompt(event);
+    info.mockResolvedValue({});
+    renderSettingsClientInfo(beginSettingsReadSession());
+    expect(prompt).not.toHaveBeenCalled();
+    const install = get('settingsWebInstall');
+    install.click();
+    install.click();
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(get('settingsWebInstall')).toBeNull();
+  });
+
   it('shows a real ZIP, hash and instructions, with a separate collapsed list of withheld files', () => {
     const html = stgDownloadLinks({...quarantined, distribution_status: 'ready', downloads: [zip]}, 'x86');
     expect(html).toContain('/proxy/api/v4/desktop/download/' + filename);

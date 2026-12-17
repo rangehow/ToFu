@@ -6,6 +6,7 @@ import {resolvePath} from '../../api/transport';
 import {goToWorkspace} from '../../application-shell/page-host';
 import {createButton} from '../../ui';
 import {renderClientAccess} from './client-access';
+import {availableWebInstall, webInstallChanges} from '../../web-install';
 import {openDevicesOverlay} from '../devices/navigation';
 import {clientLink} from '../devices/client-links';
 import {featureRegistry} from '../../feature-registry';
@@ -270,6 +271,7 @@ export function renderSettingsClientInfo(session: SettingsReadSession): void {
   const actions = document.getElementById('settingsMobileActions');
   const rows = document.getElementById('settingsMobileRows');
   const bridge = globals();
+  const reloadAccess = renderClientAccess(session);
   const load = async () => {
     if (!session.isCurrent() || refresh.disabled || !actions?.contains(refresh)) return;
     refresh.disabled = true;
@@ -292,14 +294,31 @@ export function renderSettingsClientInfo(session: SettingsReadSession): void {
   };
   const message = document.createElement('div');
   message.setAttribute('role', 'status');
-  const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => void load()});
+  const refresh = createButton({label: t('settings.clientRefresh'), size: 'sm', onClick: () => {
+    reloadAccess?.();
+    void load();
+  }});
   actions?.replaceChildren(refresh, resourceButton('settingsMobileConnect', t('settings.mobileConnect'), 'resources/remote', session),
     resourceButton('settingsDesktopHub', t('settings.desktopHub'), 'resources', session));
+  const installAction = () => {
+    if (!actions?.contains(refresh) || !session.isCurrent()) return;
+    actions.querySelector('#settingsWebInstall')?.remove();
+    const prompt = availableWebInstall();
+    if (!prompt) return;
+    const button = createButton({label: t('settings.clientInstall'), wrap: true, onClick: () => {
+      if (session.isCurrent()) void prompt().catch(() => {
+        if (session.isCurrent()) message.textContent = t('settings.mobileClientDesc');
+      });
+    }});
+    button.id = 'settingsWebInstall';
+    actions.append(button);
+  };
+  session.scope.listen(webInstallChanges, 'change', installAction);
+  installAction();
   session.scope.listen(document, 'visibilitychange', () => {
     if (!document.hidden && card?.getClientRects().length) void load();
   });
   card?.querySelector('[role="status"]')?.remove();
   card?.append(message);
-  renderClientAccess(session);
   void load();
 }

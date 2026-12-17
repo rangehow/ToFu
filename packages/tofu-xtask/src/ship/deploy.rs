@@ -13,7 +13,9 @@ use super::inspect::{
     measure_frontend_bundle, run_smoke_gate, sha256_file, short_hash, TempDirDrop,
     DEFAULT_SERVER_PORT, DEFAULT_SUPERVISOR_PORT,
 };
-use super::planner::{compute_ship_plan, ProbeOutcome, ShipMode, ShipPlan, VerifyCmdOutcome};
+use super::planner::{
+    compute_ship_plan, LiveSnapshot, ProbeOutcome, ProbeSpec, ShipMode, ShipPlan, VerifyCmdOutcome,
+};
 use super::probe::{parse_probe_spec, run_probes, run_verify_cmds};
 use super::publish::{
     archive_release_frontend, build_and_activate_release, create_ship_scratch,
@@ -380,168 +382,46 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
     let restart_script = root.join("scripts/supervisor_restart.sh");
     let manager_script = root.join("scripts/manager_activation.sh");
 
-    let rust_build_ms = 0u64;
-    let fe_build_ms = 0u64;
-
-    match plan.mode {
-        ShipMode::NoOp => {
-            let probe_results = run_probes(&server_url, &probes);
-            let cmd_results = run_verify_cmds(root, &server_url, port, "ship:no-op", &verify_cmds);
-            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
-            emit_ship_verdict(
-                json_output,
-                ok,
-                if ok { "verified" } else { "failed" },
-                &plan,
-                &head_at_start,
-                &server_url,
-                live.running_binary_sha.as_deref().unwrap_or(""),
-                live.running_tofu_db_sha.as_deref().unwrap_or(""),
-                "",
-                0,
-                "",
-                true,
-                "",
-                &probe_results,
-                &cmd_results,
-                rust_build_ms,
-                fe_build_ms,
-                total_started.elapsed().as_millis() as u64,
-                None,
-            );
-            return Ok(if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
-        }
-
-        ShipMode::FrontendOnly => {
-            let fe_refresh = run_frontend_only_refresh(
-                root,
-                plan.build.frontend,
-                &server_url,
-                &scratch,
-                &receipt_script,
-                json_output,
-                FrontendRefreshHooks::default(),
-            )?;
-            let _ = prune_stale_frontend_assets(root);
-            let probe_results = run_probes(&server_url, &probes);
-            let cmd_results =
-                run_verify_cmds(root, &server_url, port, "ship:frontend-only", &verify_cmds);
-            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
-            emit_ship_verdict(
-                json_output,
-                ok,
-                if ok { "verified" } else { "failed" },
-                &plan,
-                &head_at_start,
-                &server_url,
-                live.running_binary_sha.as_deref().unwrap_or(""),
-                live.running_tofu_db_sha.as_deref().unwrap_or(""),
-                &fe_refresh.manifest_sha,
-                0,
-                "",
-                true,
-                "",
-                &probe_results,
-                &cmd_results,
-                rust_build_ms,
-                fe_refresh.fe_build_ms,
-                total_started.elapsed().as_millis() as u64,
-                None,
-            );
-            return Ok(if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
-        }
-
-        ShipMode::ReverifyOnly => {
-            let slot_dir = fs::canonicalize(root.join("data/releases/current"))
-                .map_err(|e| format!("no current release slot to reverify: {e}"))?;
-            let fe_info = measure_frontend_bundle(root)?;
-            let manifest_sha = fe_info
-                .get("manifestSha256")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            // If frontend on disk drifted cleanly while binaries stayed identical, attest it first.
-            if live.live_frontend_degraded && !manifest_sha.is_empty() {
-                let (smoke_ok, _, _, smoke_tail) =
-                    run_smoke_gate(root, &server_url, Some(&manifest_sha), &scratch);
-                if !smoke_ok {
-                    return Err(format!(
-                        "smoke failed before frontend attestation:\n{smoke_tail}"
-                    ));
-                }
-                let fe_json = fe_info.to_string();
-                let _ = run_script_checked(
-                    root,
-                    &receipt_script,
-                    &[
-                        "frontend".to_owned(),
-                        "--release-dir".to_owned(),
-                        slot_dir.to_string_lossy().into_owned(),
-                        "--live-frontend-manifest-sha".to_owned(),
-                        manifest_sha.clone(),
-                    ],
-                    &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
-                    &scratch,
-                );
-            }
-            if !live.release_slot_verified {
-                run_script_checked(
-                    root,
-                    &receipt_script,
-                    &[
-                        "reverify".to_owned(),
-                        "--release-dir".to_owned(),
-                        slot_dir.to_string_lossy().into_owned(),
-                        "--server".to_owned(),
-                        server_url.clone(),
-                        "--supervisor".to_owned(),
-                        supervisor_url.clone(),
-                    ],
-                    &[],
-                    &scratch,
-                )?;
-            }
-            let probe_results = run_probes(&server_url, &probes);
-            let cmd_results =
-                run_verify_cmds(root, &server_url, port, "ship:reverify-only", &verify_cmds);
-            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
-            emit_ship_verdict(
-                json_output,
-                ok,
-                if ok { "verified" } else { "failed" },
-                &plan,
-                &head_at_start,
-                &server_url,
-                live.running_binary_sha.as_deref().unwrap_or(""),
-                live.running_tofu_db_sha.as_deref().unwrap_or(""),
-                &manifest_sha,
-                0,
-                "",
-                true,
-                "",
-                &probe_results,
-                &cmd_results,
-                rust_build_ms,
-                fe_build_ms,
-                total_started.elapsed().as_millis() as u64,
-                Some(slot_dir.join("deploy-receipt.json")),
-            );
-            return Ok(if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
-        }
-
-        ShipMode::Incremental | ShipMode::Full => {}
+    if let Some(outcome) = execute_in_place_ship_with(
+        &InPlaceShipContext {
+            root,
+            plan: &plan,
+            live: &live,
+            revision: &head_at_start,
+            server_url: &server_url,
+            supervisor_url: &supervisor_url,
+            port,
+            scratch: &scratch,
+            receipt_script: &receipt_script,
+            probes: &probes,
+            verify_cmds: &verify_cmds,
+            json_output,
+            total_started,
+        },
+        FrontendRefreshHooks::default(),
+    )? {
+        print_ship_verdict(
+            json_output,
+            &outcome.verdict,
+            outcome.status,
+            &plan,
+            &server_url,
+            live.running_binary_sha.as_deref().unwrap_or(""),
+            live.running_tofu_db_sha.as_deref().unwrap_or(""),
+            &outcome.manifest_sha,
+            outcome.pid,
+            &outcome.boot_id,
+            true,
+            "",
+            &outcome.probe_results,
+            &outcome.cmd_results,
+            outcome.total_ms,
+        );
+        return Ok(if outcome.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
     }
 
     let ActivatedRelease {
@@ -741,10 +621,260 @@ impl Default for FrontendRefreshHooks {
     }
 }
 
+pub(super) struct InPlaceShipContext<'a> {
+    pub(super) root: &'a Path,
+    pub(super) plan: &'a ShipPlan,
+    pub(super) live: &'a LiveSnapshot,
+    pub(super) revision: &'a str,
+    pub(super) server_url: &'a str,
+    pub(super) supervisor_url: &'a str,
+    pub(super) port: u16,
+    pub(super) scratch: &'a Path,
+    pub(super) receipt_script: &'a Path,
+    pub(super) probes: &'a [ProbeSpec],
+    pub(super) verify_cmds: &'a [String],
+    pub(super) json_output: bool,
+    pub(super) total_started: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct InPlaceShipOutcome {
+    pub(super) ok: bool,
+    pub(super) status: &'static str,
+    pub(super) manifest_sha: String,
+    pub(super) pid: u32,
+    pub(super) boot_id: String,
+    pub(super) probe_results: Vec<ProbeOutcome>,
+    pub(super) cmd_results: Vec<VerifyCmdOutcome>,
+    pub(super) total_ms: u64,
+    pub(super) verdict: Value,
+}
+
+fn current_slot_receipt_path(root: &Path) -> Option<PathBuf> {
+    let slot_dir = fs::canonicalize(root.join("data/releases/current")).ok()?;
+    let receipt_path = slot_dir.join("deploy-receipt.json");
+    receipt_path.is_file().then_some(receipt_path)
+}
+
+fn reverify_release_slot(
+    root: &Path,
+    receipt_script: &Path,
+    slot_dir: &Path,
+    server_url: &str,
+    supervisor_url: &str,
+    scratch: &Path,
+) -> Result<(), String> {
+    run_script_checked(
+        root,
+        receipt_script,
+        &[
+            "reverify".to_owned(),
+            "--release-dir".to_owned(),
+            slot_dir.to_string_lossy().into_owned(),
+            "--server".to_owned(),
+            server_url.to_owned(),
+            "--supervisor".to_owned(),
+            supervisor_url.to_owned(),
+        ],
+        &[],
+        scratch,
+    )?;
+    Ok(())
+}
+
+pub(super) fn execute_in_place_ship_with(
+    ctx: &InPlaceShipContext<'_>,
+    hooks: FrontendRefreshHooks,
+) -> Result<Option<InPlaceShipOutcome>, String> {
+    let rust_build_ms = 0u64;
+    let fe_build_ms = 0u64;
+    let binary_sha = ctx.live.running_binary_sha.as_deref().unwrap_or("");
+    let tofu_db_sha = ctx.live.running_tofu_db_sha.as_deref().unwrap_or("");
+
+    let (ok, manifest_sha, fe_build_ms, probe_results, cmd_results, receipt_path) = match ctx
+        .plan
+        .mode
+    {
+        ShipMode::NoOp => {
+            let receipt_path = current_slot_receipt_path(ctx.root);
+            let manifest_sha = (hooks.measure_live_manifest)(ctx.server_url).unwrap_or_default();
+            let probe_results = run_probes(ctx.server_url, ctx.probes);
+            let cmd_results = run_verify_cmds(
+                ctx.root,
+                ctx.server_url,
+                ctx.port,
+                "ship:no-op",
+                ctx.verify_cmds,
+            );
+            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
+            (
+                ok,
+                manifest_sha,
+                fe_build_ms,
+                probe_results,
+                cmd_results,
+                receipt_path,
+            )
+        }
+        ShipMode::FrontendOnly => {
+            let fe_refresh = run_frontend_only_refresh(
+                ctx.root,
+                ctx.plan.build.frontend,
+                ctx.server_url,
+                ctx.scratch,
+                ctx.receipt_script,
+                ctx.json_output,
+                hooks,
+            )?;
+            let probe_results = run_probes(ctx.server_url, ctx.probes);
+            let cmd_results = run_verify_cmds(
+                ctx.root,
+                ctx.server_url,
+                ctx.port,
+                "ship:frontend-only",
+                ctx.verify_cmds,
+            );
+            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
+            // Match `ReverifyOnly`'s `frontend` -> `reverify` ordering: `deploy_receipt.sh frontend`
+            // preserves an existing non-verified state (such as `restarting`), so re-derive
+            // `verified` from live gates once smoke, probes, and verify commands pass. On refusal,
+            // `deploy_receipt.sh reverify` leaves the receipt untouched (still consistent with the
+            // smoke-tested refreshed bundle) and we fail closed before pruning old assets.
+            if ok && !ctx.live.release_slot_verified {
+                if let Some(slot_dir) = fe_refresh.receipt_path.as_deref().and_then(Path::parent) {
+                    reverify_release_slot(
+                        ctx.root,
+                        ctx.receipt_script,
+                        slot_dir,
+                        ctx.server_url,
+                        ctx.supervisor_url,
+                        ctx.scratch,
+                    )?;
+                }
+            }
+            if ok {
+                let _ = prune_stale_frontend_assets(ctx.root);
+            }
+            (
+                ok,
+                fe_refresh.manifest_sha,
+                fe_refresh.fe_build_ms,
+                probe_results,
+                cmd_results,
+                fe_refresh.receipt_path,
+            )
+        }
+        ShipMode::ReverifyOnly => {
+            let FrontendRefreshHooks {
+                measure_frontend,
+                run_smoke,
+                ..
+            } = hooks;
+            let slot_dir = fs::canonicalize(ctx.root.join("data/releases/current"))
+                .map_err(|e| format!("no current release slot to reverify: {e}"))?;
+            let fe_info = measure_frontend(ctx.root)?;
+            let manifest_sha = fe_info
+                .get("manifestSha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            // If frontend on disk drifted cleanly while binaries stayed identical, attest it first.
+            if ctx.live.live_frontend_degraded && !manifest_sha.is_empty() {
+                let (smoke_ok, _, _, smoke_tail) =
+                    run_smoke(ctx.root, ctx.server_url, Some(&manifest_sha), ctx.scratch);
+                if !smoke_ok {
+                    return Err(format!(
+                        "smoke failed before frontend attestation:\n{smoke_tail}"
+                    ));
+                }
+                let fe_json = fe_info.to_string();
+                let _ = run_script_checked(
+                    ctx.root,
+                    ctx.receipt_script,
+                    &[
+                        "frontend".to_owned(),
+                        "--release-dir".to_owned(),
+                        slot_dir.to_string_lossy().into_owned(),
+                        "--live-frontend-manifest-sha".to_owned(),
+                        manifest_sha.clone(),
+                    ],
+                    &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
+                    ctx.scratch,
+                );
+            }
+            if !ctx.live.release_slot_verified {
+                reverify_release_slot(
+                    ctx.root,
+                    ctx.receipt_script,
+                    &slot_dir,
+                    ctx.server_url,
+                    ctx.supervisor_url,
+                    ctx.scratch,
+                )?;
+            }
+            let probe_results = run_probes(ctx.server_url, ctx.probes);
+            let cmd_results = run_verify_cmds(
+                ctx.root,
+                ctx.server_url,
+                ctx.port,
+                "ship:reverify-only",
+                ctx.verify_cmds,
+            );
+            let ok = probe_results.iter().all(|p| p.ok) && cmd_results.iter().all(|c| c.ok);
+            (
+                ok,
+                manifest_sha,
+                fe_build_ms,
+                probe_results,
+                cmd_results,
+                Some(slot_dir.join("deploy-receipt.json")),
+            )
+        }
+        ShipMode::Incremental | ShipMode::Full => return Ok(None),
+    };
+
+    let status = if ok { "verified" } else { "failed" };
+    let total_ms = ctx.total_started.elapsed().as_millis() as u64;
+    let pid = ctx.live.server_pid.unwrap_or(0);
+    let boot_id = ctx.live.live_boot_id.as_deref().unwrap_or("");
+    let verdict = build_ship_verdict_json(
+        ok,
+        status,
+        ctx.plan,
+        ctx.revision,
+        ctx.server_url,
+        binary_sha,
+        tofu_db_sha,
+        &manifest_sha,
+        pid,
+        boot_id,
+        true,
+        "",
+        &probe_results,
+        &cmd_results,
+        rust_build_ms,
+        fe_build_ms,
+        total_ms,
+        receipt_path,
+    );
+    Ok(Some(InPlaceShipOutcome {
+        ok,
+        status,
+        manifest_sha,
+        pid,
+        boot_id: boot_id.to_owned(),
+        probe_results,
+        cmd_results,
+        total_ms,
+        verdict,
+    }))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FrontendRefreshOutcome {
     pub(super) fe_build_ms: u64,
     pub(super) manifest_sha: String,
+    pub(super) receipt_path: Option<PathBuf>,
 }
 
 pub(super) fn run_frontend_only_refresh(
@@ -793,8 +923,10 @@ pub(super) fn run_frontend_only_refresh(
             "smoke_server.sh failed after frontend refresh:\n{smoke_tail}"
         ));
     }
+    let mut receipt_path = None;
     if let Ok(slot_dir) = fs::canonicalize(root.join("data/releases/current")) {
-        if slot_dir.join("deploy-receipt.json").is_file() {
+        let candidate = slot_dir.join("deploy-receipt.json");
+        if candidate.is_file() {
             let fe_json = fe_info.to_string();
             let _ = run_script_checked(
                 root,
@@ -814,6 +946,7 @@ pub(super) fn run_frontend_only_refresh(
                 &[("DEPLOY_RECEIPT_FRONTEND", &fe_json)],
                 scratch,
             )?;
+            receipt_path = Some(candidate);
         }
         if let Err(err) = archive_release_frontend(root, &slot_dir) {
             eprintln!(
@@ -828,6 +961,7 @@ pub(super) fn run_frontend_only_refresh(
     Ok(FrontendRefreshOutcome {
         fe_build_ms,
         manifest_sha,
+        receipt_path,
     })
 }
 
@@ -1200,6 +1334,43 @@ pub(super) fn emit_ship_verdict(
         receipt_path,
     );
 
+    print_ship_verdict(
+        json_output,
+        &doc,
+        status,
+        plan,
+        server_url,
+        binary_sha,
+        tofu_db_sha,
+        manifest_sha,
+        pid,
+        boot_id,
+        smoke_ok,
+        smoke_tail,
+        probes,
+        cmds,
+        total_ms,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_ship_verdict(
+    json_output: bool,
+    doc: &Value,
+    status: &str,
+    plan: &ShipPlan,
+    server_url: &str,
+    binary_sha: &str,
+    tofu_db_sha: &str,
+    manifest_sha: &str,
+    pid: u32,
+    boot_id: &str,
+    smoke_ok: bool,
+    smoke_tail: &str,
+    probes: &[ProbeOutcome],
+    cmds: &[VerifyCmdOutcome],
+    total_ms: u64,
+) {
     if json_output {
         println!(
             "{}",

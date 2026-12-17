@@ -6,13 +6,15 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use serde_json::json;
 
 use super::deploy::{
     acquire_ship_lock_if_needed, attempt_release_rollback_with, build_ship_verdict_json,
-    emit_ship_verdict, read_receipt_frontend_manifest_sha, run_frontend_only_refresh,
-    FrontendRefreshHooks, RollbackContext, ShipLockGuard, SHIP_LOCK_REL_PATH,
+    emit_ship_verdict, execute_in_place_ship_with, read_receipt_frontend_manifest_sha,
+    run_frontend_only_refresh, FrontendRefreshHooks, InPlaceShipContext, RollbackContext,
+    ShipLockGuard, SHIP_LOCK_REL_PATH,
 };
 use super::inspect::*;
 use super::planner::*;
@@ -317,6 +319,8 @@ fn loopback_http_probes_inspect_live_and_digest_helpers_work_hermetically() {
     assert_eq!(sup_paths[0], "/health");
     assert!(sup_paths[1].starts_with("/status?projectPath="));
     assert!(snap.server_up);
+    assert_eq!(snap.server_pid, Some(4242));
+    assert_eq!(snap.live_boot_id.as_deref(), Some("boot-fresh-1"));
     assert!(snap.manager_up);
     assert_eq!(snap.running_revision.as_deref(), Some(rev.as_str()));
     assert_eq!(
@@ -2108,6 +2112,10 @@ fn frontend_only_restores_static_vite_on_mismatch_or_smoke_failure_and_updates_s
     .unwrap();
     assert_eq!(outcome.fe_build_ms, 9);
     assert_eq!(outcome.manifest_sha, v2_sha);
+    assert_eq!(
+        outcome.receipt_path,
+        Some(fs::canonicalize(&slot).unwrap().join("deploy-receipt.json"))
+    );
     assert_eq!(fs::read(vite.join("manifest.json")).unwrap(), v2_manifest);
     assert_eq!(
         fs::read(slot.join("frontend/manifest.json")).unwrap(),
@@ -2669,5 +2677,615 @@ fn git_changed_files_since_ignores_transient_vite_restore_and_old_dirs() {
             .output()
             .unwrap();
         assert!(out.status.success(), ".gitignore must ignore {rel}");
+    }
+}
+
+#[test]
+fn inspect_live_extracts_server_pid_and_boot_id_and_ignores_invalid_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dead_sup = DeadLoopbackEndpoint::spawn();
+    let sup_url = dead_sup.url();
+
+    let cases = [
+        (
+            "200 OK",
+            json!({"ok": true, "pid": 9001, "bootId": "boot-abc-123"}).to_string(),
+            Some(9001),
+            Some("boot-abc-123"),
+        ),
+        ("200 OK", json!({"ok": true}).to_string(), None, None),
+        (
+            "200 OK",
+            json!({"ok": true, "pid": "not-a-pid", "bootId": 12345}).to_string(),
+            None,
+            None,
+        ),
+        (
+            "200 OK",
+            json!({"ok": true, "pid": u64::from(u32::MAX) + 1, "bootId": ""}).to_string(),
+            None,
+            None,
+        ),
+        (
+            "200 OK",
+            json!({"ok": true, "pid": -7, "bootId": null}).to_string(),
+            None,
+            None,
+        ),
+        (
+            "503 Service Unavailable",
+            json!({"ok": false, "pid": 77, "bootId": "boot-ignored"}).to_string(),
+            None,
+            None,
+        ),
+    ];
+    let responses = cases
+        .iter()
+        .map(|(status, body, _, _)| (*status, body.clone()))
+        .collect();
+    let (srv_url, srv_handle) = spawn_loopback_http(responses);
+    for (idx, (_, _, expected_pid, expected_boot_id)) in cases.iter().enumerate() {
+        let snap = inspect_live(root, &srv_url, &sup_url);
+        assert_eq!(snap.server_pid, *expected_pid, "case {idx}");
+        assert_eq!(
+            snap.live_boot_id.as_deref(),
+            *expected_boot_id,
+            "case {idx}"
+        );
+    }
+    assert_eq!(srv_handle.join().unwrap().len(), cases.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_ship_verdicts_carry_live_identity_and_frontend_only_reverify_contract() {
+    let graph = sample_graph();
+    let rev = "a".repeat(40);
+    let slot_sha = "1".repeat(64);
+    let v1_manifest = br#"{"main":{"file":"assets/v1.js"}}"#;
+    let v2_manifest = br#"{"main":{"file":"assets/v2.js"}}"#;
+    let v1_sha = sha256_bytes(v1_manifest);
+    let v2_sha = sha256_bytes(v2_manifest);
+
+    let make_workspace = |with_receipt: bool, receipt_state: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let scratch = root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let vite = root.join("static/vite");
+        write_file_atomically(&vite.join("manifest.json"), v1_manifest);
+        write_file_atomically(&vite.join("assets/v1.js"), b"v1");
+        let slot = root.join("data/releases").join(&slot_sha);
+        fs::create_dir_all(&slot).unwrap();
+        if with_receipt {
+            fs::write(
+                slot.join("deploy-receipt.json"),
+                json!({
+                    "state": receipt_state,
+                    "smoke": { "ran": receipt_state == "verified", "ok": receipt_state == "verified" },
+                    "frontend": { "manifestSha256": v1_sha }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(&slot, root.join("data/releases/current")).unwrap();
+        let log_path = root.join("receipt.log");
+        let script_path = root.join("deploy_receipt.sh");
+        (
+            tmp,
+            scratch,
+            fs::canonicalize(&slot).unwrap(),
+            log_path,
+            script_path,
+        )
+    };
+
+    let write_stub_receipt = |script_path: &Path, log_path: &Path, reverify_succeeds: bool| {
+        let reverify_body = if reverify_succeeds {
+            r#"
+    printf '{"state":"verified","smoke":{"ran":true,"ok":true}}\n' > "$release_dir/deploy-receipt.json"
+    exit 0
+"#
+        } else {
+            r#"
+    echo "reverify refused at gate 'server-identity': live mismatch" >&2
+    exit 6
+"#
+        };
+        write_executable_script(
+            script_path,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{log}'
+cmd="$1"
+shift
+release_dir=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --release-dir) release_dir="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "$cmd" in
+    frontend)
+        printf '{{"state":"restarting","frontend":{{"manifestSha256":"%s"}}}}\n' "{v2_sha}" > "$release_dir/deploy-receipt.json"
+        exit 0
+        ;;
+    reverify){reverify_body}        ;;
+    *) exit 2 ;;
+esac
+"#,
+                log = log_path.display(),
+                v2_sha = v2_sha,
+                reverify_body = reverify_body,
+            ),
+        );
+    };
+
+    let fe_hooks = |manifest_sha: String| FrontendRefreshHooks {
+        build_frontend: Box::new(|r, _, _| {
+            write_file_atomically(
+                &r.join("static/vite/manifest.json"),
+                br#"{"main":{"file":"assets/v2.js"}}"#,
+            );
+            write_file_atomically(&r.join("static/vite/assets/v2.js"), b"v2");
+            Ok(4)
+        }),
+        measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+        measure_live_manifest: Box::new(move |_| Ok(manifest_sha)),
+        run_smoke: Box::new(|_, _, _, _| (true, 0, 2, String::new())),
+    };
+
+    // 1. NoOp with receipt and live manifest carries pid, bootId, receiptPath, and manifest_sha.
+    {
+        let (tmp, scratch, slot, _log, script) = make_workspace(true, "verified");
+        let (srv_url, srv_handle) = spawn_loopback_http(vec![(
+            "200 OK",
+            String::from_utf8_lossy(v1_manifest).into(),
+        )]);
+        let mut live = healthy_live();
+        live.server_pid = Some(4321);
+        live.live_boot_id = Some("boot-noop-1".into());
+        let plan = compute_ship_plan(&graph, &[], &live, false, false, false);
+        assert_eq!(plan.mode, ShipMode::NoOp);
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: &srv_url,
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            FrontendRefreshHooks::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["status"], "verified");
+        assert_eq!(outcome.verdict["live"]["pid"], 4321);
+        assert_eq!(outcome.verdict["live"]["bootId"], "boot-noop-1");
+        assert_eq!(outcome.verdict["live"]["frontendManifestSha256"], v1_sha);
+        assert_eq!(
+            outcome.verdict["receiptPath"],
+            slot.join("deploy-receipt.json").to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            srv_handle.join().unwrap(),
+            vec!["/static/vite/manifest.json"]
+        );
+    }
+
+    // 2. NoOp without receipt, pid, bootId, or live manifest defaults cleanly.
+    {
+        let (tmp, scratch, _slot, _log, script) = make_workspace(false, "verified");
+        let mut live = healthy_live();
+        live.server_pid = None;
+        live.live_boot_id = None;
+        let plan = compute_ship_plan(&graph, &[], &live, false, false, false);
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:1",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 1,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            FrontendRefreshHooks {
+                measure_live_manifest: Box::new(|_| Err("unavailable".into())),
+                ..FrontendRefreshHooks::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["live"]["pid"], 0);
+        assert_eq!(outcome.verdict["live"]["bootId"], "");
+        assert_eq!(outcome.verdict["live"]["frontendManifestSha256"], "");
+        assert_eq!(outcome.verdict["receiptPath"], serde_json::Value::Null);
+    }
+
+    // 3. FrontendOnly on unverified slot invokes `frontend` then `reverify` and fills verdict.
+    {
+        let (tmp, scratch, slot, log, script) = make_workspace(true, "restarting");
+        write_stub_receipt(&script, &log, true);
+        let mut live = healthy_live();
+        live.server_pid = Some(5151);
+        live.live_boot_id = Some("boot-fe-unverified".into());
+        live.release_slot_verified = false;
+        let plan = compute_ship_plan(
+            &graph,
+            &["frontend/src/app.ts".into()],
+            &live,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(plan.mode, ShipMode::FrontendOnly);
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            fe_hooks(v2_sha.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["status"], "verified");
+        assert_eq!(outcome.verdict["live"]["pid"], 5151);
+        assert_eq!(outcome.verdict["live"]["bootId"], "boot-fe-unverified");
+        assert_eq!(outcome.verdict["live"]["frontendManifestSha256"], v2_sha);
+        assert_eq!(
+            outcome.verdict["receiptPath"],
+            slot.join("deploy-receipt.json").to_string_lossy().as_ref()
+        );
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(calls.len(), 2, "expected frontend then reverify: {calls:?}");
+        assert!(calls[0].starts_with("frontend "), "{calls:?}");
+        assert_eq!(
+            calls[1],
+            format!(
+                "reverify --release-dir {} --server http://127.0.0.1:15000 --supervisor http://127.0.0.1:15001",
+                slot.display()
+            )
+        );
+    }
+
+    // 4. FrontendOnly on already-verified slot does NOT invoke `reverify`.
+    {
+        let (tmp, scratch, slot, log, script) = make_workspace(true, "verified");
+        write_stub_receipt(&script, &log, true);
+        let mut live = healthy_live();
+        live.server_pid = Some(5252);
+        live.live_boot_id = Some("boot-fe-verified".into());
+        live.release_slot_verified = true;
+        let plan = compute_ship_plan(
+            &graph,
+            &["frontend/src/app.ts".into()],
+            &live,
+            false,
+            false,
+            false,
+        );
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            fe_hooks(v2_sha.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["live"]["pid"], 5252);
+        assert_eq!(outcome.verdict["live"]["bootId"], "boot-fe-verified");
+        assert_eq!(
+            outcome.verdict["receiptPath"],
+            slot.join("deploy-receipt.json").to_string_lossy().as_ref()
+        );
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "reverify must not run when verified: {calls:?}"
+        );
+        assert!(calls[0].starts_with("frontend "), "{calls:?}");
+    }
+
+    // 5. FrontendOnly without a receipt skips `frontend`/`reverify` and emits null receiptPath.
+    {
+        let (tmp, scratch, _slot, log, script) = make_workspace(false, "restarting");
+        write_stub_receipt(&script, &log, true);
+        let mut live = healthy_live();
+        live.server_pid = Some(5353);
+        live.live_boot_id = Some("boot-fe-noreceipt".into());
+        live.release_slot_verified = false;
+        let plan = compute_ship_plan(
+            &graph,
+            &["frontend/src/app.ts".into()],
+            &live,
+            false,
+            false,
+            false,
+        );
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            fe_hooks(v2_sha.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["live"]["pid"], 5353);
+        assert_eq!(outcome.verdict["live"]["bootId"], "boot-fe-noreceipt");
+        assert_eq!(outcome.verdict["receiptPath"], serde_json::Value::Null);
+        assert!(
+            !log.exists(),
+            "receipt script must not run without a receipt"
+        );
+    }
+
+    // 6. FrontendOnly on unverified slot does NOT invoke `reverify` when verify-cmd fails.
+    {
+        let (tmp, scratch, slot, log, script) = make_workspace(true, "restarting");
+        write_stub_receipt(&script, &log, true);
+        let mut live = healthy_live();
+        live.server_pid = Some(5454);
+        live.live_boot_id = Some("boot-fe-cmdfail".into());
+        live.release_slot_verified = false;
+        let plan = compute_ship_plan(
+            &graph,
+            &["frontend/src/app.ts".into()],
+            &live,
+            false,
+            false,
+            false,
+        );
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &["exit 3".to_owned()],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            fe_hooks(v2_sha.clone()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.verdict["status"], "failed");
+        assert_eq!(
+            outcome.verdict["receiptPath"],
+            slot.join("deploy-receipt.json").to_string_lossy().as_ref()
+        );
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            1,
+            "reverify must not run after failed check: {calls:?}"
+        );
+        assert!(calls[0].starts_with("frontend "), "{calls:?}");
+    }
+
+    // 7. FrontendOnly fails loudly when `reverify` refuses and keeps receipt unverified/intact.
+    {
+        let (tmp, scratch, slot, log, script) = make_workspace(true, "restarting");
+        write_stub_receipt(&script, &log, false);
+        let mut live = healthy_live();
+        live.server_pid = Some(5555);
+        live.live_boot_id = Some("boot-fe-revfail".into());
+        live.release_slot_verified = false;
+        let plan = compute_ship_plan(
+            &graph,
+            &["frontend/src/app.ts".into()],
+            &live,
+            false,
+            false,
+            false,
+        );
+        let err = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            fe_hooks(v2_sha.clone()),
+        )
+        .unwrap_err();
+        assert!(err.contains("server-identity"), "{err}");
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected frontend then failing reverify: {calls:?}"
+        );
+        assert!(calls[0].starts_with("frontend "), "{calls:?}");
+        assert!(calls[1].starts_with("reverify "), "{calls:?}");
+        let receipt_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(slot.join("deploy-receipt.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt_doc["state"], "restarting");
+        assert_eq!(receipt_doc["frontend"]["manifestSha256"], v2_sha);
+        assert_eq!(
+            fs::read(tmp.path().join("static/vite/manifest.json")).unwrap(),
+            v2_manifest
+        );
+    }
+
+    // 8. ReverifyOnly carries pid, bootId, receiptPath, and manifest_sha (and fails loudly on error).
+    {
+        let (tmp, scratch, slot, log, script) = make_workspace(true, "restarting");
+        write_stub_receipt(&script, &log, true);
+        let mut live = healthy_live();
+        live.server_pid = Some(6262);
+        live.live_boot_id = Some("boot-rev-1".into());
+        live.release_slot_verified = false;
+        let plan = compute_ship_plan(&graph, &[], &live, false, false, false);
+        assert_eq!(plan.mode, ShipMode::ReverifyOnly);
+        let outcome = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &scratch,
+                receipt_script: &script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            FrontendRefreshHooks {
+                measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+                ..FrontendRefreshHooks::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.verdict["status"], "verified");
+        assert_eq!(outcome.verdict["live"]["pid"], 6262);
+        assert_eq!(outcome.verdict["live"]["bootId"], "boot-rev-1");
+        assert_eq!(outcome.verdict["live"]["frontendManifestSha256"], v2_sha);
+        assert_eq!(
+            outcome.verdict["receiptPath"],
+            slot.join("deploy-receipt.json").to_string_lossy().as_ref()
+        );
+        let calls: Vec<String> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls,
+            vec![format!(
+                "reverify --release-dir {} --server http://127.0.0.1:15000 --supervisor http://127.0.0.1:15001",
+                slot.display()
+            )]
+        );
+
+        let (fail_tmp, fail_scratch, fail_slot, fail_log, fail_script) =
+            make_workspace(true, "restarting");
+        write_stub_receipt(&fail_script, &fail_log, false);
+        let err = execute_in_place_ship_with(
+            &InPlaceShipContext {
+                root: fail_tmp.path(),
+                plan: &plan,
+                live: &live,
+                revision: &rev,
+                server_url: "http://127.0.0.1:15000",
+                supervisor_url: "http://127.0.0.1:15001",
+                port: 15000,
+                scratch: &fail_scratch,
+                receipt_script: &fail_script,
+                probes: &[],
+                verify_cmds: &[],
+                json_output: true,
+                total_started: Instant::now(),
+            },
+            FrontendRefreshHooks {
+                measure_frontend: Box::new(|_| Ok(sample_bundle_info(v2_manifest, "assets/v2.js"))),
+                ..FrontendRefreshHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("server-identity"), "{err}");
+        let receipt_doc: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fail_slot.join("deploy-receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt_doc["state"], "restarting");
     }
 }

@@ -1,9 +1,10 @@
+use crate::bounded_exec;
 use crate::doctor::{self};
 use crate::http_client::{self, percent_encode};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 use tofu_manager::json::python_pretty;
 
 use super::config::*;
@@ -36,12 +37,25 @@ pub fn render_recovery_crontab(existing: &str, project: &Path, tofu_bin: &Path) 
 }
 
 pub(super) fn read_recovery_crontab() -> Result<String, String> {
-    match Command::new("crontab")
-        .env("LC_ALL", "C")
-        .arg("-l")
-        .output()
-    {
-        Ok(out) if out.status.success() => {
+    let mut cmd = Command::new("crontab");
+    cmd.env("LC_ALL", "C").arg("-l");
+    match bounded_exec::run_command_output(
+        cmd,
+        Duration::from_secs_f64(DEFAULT_RELOAD_TIMEOUT_SECS),
+        None,
+        bounded_exec::STREAM_LIMIT,
+        bounded_exec::OUTPUT_LIMIT,
+    ) {
+        Ok(out) if out.timed_out => Err(format!(
+            "crontab -l timed out after {DEFAULT_RELOAD_TIMEOUT_SECS}s"
+        )),
+        Ok(out) if out.success() => {
+            if out.stdout_truncated {
+                return Err(format!(
+                    "crontab -l output exceeded {} bytes",
+                    bounded_exec::STREAM_LIMIT
+                ));
+            }
             String::from_utf8(out.stdout).map_err(|err| err.to_string())
         }
         Ok(out) => {
@@ -57,20 +71,22 @@ pub(super) fn read_recovery_crontab() -> Result<String, String> {
 }
 
 pub(super) fn write_recovery_crontab(updated: &str) -> Result<(), String> {
-    let mut child = Command::new("crontab")
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| err.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(updated.as_bytes())
-            .map_err(|err| err.to_string())?;
+    let mut cmd = Command::new("crontab");
+    cmd.arg("-");
+    let applied = bounded_exec::run_command_output(
+        cmd,
+        Duration::from_secs_f64(DEFAULT_RELOAD_TIMEOUT_SECS),
+        Some(updated.as_bytes()),
+        bounded_exec::OUTPUT_LIMIT,
+        bounded_exec::OUTPUT_LIMIT,
+    )
+    .map_err(|err| err.to_string())?;
+    if applied.timed_out {
+        return Err(format!(
+            "crontab - timed out after {DEFAULT_RELOAD_TIMEOUT_SECS}s"
+        ));
     }
-    let applied = child.wait_with_output().map_err(|err| err.to_string())?;
-    if !applied.status.success() {
+    if !applied.success() {
         return Err(String::from_utf8_lossy(&applied.stderr).trim().to_owned());
     }
     Ok(())

@@ -1,0 +1,3 @@
+model,accuracy_percent
+baseline,81.2
+candidate,84.7

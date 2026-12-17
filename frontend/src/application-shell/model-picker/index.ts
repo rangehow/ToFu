@@ -9,7 +9,7 @@ import { planModelPicker } from './plan';
 import { computePopoverPlacement, type BoxRect } from './position';
 import { createProviderMenu } from './provider-menu';
 import { renderModelRow, type ModelRowView, type RowProviderHandlers } from './row';
-import { renderModelUnit } from './unit';
+import { renderModelUnit, type DeferredFoldHost } from './unit';
 import {
   isCurrentModel,
   isExternalCliOnlyModel,
@@ -48,6 +48,7 @@ const GROUP_MODE_STORAGE_KEY = 'tofu_model_picker_group_mode';
 const PREFERRED_POPOVER_WIDTH = 448;
 const PREFERRED_POPOVER_MAX_HEIGHT = 580;
 const MIN_POPOVER_ABOVE_HEIGHT = 260;
+const RETRY_BUTTON_SELECTOR = 'button.ps-dd-loading[data-i18n="toolbar.retryLoadingModels"]';
 
 function readStoredGroupMode(win: Window): PickerGroupMode {
   try {
@@ -117,8 +118,10 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   let filter = createModelPickerFilter(), views: ModelRowView[] = [], generation = 0, selectionKey: string | null = null;
   let rowViewByElement = new WeakMap<HTMLElement, ModelRowView>();
+  let deferredFolds: Array<() => void> = [];
 
   let catalog: PickerModel[] | null = null, recentKey: string | null = null, coordinatorMode: boolean | null = null;
+  let dirty = false;
   let lastOptions: PopulateModelPickerOptions = {};
   let groupMode: PickerGroupMode = readStoredGroupMode(ports.window);
   let activeFilter: PickerQuickFilter = 'all';
@@ -130,6 +133,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
   let highlightedRow: HTMLElement | null = null;
   let openScope: ReturnType<typeof createLifecycleScope> | null = null;
   let repositionRaf: number | null = null;
+  let badgeMeasureRaf: number | null = null;
   let lastPointerX = Number.NaN;
   let lastPointerY = Number.NaN;
   let closingInternally = false;
@@ -418,8 +422,61 @@ export function createModelPicker(ports: ModelPickerPorts) {
     filterEmptyEl.style.display = isEmpty ? '' : 'none';
   }
 
+  const isDeferredClosed = (): boolean => Boolean(wrapper && !wrapper.classList.contains('open'));
+
+  function cancelBadgeMeasure(): void {
+    if (badgeMeasureRaf !== null && typeof ports.window.cancelAnimationFrame === 'function') {
+      ports.window.cancelAnimationFrame(badgeMeasureRaf);
+    }
+    badgeMeasureRaf = null;
+  }
+
+  function scheduleBadgeOverflowCheck(labelEl: HTMLElement, badge: HTMLElement): void {
+    cancelBadgeMeasure();
+    if (document.hidden || !trigger?.isConnected) return;
+    const measure = () => {
+      badgeMeasureRaf = null;
+      if (
+        scope.signal.aborted
+        || document.hidden
+        || triggerProviderBadge !== badge
+        || trigger?.dataset.providerPinned !== 'true'
+      ) {
+        return;
+      }
+      // Yield immediately to the model name if showing the pinned provider truncates the label.
+      if (labelEl.clientWidth > 0 && labelEl.scrollWidth > labelEl.clientWidth + 1) {
+        badge.hidden = true;
+      }
+    };
+    if (typeof ports.window.requestAnimationFrame === 'function') {
+      badgeMeasureRaf = ports.window.requestAnimationFrame(measure);
+    } else {
+      measure();
+    }
+  }
+
+  function resetRenderedState(): void {
+    providers.close();
+    setHighlightedRow(null);
+    generation++;
+    selectionKey = null;
+    views = [];
+    rowViewByElement = new WeakMap();
+    deferredFolds = [];
+    filter = createModelPickerFilter();
+    filterEmptyEl = null;
+  }
+
   function applyCurrentFilter(query = search?.value || ''): number {
     if (scope.signal.aborted) return 0;
+    if (isDeferredClosed() && dirty) return 0;
+    const filtering = Boolean(String(query || '').trim()) || activeFilter !== 'all';
+    if (filtering && deferredFolds.length > 0) {
+      const pending = deferredFolds;
+      deferredFolds = [];
+      for (const materialize of pending) materialize();
+    }
     const visits = filter.apply(query, activeFilter);
     updateFilterEmptyBanner();
     updateSearchChrome();
@@ -525,18 +582,25 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   function setGroupMode(nextMode: PickerGroupMode): void {
     if (scope.signal.aborted || nextMode === groupMode) return;
-    const savedQuery = search?.value || '';
     groupMode = nextMode;
     writeStoredGroupMode(ports.window, nextMode);
-    if (catalog) {
-      populateInternal(catalog, lastOptions, savedQuery);
-      if (wrapper?.classList.contains('open')) scheduleReposition();
+    if (!catalog) return;
+    if (isDeferredClosed()) {
+      dirty = true;
+      return;
     }
+    const savedQuery = search?.value || '';
+    populateInternal(catalog, lastOptions, savedQuery);
+    if (wrapper?.classList.contains('open')) scheduleReposition();
   }
 
   function setQuickFilter(nextFilter: PickerQuickFilter): void {
     if (scope.signal.aborted) return;
     activeFilter = nextFilter;
+    if (isDeferredClosed()) {
+      if (catalog) dirty = true;
+      return;
+    }
     syncControlsBar(filter.totalCount());
     applyCurrentFilter(search?.value || '');
     if (root) root.scrollTop = 0;
@@ -544,8 +608,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   function syncTriggerChrome(selection: ReturnType<ModelPickerPorts['selection']>): void {
     if (!trigger) return;
-    const activeView = views.find(v => isCurrentModel(v.model, selection));
-    const model = activeView?.model;
+    const model = catalog?.find(entry => isCurrentModel(entry, selection));
     const pinnedId = selection.preferredProviderId || '';
     const pinnedOpt = pinnedId ? model?.provider_options?.find(o => o.provider_id === pinnedId) : undefined;
     const providerLabel = pinnedOpt?.provider_name
@@ -568,12 +631,10 @@ export function createModelPicker(ports: ModelPickerPorts) {
       }
       triggerProviderBadge.textContent = pinnedOpt.provider_name;
       triggerProviderBadge.hidden = false;
-      // Yield immediately to the model name if showing the pinned provider truncates the label.
-      if (labelEl.clientWidth > 0 && labelEl.scrollWidth > labelEl.clientWidth + 1) {
-        triggerProviderBadge.hidden = true;
-      }
       trigger.dataset.providerPinned = 'true';
+      scheduleBadgeOverflowCheck(labelEl, triggerProviderBadge);
     } else {
+      cancelBadgeMeasure();
       if (triggerProviderBadge) triggerProviderBadge.hidden = true;
       delete trigger.dataset.providerPinned;
     }
@@ -581,7 +642,14 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   function refreshOnOpen() {
     const nextCoordinatorMode = Boolean(ports.isCoordinatorConversation?.());
-    if (catalog && (JSON.stringify(ports.recentIds()) !== recentKey || nextCoordinatorMode !== coordinatorMode)) {
+    // Preserve an externally injected startup/refresh retry button rather than
+    // overwriting it with a deferred (potentially 401/403-revoked) catalog.
+    const hasFailureRetry = Boolean(root?.querySelector(RETRY_BUTTON_SELECTOR));
+    if (
+      catalog
+      && !hasFailureRetry
+      && (dirty || JSON.stringify(ports.recentIds()) !== recentKey || nextCoordinatorMode !== coordinatorMode)
+    ) {
       populateInternal(catalog, lastOptions, '');
     }
     refreshSelection();
@@ -639,11 +707,16 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
   scope.add(() => {
     openObserver?.disconnect();
+    cancelBadgeMeasure();
     generation++;
+    dirty = false;
     close();
     views = [];
     rowViewByElement = new WeakMap();
+    deferredFolds = [];
     catalog = null;
+    recentKey = null;
+    coordinatorMode = null;
     filter = createModelPickerFilter();
     controlsEl?.remove(); controlsEl = null;
     filterEmptyEl = null;
@@ -843,14 +916,8 @@ export function createModelPicker(ports: ModelPickerPorts) {
 
     catalog = models.slice(); recentKey = JSON.stringify(ports.recentIds());
     coordinatorMode = Boolean(ports.isCoordinatorConversation?.());
-    providers.close();
-    setHighlightedRow(null);
-    generation++;
-    selectionKey = null;
-    views = [];
-    rowViewByElement = new WeakMap();
-    filter = createModelPickerFilter();
-    filterEmptyEl = null;
+    dirty = false;
+    resetRenderedState();
 
     const version = generation;
     const plan = planModelPicker(models, ports, groupMode);
@@ -978,6 +1045,10 @@ export function createModelPicker(ports: ModelPickerPorts) {
         for (const model of plan.recents) groupEl.append(row(model, recentSection).element);
       });
     }
+    const deferFold: DeferredFoldHost = {
+      isCurrent: () => !scope.signal.aborted && version === generation,
+      register: materialize => { deferredFolds.push(materialize); },
+    };
     for (const group of plan.groups) {
       appendGroup(groupEl => {
         if (plan.groups.length > 1 || groupMode === 'by_provider') {
@@ -989,7 +1060,7 @@ export function createModelPicker(ports: ModelPickerPorts) {
             { count: group.models.length, disabledCount: groupMode === 'by_provider' ? provDisabled : undefined },
           );
         }
-        for (const unit of group.units) renderModelUnit(unit, group.key, groupEl, ports, filter, row);
+        for (const unit of group.units) renderModelUnit(unit, group.key, groupEl, ports, filter, row, deferFold);
       });
     }
 
@@ -1067,6 +1138,21 @@ export function createModelPicker(ports: ModelPickerPorts) {
   }
 
   function populate(models: PickerModel[], options: PopulateModelPickerOptions = {}) {
+    if (scope.signal.aborted || !root || !Array.isArray(models)) return;
+    if (isDeferredClosed()) {
+      catalog = models.slice();
+      lastOptions = options;
+      dirty = true;
+      recentKey = null;
+      coordinatorMode = null;
+      resetRenderedState();
+      if (root.hasChildNodes()) root.replaceChildren();
+      const searchWrap = document.getElementById('presetDropdownSearch');
+      if (searchWrap) searchWrap.style.display = 'none';
+      if (controlsEl) controlsEl.style.display = 'none';
+      refreshSelection();
+      return;
+    }
     populateInternal(models, options, '');
   }
 

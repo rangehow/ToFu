@@ -491,6 +491,8 @@
   align-items: center;
   gap: var(--space-1-5);
   min-height: 34px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
   padding: var(--space-0-5) var(--space-2);
   margin: 0;
   border: 0;
@@ -1162,6 +1164,7 @@
 
   #presetDropdown .preset-dropdown-item {
     min-height: 44px;
+    contain-intrinsic-size: auto 44px;
     padding: var(--space-1-5) var(--space-2-5);
     border-radius: var(--radius-sm);
   }

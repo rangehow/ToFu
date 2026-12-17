@@ -609,12 +609,22 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
   let pruneFeedback: { tone: 'success' | 'info' | 'warning'; text: string; boardRevision?: number } | null = null;
   const workersOpen = new Set<string>();
   let last: [CoordinatorProgressView, CoordinatorProgressActions] | null = null;
+  let bodyRenderedForLast = false;
   let deliverables: TaskDeliverables | null = null;
 
   const card = document.createElement('details');
   card.className = 'coordinator-progress';
   card.open = ports.open;
-  card.addEventListener('toggle', () => ports.toggle(card.open));
+  card.addEventListener('toggle', () => {
+    if (card.open) {
+      if (last && !bodyRenderedForLast) render(...last);
+    } else {
+      if (content.childNodes.length) content.replaceChildren();
+      if (commandSlot.childNodes.length) commandSlot.replaceChildren();
+      bodyRenderedForLast = false;
+    }
+    ports.toggle(card.open);
+  });
   const head = createDisclosureSummary(document);
   head.classList.add('coordinator-progress-head');
   const body = document.createElement('div');
@@ -870,6 +880,14 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
     };
   }
 
+  function hasEarlierTranslation(keys: readonly string[]): boolean {
+    if (!deliverables) return false;
+    const current = keys.length ? new Set(keys) : null;
+    return deliverables.tasks().some(task => (!current || !current.has(task.key))
+      && Boolean(task.translation && (task.translation.title !== task.title
+        || (task.translation.reason && task.translation.reason !== task.reason))));
+  }
+
   function render(view: CoordinatorProgressView, actionPorts: CoordinatorProgressActions) {
     last = [view, actionPorts];
     card.dataset.state = view.kind;
@@ -890,15 +908,14 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
 
     if (view.kind === 'unavailable') {
       headline(t('coordinatorProgress.unavailable')).setAttribute('role', 'status');
-      commandNodes.push(createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: actionPorts.retry }));
+      if (card.open) {
+        commandNodes.push(createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: actionPorts.retry }));
+      }
     } else if (view.kind === 'empty') {
       headline(t('coordinatorProgress.empty'));
     } else {
       const { board, translation } = view;
       translated = !!translation?.texts.some(entry => entry.text !== entry.source);
-      const shown = translated && !original && translation
-        ? new Map(translation.texts.map(entry => [entry.source, entry.text])) : null;
-      const say = (text: string) => shown?.get(text) ?? text;
       const keys = view.taskKeys?.length === board.tasks.length ? view.taskKeys : [];
       const state = coordinatorProgressHeadline(board, view.progressEvidence, keys.length ? keys : undefined);
       if (state) {
@@ -912,26 +929,37 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         ].join(' · ');
         headNodes.push(tally);
       }
-      headline(say(board.summary));
+      const shown = card.open && translated && !original && translation
+        ? new Map(translation.texts.map(entry => [entry.source, entry.text])) : null;
+      const say = (text: string) => shown?.get(text) ?? text;
+      const summaryText = card.open
+        ? say(board.summary)
+        : translated && !original
+          ? (translation?.texts.find(entry => entry.source === board.summary)?.text ?? board.summary)
+          : board.summary;
+      headline(summaryText);
       const updated = document.createElement('time');
       updated.className = 'coordinator-progress-updated';
       updated.dateTime = new Date(board.updatedAt).toISOString();
       updated.textContent = updatedLabel(board.updatedAt, ports.now?.() ?? Date.now());
       headNodes.push(updated);
+      if (pruneFeedback && pruneFeedback.boardRevision !== undefined
+        && board.revision > pruneFeedback.boardRevision) {
+        pruneFeedback = null;
+      }
 
+      if (!card.open) {
+        translated ||= hasEarlierTranslation(keys);
+      } else {
       const evidenceByKey = view.progressEvidence
         ? new Map(view.progressEvidence.map(row => [row.taskKey, row])) : undefined;
       const pruneBreakdown = analyzePrunableTasks(board.tasks, keys, evidenceByKey, say);
       const prunableCount = pruneBreakdown.total;
       const canPrune = Boolean(actionPorts.prune || view.projectPath);
       const canRevive = Boolean(actionPorts.revive || view.projectPath);
-      if (pruneFeedback && pruneFeedback.boardRevision !== undefined
-        && board.revision > pruneFeedback.boardRevision) {
-        pruneFeedback = null;
-      }
 
       const paintInlineFeedback = () => {
-        if (!(pruneFeedback && last && last[0].kind === 'board' && last[0].board === board)) return;
+        if (!card.open || !bodyRenderedForLast || !(pruneFeedback && last && last[0].kind === 'board' && last[0].board === board)) return;
         let hygieneHost = card.querySelector<HTMLElement>('.coordinator-progress-hygiene');
         if (!hygieneHost) {
           hygieneHost = document.createElement('div');
@@ -1143,49 +1171,58 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
           const preview = document.createElement('details');
           preview.className = 'coordinator-progress-prune-preview';
           preview.open = prunePreviewOpen;
-          preview.addEventListener('toggle', () => { prunePreviewOpen = preview.open; });
           const summary = createDisclosureSummary(
             document,
             t('coordinatorProgress.prunePreviewToggle', { count: pruneBreakdown.items.length }),
           );
           preview.append(summary);
 
-          const previewBody = document.createElement('div');
-          previewBody.className = 'coordinator-progress-prune-preview-body';
-          const note = document.createElement('p');
-          note.className = 'coordinator-progress-prune-preview-note';
-          note.textContent = t('coordinatorProgress.prunePreviewNote');
-          previewBody.append(note);
+          let previewMounted = false;
+          const mountPreview = () => {
+            if (previewMounted) return;
+            previewMounted = true;
+            const previewBody = document.createElement('div');
+            previewBody.className = 'coordinator-progress-prune-preview-body';
+            const note = document.createElement('p');
+            note.className = 'coordinator-progress-prune-preview-note';
+            note.textContent = t('coordinatorProgress.prunePreviewNote');
+            previewBody.append(note);
 
-          const previewList = document.createElement('ul');
-          previewList.className = 'coordinator-progress-prune-preview-list';
-          for (const item of pruneBreakdown.items) {
-            const li = document.createElement('li');
-            li.className = 'coordinator-progress-prune-preview-item';
-            li.dataset.hygieneKind = item.category;
-            const kindPill = document.createElement('span');
-            kindPill.className = 'coordinator-progress-prune-preview-kind';
-            kindPill.textContent = item.category === 'orphaned'
-              ? t('coordinatorProgress.status.orphaned')
-              : item.category === 'limit'
-                ? t('coordinatorProgress.waitKind.terminal_limit')
-                : item.category === 'stale'
-                  ? t('coordinatorProgress.status.stalled')
-                  : t(STATUS_LABEL[item.category]);
-            const titleEl = document.createElement('span');
-            titleEl.className = 'coordinator-progress-prune-preview-title';
-            titleEl.textContent = item.title;
-            li.append(kindPill, titleEl);
-            if (item.detail) {
-              const detailEl = document.createElement('span');
-              detailEl.className = 'coordinator-progress-prune-preview-detail';
-              detailEl.textContent = item.detail;
-              li.append(detailEl);
+            const previewList = document.createElement('ul');
+            previewList.className = 'coordinator-progress-prune-preview-list';
+            for (const item of pruneBreakdown.items) {
+              const li = document.createElement('li');
+              li.className = 'coordinator-progress-prune-preview-item';
+              li.dataset.hygieneKind = item.category;
+              const kindPill = document.createElement('span');
+              kindPill.className = 'coordinator-progress-prune-preview-kind';
+              kindPill.textContent = item.category === 'orphaned'
+                ? t('coordinatorProgress.status.orphaned')
+                : item.category === 'limit'
+                  ? t('coordinatorProgress.waitKind.terminal_limit')
+                  : item.category === 'stale'
+                    ? t('coordinatorProgress.status.stalled')
+                    : t(STATUS_LABEL[item.category]);
+              const titleEl = document.createElement('span');
+              titleEl.className = 'coordinator-progress-prune-preview-title';
+              titleEl.textContent = item.title;
+              li.append(kindPill, titleEl);
+              if (item.detail) {
+                const detailEl = document.createElement('span');
+                detailEl.className = 'coordinator-progress-prune-preview-detail';
+                detailEl.textContent = item.detail;
+                li.append(detailEl);
+              }
+              previewList.append(li);
             }
-            previewList.append(li);
-          }
-          previewBody.append(previewList);
-          preview.append(previewBody);
+            previewBody.append(previewList);
+            preview.append(previewBody);
+          };
+          if (prunePreviewOpen) mountPreview();
+          preview.addEventListener('toggle', () => {
+            prunePreviewOpen = preview.open;
+            if (preview.open) mountPreview();
+          });
           hygiene.append(preview);
         }
 
@@ -1238,16 +1275,28 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         pruneButton.title = t('coordinatorProgress.pruneActionAria', { count: prunableCount });
         commandNodes.push(pruneButton);
       }
+      }
     }
     if (view.kind === 'empty') {
-      const groups = taskGroups([], [], text => text, new Map());
-      contentNodes.push(...groups.nodes);
-      translated = groups.translated;
+      if (card.open) {
+        const groups = taskGroups([], [], text => text, new Map());
+        contentNodes.push(...groups.nodes);
+        translated = groups.translated;
+      } else {
+        translated = hasEarlierTranslation([]);
+      }
     }
-    commandNodes.push(createButton({ label: t('coordinatorProgress.history'), size: 'sm', variant: 'ghost', onClick: actionPorts.history }));
     originalToggle.textContent = t('chat.bilingualOriginal');
     originalToggle.hidden = !translated;
     originalToggle.setAttribute('aria-pressed', String(translated && original));
+    if (!card.open) {
+      head.replaceChildren(...headNodes);
+      if (content.childNodes.length) content.replaceChildren();
+      if (commandSlot.childNodes.length) commandSlot.replaceChildren();
+      bodyRenderedForLast = false;
+      return;
+    }
+    commandNodes.push(createButton({ label: t('coordinatorProgress.history'), size: 'sm', variant: 'ghost', onClick: actionPorts.history }));
     // A task toggle or Worker summary is rebuilt by every paint; keep keyboard focus on the same control.
     const focused = document.activeElement instanceof HTMLElement && content.contains(document.activeElement)
       ? document.activeElement : null;
@@ -1262,6 +1311,7 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       content.querySelector<HTMLElement>(`.coordinator-progress-workers[data-task="${focusedWorker}"] > summary`)?.focus();
     }
     commandSlot.replaceChildren(...commandNodes);
+    bodyRenderedForLast = true;
   }
 
   return {
@@ -1276,6 +1326,10 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
       const view = last[0];
       if (!view.workEvidence && !view.progressEvidence) return false;
       last = [{ ...view, workEvidence: undefined, progressEvidence: undefined }, last[1]];
+      if (!card.open || !bodyRenderedForLast) {
+        bodyRenderedForLast = false;
+        return true;
+      }
       for (const workers of content.querySelectorAll('.coordinator-progress-workers')) workers.remove();
       for (const badge of content.querySelectorAll('.coordinator-progress-task-stalled, .coordinator-progress-task-orphaned')) badge.remove();
       for (const row of content.querySelectorAll<HTMLElement>('.coordinator-progress-task[data-stalled], .coordinator-progress-task[data-orphaned], .coordinator-progress-task[data-live]')) {

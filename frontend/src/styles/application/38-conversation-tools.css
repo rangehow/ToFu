@@ -2,8 +2,19 @@
  * Pure design-token CSS (imported lazily by features/conversation-tools.ts). */
 .conv-tools-popover{position:fixed;z-index:1120;display:flex;flex-direction:column;max-height:min(70vh,540px);background:var(--bg-secondary);border:1px solid var(--border);border-radius:14px;box-shadow:var(--submenu-shadow,var(--submenu-shadow-default));overflow:hidden;color:var(--text-primary)}
 [data-theme="light"] .conv-tools-popover{--submenu-shadow:var(--submenu-shadow-light)}
-.ct-header{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-2);padding:var(--space-3) var(--space-4) var(--space-2);border-bottom:1px solid var(--border-light)}
+.ct-header{display:flex;flex-direction:column;gap:var(--space-2);padding:var(--space-3) var(--space-4) var(--space-2-5);border-bottom:1px solid var(--border-light)}
+.ct-header-top{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-2)}
 .ct-header-text{min-width:0;flex:1}
+.ct-profile-row{display:flex;align-items:center;gap:var(--space-1-5);flex-wrap:wrap}
+.ct-profile-label{font-size:var(--font-size-xs);font-weight:var(--weight-semibold);color:var(--text-secondary);white-space:nowrap}
+.ct-profile-segment{display:inline-grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:var(--space-0-5);padding:var(--space-0-5);border-radius:var(--radius-sm);background:var(--surface-sunken);border:1px solid var(--border-subtle)}
+.ct-profile-btn{border:1px solid transparent;border-radius:var(--radius-xs);padding:var(--space-0-5) var(--space-2);margin:0;background:transparent;color:var(--text-secondary);font-family:var(--font-ui);font-size:var(--font-size-xs);font-weight:var(--weight-medium);line-height:1.35;white-space:nowrap;cursor:pointer;transition:background-color var(--motion-fast) var(--ease-standard),color var(--motion-fast) var(--ease-standard),border-color var(--motion-fast) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard)}
+.ct-profile-btn:hover:not(.is-active){color:var(--text-primary)}
+.ct-profile-btn.is-active{background:var(--surface-elevated);border-color:var(--border-subtle);color:var(--text-primary);font-weight:var(--weight-semibold);box-shadow:var(--s-shadow-xs)}
+.ct-profile-btn:focus-visible{outline:2px solid var(--accent);outline-offset:-1px}
+.ct-profile-hint-pill{margin-left:auto;cursor:help}
+.ct-profile-note{margin-top:0}
+.ct-profile-note[hidden]{display:none}
 .ct-title-row{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
 .ct-title{font-size:var(--font-size-md);font-weight:var(--weight-bold);color:var(--text-primary);line-height:1.2}
 .ct-prefix-pill{display:inline-flex;align-items:center;padding:0 var(--space-2);border-radius:999px;font-size:var(--font-size-xs);font-weight:var(--weight-semibold);color:var(--accent);background:var(--accent-subtle);border:1px solid color-mix(in srgb,var(--accent) 28%,transparent);line-height:1.5}

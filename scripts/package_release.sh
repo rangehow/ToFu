@@ -50,7 +50,7 @@ cmd_bundle() {
   out="$(cd "$out" && pwd)"
 
   local stage="$out/stage-${platform}"
-  local stage_args=(--profile "$profile")
+  local stage_args=(--profile "$profile" --platform "$platform")
   [[ -n "$bin_dir" ]] && stage_args+=(--bin-dir "$bin_dir")
   bash "$ROOT/scripts/stage_native_bundle.sh" "${stage_args[@]}" "$stage" "$version"
 

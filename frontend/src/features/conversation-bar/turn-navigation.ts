@@ -1,12 +1,27 @@
 /** Compact main-lane navigation. TurnStore remains authoritative; only selection
  * and disclosure page are local presentation state. No observers or idle work. */
 import type { TurnState } from '../../conversation/domain/turn-store';
+import { setStableAttribute, setStableData, setStableText } from '../../conversation/ui/renderers/stable-dom';
 import { createAnchoredDisclosure } from './disclosure';
 import { createExactTurnNavigation, type ExactNavigationPorts } from './round-directory-navigation';
 
 const PAGE_SIZE = 50;
 const isInput = (actor: string): boolean => ['human', 'critic', 'virtual_user'].includes(actor);
 type Entry = { id: string; preview: string; critic: boolean; writes: boolean; files: Set<string> };
+
+/** Zero-layout check mirroring 01-workspace-dock.css / _prelude.js: while `#/world`
+ * hides classic chat chrome (no docked chat), `.chat-wrapper` is `display: none`. */
+function isHiddenByWorldWorkspace(element: HTMLElement): boolean {
+  const doc = element.ownerDocument;
+  const body = doc?.body;
+  if (!body || body.dataset.conversationDock === 'chat') return false;
+  if (element.closest?.('#worldPageContainer')) return false;
+  const workspace = body.dataset.workspace;
+  if (workspace) return workspace === 'world';
+  if (doc.documentElement?.dataset.landing === 'world') return true;
+  const hash = doc.defaultView?.location?.hash ?? '';
+  return hash === '#/world' || hash.startsWith('#/world/');
+}
 
 function entriesFrom(state: TurnState | null): Entry[] {
   const entries: Entry[] = [];
@@ -86,23 +101,34 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     t('conversationBar.turnPosition', { current: i + 1, total: entries.length }), entry.preview,
     entry.critic ? t('conversationBar.critic') : '', entry.writes ? t('conversationBar.writes') : '', ...entry.files,
   ].filter(Boolean).join(' · ');
+  const disable = (node: HTMLButtonElement, disabled: boolean): void => {
+    if (node.disabled !== disabled) node.disabled = disabled;
+  };
+  const titled = (node: HTMLElement, text: string): void => {
+    setStableAttribute(node, 'title', text); setStableAttribute(node, 'aria-label', text);
+  };
   function paintBar(): void {
     const current = index();
     const focused = doc.activeElement;
-    label.textContent = t('conversationBar.turns');
-    readout.textContent = `${current + 1} / ${entries.length}${hasEarlier ? '+' : ''}`;
+    setStableText(label, t('conversationBar.turns'));
+    setStableText(readout, `${current + 1} / ${entries.length}${hasEarlier ? '+' : ''}`);
     /* Slot sized to the total's digits: compact for small sessions, and the
        nav width reflows only once per order of magnitude, never per turn. */
-    readout.style.width = `${2 * String(Math.max(entries.length, 1)).length + 3 + (hasEarlier ? 1 : 0)}ch`;
-    previous.disabled = current <= 0; next.disabled = current < 0 || current >= entries.length - 1;
-    if ((focused === previous && previous.disabled) || (focused === next && next.disabled)) position.focus({ preventScroll: true });
-    previous.title = t('conversationBar.previousTurn'); previous.setAttribute('aria-label', t('conversationBar.previousTurn'));
-    next.title = t('conversationBar.nextTurn'); next.setAttribute('aria-label', t('conversationBar.nextTurn'));
-    position.disabled = !entries.length && !hasEarlier;
-    host.dataset.empty = (!entries.length && !hasEarlier) ? 'true' : 'false';
-    position.title = t('conversationBar.jumpToTurn');
-    position.setAttribute('aria-label', entries.length
-      ? `${t('conversationBar.jumpToTurn')}: ${t('conversationBar.turnPosition', { current: current + 1, total: entries.length })}` : t('conversationBar.noTurns'));
+    const width = `${2 * String(Math.max(entries.length, 1)).length + 3 + (hasEarlier ? 1 : 0)}ch`;
+    if (readout.style.width !== width) readout.style.width = width;
+    const prevDisabled = current <= 0;
+    const nextDisabled = current < 0 || current >= entries.length - 1;
+    disable(previous, prevDisabled); disable(next, nextDisabled);
+    if ((focused === previous && prevDisabled) || (focused === next && nextDisabled)) position.focus({ preventScroll: true });
+    titled(previous, t('conversationBar.previousTurn'));
+    titled(next, t('conversationBar.nextTurn'));
+    const empty = !entries.length && !hasEarlier;
+    disable(position, empty);
+    setStableData(host, 'empty', empty ? 'true' : 'false');
+    const jumpLabel = t('conversationBar.jumpToTurn');
+    setStableAttribute(position, 'title', jumpLabel);
+    setStableAttribute(position, 'aria-label', entries.length
+      ? `${jumpLabel}: ${t('conversationBar.turnPosition', { current: current + 1, total: entries.length })}` : t('conversationBar.noTurns'));
   }
   function paintPage(): void {
     older.textContent = t('conversationBar.olderTurns'); newer.textContent = t('conversationBar.newerTurns');
@@ -182,6 +208,7 @@ export function createTurnNavigation(ports: ExactNavigationPorts & {
     },
     updateActive(container, inner) {
       if (disposed || !entries.length) return;
+      if (isHiddenByWorldWorkspace(host) || isHiddenByWorldWorkspace(container)) return;
       const rect = container.getBoundingClientRect();
       if (!(rect.height > 0)) return;
       const boundary = rect.top + rect.height * 0.3;

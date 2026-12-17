@@ -523,3 +523,29 @@ Key container adapter invariants enforced automatically by `scripts/bench_harbor
 - **Always use `exec`** under `timeout -s TERM -k 10 <sec>` so `SIGTERM` reaches `tofu` directly and triggers atomic `ATIF-v1.7` flush before container teardown.
 - **Explicitly `download_file("/logs/agent/trajectory.json", ...)`** before running `harbor.models.trajectories.Trajectory.model_validate_json(...)` inside `run()`, because Harbor `0.28.0` syncs `/logs/agent/` to the host only after `agent.run()` returns.
 - **Cloud container alternative (Modal / Daytona)**: replace `--env docker` with `--env modal` or `--env daytona` and expose the wire proxy / `:15000/v1` over HTTPS.
+
+## 10. Independent JavaScript comparison on OpenCode Go (2026-12-17)
+
+This single-attempt comparison uses ToFu `e07916629` (standalone minimal), pi 1.10.0 and [OpenCode 2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). It predates the computed-property fix for full-profile JavaScript tool calls. These results cover nine adapted exercises per model. Keep them separate from the Harbor runs and from upstream leaderboard scores.
+
+| Go model | Harness | Aider JS | MBXP JS | HumanEval JS | Total | Total seconds | Median seconds | Go allowance | Allowance / solve | Mean first input tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash low | ToFu | 0/3 | 3/3 | 3/3 | 6/9 | 176.8 | 14.3 | 0.019554 | 0.003259 | 1,143 |
+| DeepSeek V4.1 Flash low | pi | 2/3 | 3/3 | 3/3 | 8/9 | 160.7 | 12.5 | 0.023520 | 0.002940 | 1,696 |
+| DeepSeek V4.1 Flash low | OpenCode | 2/3 | 3/3 | 3/3 | 8/9 | 250.2 | 20.3 | 0.037765 | 0.004721 | 5,088 |
+| Muse Ember 1.1 max | ToFu | 2/3 | 3/3 | 3/3 | 8/9 | 409.9 | 19.8 | 0.024536 | 0.003067 | 1,320 |
+| Muse Ember 1.1 max | pi | 2/3 | 3/3 | 3/3 | 8/9 | 258.6 | 16.2 | 0.027218 | 0.003402 | 1,833 |
+| Muse Ember 1.1 max | OpenCode | 2/3 | 3/3 | 3/3 | 8/9 | 268.9 | 25.9 | 0.020189 | 0.002524 | 5,942 |
+
+### Sampling and scoring
+
+Sort exact IDs by ascending SHA-256 hex within each source and take the first three. Interleave the three sources in table order. Rotate the starting arm in the cycle ToFu, pi, OpenCode by the sum of zero-based source, sample and model indices. Run one sequential lane per model concurrently. Preserve all attempts.
+
+- [Aider Polyglot JavaScript](https://github.com/Aider-AI/polyglot-benchmark/tree/7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f/javascript/exercises/practice) uses `polyglot-js/` plus the exercise name. The draw was `connect`, `grade-school`, `sum-of-multiples`. Provide the instructions and skeleton only and enable all skipped Jest checks in a separate grading directory. Public skeletons can leave call conventions ambiguous. All six attempts failed `grade-school`.
+- [Amazon mxeval](https://github.com/amazon-science/mxeval/tree/e09974f990eeaf0c0e8f2b5eaff4be66effb2c86/data) uses the original `task_id`. MBJSP 1.2 yielded 325, 352 and 446. HumanEval JavaScript 1.1 yielded 30, 119 and 72. Complete the function in a single source file and run the upstream tests separately. Some checks overlap with visible examples. Public tasks can also appear in training data.
+
+Each agent received the same user instruction, starter bytes, Node 22.23.5, Linux Landlock restrictions and 240-second cold-start budget. Keep native prompts and tools (4, 4 and 12 respectively). Count time through agent exit, excluding grading. OpenCode started a private server per trial. Its Muse `grade-school` run exited 1 after a Web Search confirmation could not be answered and passed only 2/10 checks. No run timed out. Require a clean exit, passing external checks and verified upstream usage. Regrading all 54 submissions reproduced all verdicts.
+
+All 299 requests used a common non-streaming chat gateway with SSE conversion for streaming clients, 32,768 output tokens per request and a required `go-plus` billing source. The DeepSeek request pinned `deepseek-v4.1-flash-1017`. The service returned `deepseek-v4.1-flash`, so the exact underlying revision cannot be confirmed. Divide total `usage.opencode.allowance` across all attempts by the number of solves. This measures subscription usage. It does not estimate the invoice.
+
+ToFu's smaller first request did not guarantee lower cost per solve. On DeepSeek the extra misses were a wrong adjacency rule and an inferred parameter order. On Muse the three harnesses tied on task count. One ToFu verification command iterating a billion values took 129.1 of the 179.1 seconds on `sum-of-multiples`. Keep this trial in both the total and the median. The sample size, public exercises, service cache state and concurrent host activity limit generalization.

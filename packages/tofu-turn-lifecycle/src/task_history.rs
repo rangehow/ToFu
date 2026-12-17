@@ -206,6 +206,15 @@ pub fn returning_key(
     None
 }
 
+fn positions_by_title(tasks: &[Value]) -> HashMap<&str, VecDeque<usize>> {
+    let mut positions = HashMap::<_, VecDeque<_>>::new();
+    for (idx, task) in tasks.iter().enumerate() {
+        let title = task.get("title").and_then(Value::as_str).unwrap_or("");
+        positions.entry(title).or_default().push_back(idx);
+    }
+    positions
+}
+
 /// Phase 1 of `plan_transition`: exact title match + SequenceMatcher single-edit rename match.
 /// Returns `Vec<Option<String>>` of matched keys in board order.
 pub fn plan_transition_match_existing(
@@ -213,42 +222,47 @@ pub fn plan_transition_match_existing(
     previous_keys: &[String],
     board: &Value,
 ) -> Vec<Option<String>> {
-    let old: Vec<&Value> = previous
+    let old = previous
         .get("tasks")
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-    let new: Vec<&Value> = board
+        .map_or(&[][..], Vec::as_slice);
+    let new = board
         .get("tasks")
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
+        .map_or(&[][..], Vec::as_slice);
     let mut keys: Vec<Option<String>> = vec![None; new.len()];
-    let mut slots: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    for (idx, task) in old.iter().enumerate() {
-        let t = task.get("title").and_then(Value::as_str).unwrap_or("");
-        slots.entry(t).or_default().push_back(idx);
-    }
-    for (idx, task) in new.iter().enumerate() {
-        let t = task.get("title").and_then(Value::as_str).unwrap_or("");
-        if let Some(q) = slots.get_mut(t) {
-            if let Some(old_idx) = q.pop_front() {
-                if let Some(k) = previous_keys.get(old_idx) {
-                    keys[idx] = Some(k.clone());
-                }
+    let mut old_titles = positions_by_title(old);
+    let new_titles = positions_by_title(new);
+    for (title, positions) in &new_titles {
+        let Some(slots) = old_titles.get_mut(title) else {
+            continue;
+        };
+        // Reserve unchanged rows first so pruning a namesake cannot transfer
+        // its key and Worker history to a surviving task.
+        if slots.len() > 1 || positions.len() > 1 {
+            let mut exact = HashMap::<&Value, VecDeque<usize>>::new();
+            for &idx in positions {
+                exact.entry(&new[idx]).or_default().push_back(idx);
+            }
+            slots.retain(|&old_idx| {
+                let Some(idx) = exact.get_mut(&old[old_idx]).and_then(VecDeque::pop_front) else {
+                    return true;
+                };
+                keys[idx] = previous_keys.get(old_idx).cloned();
+                false
+            });
+        }
+        for &idx in positions {
+            if keys[idx].is_none() {
+                keys[idx] = slots
+                    .pop_front()
+                    .and_then(|i| previous_keys.get(i))
+                    .cloned();
             }
         }
     }
-    let old_titles: HashSet<&str> = old
-        .iter()
-        .map(|t| t.get("title").and_then(Value::as_str).unwrap_or(""))
-        .collect();
-    let new_titles: HashSet<&str> = new
-        .iter()
-        .map(|t| t.get("title").and_then(Value::as_str).unwrap_or(""))
-        .collect();
-    let has_removed = old_titles.iter().any(|t| !new_titles.contains(t));
-    let has_added = new_titles.iter().any(|t| !old_titles.contains(t));
+    let has_removed = old_titles.keys().any(|t| !new_titles.contains_key(t));
+    let has_added = new_titles.keys().any(|t| !old_titles.contains_key(t));
     if has_removed && has_added {
         let a: Vec<&str> = old
             .iter()
@@ -263,10 +277,10 @@ pub fn plan_transition_match_existing(
                 continue;
             }
             let removed: Vec<usize> = (i1..i2)
-                .filter(|&idx| !new_titles.contains(a[idx]))
+                .filter(|&idx| !new_titles.contains_key(a[idx]))
                 .collect();
             let added: Vec<usize> = (j1..j2)
-                .filter(|&idx| !old_titles.contains(b[idx]))
+                .filter(|&idx| !old_titles.contains_key(b[idx]))
                 .collect();
             if removed.len() != 1 || added.len() != 1 {
                 continue;
@@ -1279,6 +1293,54 @@ mod tests {
             Some(&json!({"key": "k1", "changedRevision": 2})),
             &committed
         ));
+    }
+
+    #[test]
+    fn pruning_orphan_preserves_the_live_same_title_task_key() {
+        let scope =
+            json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        let before = json!({
+            "revision": 1, "updatedAt": 1000, "summary": "Verify builds",
+            "tasks": [
+                {"title": "Build", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "failed"}},
+                {"title": "Build", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "live"}}
+            ]
+        });
+        let (mut after, summary) = crate::progress::board_from_update_with_orphans(
+            &before,
+            &json!({"prune_orphaned_dispatches": true}),
+            Some(&HashSet::from(["failed".to_owned()])),
+        )
+        .unwrap();
+        assert_eq!(summary.pruned_orphaned, 1);
+        after["revision"] = json!(2);
+        after["updatedAt"] = json!(2000);
+
+        let (records, keys) = fold_boards(&scope, &[before, after]).unwrap();
+        let failed = &records[&title_key("Build")];
+        let live_key = unique_key("Build", 1, 1);
+        let live = &records[&live_key];
+        assert_eq!(keys.unwrap(), [live_key]);
+        assert_eq!(failed["departedRevision"], 2);
+        assert_eq!(failed["lastAssignmentId"], "failed");
+        assert!(live.get("departedRevision").is_none());
+        assert_eq!(live["lastAssignmentId"], "live");
+    }
+
+    #[test]
+    fn unchanged_namesakes_keep_their_keys_before_edited_rows_are_matched() {
+        let running = json!({"title": "Build", "status": "in_progress"});
+        let completed = json!({"title": "Build", "status": "completed"});
+        let before = json!({"tasks": [running, running, completed]});
+        let after = json!({"tasks": [
+            {"title": "Build", "status": "cancelled", "reason": "Obsolete"},
+            running, running
+        ]});
+        let keys = ["first", "second", "third"].map(String::from);
+        assert_eq!(
+            plan_transition_match_existing(&before, &keys, &after),
+            ["third", "first", "second"].map(|key| Some(key.to_owned()))
+        );
     }
 
     #[test]

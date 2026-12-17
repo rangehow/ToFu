@@ -64,6 +64,50 @@ fn start_retry_message(status: &Value) -> Option<&str> {
         .filter(|message| !message.is_empty())
 }
 
+fn verify_start_data_directory(
+    config: &CtlConfig,
+    status: &mut Value,
+    requested: Option<&Path>,
+    require_report: bool,
+) -> Result<(), i32> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    let reported = status["workerDataDir"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute());
+    let message = match reported {
+        Some(reported) => {
+            if reported == requested
+                || tofu_manager::win32::canonical_path(reported)
+                    == tofu_manager::win32::canonical_path(requested)
+            {
+                return Ok(());
+            }
+            format!(
+                "Requested data directory {} differs from the worker's directory {}.",
+                requested.display(),
+                reported.display(),
+            )
+        }
+        None if require_report => format!(
+            "The manager did not report the worker's data directory for the start requested at {}.",
+            requested.display(),
+        ),
+        None => return Ok(()),
+    };
+    if config.json {
+        status["ok"] = json!(false);
+        status["requestedWorkerDataDir"] = json!(requested);
+        status["error"] = json!(message);
+        println!("{}", python_pretty(status));
+    } else {
+        eprintln!("{message}");
+    }
+    Err(1)
+}
+
 pub(super) fn cmd_start(
     config: &CtlConfig,
     args: &[String],
@@ -130,6 +174,10 @@ pub(super) fn cmd_start(
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
     let server_env = collect_forwarded_server_env(&project);
+    let requested_data_dir = server_env
+        .get("TOFU_DATA_DIR")
+        .filter(|value| !value.trim().is_empty() && storage_binding.is_none())
+        .map(|_| datapaths::runtime_base(&project, &server_env).join("data"));
     if let Some(option_err) =
         doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
     {
@@ -166,7 +214,7 @@ pub(super) fn cmd_start(
     let timeout = config
         .timeout_override
         .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
-    let resp = match http_client::post_json(
+    let mut resp = match http_client::post_json(
         &config.supervisor_host,
         config.supervisor_port,
         endpoint,
@@ -199,6 +247,12 @@ pub(super) fn cmd_start(
 
     let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
     let wait_for_start = wait_explicit && wait_secs > 0.0;
+    verify_start_data_directory(
+        config,
+        &mut resp.json,
+        requested_data_dir.as_deref(),
+        already_running && !wait_for_start,
+    )?;
 
     let mut final_status = if !wait_for_start || start_wait_is_complete(&resp.json) {
         resp.json
@@ -209,6 +263,14 @@ pub(super) fn cmd_start(
     let maintenance = final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
         || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true));
     let ready = !maintenance && start_is_ready(&final_status);
+    if ready && wait_for_start {
+        verify_start_data_directory(
+            config,
+            &mut final_status,
+            requested_data_dir.as_deref(),
+            true,
+        )?;
+    }
     if let Some(binding) = storage_binding.filter(|_| ready) {
         if final_status["workerStorageBindingSha256"].as_str() != Some(binding) {
             let message = "The manager could not verify the ready worker's storage selection for this installation.";

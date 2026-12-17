@@ -1513,7 +1513,6 @@ impl Engine {
         let sequence = self.state.durable_sequence.checked_add(1).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "transaction sequence overflow")
         })?;
-        crate::fsync_stats::note_wal_append();
         let root_hash = {
             let _wal_timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_WAL);
             match self.wal.append(sequence, self.state.root_hash, &envelope) {

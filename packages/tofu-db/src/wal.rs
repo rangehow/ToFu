@@ -1336,6 +1336,7 @@ impl ActiveLog {
         let next_len = current_len
             .checked_add(record_len as u64)
             .ok_or_else(|| invalid_data("active WAL length overflow"))?;
+        crate::fsync_stats::note_wal_append();
         // Both tiers hand the physical write to the barrier worker, so no
         // caller holds the authority mutex across file I/O; the tiers differ
         // only in the frontier that acknowledges (`wait_acknowledged`).
@@ -1442,6 +1443,7 @@ impl ActiveLog {
         let next_len = current_len
             .checked_add(group_bytes as u64)
             .ok_or_else(|| invalid_data("active WAL length overflow"))?;
+        crate::fsync_stats::note_wal_append();
         if let Some(barrier) = self.barrier.clone() {
             let mut offset = current_len;
             for (payload, (leading, trailing)) in payloads.iter().zip(&frames) {

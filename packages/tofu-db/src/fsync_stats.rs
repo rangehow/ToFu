@@ -893,6 +893,8 @@ pub fn report() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct DurabilityCounters {
     pub publish_control: u64,
+    /// Attempts to submit a validated WAL record or durability group.
+    /// Includes failed writes. Each group counts once regardless of size.
     pub wal_append: u64,
     pub flush_deferred: u64,
     pub checkpoint: u64,

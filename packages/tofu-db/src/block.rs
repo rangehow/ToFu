@@ -4756,9 +4756,8 @@ impl BlockStore {
                 .map_err(LooseWriteFailure::naming)?;
             file.write_all_at(0, &encoded)
                 .map_err(LooseWriteFailure::Failed)?;
-            sync_all_barrier(file.as_mut()).map_err(LooseWriteFailure::Failed)?;
             self.store_format
-                .record_loose_block_version(block_version, destination)
+                .sync_loose_block(file.as_mut(), block_version, destination)
                 .map_err(LooseWriteFailure::Failed)?;
             Self::wait_for_shard_root(root_published).map_err(LooseWriteFailure::Failed)?;
             self.vfs

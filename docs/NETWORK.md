@@ -25,6 +25,15 @@ forwards application credentials or invokes an arbitrary business POST.
 Generic HTTP probes use HEAD on the credential-free origin; the documented
 subscription health probe retains its provider-specific policy.
 
+Native model calls and token refreshes explicitly request `subscription`
+scope. Previously a fast direct probe could win even when an operator supplied
+a proxy, sending a model POST over a different egress path. After bypass
+checks, an eligible pool, Settings or environment proxy excludes direct
+access for this scope, including from a warm cache. If all such routes fail,
+admission fails. With no configured proxy, direct remains available. Adding
+provider names to the legacy host list would still leave direct in the race.
+Generic requests keep their adaptive routing.
+
 Cold routes share a concurrent probe race and return the first usable path.
 Healthy cached routes return immediately while due alternatives recover.
 Configuration changes invalidate measurements; unchanged settings preserve
@@ -184,6 +193,21 @@ The server now binds each connection pool to its owner and policy directory.
 Normal rounds and lazy compaction in one factory share that pool. Compaction
 OAuth refresh also uses the same routing service. The resident engine and
 the live Paper Studio test construct the same binding with `OwnerProviderNetwork`.
+The server's headless text path (including the paper pipeline) and manual
+compaction also request subscription routing on the native HTTP client.
+Configured embeddings and standalone turns bind their actual owner and
+policy directory. A zero owner previously disabled embedding admission.
+For standalone requests without a settings root, the shared environment
+resolver applies per-destination proxy and bypass rules.
+The engine reports the signed route, route ID and original URL together so
+the authority can validate each observation. Proxy authentication failures
+count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme
+and credentials in their hashed identity. A missing response head cannot
+prove a POST was never dispatched. Once an HTTP/1.1 write starts or HTTP/2
+accepts the request, a write failure or lost response head is terminal.
+The provider reports uncertain delivery and stops automatic replay, including
+on pooled sockets. Failures during connection setup remain eligible for
+failover, and received HTTP responses keep the provider's domain policy.
 An HTTP 403 carrying the structured provider code `RegionError` ends the
 current dispatch before credential rotation or connection recovery. An
 ordinary account-level rejection retains its existing failover behavior.

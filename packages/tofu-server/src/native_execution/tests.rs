@@ -80,6 +80,97 @@ pub(super) fn execution() -> NativeExecution {
 }
 
 #[tokio::test]
+async fn paper_headless_text_uses_subscription_proxy_for_an_unknown_model_host() {
+    use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+    use tofu_front_host::routes::execution::{HeadlessTextRequest, HeadlessTextTarget};
+    use tofu_mcp::network::native::NativeNetworkOptions;
+    use tofu_storage_client::{ClientConfig, StorageV2Client};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = json!({"proxy_pool":[{"id":"paper", "enabled":true, "scope":"subscription",
+        "url": format!("http://{}", proxy.local_addr().unwrap())}]});
+    std::fs::write(dir.path().join("server_config.json"), config.to_string()).unwrap();
+    let storage =
+        StorageV2Client::new(ClientConfig::new("127.0.0.1", 1, &[9; 32], 7, Some(1))).unwrap();
+    let exec = execution().with_compaction_storage(Some(Arc::new(storage)), dir.path().into());
+    *exec.compaction_network.lock().unwrap() = Some(NativeNetworkBinding::new(
+        NativeNetworkOptions {
+            owner_id: 7,
+            config_dir: dir.path().into(),
+            environment: ProxyEnvironment::default(),
+            direct_hosts: vec![],
+            report_key: [31; 32],
+            backoff_jitter: |d| d,
+        },
+        tokio::runtime::Handle::current(),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        for method in ["HEAD", "POST"] {
+            let mut stream = BufReader::new(proxy.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(headers.starts_with(&format!("{method} http://paper.invalid/")));
+            let body = if method == "HEAD" {
+                assert!(!headers.contains("fixture-key"));
+                ""
+            } else {
+                assert!(headers.contains("Bearer fixture-key"));
+                let length: usize = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let mut payload = vec![0; length];
+                stream.read_exact(&mut payload).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&payload).unwrap()["model"],
+                    "fixture"
+                );
+                r#"{"choices":[{"message":{"content":"via proxy"}}]}"#
+            };
+            stream.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    let request = || HeadlessTextRequest {
+        tenant_id: "1".into(),
+        lineage: "paper".into(),
+        target: HeadlessTextTarget {
+            model_id: "fixture".into(),
+            wire_model: "fixture".into(),
+            provider_id: "fixture".into(),
+            base_url: "http://paper.invalid/v1".into(),
+            protocol: "openai".into(),
+            api_key: "fixture-key".into(),
+            extra_headers: vec![],
+        },
+        system_prompt: None,
+        messages: vec![json!({"role":"user","content":"hello"})],
+        temperature: None,
+        max_output_tokens: None,
+        cancel: None,
+    };
+    assert!(exec.execute_headless_text_impl(8, request()).await.is_err());
+    let result = exec
+        .execute_headless_text_impl(7, request())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.text, "via proxy");
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn admin_can_cancel_then_remove_only_their_settled_task() {
     use std::time::Duration;
     use tofu_front_host::auth::AuthContext;

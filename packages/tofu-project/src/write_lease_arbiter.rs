@@ -15,6 +15,7 @@
 //! isolates; decisions are deterministic and clock-free.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "isolation", rename_all = "snake_case")]
@@ -96,15 +97,68 @@ pub fn decide_write_isolation(
     candidate_write_scopes: &[String],
     active_writers: &[(String, Vec<String>)],
 ) -> WriteIsolationMode {
-    if candidate_write_scopes.is_empty() {
+    isolation_for(
+        dag_revision,
+        candidate_node_id,
+        candidate_write_scopes,
+        |path| {
+            active_writers
+                .iter()
+                .any(|(_, scopes)| scopes.iter().any(|s| scopes_overlap(path, s)))
+        },
+    )
+}
+
+/// Borrow normalized paths for one pump pass. Each new admission is visible
+/// immediately to the rest of the wave, including isolated writers.
+#[derive(Default)]
+pub(crate) struct ActiveWriteScopes<'a>(BTreeSet<&'a str>);
+
+impl<'a> ActiveWriteScopes<'a> {
+    pub(crate) fn extend(&mut self, scopes: &'a [String]) {
+        self.0.extend(scopes.iter().map(String::as_str));
+    }
+
+    fn overlaps(&self, path: &str) -> bool {
+        if self.0.contains("")
+            || self.0.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(i, _)| self.0.contains(&path[..i]))
+        {
+            return true;
+        }
+        // Start at the slash: "src.txt" sorts between "src" and "src/file".
+        let prefix = format!("{path}/");
+        self.0
+            .range(prefix.as_str()..)
+            .next()
+            .is_some_and(|s| s.starts_with(&prefix))
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        revision: u64,
+        id: &str,
+        scopes: &'a [String],
+    ) -> WriteIsolationMode {
+        let isolation = isolation_for(revision, id, scopes, |path| self.overlaps(path));
+        self.extend(scopes);
+        isolation
+    }
+}
+
+fn isolation_for(
+    dag_revision: u64,
+    candidate_node_id: &str,
+    scopes: &[String],
+    overlaps: impl Fn(&str) -> bool,
+) -> WriteIsolationMode {
+    if scopes.is_empty() {
         return WriteIsolationMode::ReadOnly;
     }
-    let requests_repo_root = candidate_write_scopes.iter().any(|s| s.is_empty());
-    let overlaps_active = active_writers
-        .iter()
-        .any(|(_, active_scopes)| scope_sets_intersect(candidate_write_scopes, active_scopes));
 
-    if !requests_repo_root && !overlaps_active {
+    if !scopes.iter().any(|path| path.is_empty() || overlaps(path)) {
         WriteIsolationMode::SharedCheckoutDisjoint
     } else {
         let sanitized: String = candidate_node_id

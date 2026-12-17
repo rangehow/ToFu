@@ -657,8 +657,7 @@ it.each([1360, 390])('opens unfiltered canonical access for the selected browser
     [...drawer.querySelectorAll<HTMLButtonElement>('button')]
       .find(button => button.textContent === t('settings.browserConnection'))!.click();
     await vi.waitFor(() => expect(document.querySelector('.ui-toast')?.textContent).toContain('owner-work'));
-    expect(resolveAction).toHaveBeenCalledWith('jumpToSetting');
-    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], jumpToSetting);
+    expect(invokeFeature).toHaveBeenCalledWith('jumpToSetting', ['search'], expect.any(Function));
     expect(activate).toHaveBeenCalledWith('search');
     expect(open).toHaveBeenCalledOnce();
     expect(document.querySelector('details')?.open).toBe(true);

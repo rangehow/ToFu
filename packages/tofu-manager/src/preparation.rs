@@ -258,8 +258,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preflight_passes_parts_operation_override_and_adopts_dotenv_pins() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "tofu-prep-adopt-{}-{:?}",
             std::process::id(),
@@ -291,9 +289,7 @@ mod tests {
             rec = record_file.display(),
             dotenv = dir.join(".env").display(),
         );
-        std::fs::write(&fake_tofu, script).expect("write fake tofu");
-        std::fs::set_permissions(&fake_tofu, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod fake tofu");
+        crate::write_executable(&fake_tofu, &script);
 
         let mut env = Env::new();
         env.insert(
@@ -362,8 +358,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn preflight_surfaces_failure_decision_and_honors_cancellation() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "tofu-prep-fail-cancel-{}-{:?}",
             std::process::id(),
@@ -375,13 +369,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create dir");
 
         let failing_tofu = dir.join("failing-tofu");
-        std::fs::write(
+        crate::write_executable(
             &failing_tofu,
             "#!/bin/sh\nprintf 'engine certification failed\\nTOFU_ENGINE_DECISION {\"decision\":\"refused\",\"message\":\"digest mismatch\"}\\n' >&2\nexit 1\n",
-        )
-        .expect("write failing tofu");
-        std::fs::set_permissions(&failing_tofu, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod failing tofu");
+        );
 
         let mut env = Env::new();
         env.insert(
@@ -401,9 +392,7 @@ mod tests {
 
         // Pre-cancelled token aborts without waiting for a blocking child.
         let sleeping_tofu = dir.join("sleeping-tofu");
-        std::fs::write(&sleeping_tofu, "#!/bin/sh\nexec sleep 60\n").expect("write sleeping tofu");
-        std::fs::set_permissions(&sleeping_tofu, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod sleeping tofu");
+        crate::write_executable(&sleeping_tofu, "#!/bin/sh\nexec sleep 60\n");
         env.insert(
             "TOFU_CLI_BINARY".into(),
             sleeping_tofu.to_string_lossy().into_owned(),

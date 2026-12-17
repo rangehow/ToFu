@@ -19,11 +19,33 @@ supply this policy to the front host. Hosts with pinned verification keys deny
 issuer operations even for admins. The export gate derives the feature from the
 kind and rejects a conflicting feature.
 
+Issuer responses use `Cache-Control: no-store`. The admin overview includes
+`as_of` (Unix seconds) and `afdian_configured` (settings present, with no
+credentials). `POST /api/v4/licensing/admin/mint` requires a positive finite
+term for paid orders. An optional `renew_license_id` selects the latest paid,
+unrevoked license of the same tenant, tier and seat count. A new order
+extends from the later of its predecessor's expiry and server time. The new
+record links to its predecessor via `renewed_from`. Duplicate order references
+return 409 even after a refund. Afdian orders accept only the order number
+and optional predecessor. The server sets 365 days with zero grace.
+
+`POST /api/v4/licensing/admin/fulfillment` accepts a `license_id` and an
+action of `delivered` or `refunded`. These are operator confirmations with
+idempotent server timestamps `delivered_at` and `refunded_at`. A settled
+full refund permanently revokes that license. Handle later renewals first.
+No operation sends the token or moves money. The response includes the
+updated issuer ledger. At expiry the local license enters any applicable
+grace interval, then falls back to Community at its end. Both cutoffs are
+exclusive.
+
 `GET /api/v4/licensing/workflows` is the merchant's private, no-store catalog
 (requiring `capabilities` at the route gate, matching `GET /api/v4/licensing/status`).
 It accepts no client-supplied identity, payment proof, key or time. The
 handler verifies the authenticated owner, tenant and account against an
 operator binding, paid order, active issuer signature and revocations.
+A renewal can inherit the previous binding within the same tenant after
+ledger sync. An explicit binding takes precedence. Revocation and refunds
+stop inheritance. Online access ends at expiry even during offline grace.
 Open mode and process agents are denied. Unauthenticated requests return 401,
 ineligible accounts 403, disabled installations 404 and an unreadable
 configured catalog or revocation list 503. The only response data is a
@@ -1853,25 +1875,24 @@ binding: [PDF translation render](../PDF_TRANSLATION_RENDER.md#http-entry-point)
 
 **Problem:** exporting the browser's bearer credential in an install QR leaks
 account authority, and a source-version badge does not identify a published APK.
-**Decision:** `packages/tofu-front-rs/host/src/routes/` declares authenticated v4 setup adapters;
-lib/mobile_distribution/ owns credential-free address validation and health
-publication metadata from `android/published-release.json`.
+**Decision** — `packages/tofu-front-rs/host/src/routes/mobile.rs` owns
+authenticated v4 setup, address validation and client availability on health.
 
 - `/api/v4/mobile/connect` and `/connect/link` encode only a server URL and
   optional name. Saved/QR URLs reject userinfo and recognized credential,
   token, cookie and signed-URL fields, including nested percent encoding. Native
   links open review drafts, never save/login commands. Transient SSO navigation
   has a separate admission boundary and cannot be persisted as a profile.
-- `/api/v4/mobile/android`, `/android/` and `/android/` never reflect a
-  browser credential. The phone authenticates independently. Explicit `base`
-  must be a credential-free same-host root without query/fragment; scan pages
-  derive the complete proxy prefix from their own browser location. Local APK
-  bytes are operator-configured, not signature-certified by this route.
-- Health performs no external release lookup or receipt promotion. A custom
-  Android asset needs an explicitly paired version to display a badge; empty or
-  invalid URLs disable the link. iOS remains unavailable without a separately
-  configured signed distribution. Startup-pinned metadata changes only through
-  a reviewed receipt/configuration and normal operator deployment.
+- `/api/v4/mobile/android` builds its download QR through `/android/link`.
+  Explicit `base` must be a credential-free same-host root without query or
+  fragment. For an available local APK an admin GET may mint an expiring
+  `mobile:apk` credential. Missing or unreadable files and invalid ZIP headers
+  return `available: false` without a QR, URL or token. Signature and manifest
+  verification remain publication responsibilities.
+- Health performs no release lookup. It advertises the local APK page or a
+  configured distribution URL. Only the in-tree release output can inherit
+  the Gradle version. A custom URL or file needs an explicitly paired version.
+  iOS is independent. Invalid URLs and URLs bearing credentials are withheld.
 - Release signing rejects the public debug identity. A new private certificate
   requires explicit legacy-device migration. CI verification certifies a local
   APK, not an uploaded asset; publication and downloaded-byte verification are

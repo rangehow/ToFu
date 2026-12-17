@@ -1846,6 +1846,42 @@ async fn health_mobile_apk_qr_token_and_remote_access_mobile_link() {
         .project_root
         .join("android/app/build/outputs/apk/release");
     std::fs::create_dir_all(&apk_dir).unwrap();
+    for invalid in [&b""[..], b"<html>bad gateway</html>"] {
+        std::fs::write(apk_dir.join("app-release.apk"), invalid).unwrap();
+        let health = send(host.addr, "GET", "/api/health", &[], b"").await.json();
+        assert!(health["mobile_client_url"].is_null());
+        assert!(health["mobile_client_version"].is_null());
+        let result = send(
+            host.addr,
+            "GET",
+            "/api/v4/mobile/android/link",
+            &[AUTH_OWNER],
+            b"",
+        )
+        .await
+        .json();
+        assert_eq!(result["data"]["available"], false);
+        assert_eq!(result["data"]["tokenEmbedded"], false);
+        assert!(result["data"]["qr"].is_null());
+        let page = send(
+            host.addr,
+            "GET",
+            "/api/v4/mobile/android",
+            &[AUTH_OWNER],
+            b"",
+        )
+        .await;
+        assert!(!page.text().contains("mobile/android/link"));
+        let apk = send(
+            host.addr,
+            "GET",
+            "/api/v4/mobile/android/apk",
+            &[AUTH_OWNER],
+            b"",
+        )
+        .await;
+        assert_eq!(apk.status, 404);
+    }
     let apk_bytes = b"PK\x03\x04FAKE_TOFU_ANDROID_APK_BYTES";
     std::fs::write(apk_dir.join("app-release.apk"), apk_bytes).unwrap();
     std::fs::write(

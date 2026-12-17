@@ -14061,16 +14061,53 @@ paths:
                 $ref: '#/components/schemas/Problem'
       security: [{bearerAuth: []}]
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/licensing/admin/fulfillment:
+    post:
+      operationId: licensing_admin_fulfillment
+      tags: [licensing]
+      summary: Record verified delivery or a completed full refund
+      description: |
+        Private issuer only. Records server time for a paid license. Full refunds
+        must already be settled externally and also revoke the license.
+        Repeated confirmations preserve the original date. Returns the updated
+        admin overview. No message or payment is sent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [license_id, action]
+              properties:
+                license_id: { type: string, minLength: 1, maxLength: 160 }
+                action: { type: string, enum: [delivered, refunded] }
+      responses:
+        '200':
+          description: Updated issuer overview
+        default:
+          description: Request failed
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security: [{bearerAuth: []}]
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/licensing/admin/mint:
     post:
       operationId: licensing_admin_mint
       tags: [licensing]
       summary: Issue licenses
       description: |
-        Admin only. Supply either an Afdian digital order number alone for verified
+        Admin only. Supply either an Afdian digital order number for verified
         Early Bird Pro fulfillment, or the manual license parameters. A payment is
         an operator-confirmed single order in minor units, never a wallet credit.
         Reusing an order reference returns 409 even after revocation.
+        renew_license_id identifies the previous paid license. With a new paid
+        order of the same tier and seat count, the issuer preserves its identity
+        and adds the purchased days to the later of now and the old expiry.
+        The new token must be activated. Issued records may contain renewed_from,
+        delivered_at and refunded_at, with timestamps in Unix seconds.
       requestBody:
         required: true
         content:
@@ -14081,6 +14118,7 @@ paths:
                   additionalProperties: false
                   required: [afdian_order]
                   properties:
+                    renew_license_id: { type: string, minLength: 1, maxLength: 160 }
                     afdian_order: { type: string, pattern: '^[0-9]+$', maxLength: 120 }
                 - type: object
                   additionalProperties: false
@@ -14088,6 +14126,8 @@ paths:
                   properties:
                     tier: { type: string, enum: [pro, lab, enterprise] }
                     owner_prefix: { type: string }
+                    tenant_id: { type: string }
+                    renew_license_id: { type: string, minLength: 1, maxLength: 160 }
                     display_name: { type: string }
                     billing_email: { type: string }
                     seats: { type: integer, minimum: 1, maximum: 10000 }
@@ -14107,8 +14147,9 @@ paths:
                         cost_minor: { type: integer, minimum: 0, maximum: 9007199254740991 }
                   if: { required: [payment] }
                   then:
-                    required: [order_ref]
+                    required: [order_ref, days]
                     properties:
+                      days: { minimum: 1 }
                       count: { const: 1 }
       responses:
         '200':
@@ -33717,13 +33758,24 @@ paths:
       tags:
       - capabilities
       summary: Node presence and setup status for the Local Control panel
-      description: Returns ``{connected, last_poll, pending_commands, setup_state, visitor_os, download_url,
-        downloads, server_version, installers_refreshing, server_url, server_url_reachability, bridge_tokens_issued,
-        server_bind, agents, nodes}``. ``connected`` is true when one of the CALLER's nodes polled within
-        the last 15 s. ``setup_state`` is ``connected`` or ``pair`` (show the pairing link). Each ``downloads``
-        row names its ``version`` and whether it is ``older_than_server``; ``installers_refreshing`` is
-        true while the server is fetching published installers.
-      parameters: []
+      description: Returns caller-scoped node presence and setup information, plus locally validated
+        native downloads, rejected_downloads and distribution_status for the requested platform.
+        visitor_os always describes the browser. download_url is a release index with no guarantee
+        of a matching asset. Each download reports version, format, arch, sha256 and older_than_server.
+      parameters:
+      - name: os
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [windows, macos, linux]
+        description: Select a target desktop OS independently of the browser and its architecture.
+      - name: arch
+        in: query
+        required: false
+        schema:
+          type: string
+        description: Prefer matching architecture when available. An explicit OS alone lists all architectures.
       responses:
         '200':
           description: OK
@@ -93251,8 +93303,9 @@ paths:
       tags:
       - mobile
       summary: Absolute download URL + QR for the local Android APK
-      description: Credential-free local APK URL. Behind a stripping reverse proxy, pass the same-host
-        root the phone reaches as base.
+      description: Returns available=false without a link, QR or download token when the local APK
+        is unavailable. With an APK, an admin GET may mint an expiring, download-only token.
+        Behind a stripping reverse proxy, pass the same-host root the phone reaches as base.
       parameters:
       - name: base
         in: query

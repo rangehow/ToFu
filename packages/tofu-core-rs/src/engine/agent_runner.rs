@@ -2153,17 +2153,6 @@ pub fn synthesize_structured_compaction_fallback(history: &[Message]) -> String 
     out
 }
 
-fn shared_standalone_transport() -> Result<Arc<HttpStreamingTransport>, String> {
-    static TRANSPORT: OnceLock<Result<Arc<HttpStreamingTransport>, String>> = OnceLock::new();
-    TRANSPORT
-        .get_or_init(|| {
-            HttpStreamingTransport::new()
-                .map(Arc::new)
-                .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))
-        })
-        .clone()
-}
-
 #[derive(Default)]
 struct StandaloneMcpRuntimeState {
     initialized: bool,
@@ -2198,6 +2187,7 @@ fn is_ephemeral_layer4_meta_message(msg: &Message) -> bool {
 /// `PtySessionManager`, `McpHostClient`, `DeclarativeHookRunner`, and
 /// `ToolProfile` surfaces with zero daemon or DB.
 pub struct AgentRunner {
+    transport: OnceLock<Result<Arc<HttpStreamingTransport>, String>>,
     config: StandaloneRunConfig,
     read_tracker: Arc<Mutex<ReadFileTracker>>,
     pty_sessions: Arc<PtySessionManager>,
@@ -2211,6 +2201,23 @@ pub struct AgentRunner {
 }
 
 impl AgentRunner {
+    fn standalone_transport(&self) -> Result<Arc<HttpStreamingTransport>, String> {
+        use tofu_core_utils::network_auth::route_specs::ProxyEnvironment;
+        self.transport
+            .get_or_init(|| {
+                match self.config.data_root.as_deref() {
+                    Some(root) => super::provider_wire::model_transport_for_data_root(
+                        self.config.owner_user_id,
+                        root,
+                    ),
+                    None => HttpStreamingTransport::with_environment(ProxyEnvironment::capture())
+                        .map(Arc::new),
+                }
+                .map_err(|e| format!("failed to initialize HTTP streaming transport: {e:?}"))
+            })
+            .clone()
+    }
+
     pub fn new(config: StandaloneRunConfig) -> Self {
         let initial_ledger_cfg = LedgerStorageConfig::select_for_model(
             config.context_window,
@@ -2226,6 +2233,7 @@ impl AgentRunner {
         );
         Self {
             config,
+            transport: OnceLock::new(),
             read_tracker: Arc::new(Mutex::new(ReadFileTracker::default())),
             pty_sessions: Arc::new(PtySessionManager::new()),
             ledger: Arc::new(InMemoryContextLedgerPort::new(initial_ledger_cfg)),
@@ -2599,7 +2607,7 @@ impl AgentRunner {
             .wire_model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
-        let transport = shared_standalone_transport()?;
+        let transport = self.standalone_transport()?;
         let target = WireEndpointTarget {
             wire_model_id,
             base_url: self.config.provider_url.clone(),
@@ -2876,7 +2884,7 @@ impl AgentRunner {
         approval_gate: Option<&dyn ApprovalGatePort>,
         cancel: &CancelToken,
     ) -> Result<AgentRunResult, String> {
-        let transport = shared_standalone_transport()?;
+        let transport = self.standalone_transport()?;
         let PreparedSurface {
             wire_tools,
             wire_extras,
@@ -2997,23 +3005,59 @@ impl AgentRunner {
             .clone();
         let declarative_hooks = self.ensure_declarative_hooks();
 
-        let mut inner_tools = ProductionToolPort::new(
-            self.config.workspace.clone(),
-            self.config.owner_user_id,
-            self.config.task_id.clone(),
-            None,
-            active_mcp_client,
-        )
-        .with_surface_profile(SurfaceProfile::Headless)
-        .with_session_role(SessionRole::Unspecified)
-        .with_read_before_edit(should_enforce_read_before_edit(
-            SessionRole::Unspecified,
-            true,
-        ))
-        .with_shared_read_tracker(Arc::clone(&self.read_tracker))
-        .with_shared_pty_sessions(Arc::clone(&self.pty_sessions))
-        .with_tool_output_scratch_dir(self.config.scratch_dir.clone())
-        .with_disabled_tools(self.config.disabled_tools.clone());
+        let wire_schemas: HashMap<String, Value> = wire_tools
+            .iter()
+            .filter_map(|spec| {
+                let function = &spec["function"];
+                Some((
+                    function["name"].as_str()?.to_owned(),
+                    function["parameters"].clone(),
+                ))
+            })
+            .collect();
+        // Standalone minimal sessions have no deferred catalog. Share one
+        // repair map between the dispatcher and session. Never let a dynamic
+        // schema introduce an extra built-in capability into this map.
+        let minimal = self.config.profile == ToolProfile::MinimalCoding
+            && active_mcp_client.is_none()
+            && wire_schemas
+                .keys()
+                .all(|k| super::tools::surface::MINIMAL_CODING_TOOLS.contains(&k.as_str()));
+        let (inner_tools, separate_schemas) = if minimal {
+            (
+                ProductionToolPort::with_initial_schemas(
+                    self.config.workspace.clone(),
+                    self.config.owner_user_id,
+                    self.config.task_id.clone(),
+                    None,
+                    None,
+                    wire_schemas,
+                ),
+                None,
+            )
+        } else {
+            (
+                ProductionToolPort::new(
+                    self.config.workspace.clone(),
+                    self.config.owner_user_id,
+                    self.config.task_id.clone(),
+                    None,
+                    active_mcp_client,
+                ),
+                Some(wire_schemas),
+            )
+        };
+        let mut inner_tools = inner_tools
+            .with_surface_profile(SurfaceProfile::Headless)
+            .with_session_role(SessionRole::Unspecified)
+            .with_read_before_edit(should_enforce_read_before_edit(
+                SessionRole::Unspecified,
+                true,
+            ))
+            .with_shared_read_tracker(Arc::clone(&self.read_tracker))
+            .with_shared_pty_sessions(Arc::clone(&self.pty_sessions))
+            .with_tool_output_scratch_dir(self.config.scratch_dir.clone())
+            .with_disabled_tools(self.config.disabled_tools.clone());
 
         if !self.config.read_only_roots.is_empty() {
             inner_tools.read_only_roots = self.config.read_only_roots.clone();
@@ -3109,14 +3153,6 @@ impl AgentRunner {
             auto_turn_retry_max: 0,
         };
 
-        let mut tool_schemas = BTreeMap::new();
-        for spec in &wire_tools {
-            if let Some(name) = spec["function"]["name"].as_str() {
-                tool_schemas.insert(name.to_owned(), spec["function"]["parameters"].clone());
-            }
-        }
-        let tool_schemas_hash: HashMap<String, Value> = tool_schemas.into_iter().collect();
-
         let checkpoint_service = self.checkpoint_service();
         let checkpoint_hook = self.config.auto_checkpoint.then(|| {
             Arc::new(ShadowGitCheckpointHook::new(
@@ -3130,7 +3166,11 @@ impl AgentRunner {
             context_budget: Some(budget),
             artifact_offloader: Some(&offloader as &dyn ArtifactOffloadPort),
             approval_gate,
-            tool_schemas: Some(&tool_schemas_hash),
+            tool_schemas: Some(
+                separate_schemas
+                    .as_ref()
+                    .unwrap_or(&tools.inner.tool_schemas),
+            ),
             enable_tool_input_repair: true,
             enable_streaming_tool_exec: true,
             emit_round_usage: true,

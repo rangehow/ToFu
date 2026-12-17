@@ -1789,6 +1789,56 @@ fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
 }
 
 #[test]
+fn pooled_post_discards_an_idle_peer_fin_before_writing() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let request = SealedRequest {
+        url: format!("http://{}/chat", listener.local_addr().unwrap()),
+        headers: vec![],
+        payload: b"{}".to_vec(),
+        tool_names: vec![],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server_config.json"), "{}").unwrap();
+    let transport = OwnerProviderNetwork::new(1, dir.path().to_owned())
+        .unwrap()
+        .transport;
+    let send = || {
+        let mut response = transport
+            .open_stream(&request, "idle-fin", &CancelToken::new())
+            .unwrap();
+        let mut body = Vec::new();
+        response.reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"OK");
+    };
+    let respond = || {
+        let (mut peer, _) = listener.accept().unwrap();
+        assert_eq!(read_http_post_request(&mut peer), json!({}));
+        peer.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        peer
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(respond);
+        send();
+        // Close only the reply direction after the client has pooled the socket.
+        // Its read half witnesses any attempted POST, even if the client retries.
+        let mut idle_peer = first.join().unwrap();
+        idle_peer.shutdown(Shutdown::Write).unwrap();
+        let second = scope.spawn(move || {
+            assert_eq!(idle_peer.read(&mut [0]).unwrap(), 0, "wrote to stale peer");
+            respond()
+        });
+        send();
+        second.join().unwrap();
+    });
+}
+
+#[test]
 fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

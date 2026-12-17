@@ -1,7 +1,7 @@
 /**
  * Text, thinking, translation alternative and live-status DOM projections.
  * Owns deferred reasoning-body disclosure and its explicit disposal.
- * Entry points: renderBackgroundCompletion, renderTextBlock,
+ * Entry points: renderBackgroundCompletion, renderTextBlock, disposeRichMarkdown,
  * disposeThinkingBody, renderThinkingBlock, renderLiveStatusBlock.
  * Dependencies: conversation-sync.generated, conversation-view-model, ports,
  * stable-dom, icons, localized-copy.
@@ -24,6 +24,7 @@ const richMarkdownMountedHosts = new WeakSet<HTMLElement>();
 export function disposeRichMarkdown(host: HTMLElement): void {
   pendingRichMarkdownMounts.delete(host);
   richMarkdownMountedHosts.delete(host);
+  disposeTextEvidence(host);
   disposeRichMarkdownIfLoaded(host);
 }
 
@@ -59,8 +60,21 @@ let loadedEvidencePresenter: EvidencePresenterModule | null = null;
 let loadingEvidencePresenter: Promise<EvidencePresenterModule> | null = null;
 const pendingEvidenceMounts = new WeakMap<HTMLElement, () => void>();
 
+// Plain Markdown can own citations and a document-level drawer before any
+// rich fence loads. A replay can also withdraw evidence on a connected body.
+function disposeTextEvidence(body: HTMLElement): void {
+  pendingEvidenceMounts.delete(body);
+  disposeTurnEvidenceIfLoaded(body);
+}
+
+function removeEvidenceFooter(node: HTMLElement): void {
+  directClassChild(node, 'rich-evidence-media-auto')?.remove();
+  directClassChild(node, 'rich-sources-bar')?.remove();
+}
+
 function scheduleLazyTurnEvidenceMount(body: HTMLElement, run: (mod: EvidencePresenterModule) => void): void {
   if (loadedEvidencePresenter) {
+    pendingEvidenceMounts.delete(body);
     run(loadedEvidencePresenter);
     return;
   }
@@ -197,7 +211,9 @@ export function renderTextBlock(
   setStableData(node, 'deliverable', String(block.deliverable));
   setStableData(node, 'terminal', String(block.terminal));
   const completion = turn?.source.projection.backgroundCommand;
+  let body = directClassChild<HTMLElement>(node, 'md-content');
   if (completion) {
+    if (body) disposeRichMarkdown(body);
     renderBackgroundCompletion(node, completion, ports);
     let label = directClassChild<HTMLElement>(node, 'bgcmd-label');
     if (!label) {
@@ -210,7 +226,6 @@ export function renderTextBlock(
     setStableText(label, text);
     return;
   }
-  let body = directClassChild<HTMLElement>(node, 'md-content');
   if (!body) {
     body = node.ownerDocument.createElement('div');
     node.prepend(body);
@@ -222,6 +237,9 @@ export function renderTextBlock(
   }
   setStableClass(body, 'md-content');
   if (block.terminal && isCoordinatorIdleWaitProse(block.markdown, turn)) {
+    disposeRichMarkdown(body);
+    removeEvidenceFooter(node);
+    resetManagedHtml(body);
     const status = node.ownerDocument.createElement('p');
     status.className = 'conversation-coordinator-idle-wait';
     status.textContent = textFor(ports, 'conversation.coordinatorIdleWait',
@@ -242,7 +260,6 @@ export function renderTextBlock(
   const evidenceSig = turn?.actor === 'human' ? '' : evidenceLedgerSignature(turn?.source.projection);
   if (turn?.actor === 'human') {
     disposeRichMarkdown(body);
-    disposeTurnEvidenceIfLoaded(body);
   }
   const markdownSource = block.displayMarkdown ?? block.markdown;
   const hasRichFence = turn?.actor !== 'human' && hasRichResponseFence(block.markdown);
@@ -318,9 +335,8 @@ export function renderTextBlock(
       );
     });
   } else {
-    disposeTurnEvidenceIfLoaded(body);
-    node.querySelector(':scope > .rich-evidence-media-auto')?.remove();
-    node.querySelector(':scope > .rich-sources-bar')?.remove();
+    disposeTextEvidence(body);
+    removeEvidenceFooter(node);
   }
   renderTranslationAlternative(node, block, ports);
   let answerLabel = directClassChild<HTMLElement>(node, 'conversation-answer-label');

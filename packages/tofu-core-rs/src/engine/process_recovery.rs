@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 use super::cancel::CancelToken;
-use super::checkpoint::{build_checkpoint, CheckpointInput};
+use super::checkpoint::{build_checkpoint, CheckpointInput, RESTART_RESUME_COMMAND_PREFIX};
 use super::ports::{
     DurableStore, EventSink, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
 };
@@ -47,6 +47,37 @@ use super::storage_v2::{
 use super::types::{EffectClass, Message, ProviderOutcome, RaisedClass, Role, ToolCall, ToolRun};
 
 const CASE_AUTO_TURN_RETRY_MAX: u32 = 1;
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+/// `tofu-core-rs` keeps `tofu-db` as a dev-dependency only; a unit test pins parity.
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+/// Matches `serve::bootstrap_turn::RESTART_DISPATCH_SUFFIX` so `restart-resume:` IDs
+/// stay byte-identical across `process_recovery` and `bootstrap_turn`.
+const RESTART_DISPATCH_SUFFIX: &str = ":dispatch";
+
+fn retire_source_command_id(source_attempt_id: &str) -> String {
+    let candidate = format!("retire-{source_attempt_id}");
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
+        format!("retire:h:{digest}")
+    }
+}
+
+fn restart_resume_command_id(source_attempt_id: &str) -> String {
+    let candidate = format!("{RESTART_RESUME_COMMAND_PREFIX}{source_attempt_id}");
+    if candidate.len() + RESTART_DISPATCH_SUFFIX.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        candidate
+    } else {
+        let digest = tofu_bytes_util::sha256_hex(candidate.as_bytes());
+        format!("{RESTART_RESUME_COMMAND_PREFIX}h:{digest}")
+    }
+}
 const EVENT_TYPES: [&str; 11] = [
     "round_start",
     "round_end",
@@ -935,7 +966,7 @@ fn run_resume(
             proof: DeadProcessProof::ExitedPid(source_pid),
             cause: "server_restart".into(),
             now_ms: now,
-            command_id: format!("retire-{source_attempt_id}"),
+            command_id: retire_source_command_id(&source_attempt_id),
         },
     )
     .map_err(|err| format!("retire_dead_source_attempt failed: {err}"))?;
@@ -952,7 +983,7 @@ fn run_resume(
             worker_id,
             now_ms: now,
             lease_ms: 60_000,
-            command_id: format!("restart-resume:{source_attempt_id}"),
+            command_id: restart_resume_command_id(&source_attempt_id),
             worker_process: None,
         },
     )
@@ -1682,5 +1713,85 @@ mod tests {
                 || replay_err.contains("verify_and_adopt_checkpoint failed"),
             "stale replay must fail closed: {replay_err}"
         );
+    }
+
+    #[test]
+    fn recovery_command_ids_preserve_short_and_match_bootstrap_turn_fallbacks() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(MAX_RECEIPT_COMMAND_ID_BYTES, limit);
+
+        assert_eq!(retire_source_command_id("att-1"), "retire-att-1");
+        assert_eq!(restart_resume_command_id("att-1"), "restart-resume:att-1");
+
+        // `retire-` preserves exact 200-byte candidate and hashes at 201+.
+        let retire_200 = "a".repeat(limit - "retire-".len());
+        assert_eq!(
+            retire_source_command_id(&retire_200),
+            format!("retire-{retire_200}")
+        );
+        let retire_201 = "a".repeat(limit - "retire-".len() + 1);
+        let retire_utf8 = "测".repeat(67);
+        for attempt_id in [
+            retire_201.as_str(),
+            retire_utf8.as_str(),
+            "att\r1",
+            "att\n1",
+            "att\01",
+            "att\x7f1",
+        ] {
+            let cmd = retire_source_command_id(attempt_id);
+            let expected = format!(
+                "retire:h:{}",
+                tofu_bytes_util::sha256_hex(format!("retire-{attempt_id}").as_bytes())
+            );
+            assert_eq!(cmd, expected);
+            assert!(cmd.len() <= limit);
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
+            assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
+        }
+
+        // `restart-resume:` preserves 191 bytes (191 + ":dispatch".len() == 200) and
+        // hashes across 192..=200 (and 201+) matching `bootstrap_turn::restart_initial_command_id`.
+        let max_legacy_restart = limit - RESTART_DISPATCH_SUFFIX.len();
+        let restart_191 = "b".repeat(max_legacy_restart - RESTART_RESUME_COMMAND_PREFIX.len());
+        assert_eq!(
+            restart_resume_command_id(&restart_191),
+            format!("{RESTART_RESUME_COMMAND_PREFIX}{restart_191}")
+        );
+        for total_len in (max_legacy_restart + 1)..=(limit + 1) {
+            let attempt_id = "b".repeat(total_len - RESTART_RESUME_COMMAND_PREFIX.len());
+            let cmd = restart_resume_command_id(&attempt_id);
+            let legacy = format!("{RESTART_RESUME_COMMAND_PREFIX}{attempt_id}");
+            let expected = format!(
+                "{RESTART_RESUME_COMMAND_PREFIX}h:{}",
+                tofu_bytes_util::sha256_hex(legacy.as_bytes())
+            );
+            assert_eq!(cmd, expected, "total_len={total_len}");
+            assert!(cmd.starts_with(RESTART_RESUME_COMMAND_PREFIX));
+            assert!(cmd.len() + RESTART_DISPATCH_SUFFIX.len() <= limit);
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
+            assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
+        }
+        for attempt_id in [
+            "att\r1",
+            "att\n1",
+            "att\01",
+            "att\x7f1",
+            retire_utf8.as_str(),
+        ] {
+            let cmd = restart_resume_command_id(attempt_id);
+            let legacy = format!("{RESTART_RESUME_COMMAND_PREFIX}{attempt_id}");
+            assert_eq!(
+                cmd,
+                format!(
+                    "{RESTART_RESUME_COMMAND_PREFIX}h:{}",
+                    tofu_bytes_util::sha256_hex(legacy.as_bytes())
+                )
+            );
+            assert!(cmd.starts_with(RESTART_RESUME_COMMAND_PREFIX));
+            assert!(cmd.len() + RESTART_DISPATCH_SUFFIX.len() <= limit);
+            assert!(!cmd.bytes().any(|b| b.is_ascii_control()));
+            assert!(tofu_db::receipt::command_receipt_key(&cmd).is_ok());
+        }
     }
 }

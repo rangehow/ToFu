@@ -647,6 +647,29 @@ pub(in crate::engine) fn cleanup_swarm_agent_worktree(
     )
 }
 
+fn bounded_swarm_command_id(
+    candidate: String,
+    safe_prefix: &str,
+    owner_user_id: u64,
+    distinguishing: Value,
+) -> String {
+    if candidate.len() <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    let mut envelope = json!({
+        "op": safe_prefix,
+        "owner_user_id": owner_user_id,
+        "inputs": distinguishing,
+    });
+    envelope.sort_all_objects();
+    let encoded = serde_json::to_vec(&envelope)
+        .unwrap_or_else(|_| format!("{safe_prefix}\0{owner_user_id}\0{candidate}").into_bytes());
+    let digest = sha256_hex(&encoded);
+    format!("{safe_prefix}:{owner_user_id}:{digest}")
+}
+
 fn enter_subagent_frame(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -658,7 +681,12 @@ fn enter_subagent_frame(
     if client.backend() != StorageBackend::TofuDb || conversation_id.is_empty() {
         return None;
     }
-    let command_id = format!("{command_prefix}:frame-enter:{agent_id}");
+    let command_id = bounded_swarm_command_id(
+        format!("{command_prefix}:frame-enter:{agent_id}"),
+        "swarm-frame-enter",
+        owner_user_id,
+        json!([command_prefix, conversation_id, parent_frame_id, agent_id]),
+    );
     let payload = json!({
         "owner_user_id": owner_user_id,
         "conversation_id": conversation_id,
@@ -691,7 +719,17 @@ fn fold_subagent_frame(
     if client.backend() != StorageBackend::TofuDb || conversation_id.is_empty() {
         return;
     }
-    let command_id = format!("{command_prefix}:frame-fold:{child_frame_id}");
+    let command_id = bounded_swarm_command_id(
+        format!("{command_prefix}:frame-fold:{child_frame_id}"),
+        "swarm-frame-fold",
+        owner_user_id,
+        json!([
+            command_prefix,
+            conversation_id,
+            parent_frame_id,
+            child_frame_id
+        ]),
+    );
     let payload = json!({
         "owner_user_id": owner_user_id,
         "conversation_id": conversation_id,
@@ -754,7 +792,12 @@ fn allocate_admitted_swarm_key(
         return canonical;
     }
     if existing["status"].as_str() == Some("terminated") {
-        let del_cmd = format!("{cmd_prefix}:retire-prev");
+        let del_cmd = bounded_swarm_command_id(
+            format!("{cmd_prefix}:retire-prev"),
+            "swarm-retire-prev",
+            owner_user_id,
+            json!([cmd_prefix, attempt_id, &canonical]),
+        );
         if client
             .command(
                 "swarm.session.delete",
@@ -859,7 +902,12 @@ impl LaunchPort {
     fn spawn_via_worker_queue(&self, call: &ToolCall, launch: NativeSwarmLaunch) -> ToolRun {
         let mut request = serde_json::to_value(&launch).expect("Swarm launch is serializable");
         request["save_mode"] = json!(LAUNCH_MODE);
-        let command_id = format!("swarm-native:{}:{}", self.attempt_id, call.id);
+        let command_id = bounded_swarm_command_id(
+            format!("swarm-native:{}:{}", self.attempt_id, call.id),
+            "swarm-native-h",
+            self.owner_user_id,
+            json!([&self.attempt_id, &call.id]),
+        );
         let committed = self.client.command(
             "swarm.session.save",
             request.as_object(),
@@ -956,7 +1004,12 @@ impl LaunchPort {
             "config": session_config,
             "now_ms": now,
         });
-        let session_cmd_id = format!("{cmd_prefix}:session-start");
+        let session_cmd_id = bounded_swarm_command_id(
+            format!("{cmd_prefix}:session-start"),
+            "swarm-session-start",
+            self.owner_user_id,
+            json!([&cmd_prefix, &self.attempt_id, &call.id]),
+        );
         if let Err(err) = self.client.command(
             "swarm.session.save",
             session_payload.as_object(),
@@ -1024,7 +1077,12 @@ impl LaunchPort {
                 "delivered": false,
                 "now_ms": now,
             });
-            let agent_cmd_id = format!("{cmd_prefix}:agent-init:{idx}");
+            let agent_cmd_id = bounded_swarm_command_id(
+                format!("{cmd_prefix}:agent-init:{idx}"),
+                "swarm-agent-init",
+                self.owner_user_id,
+                json!([&cmd_prefix, &self.attempt_id, &call.id, idx]),
+            );
             if let Err(err) = self.client.command(
                 "swarm.agent.save",
                 agent_payload.as_object(),
@@ -1343,7 +1401,12 @@ impl LaunchPort {
                                 "delivered": false,
                                 "now_ms": now_unix_ms(),
                             });
-                            let run_cmd_id = format!("{cmd_prefix}:agent-running:{}", spec.agent_id);
+                            let run_cmd_id = bounded_swarm_command_id(
+                                format!("{cmd_prefix}:agent-running:{}", spec.agent_id),
+                                "swarm-agent-running",
+                                owner_user_id,
+                                json!([&cmd_prefix, &spec.agent_id]),
+                            );
                             let _ = client.command(
                                 "swarm.agent.save",
                                 running_payload.as_object(),
@@ -1651,7 +1714,12 @@ impl LaunchPort {
                 "swarm_key": bg_swarm_key,
                 "now_ms": now_unix_ms(),
             });
-            let term_cmd_id = format!("{bg_cmd_prefix}:session-terminate");
+            let term_cmd_id = bounded_swarm_command_id(
+                format!("{bg_cmd_prefix}:session-terminate"),
+                "swarm-session-terminate",
+                owner_user_id,
+                json!([&bg_cmd_prefix]),
+            );
             let _ = client.command(
                 "swarm.session.terminate",
                 term_payload.as_object(),
@@ -1717,7 +1785,12 @@ fn persist_admitted_agent_outcome(
         "delivered": false,
         "now_ms": now,
     });
-    let cmd_id = format!("{cmd_prefix}:agent-done:{}", spec.agent_id);
+    let cmd_id = bounded_swarm_command_id(
+        format!("{cmd_prefix}:agent-done:{}", spec.agent_id),
+        "swarm-agent-done",
+        owner_user_id,
+        json!([cmd_prefix, &spec.agent_id]),
+    );
     let _ = client.command("swarm.agent.save", payload.as_object(), Some(&cmd_id), None);
 
     // Archive durably in `swarm.run_results.v1` using the exact `tofu.swarm-run-result/v1`
@@ -1740,7 +1813,12 @@ fn persist_admitted_agent_outcome(
             "recordedAtMs": now,
         });
         let archive_key = swarm_archive::key(owner_i64, run_id, &spec.agent_id);
-        let archive_cmd_id = format!("{cmd_prefix}:archive:{}", spec.agent_id);
+        let archive_cmd_id = bounded_swarm_command_id(
+            format!("{cmd_prefix}:archive:{}", spec.agent_id),
+            "swarm-agent-archive",
+            owner_user_id,
+            json!([cmd_prefix, &spec.agent_id]),
+        );
         let _ = client.command(
             "record.put",
             json!({
@@ -2076,6 +2154,12 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         cancel.clone(),
         Some(Arc::clone(&ctx.shutdown)),
     );
+    let enter_cmd_id = bounded_swarm_command_id(
+        format!("swarm-enter:{task_id}:{}", claim.fencing_token),
+        "swarm-enter-h",
+        ctx.owner_user_id,
+        json!([task_id, claim.fencing_token]),
+    );
     let entry = ctx.client.command(
         "swarm.session.save",
         json!({
@@ -2084,7 +2168,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             "worker_claim": claim.to_json(),
         })
         .as_object(),
-        Some(&format!("swarm-enter:{task_id}:{}", claim.fencing_token)),
+        Some(&enter_cmd_id),
         None,
     );
     if !entry.as_ref().is_ok_and(|value| value["entered"] == true) {
@@ -2330,6 +2414,15 @@ struct WorkerStore<'a> {
 
 impl WorkerStore<'_> {
     fn finish(&self, status: &str, result: Value) -> Result<(), String> {
+        let terminal_cmd_id = bounded_swarm_command_id(
+            format!(
+                "swarm-terminal:{}:{}",
+                self.task_id, self.claim.fencing_token
+            ),
+            "swarm-terminal-h",
+            self.ctx.owner_user_id,
+            json!([self.task_id, self.claim.fencing_token]),
+        );
         let response = self
             .ctx
             .client
@@ -2343,10 +2436,7 @@ impl WorkerStore<'_> {
                     "result": result,
                 })
                 .as_object(),
-                Some(&format!(
-                    "swarm-terminal:{}:{}",
-                    self.task_id, self.claim.fencing_token
-                )),
+                Some(&terminal_cmd_id),
                 None,
             )
             .map_err(|err| err.code)?;
@@ -2907,5 +2997,80 @@ mod tests {
         assert_eq!(agent["status"], "pending");
         assert!(agent.get("rounds_used").is_none());
         assert!(agent.get("last_tool").is_none());
+    }
+
+    #[test]
+    fn bounded_swarm_command_id_preserves_short_and_hashes_oversized_or_control() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(
+            super::super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES,
+            limit
+        );
+
+        let exact_200 = format!("swarm-admitted:{}", "a".repeat(limit - 15));
+        assert_eq!(exact_200.len(), limit);
+        assert_eq!(
+            bounded_swarm_command_id(exact_200.clone(), "swarm-session-start", 7, json!(["x"])),
+            exact_200
+        );
+
+        let short = "swarm-admitted:att-1:call-1:agent-done:coder".to_owned();
+        assert_eq!(
+            bounded_swarm_command_id(short.clone(), "swarm-agent-done", 7, json!(["p", "coder"])),
+            short
+        );
+
+        let prefixes = [
+            "swarm-frame-enter",
+            "swarm-frame-fold",
+            "swarm-retire-prev",
+            "swarm-native-h",
+            "swarm-session-start",
+            "swarm-agent-init",
+            "swarm-agent-running",
+            "swarm-session-terminate",
+            "swarm-agent-done",
+            "swarm-agent-archive",
+            "swarm-enter-h",
+            "swarm-terminal-h",
+        ];
+        let over_201 = "x".repeat(limit + 1);
+        let utf8_over = "测".repeat(67);
+        assert_eq!(utf8_over.len(), 201);
+
+        let mut seen = HashSet::new();
+        for prefix in prefixes {
+            for bad in [
+                over_201.as_str(),
+                utf8_over.as_str(),
+                "short\rbad",
+                "short\nbad",
+                "short\0bad",
+                "short\x7fbad",
+            ] {
+                let id_a =
+                    bounded_swarm_command_id(bad.to_owned(), prefix, u64::MAX, json!(["a", bad]));
+                let id_b =
+                    bounded_swarm_command_id(bad.to_owned(), prefix, u64::MAX, json!(["a", bad]));
+                assert_eq!(id_a, id_b, "deterministic for {prefix}");
+                assert!(id_a.starts_with(&format!("{prefix}:{}:", u64::MAX)));
+                assert_eq!(id_a.len(), prefix.len() + 1 + 20 + 1 + 64);
+                assert!(id_a.len() <= limit);
+                assert!(!id_a.bytes().any(|b| b.is_ascii_control()));
+                assert!(tofu_db::receipt::command_receipt_key(&id_a).is_ok());
+
+                let other_owner =
+                    bounded_swarm_command_id(bad.to_owned(), prefix, 42, json!(["a", bad]));
+                assert_ne!(id_a, other_owner, "distinct across owners");
+            }
+            let op_id = bounded_swarm_command_id(over_201.clone(), prefix, 7, json!(["same"]));
+            assert!(seen.insert(op_id), "distinct across ops for {prefix}");
+        }
+
+        // Canonical JSON array inputs preserve field boundaries across colons.
+        let split_1 =
+            bounded_swarm_command_id(over_201.clone(), "swarm-native-h", 7, json!(["a:b", "c"]));
+        let split_2 = bounded_swarm_command_id(over_201, "swarm-native-h", 7, json!(["a", "b:c"]));
+        assert_ne!(split_1, split_2);
     }
 }

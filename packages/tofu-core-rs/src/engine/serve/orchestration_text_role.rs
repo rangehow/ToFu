@@ -33,6 +33,27 @@ pub(super) fn execute(ctx: &ServeContext, job: &Value, task_id: &str, claim: &Wo
     }
 }
 
+fn transition_command_id(
+    owner_user_id: u64,
+    phase: &str,
+    run_id: &str,
+    index: usize,
+    status: &str,
+    fencing_token: u64,
+) -> String {
+    let candidate = format!("{phase}:{run_id}:{index}:{status}:{fencing_token}");
+    if candidate.len() <= super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    let inputs = json!([phase, run_id, index, status, fencing_token, owner_user_id]);
+    let encoded = serde_json::to_vec(&inputs)
+        .unwrap_or_else(|_| format!("{owner_user_id}\0{candidate}").into_bytes());
+    let digest = tofu_bytes_util::sha256_hex(&encoded);
+    format!("orchestration-text-role:{digest}")
+}
+
 fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> Result<(), String> {
     let payload = &job["payload"];
     let chain_identity = chain::task_identity(task_id);
@@ -149,7 +170,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         if let Some(text) = final_text {
             update["final"] = json!(text);
         }
-        let command_id = format!("{phase}:{run_id}:{index}:{status}:{}", claim.fencing_token);
+        let command_id =
+            transition_command_id(user, phase, run_id, index, status, claim.fencing_token);
         ctx.client
             .command(
                 "orchestration.run.update_status",
@@ -702,4 +724,57 @@ fn finish_events(
     let finish =
         execution_finish_plan(&outcome.as_dict(), 1, elapsed, &final_text, &saved["error"]);
     json!({"final":final_text,"events":[completed,finish["flow_complete_event"]]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transition_command_id_preserves_short_and_hashes_oversized_or_control() {
+        let limit = tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES;
+        assert_eq!(
+            super::super::execute_job::MAX_RECEIPT_COMMAND_ID_BYTES,
+            limit
+        );
+
+        let short = transition_command_id(7, "native_text_role_entry", "run-1", 0, "running", 3);
+        assert_eq!(short, "native_text_role_entry:run-1:0:running:3");
+
+        // Exact 200-byte candidate stays legacy.
+        let fixed = "p::0:s:1".len();
+        let exact_run = "r".repeat(limit - fixed);
+        let exact = transition_command_id(7, "p", &exact_run, 0, "s", 1);
+        assert_eq!(exact.len(), limit);
+        assert_eq!(exact, format!("p:{exact_run}:0:s:1"));
+
+        // 201-byte, multi-byte UTF-8, and ASCII control inputs hash cleanly.
+        let over_run = "r".repeat(limit - fixed + 1);
+        let utf8_run = "测".repeat(70);
+        for run_id in [
+            over_run.as_str(),
+            utf8_run.as_str(),
+            "run\r1",
+            "run\n1",
+            "run\01",
+            "run\x7f1",
+        ] {
+            let id = transition_command_id(7, "p", run_id, 2, "running", 9);
+            assert_eq!(id, transition_command_id(7, "p", run_id, 2, "running", 9));
+            let expected_digest = tofu_bytes_util::sha256_hex(
+                &serde_json::to_vec(&json!(["p", run_id, 2usize, "running", 9u64, 7u64])).unwrap(),
+            );
+            assert_eq!(id, format!("orchestration-text-role:{expected_digest}"));
+            assert!(id.len() <= limit);
+            assert!(!id.bytes().any(|b| b.is_ascii_control()));
+            assert!(tofu_db::receipt::command_receipt_key(&id).is_ok());
+
+            // Distinct across owner, phase, index, status, fencing_token.
+            assert_ne!(id, transition_command_id(8, "p", run_id, 2, "running", 9));
+            assert_ne!(id, transition_command_id(7, "q", run_id, 2, "running", 9));
+            assert_ne!(id, transition_command_id(7, "p", run_id, 3, "running", 9));
+            assert_ne!(id, transition_command_id(7, "p", run_id, 2, "done", 9));
+            assert_ne!(id, transition_command_id(7, "p", run_id, 2, "running", 10));
+        }
+    }
 }

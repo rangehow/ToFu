@@ -232,6 +232,30 @@ pub fn match_checker_globs(p: &Value) -> Vec<Value> {
     matched
 }
 
+/// Matches `tofu_db::receipt::MAX_RECEIPT_COMMAND_ID_BYTES` and SQL authority's
+/// 200-char receipt `command_id` limit (stricter than storage.v2's 256-byte wire limit).
+const MAX_RECEIPT_COMMAND_ID_BYTES: usize = 200;
+
+fn bounded_receipt_command_id(candidate: String, fallback_prefix: &str, parts: &[&str]) -> String {
+    if candidate.len() <= MAX_RECEIPT_COMMAND_ID_BYTES
+        && !candidate.bytes().any(|b| b.is_ascii_control())
+    {
+        return candidate;
+    }
+    // Infallible length-prefixed canonical encoding so embedded NUL, control, or
+    // delimiter bytes can never cause distinct input tuples to collide.
+    let total = parts.iter().fold(0usize, |acc, part| {
+        acc.saturating_add(8).saturating_add(part.len())
+    });
+    let mut encoded = Vec::with_capacity(total);
+    for part in parts {
+        encoded.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        encoded.extend_from_slice(part.as_bytes());
+    }
+    let fallback_digest = sha256_hex(&encoded);
+    format!("{fallback_prefix}:h:{fallback_digest}")
+}
+
 pub fn build_narrative_command(p: &Value) -> Result<Value, RpcError> {
     let max_bytes = p.get("max_bytes").and_then(Value::as_u64).unwrap_or(720) as usize;
     let normalized = text::bounded_utf8(req_str(p, "text"), max_bytes);
@@ -257,8 +281,13 @@ pub fn build_narrative_command(p: &Value) -> Result<Value, RpcError> {
         let raw = format!("{kind_for_hash}\0{work_id_raw}\0{conv_id_raw}\0{normalized}");
         sha256_hex(raw.as_bytes())[..24].to_owned()
     };
+    let command_id = bounded_receipt_command_id(
+        format!("project-narrative:{identity}"),
+        "project-narrative",
+        &["project-narrative", &identity],
+    );
     Ok(json!({
-        "command_id": format!("project-narrative:{identity}"),
+        "command_id": command_id,
         "kind": kind,
         "text": normalized,
         "work_id": truncate_chars(work_id_raw, 128),
@@ -280,8 +309,13 @@ pub fn build_integration_failure_narrative(p: &Value) -> Value {
     );
     let digest = sha256_hex(full.as_bytes());
     let max_bytes = p.get("max_bytes").and_then(Value::as_u64).unwrap_or(720) as usize;
+    let command_id = bounded_receipt_command_id(
+        format!("project-integration-narrative:{work_id}:{}", &digest[..24]),
+        "project-integration-narrative",
+        &["project-integration-narrative", work_id, &digest],
+    );
     json!({
-        "command_id": format!("project-integration-narrative:{work_id}:{}", &digest[..24]),
+        "command_id": command_id,
         "text": text::bounded_utf8(&full, max_bytes),
     })
 }
@@ -2152,5 +2186,132 @@ mod tests {
             )["status"],
             "failed_to_start"
         );
+    }
+
+    #[test]
+    fn narrative_command_ids_preserve_valid_legacy_and_hash_oversized_or_control() {
+        let is_lower_hex_64 = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+
+        // Short and exact-200-byte legacy strings are preserved verbatim.
+        let short_nav = build_narrative_command(&json!({
+            "text": "hello",
+            "command_id": "custom-123",
+        }))
+        .unwrap();
+        assert_eq!(short_nav["command_id"], "project-narrative:custom-123");
+
+        let exact_override = "a".repeat(200 - "project-narrative:".len());
+        let exact_nav = build_narrative_command(&json!({
+            "text": "hello",
+            "command_id": exact_override,
+        }))
+        .unwrap();
+        let exact_nav_id = exact_nav["command_id"].as_str().unwrap();
+        assert_eq!(exact_nav_id.len(), 200);
+        assert_eq!(exact_nav_id, format!("project-narrative:{exact_override}"));
+
+        // Oversized (201 bytes) and ASCII-control overrides hash deterministically without collisions.
+        let over_a = format!("{}a", "x".repeat(200 - "project-narrative:".len()));
+        let over_b = format!("{}b", "x".repeat(200 - "project-narrative:".len()));
+        let utf8_over = "中".repeat(61); // 18 + 183 = 201 bytes
+        let mut seen_nav = HashSet::new();
+        for bad in [
+            over_a.as_str(),
+            over_b.as_str(),
+            utf8_over.as_str(),
+            "bad\nid",
+            "bad\rid",
+            "bad\r\nid",
+            "bad\0id",
+            "bad\x7fid",
+        ] {
+            let first = build_narrative_command(&json!({"text": "hello", "command_id": bad}))
+                .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let second = build_narrative_command(&json!({"text": "hello", "command_id": bad}))
+                .unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(first, second);
+            assert!(first.len() <= 200, "command_id too long: {first}");
+            assert!(!first.bytes().any(|b| b.is_ascii_control()));
+            let digest = first
+                .strip_prefix("project-narrative:h:")
+                .expect("expected hashed project-narrative fallback");
+            assert!(
+                is_lower_hex_64(digest),
+                "expected 64-hex digest, got {digest}"
+            );
+            assert!(seen_nav.insert(first), "collision for input {bad:?}");
+        }
+
+        // Integration failure narrative preserves exact legacy string up to 200 bytes.
+        let exact_work_id = "w".repeat(200 - "project-integration-narrative:".len() - 1 - 24);
+        let exact_fail = build_integration_failure_narrative(
+            &json!({"work_id": exact_work_id, "reason": "boom"}),
+        );
+        let exact_fail_id = exact_fail["command_id"].as_str().unwrap();
+        assert_eq!(exact_fail_id.len(), 200);
+        assert!(
+            exact_fail_id.starts_with(&format!("project-integration-narrative:{exact_work_id}:"))
+        );
+
+        // Oversized and control-byte work_ids hash deterministically and separate distinct work_id/reason pairs.
+        let over_work_a = format!(
+            "{}a",
+            "w".repeat(200 - "project-integration-narrative:".len() - 1 - 24)
+        );
+        let over_work_b = format!(
+            "{}b",
+            "w".repeat(200 - "project-integration-narrative:".len() - 1 - 24)
+        );
+        let mut seen_fail = HashSet::new();
+        for (work_id, reason) in [
+            (over_work_a.as_str(), "r1"),
+            (over_work_a.as_str(), "r2"),
+            (over_work_b.as_str(), "r1"),
+            ("w\n1", "r1"),
+            ("w\r1", "r1"),
+            ("w\01", "r1"),
+            ("w\0a", "b"),
+            ("w", "a\0b"),
+            ("w\x1b1", "r1"),
+        ] {
+            let first =
+                build_integration_failure_narrative(&json!({"work_id": work_id, "reason": reason}))
+                    ["command_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            let second =
+                build_integration_failure_narrative(&json!({"work_id": work_id, "reason": reason}))
+                    ["command_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            assert_eq!(first, second);
+            assert!(first.len() <= 200, "command_id too long: {first}");
+            assert!(!first.bytes().any(|b| b.is_ascii_control()));
+            if work_id.len() > 145 || work_id.bytes().any(|b| b.is_ascii_control()) {
+                let digest = first
+                    .strip_prefix("project-integration-narrative:h:")
+                    .expect("expected hashed project-integration-narrative fallback");
+                assert!(
+                    is_lower_hex_64(digest),
+                    "expected 64-hex digest, got {digest}"
+                );
+            }
+            assert!(
+                seen_fail.insert(first),
+                "collision for ({work_id:?}, {reason:?})"
+            );
+        }
     }
 }

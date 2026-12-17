@@ -33,10 +33,10 @@ pub mod vfx;
 mod cinema_tests;
 
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -172,6 +172,331 @@ fn reap_child_bounded(child: &mut Child, context: &str) {
     }
 }
 
+pub(super) fn format_bounded_stderr(stderr: &[u8], truncated: bool) -> String {
+    let suffix = if truncated { " [truncated]" } else { "" };
+    format!("{}{suffix}", String::from_utf8_lossy(stderr).trim())
+}
+
+fn wait_child_until(
+    child: &mut Child,
+    deadline: Instant,
+    timeout: Duration,
+    context: &str,
+) -> io::Result<ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    reap_child_bounded(child, context);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{context} timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                thread::sleep(remaining.min(POLL_INTERVAL));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                reap_child_bounded(child, context);
+                return Err(err);
+            }
+        }
+    }
+}
+
+struct KillOnDropChild {
+    child: Child,
+    context: String,
+    armed: bool,
+}
+
+impl KillOnDropChild {
+    fn new(child: Child, context: String) -> Self {
+        Self {
+            child,
+            context,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn terminate(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.child.kill();
+            reap_child_bounded(&mut self.child, &self.context);
+        }
+    }
+}
+
+impl Drop for KillOnDropChild {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+enum ChildControl {
+    Finish,
+    Abort,
+}
+
+/// RAII guard for a subprocess with piped stdin, discarded stdout, and
+/// concurrently drained bounded stderr.
+///
+/// A watcher thread enforces `timeout` even while the caller is blocked writing
+/// to stdin, killing and reaping the child so stdin unblocks with `BrokenPipe`
+/// and `finish()` returns `TimedOut`. Dropping before `finish()` closes stdin,
+/// kills and reaps the child, and joins or detaches `stderr` within `REAP_GRACE`.
+pub(super) struct StderrBoundedChild {
+    stdin: Option<ChildStdin>,
+    ctrl_tx: Option<SyncSender<ChildControl>>,
+    res_rx: Option<Receiver<io::Result<ExitStatus>>>,
+    watcher: Option<JoinHandle<()>>,
+    stderr_reader: Option<PipeReader>,
+    deadline: Instant,
+    context: String,
+}
+
+impl StderrBoundedChild {
+    pub(super) fn spawn(
+        cmd: &mut Command,
+        timeout: Duration,
+        max_stderr_bytes: usize,
+        context: &str,
+    ) -> io::Result<Self> {
+        let child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut guarded = KillOnDropChild::new(child, context.to_string());
+        let Some(stdin) = guarded.child.stdin.take() else {
+            return Err(io::Error::other("missing piped stdin"));
+        };
+        let Some(stderr_pipe) = guarded.child.stderr.take() else {
+            drop(stdin);
+            return Err(io::Error::other("missing piped stderr"));
+        };
+        let stderr_reader = match PipeReader::spawn(stderr_pipe, max_stderr_bytes) {
+            Ok(reader) => reader,
+            Err(err) => {
+                drop(stdin);
+                return Err(err);
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<ChildControl>(1);
+        let (res_tx, res_rx) = mpsc::sync_channel::<io::Result<ExitStatus>>(1);
+        let watcher = match thread::Builder::new().spawn(move || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let signal = if remaining.is_zero() {
+                ctrl_rx.try_recv().map_err(|err| match err {
+                    TryRecvError::Empty => RecvTimeoutError::Timeout,
+                    TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                })
+            } else {
+                ctrl_rx.recv_timeout(remaining)
+            };
+            let outcome = match signal {
+                Ok(ChildControl::Finish) => {
+                    let res =
+                        wait_child_until(&mut guarded.child, deadline, timeout, &guarded.context);
+                    guarded.disarm();
+                    res
+                }
+                Ok(ChildControl::Abort) | Err(RecvTimeoutError::Disconnected) => {
+                    let msg = format!("{} aborted", guarded.context);
+                    guarded.terminate();
+                    Err(io::Error::other(msg))
+                }
+                Err(RecvTimeoutError::Timeout) => match guarded.child.try_wait() {
+                    Ok(Some(status)) => {
+                        guarded.disarm();
+                        Ok(status)
+                    }
+                    Ok(None) => {
+                        let msg = format!(
+                            "{} timed out after {}ms",
+                            guarded.context,
+                            timeout.as_millis()
+                        );
+                        guarded.terminate();
+                        Err(io::Error::new(io::ErrorKind::TimedOut, msg))
+                    }
+                    Err(err) => {
+                        guarded.terminate();
+                        Err(err)
+                    }
+                },
+            };
+            let _ = res_tx.send(outcome);
+        }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(stdin);
+                let _ = stderr_reader.join_until(Instant::now() + REAP_GRACE, context, "stderr");
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            stdin: Some(stdin),
+            ctrl_tx: Some(ctrl_tx),
+            res_rx: Some(res_rx),
+            watcher: Some(watcher),
+            stderr_reader: Some(stderr_reader),
+            deadline,
+            context: context.to_string(),
+        })
+    }
+
+    pub(super) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
+        self.stdin.as_mut()
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<BoundedCommandOutput> {
+        drop(self.stdin.take());
+        if let Some(ctrl_tx) = self.ctrl_tx.take() {
+            let _ = ctrl_tx.try_send(ChildControl::Finish);
+        }
+        let status_res = match self.res_rx.take() {
+            Some(rx) => rx.recv().unwrap_or_else(|_| {
+                Err(io::Error::other(format!(
+                    "{} watcher exited unexpectedly",
+                    self.context
+                )))
+            }),
+            None => Err(io::Error::other(format!(
+                "{} already finished",
+                self.context
+            ))),
+        };
+        if let Some(handle) = self.watcher.take() {
+            let _ = handle.join();
+        }
+        let stderr_reader = self.stderr_reader.take();
+        match status_res {
+            Ok(status) => {
+                let (stderr, stderr_truncated) = match stderr_reader {
+                    Some(reader) => reader.join_until(
+                        self.deadline.max(Instant::now() + REAP_GRACE),
+                        &self.context,
+                        "stderr",
+                    ),
+                    None => (Vec::new(), false),
+                };
+                Ok(BoundedCommandOutput {
+                    status,
+                    stdout: Vec::new(),
+                    stderr,
+                    stdout_truncated: false,
+                    stderr_truncated,
+                })
+            }
+            Err(err) => {
+                if let Some(reader) = stderr_reader {
+                    let _ = reader.join_until(Instant::now() + REAP_GRACE, &self.context, "stderr");
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+impl Drop for StderrBoundedChild {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        if let Some(ctrl_tx) = self.ctrl_tx.take() {
+            let _ = ctrl_tx.try_send(ChildControl::Abort);
+        }
+        drop(self.res_rx.take());
+        if let Some(handle) = self.watcher.take() {
+            let _ = handle.join();
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join_until(Instant::now() + REAP_GRACE, &self.context, "stderr");
+        }
+    }
+}
+
+struct TrackingStdin<'a> {
+    inner: &'a mut ChildStdin,
+    broken_pipe: bool,
+}
+
+impl Write for TrackingStdin<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let res = self.inner.write(buf);
+        if let Err(ref err) = res {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                self.broken_pipe = true;
+            }
+        }
+        res
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let res = self.inner.flush();
+        if let Err(ref err) = res {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                self.broken_pipe = true;
+            }
+        }
+        res
+    }
+}
+
+pub(super) fn run_command_with_stdin_bounded<F>(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stderr_bytes: usize,
+    context: &str,
+    write_stdin: F,
+) -> io::Result<BoundedCommandOutput>
+where
+    F: FnOnce(&mut dyn Write) -> io::Result<()>,
+{
+    let mut child = StderrBoundedChild::spawn(cmd, timeout, max_stderr_bytes, context)?;
+    let (write_res, saw_broken_pipe) = {
+        let Some(stdin) = child.stdin_mut() else {
+            return Err(io::Error::other("missing piped stdin"));
+        };
+        let mut tracked = TrackingStdin {
+            inner: stdin,
+            broken_pipe: false,
+        };
+        let res = write_stdin(&mut tracked);
+        (res, tracked.broken_pipe)
+    };
+    match write_res {
+        Ok(()) => child.finish(),
+        Err(err) if saw_broken_pipe && err.kind() == io::ErrorKind::BrokenPipe => {
+            let out = child.finish()?;
+            let stderr = format_bounded_stderr(&out.stderr, out.stderr_truncated);
+            let msg = if stderr.is_empty() {
+                format!(
+                    "{context} stdin closed early (status {:?})",
+                    out.status.code()
+                )
+            } else {
+                format!(
+                    "{context} stdin closed early (status {:?}): {stderr}",
+                    out.status.code()
+                )
+            };
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, msg))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn run_command_bounded(
     cmd: &mut Command,
     timeout: Duration,
@@ -211,28 +536,7 @@ pub(super) fn run_command_bounded(
     };
 
     let deadline = Instant::now() + timeout;
-    let status_res = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = child.kill();
-                    reap_child_bounded(&mut child, context);
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{context} timed out after {}ms", timeout.as_millis()),
-                    ));
-                }
-                thread::sleep(remaining.min(POLL_INTERVAL));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                reap_child_bounded(&mut child, context);
-                break Err(err);
-            }
-        }
-    };
+    let status_res = wait_child_until(&mut child, deadline, timeout, context);
 
     match status_res {
         Ok(status) => {
@@ -933,22 +1237,35 @@ pub fn dispatch_cinema_op(op: &str, payload: &Value) -> Result<Value, String> {
 }
 
 #[cfg(all(test, unix))]
-mod bounded_command_tests {
+pub(super) mod bounded_command_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
-    fn make_temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tofu-cinema-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
     }
 
-    fn write_script(path: &Path, body: &str) {
-        std::fs::write(path, body).expect("write script");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("chmod script");
+    pub(super) fn write_script(path: &Path, body: &str) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("script");
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&tmp).expect("create temp script");
+            file.write_all(body.as_bytes()).expect("write temp script");
+            file.sync_all().expect("sync temp script");
+        }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod temp script");
+        std::fs::rename(&tmp, path).expect("rename temp script");
     }
 
     #[test]
@@ -1030,6 +1347,384 @@ mod bounded_command_tests {
         assert_eq!(out.stderr.len(), 32);
         assert!(out.stdout_truncated);
         assert!(out.stderr_truncated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_for_pid(pidfile: &Path, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(pidfile) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    return pid.to_string();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pidfile {}",
+                pidfile.display()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn kill_pid(pid: &str) {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+
+    fn pid_alive(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[test]
+    fn run_command_with_stdin_bounded_kills_hung_child_on_small_and_large_write() {
+        for (tag, payload_len) in [
+            ("stdin-hang-small", 16usize),
+            ("stdin-hang-large", 300 * 1024),
+        ] {
+            let dir = make_temp_dir(tag);
+            let script = dir.join("hang.sh");
+            let pidfile = dir.join("child.pid");
+            let pidtmp = dir.join("child.pid.tmp");
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\nprintf '%s' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 5\n",
+                    pidtmp.display(),
+                    pidtmp.display(),
+                    pidfile.display()
+                ),
+            );
+            let script_c = script.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handle = thread::spawn(move || {
+                let mut cmd = Command::new(&script_c);
+                let payload = vec![0x5au8; payload_len];
+                let _ = tx.send(run_command_with_stdin_bounded(
+                    &mut cmd,
+                    Duration::from_millis(80),
+                    1024,
+                    "test_stdin_hang",
+                    |stdin| stdin.write_all(&payload),
+                ));
+            });
+            let res = match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(res) => {
+                    let _ = handle.join();
+                    res
+                }
+                Err(_) => {
+                    if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+                        kill_pid(pid.trim());
+                    }
+                    let _ = handle.join();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    panic!("{tag}: hung child did not time out promptly");
+                }
+            };
+            let err = match res {
+                Ok(_) => panic!("{tag}: hung child must time out"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{tag}: err={err}");
+            if let Ok(raw) = std::fs::read_to_string(&pidfile) {
+                let pid = raw.trim();
+                if !pid.is_empty() {
+                    let alive = pid_alive(pid);
+                    if alive {
+                        kill_pid(pid);
+                    }
+                    assert!(!alive, "{tag}: hung child pid {pid} survived timeout");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn run_command_with_stdin_bounded_streams_large_stdin_and_caps_stderr() {
+        let dir = make_temp_dir("stdin-stderr-cap");
+        let script = dir.join("duplex.sh");
+        let lenfile = dir.join("stdin.len");
+        let pidfile = dir.join("child.pid");
+        let payload_len = 300 * 1024;
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\n(dd if=/dev/zero bs=4096 count=72 2>/dev/null) >&2\nwc -c > '{}'\n",
+                pidfile.display(),
+                lenfile.display()
+            ),
+        );
+        let script_c = script.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let mut cmd = Command::new(&script_c);
+            let payload = vec![b'x'; payload_len];
+            let _ = tx.send(run_command_with_stdin_bounded(
+                &mut cmd,
+                Duration::from_secs(5),
+                64,
+                "test_duplex",
+                |stdin| stdin.write_all(&payload),
+            ));
+        });
+        let out = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res.expect("duplex child should exit cleanly")
+            }
+            Err(_) => {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+                    kill_pid(pid.trim());
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("run_command_with_stdin_bounded deadlocked");
+            }
+        };
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(!out.stdout_truncated);
+        assert_eq!(out.stderr.len(), 64);
+        assert!(out.stderr_truncated);
+        let received = std::fs::read_to_string(&lenfile)
+            .expect("read lenfile")
+            .trim()
+            .parse::<usize>()
+            .expect("parse len");
+        assert_eq!(received, payload_len);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_stdin_bounded_early_error_kills_child_and_detaches_descendant() {
+        let dir = make_temp_dir("stdin-early-err");
+        let script = dir.join("spawn_gc.sh");
+        let child_pidfile = dir.join("child.pid");
+        let child_pidtmp = dir.join("child.pid.tmp");
+        let gc_pidfile = dir.join("gc.pid");
+        let gc_pidtmp = dir.join("gc.pid.tmp");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nsleep 5 </dev/null >/dev/null &\nprintf '%s' \"$!\" > '{}' && mv '{}' '{}'\nprintf '%s' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 5\n",
+                gc_pidtmp.display(),
+                gc_pidtmp.display(),
+                gc_pidfile.display(),
+                child_pidtmp.display(),
+                child_pidtmp.display(),
+                child_pidfile.display()
+            ),
+        );
+        let script_c = script.clone();
+        let child_pf = child_pidfile.clone();
+        let gc_pf = gc_pidfile.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let mut cmd = Command::new(&script_c);
+            let _ = tx.send(run_command_with_stdin_bounded(
+                &mut cmd,
+                Duration::from_secs(30),
+                1024,
+                "test_early_err",
+                |_stdin| {
+                    let _ = wait_for_pid(&gc_pf, Duration::from_secs(2));
+                    let _ = wait_for_pid(&child_pf, Duration::from_secs(2));
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "caller abort"))
+                },
+            ));
+        });
+        let received = rx.recv_timeout(Duration::from_secs(3));
+        let child_pid = std::fs::read_to_string(&child_pidfile).ok();
+        let gc_pid = std::fs::read_to_string(&gc_pidfile).ok();
+        if let Some(pid) = gc_pid.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            kill_pid(pid);
+        }
+        let res = match received {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                if let Some(pid) = child_pid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    kill_pid(pid);
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("early error hung waiting on child or descendant stderr");
+            }
+        };
+        let err = match res {
+            Ok(_) => panic!("early error must be propagated"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("caller abort"), "err={err}");
+        let pid = child_pid.expect("child pid recorded");
+        let pid = pid.trim();
+        let alive = pid_alive(pid);
+        if alive {
+            kill_pid(pid);
+        }
+        assert!(!alive, "child pid {pid} survived early writer error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stderr_bounded_child_drop_before_finish_kills_child_and_detaches_descendant() {
+        let dir = make_temp_dir("stdin-drop-guard");
+        let script = dir.join("spawn_gc.sh");
+        let child_pidfile = dir.join("child.pid");
+        let child_pidtmp = dir.join("child.pid.tmp");
+        let gc_pidfile = dir.join("gc.pid");
+        let gc_pidtmp = dir.join("gc.pid.tmp");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nsleep 5 </dev/null >/dev/null &\nprintf '%s' \"$!\" > '{}' && mv '{}' '{}'\nprintf '%s' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 5\n",
+                gc_pidtmp.display(),
+                gc_pidtmp.display(),
+                gc_pidfile.display(),
+                child_pidtmp.display(),
+                child_pidtmp.display(),
+                child_pidfile.display()
+            ),
+        );
+        let script_c = script.clone();
+        let child_pf = child_pidfile.clone();
+        let gc_pf = gc_pidfile.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let mut cmd = Command::new(&script_c);
+            let guard =
+                StderrBoundedChild::spawn(&mut cmd, Duration::from_secs(30), 1024, "test_drop")
+                    .expect("spawn guard");
+            let gc_pid = wait_for_pid(&gc_pf, Duration::from_secs(2));
+            let child_pid = wait_for_pid(&child_pf, Duration::from_secs(2));
+            drop(guard);
+            let _ = tx.send((child_pid, gc_pid));
+        });
+        let received = rx.recv_timeout(Duration::from_secs(3));
+        match received {
+            Ok((child_pid, gc_pid)) => {
+                let _ = handle.join();
+                kill_pid(&gc_pid);
+                let alive = pid_alive(&child_pid);
+                if alive {
+                    kill_pid(&child_pid);
+                }
+                assert!(!alive, "child pid {child_pid} survived guard drop");
+            }
+            Err(_) => {
+                if let Ok(pid) = std::fs::read_to_string(&gc_pidfile) {
+                    kill_pid(pid.trim());
+                }
+                if let Ok(pid) = std::fs::read_to_string(&child_pidfile) {
+                    kill_pid(pid.trim());
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("dropping StderrBoundedChild hung");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_stdin_bounded_broken_pipe_reports_bounded_stderr() {
+        let dir = make_temp_dir("stdin-broken-pipe");
+        let script = dir.join("fail_early.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\n(printf 'boom-early-exit\\n'; dd if=/dev/zero bs=4096 count=72 2>/dev/null) >&2\nexit 2\n",
+        );
+        let mut cmd = Command::new(&script);
+        let payload = vec![0x11u8; 300 * 1024];
+        let err = match run_command_with_stdin_bounded(
+            &mut cmd,
+            Duration::from_secs(5),
+            64,
+            "test_broken_pipe",
+            |stdin| stdin.write_all(&payload),
+        ) {
+            Ok(_) => panic!("early-exiting child must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "err={err}");
+        let msg = err.to_string();
+        assert!(msg.contains("boom-early-exit"), "msg={msg}");
+        assert!(msg.contains("[truncated]"), "msg={msg}");
+        assert!(msg.contains("Some(2)"), "msg={msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_stdin_bounded_unrelated_broken_pipe_kills_child_promptly() {
+        let dir = make_temp_dir("stdin-unrelated-epipe");
+        let script = dir.join("hang.sh");
+        let pidfile = dir.join("child.pid");
+        let pidtmp = dir.join("child.pid.tmp");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 5\n",
+                pidtmp.display(),
+                pidtmp.display(),
+                pidfile.display()
+            ),
+        );
+        let script_c = script.clone();
+        let pf = pidfile.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            let mut cmd = Command::new(&script_c);
+            let _ = tx.send(run_command_with_stdin_bounded(
+                &mut cmd,
+                Duration::from_secs(30),
+                1024,
+                "test_unrelated_epipe",
+                |_stdin| {
+                    let _ = wait_for_pid(&pf, Duration::from_secs(2));
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "upstream source broke",
+                    ))
+                },
+            ));
+        });
+        let res = match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+                    kill_pid(pid.trim());
+                }
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("unrelated BrokenPipe hung waiting on child");
+            }
+        };
+        let err = match res {
+            Ok(_) => panic!("unrelated BrokenPipe must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            err.to_string().contains("upstream source broke"),
+            "err={err}"
+        );
+        let pid = std::fs::read_to_string(&pidfile).expect("child pid");
+        assert!(!pid_alive(pid.trim()), "child pid {} survived", pid.trim());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

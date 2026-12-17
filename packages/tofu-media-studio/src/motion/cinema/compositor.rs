@@ -15,10 +15,11 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -42,6 +43,24 @@ use super::typography::{
     RgbaLayer,
 };
 use super::vfx::apply_vfx;
+use super::{
+    format_bounded_stderr, run_command_bounded, run_command_with_stdin_bounded,
+    MEDIA_PROBE_TIMEOUT, MEDIA_RENDER_TIMEOUT, PIPE_CAPTURE_MAX_BYTES,
+};
+
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 struct ShotArcModel {
     anchor: DetectedAnchor,
@@ -1065,6 +1084,22 @@ pub fn probe_av_qa(
     expected_duration_s: f64,
     audio_requested: bool,
 ) -> Value {
+    probe_av_qa_bounded(
+        ffprobe,
+        mp4_path,
+        expected_duration_s,
+        audio_requested,
+        MEDIA_PROBE_TIMEOUT,
+    )
+}
+
+fn probe_av_qa_bounded(
+    ffprobe: Option<&Path>,
+    mp4_path: &Path,
+    expected_duration_s: f64,
+    audio_requested: bool,
+    timeout: Duration,
+) -> Value {
     let file_bytes = std::fs::metadata(mp4_path).map(|m| m.len()).unwrap_or(0);
     let Some(probe_bin) = ffprobe else {
         return json!({
@@ -1075,31 +1110,58 @@ pub fn probe_av_qa(
             "note": "ffprobe unavailable; verified non-empty MP4 bytes only",
         });
     };
-    let Ok(out) = Command::new(probe_bin)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(mp4_path)
-        .output()
-    else {
-        return json!({
-            "ok": file_bytes > 0,
-            "probed": false,
-            "bytes": file_bytes,
-            "audio_requested": audio_requested,
-        });
+    let mut cmd = Command::new(probe_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(mp4_path)
+    .stdin(Stdio::null());
+    let out = match run_command_bounded(
+        &mut cmd,
+        timeout,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::probe_av_qa",
+    ) {
+        Ok(out) => out,
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            return json!({
+                "ok": false,
+                "probed": false,
+                "timed_out": true,
+                "bytes": file_bytes,
+                "audio_requested": audio_requested,
+                "error": err.to_string(),
+            });
+        }
+        Err(_) => {
+            return json!({
+                "ok": file_bytes > 0,
+                "probed": false,
+                "bytes": file_bytes,
+                "audio_requested": audio_requested,
+            });
+        }
     };
     if !out.status.success() {
         return json!({
             "ok": false,
             "probed": true,
             "bytes": file_bytes,
-            "error": String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            "error": format_bounded_stderr(&out.stderr, out.stderr_truncated),
+        });
+    }
+    if out.stdout_truncated {
+        return json!({
+            "ok": false,
+            "probed": true,
+            "bytes": file_bytes,
+            "error": format!("ffprobe JSON output exceeded {PIPE_CAPTURE_MAX_BYTES} byte limit"),
         });
     }
     let Ok(doc) = serde_json::from_slice::<Value>(&out.stdout) else {
@@ -1207,7 +1269,7 @@ pub fn render_cutlist_video_with_rasterizer(
     }
 
     let expected_duration_s = cutlist.total_frames() as f64 / cutlist.fps.max(1.0);
-    let mut temp_mix_wav: Option<std::path::PathBuf> = None;
+    let mut temp_mix_wav: Option<TempFileGuard> = None;
     let mut audio_qa: Option<Value> = None;
 
     let resolved_audio = if let Some(a) = cutlist
@@ -1233,6 +1295,7 @@ pub fn render_cutlist_video_with_rasterizer(
             .map(|p| resolve_rel(base_dir, p));
         if narr.is_some() || bgm.is_some() {
             let mix_path = out_mp4.with_extension("mix.tmp.wav");
+            temp_mix_wav = Some(TempFileGuard::new(mix_path.clone()));
             let mix_receipt = mix_narration_with_bgm(
                 narr.as_deref(),
                 bgm.as_deref(),
@@ -1244,7 +1307,6 @@ pub fn render_cutlist_video_with_rasterizer(
                 Some(ffmpeg),
             )?;
             audio_qa = mix_receipt.get("audio_qa").cloned();
-            temp_mix_wav = Some(mix_path.clone());
             Some(mix_path)
         } else {
             None
@@ -1317,69 +1379,65 @@ pub fn render_cutlist_video_with_rasterizer(
             "-map", "1:a:0", "-af", &af, "-t", &dur_arg, "-c:a", "aac", "-b:a", "192k",
         ]);
     }
-    cmd.arg(out_mp4)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("failed to open ffmpeg stdin pipe"))?;
+    cmd.arg(out_mp4);
 
     let mut sheet_tiles = Vec::with_capacity(cutlist.shots.len());
     let mut global_idx = 0usize;
     let mut prev_tail_frame: Option<RgbF32> = None;
 
-    for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
-        let lock_rec = shot
-            .plate_name
-            .as_deref()
-            .and_then(|name| locks.get(name))
-            .or_else(|| locks.get(&shot.id));
-        let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
-        let source = load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
-        let mid_local = shot.frames / 2;
-        for local_idx in 0..shot.frames {
-            let frame = render_single_shot_frame(
-                &source,
-                shot,
-                local_idx,
-                global_idx,
-                cutlist,
-                &arc_model,
-                lock_rec.is_some(),
-                &overlays,
-                &mut prev_tail_frame,
-            );
-            if sheet_out.is_some() && local_idx == mid_local {
-                sheet_tiles.push(annotate_sheet_tile(
-                    &frame,
-                    shot,
-                    shot_idx,
-                    global_idx,
-                    cutlist,
-                    &arc_model,
-                    lock_rec.is_some(),
-                ));
+    let output = run_command_with_stdin_bounded(
+        &mut cmd,
+        MEDIA_RENDER_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::render_cutlist_video",
+        |stdin| {
+            for (shot_idx, shot) in cutlist.shots.iter().enumerate() {
+                let lock_rec = shot
+                    .plate_name
+                    .as_deref()
+                    .and_then(|name| locks.get(name))
+                    .or_else(|| locks.get(&shot.id));
+                let arc_model = ShotArcModel::from_lock(lock_rec, cutlist, shot);
+                let source =
+                    load_shot_source(shot, base_dir, Some(ffmpeg), cutlist.width, cutlist.height)?;
+                let mid_local = shot.frames / 2;
+                for local_idx in 0..shot.frames {
+                    let frame = render_single_shot_frame(
+                        &source,
+                        shot,
+                        local_idx,
+                        global_idx,
+                        cutlist,
+                        &arc_model,
+                        lock_rec.is_some(),
+                        &overlays,
+                        &mut prev_tail_frame,
+                    );
+                    if sheet_out.is_some() && local_idx == mid_local {
+                        sheet_tiles.push(annotate_sheet_tile(
+                            &frame,
+                            shot,
+                            shot_idx,
+                            global_idx,
+                            cutlist,
+                            &arc_model,
+                            lock_rec.is_some(),
+                        ));
+                    }
+                    let raw = frame.to_raw_rgb24();
+                    stdin.write_all(&raw)?;
+                    global_idx += 1;
+                }
+                drop(source);
             }
-            let raw = frame.to_raw_rgb24();
-            stdin.write_all(&raw)?;
-            global_idx += 1;
-        }
-        drop(source);
-    }
-
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    if let Some(tmp) = temp_mix_wav {
-        let _ = std::fs::remove_file(tmp);
-    }
+            Ok(())
+        },
+    )?;
+    drop(temp_mix_wav.take());
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "ffmpeg cinema encode failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            format_bounded_stderr(&output.stderr, output.stderr_truncated)
         )));
     }
 
@@ -1456,7 +1514,7 @@ pub fn mux_av_video(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
 
-    let mut temp_mix: Option<std::path::PathBuf> = None;
+    let mut temp_mix: Option<TempFileGuard> = None;
     let mut audio_qa: Option<Value> = None;
 
     let effective_audio = if let Some(ap) = audio_path {
@@ -1466,6 +1524,7 @@ pub fn mux_av_video(
         Some(ap.to_path_buf())
     } else if narration_path.is_some() || bgm_path.is_some() {
         let mix_path = out_mp4.with_extension("mux_mix.tmp.wav");
+        temp_mix = Some(TempFileGuard::new(mix_path.clone()));
         let mix_receipt = mix_narration_with_bgm(
             narration_path,
             bgm_path,
@@ -1477,7 +1536,6 @@ pub fn mux_av_video(
             Some(ffmpeg),
         )?;
         audio_qa = mix_receipt.get("audio_qa").cloned();
-        temp_mix = Some(mix_path.clone());
         Some(mix_path)
     } else {
         None
@@ -1526,16 +1584,22 @@ pub fn mux_av_video(
     } else {
         cmd.args(["-map", "0:a?", "-c:a", "copy"]);
     }
-    cmd.args(["-movflags", "+faststart"]).arg(out_mp4);
+    cmd.args(["-movflags", "+faststart"])
+        .arg(out_mp4)
+        .stdin(Stdio::null());
 
-    let out = cmd.output()?;
-    if let Some(tmp) = temp_mix {
-        let _ = std::fs::remove_file(tmp);
-    }
+    let out = run_command_bounded(
+        &mut cmd,
+        MEDIA_RENDER_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::mux_av",
+    )?;
+    drop(temp_mix.take());
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "ffmpeg cinema_mux_av failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_bounded_stderr(&out.stderr, out.stderr_truncated)
         )));
     }
 
@@ -1719,49 +1783,48 @@ pub fn render_ab_comparison_video(
 
     let w = frames[0].width;
     let h = frames[0].height;
-    let mut child = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            &format!("{w}x{h}"),
-            "-r",
-            &format!("{fps:.6}"),
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(out_mp4)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        &format!("{w}x{h}"),
+        "-r",
+        &format!("{fps:.6}"),
+        "-i",
+        "pipe:0",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "18",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(out_mp4);
 
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("failed to open ffmpeg stdin"))?;
-    for f in &frames {
-        stdin.write_all(&f.to_raw_rgb24())?;
-    }
-    drop(stdin);
-    let out = child.wait_with_output()?;
+    let out = run_command_with_stdin_bounded(
+        &mut cmd,
+        MEDIA_RENDER_TIMEOUT,
+        PIPE_CAPTURE_MAX_BYTES,
+        "cinema::render_ab_comparison_video",
+        |stdin| {
+            for f in &frames {
+                stdin.write_all(&f.to_raw_rgb24())?;
+            }
+            Ok(())
+        },
+    )?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "ffmpeg comparison encode failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            format_bounded_stderr(&out.stderr, out.stderr_truncated)
         )));
     }
 
@@ -1932,5 +1995,371 @@ mod tests {
             assert_eq!(frame.get(1, 0)[1], if local < 2 { 1.0 } else { 0.0 });
             assert_eq!(frame.get(0, 1), [0.0; 3], "expired lower third");
         }
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_on_early_error_and_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-cinema-temp-file-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("scratch.tmp.wav");
+        let result: io::Result<()> = (|| {
+            let _guard = TempFileGuard::new(path.clone());
+            std::fs::write(&path, b"tmp")?;
+            assert!(path.exists());
+            Err(io::Error::other("early failure"))
+        })();
+        assert!(result.is_err());
+        assert!(
+            !path.exists(),
+            "TempFileGuard must remove file on early return"
+        );
+        // Dropping a guard for an already-absent file must be a harmless no-op.
+        drop(TempFileGuard::new(path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod bounded_exec_tests {
+    use super::*;
+    use crate::motion::cinema::bounded_command_tests::{make_temp_dir, write_script};
+    use std::time::Duration;
+
+    fn write_solid_png(path: &Path, width: u32, height: u32) {
+        let img = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+        img.save(path).expect("save png");
+    }
+
+    fn write_silent_wav(path: &Path, samples: u32) {
+        let data_bytes = samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        std::fs::write(path, wav).expect("write wav");
+    }
+
+    fn kill_pidfile(pidfile: &Path) {
+        if let Ok(raw) = std::fs::read_to_string(pidfile) {
+            let pid = raw.trim();
+            if !pid.is_empty() {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+        }
+    }
+
+    fn pidfile_alive(pidfile: &Path) -> Option<(String, bool)> {
+        let raw = std::fs::read_to_string(pidfile).ok()?;
+        let pid = raw.trim().to_string();
+        if pid.is_empty() {
+            return None;
+        }
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .is_ok_and(|s| s.success());
+        Some((pid, alive))
+    }
+
+    #[test]
+    fn probe_av_qa_times_out_hung_stub_ffprobe() {
+        let dir = make_temp_dir("compositor-probe-timeout");
+        let script = dir.join("ffprobe");
+        let pidfile = dir.join("probe.pid");
+        let mp4 = dir.join("sample.mp4");
+        std::fs::write(&mp4, b"mp4!").expect("write dummy mp4");
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
+                pidfile.display()
+            ),
+        );
+        let script_c = script.clone();
+        let mp4_c = mp4.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(probe_av_qa_bounded(
+                Some(&script_c),
+                &mp4_c,
+                1.0,
+                false,
+                Duration::from_millis(80),
+            ));
+        });
+        let val = match rx.recv_timeout(Duration::from_millis(1200)) {
+            Ok(val) => {
+                let _ = handle.join();
+                val
+            }
+            Err(_) => {
+                kill_pidfile(&pidfile);
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("probe_av_qa did not time out hung stub ffprobe promptly");
+            }
+        };
+        assert_eq!(val["ok"], json!(false), "val={val}");
+        assert_eq!(val["probed"], json!(false), "val={val}");
+        assert_eq!(val["timed_out"], json!(true), "val={val}");
+        if let Some((pid, alive)) = pidfile_alive(&pidfile) {
+            if alive {
+                kill_pidfile(&pidfile);
+            }
+            assert!(!alive, "hung ffprobe pid {pid} survived timeout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_cutlist_video_handles_simultaneous_stdin_and_stderr_without_deadlock() {
+        let dir = make_temp_dir("compositor-cutlist-deadlock");
+        let plate = dir.join("plate.png");
+        let script = dir.join("ffmpeg");
+        let pidfile = dir.join("ffmpeg.pid");
+        let lenfile = dir.join("stdin.len");
+        let out_mp4 = dir.join("out.mp4");
+        write_solid_png(&plate, 160, 160);
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\n(dd if=/dev/zero bs=4096 count=72 2>/dev/null) >&2\nwc -c > '{}'\nprintf 'fake' > '{}'\n",
+                pidfile.display(),
+                lenfile.display(),
+                out_mp4.display()
+            ),
+        );
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1,
+            "width": 160,
+            "height": 160,
+            "fps": 24.0,
+            "grade": {"enabled": false},
+            "shots": [{"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 4}]
+        }))
+        .expect("cutlist");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let script_c = script.clone();
+        let dir_c = dir.clone();
+        let out_c = out_mp4.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(render_cutlist_video(
+                &script_c,
+                &cutlist,
+                &BTreeMap::new(),
+                &dir_c,
+                &out_c,
+                None,
+                18,
+            ));
+        });
+        let res = match rx.recv_timeout(Duration::from_millis(4000)) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(_) => {
+                kill_pidfile(&pidfile);
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("render_cutlist_video deadlocked on simultaneous stdin and stderr");
+            }
+        };
+        if let Err(ref err) = res {
+            assert!(
+                err.to_string().contains("post-render av_qa failed"),
+                "unexpected render_cutlist_video error: {err}"
+            );
+        }
+        let received = std::fs::read_to_string(&lenfile)
+            .expect("stdin len file")
+            .trim()
+            .parse::<usize>()
+            .expect("parse stdin len");
+        assert_eq!(received, 160 * 160 * 3 * 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_cutlist_video_broken_pipe_includes_ffmpeg_stderr() {
+        let dir = make_temp_dir("compositor-cutlist-broken-pipe");
+        let plate = dir.join("plate.png");
+        let script = dir.join("ffmpeg");
+        let out_mp4 = dir.join("out.mp4");
+        write_solid_png(&plate, 160, 160);
+        write_script(
+            &script,
+            "#!/bin/sh\necho 'synthetic-codec-failure' >&2\nexit 1\n",
+        );
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1,
+            "width": 160,
+            "height": 160,
+            "fps": 24.0,
+            "grade": {"enabled": false},
+            "shots": [{"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 4}]
+        }))
+        .expect("cutlist");
+        let err = render_cutlist_video(
+            &script,
+            &cutlist,
+            &BTreeMap::new(),
+            &dir,
+            &out_mp4,
+            None,
+            18,
+        )
+        .expect_err("early-exiting ffmpeg must fail");
+        assert!(
+            err.to_string().contains("synthetic-codec-failure"),
+            "expected stderr in error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_cutlist_video_early_error_cleans_up_temp_mix_and_child() {
+        let dir = make_temp_dir("compositor-cutlist-early-err");
+        let plate = dir.join("plate.png");
+        let wav = dir.join("narr.wav");
+        let script = dir.join("ffmpeg");
+        let pidfile = dir.join("ffmpeg.pid");
+        let out_mp4 = dir.join("out.mp4");
+        let mix_path = out_mp4.with_extension("mix.tmp.wav");
+        write_solid_png(&plate, 2, 2);
+        write_silent_wav(&wav, 4800);
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$$\" > '{}'\nexec sleep 5\n",
+                pidfile.display()
+            ),
+        );
+        let cutlist: CinemaCutList = serde_json::from_value(json!({
+            "version": 1,
+            "width": 2,
+            "height": 2,
+            "fps": 24.0,
+            "grade": {"enabled": false},
+            "narration_path": "narr.wav",
+            "shots": [
+                {"id": "s1", "modality": "still", "source_path": "plate.png", "frames": 1},
+                {"id": "s2", "modality": "still", "source_path": "missing.png", "frames": 1}
+            ]
+        }))
+        .expect("cutlist");
+        let err = render_cutlist_video(
+            &script,
+            &cutlist,
+            &BTreeMap::new(),
+            &dir,
+            &out_mp4,
+            None,
+            18,
+        )
+        .expect_err("missing second shot must fail");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.contains("cannot open image")
+                || err_msg.contains("No such file")
+                || err_msg.contains("missing.png")
+                || err.kind() == io::ErrorKind::NotFound,
+            "unexpected error: {err}"
+        );
+        let mix_exists = mix_path.exists();
+        let child_status = pidfile_alive(&pidfile);
+        if matches!(child_status, Some((_, true))) {
+            kill_pidfile(&pidfile);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!mix_exists, "temp mix wav leaked on early error");
+        if let Some((pid, alive)) = child_status {
+            assert!(!alive, "ffmpeg child pid {pid} leaked on early error");
+        }
+    }
+
+    #[test]
+    fn mux_av_video_spawn_error_removes_temp_mix() {
+        let dir = make_temp_dir("compositor-mux-spawn-err");
+        let video = dir.join("in.mp4");
+        let wav = dir.join("narr.wav");
+        let out_mp4 = dir.join("out.mp4");
+        let mix_path = out_mp4.with_extension("mux_mix.tmp.wav");
+        let missing_ffmpeg = dir.join("no-such-ffmpeg");
+        std::fs::write(&video, b"mp4!").expect("write dummy video");
+        write_silent_wav(&wav, 4800);
+        let err = mux_av_video(
+            &missing_ffmpeg,
+            None,
+            &video,
+            None,
+            Some(&wav),
+            None,
+            -12.0,
+            -10.0,
+            None,
+            false,
+            &out_mp4,
+            &dir,
+        )
+        .expect_err("missing ffmpeg must fail");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "err={err}");
+        let mix_exists = mix_path.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!mix_exists, "mux temp mix wav leaked on spawn error");
+    }
+
+    #[test]
+    fn probe_av_qa_caps_oversized_stdout_and_stderr() {
+        let dir = make_temp_dir("compositor-probe-caps");
+        let mp4 = dir.join("sample.mp4");
+        std::fs::write(&mp4, b"mp4!").expect("write dummy mp4");
+
+        let big_stdout = dir.join("ffprobe-stdout");
+        write_script(
+            &big_stdout,
+            "#!/bin/sh\ndd if=/dev/zero bs=4096 count=140 2>/dev/null\n",
+        );
+        let out_val =
+            probe_av_qa_bounded(Some(&big_stdout), &mp4, 1.0, false, Duration::from_secs(5));
+        assert_eq!(out_val["ok"], json!(false), "out_val={out_val}");
+        assert!(
+            out_val["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("byte limit")),
+            "out_val={out_val}"
+        );
+
+        let big_stderr = dir.join("ffprobe-stderr");
+        write_script(
+            &big_stderr,
+            "#!/bin/sh\n(dd if=/dev/zero bs=4096 count=140 2>/dev/null) >&2\nexit 1\n",
+        );
+        let err_val =
+            probe_av_qa_bounded(Some(&big_stderr), &mp4, 1.0, false, Duration::from_secs(5));
+        assert_eq!(err_val["ok"], json!(false), "err_val={err_val}");
+        assert!(
+            err_val["error"]
+                .as_str()
+                .is_some_and(|msg| msg.ends_with("[truncated]")),
+            "err_val={err_val}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

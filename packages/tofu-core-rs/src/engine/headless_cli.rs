@@ -1270,6 +1270,45 @@ impl NdjsonEventSink {
         }
     }
 
+    // The engine can emit a display result before tool_complete. Only a
+    // terminal result may claim the call ID, and it often carries just status.
+    fn tool_end(&self, event: &Value) -> Option<Value> {
+        let is_error = event
+            .get("isError")
+            .or_else(|| event.get("is_error"))
+            .and_then(Value::as_bool)
+            .or_else(|| match event.get("status").and_then(Value::as_str) {
+                Some("error" | "rejected" | "aborted") => Some(true),
+                Some("done") => Some(false),
+                _ if event["type"] == "tool_result" => None,
+                _ => Some(false),
+            })?;
+        let call_id_val = event
+            .get("toolCallId")
+            .or_else(|| event.get("call_id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(cid) = call_id_val.as_str().filter(|s| !s.is_empty()) {
+            if let Ok(mut seen) = self.seen_tool_ends.lock() {
+                if !seen.insert(cid.to_owned()) {
+                    return None;
+                }
+            }
+        }
+        Some(json!({
+            "type": "tool_end",
+            "timestamp": utc_rfc3339_now(),
+            "tool": event
+                .get("toolName")
+                .or_else(|| event.get("tool"))
+                .or_else(|| event.get("name"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "call_id": call_id_val,
+            "is_error": is_error,
+        }))
+    }
+
     fn emit_line(&self, payload: &Value) {
         if let Ok(mut w) = self.out.lock() {
             let _ = serde_json::to_writer(&mut *w, payload);
@@ -1344,34 +1383,10 @@ impl EventSink for NdjsonEventSink {
                 "query": event.get("query").cloned().unwrap_or(Value::Null),
             }),
             "tool_end" | "tool_result" | "tool_complete" => {
-                let call_id_val = event
-                    .get("toolCallId")
-                    .or_else(|| event.get("call_id"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                if let Some(cid) = call_id_val.as_str().filter(|s| !s.is_empty()) {
-                    if let Ok(mut seen) = self.seen_tool_ends.lock() {
-                        if !seen.insert(cid.to_owned()) {
-                            return;
-                        }
-                    }
-                }
-                json!({
-                    "type": "tool_end",
-                    "timestamp": utc_rfc3339_now(),
-                    "tool": event
-                        .get("toolName")
-                        .or_else(|| event.get("tool"))
-                        .or_else(|| event.get("name"))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    "call_id": call_id_val,
-                    "is_error": event
-                        .get("isError")
-                        .or_else(|| event.get("is_error"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                })
+                let Some(end) = self.tool_end(event) else {
+                    return;
+                };
+                end
             }
             "round_usage" | "usage" => json!({
                 "type": "usage",
@@ -5820,6 +5835,31 @@ pub fn run_chat_cli_with_reader<R: BufRead>(
 #[cfg(test)]
 mod sandbox_and_timeout_cli_tests {
     use super::*;
+
+    #[test]
+    fn ndjson_tool_end_preserves_failure_before_duplicate_completion() {
+        for status in ["error", "rejected", "aborted", "done"] {
+            let sink = NdjsonEventSink::new();
+            let event = json!({"type":"tool_result", "toolCallId":"edit", "status":status});
+            let end = sink.tool_end(&event).unwrap();
+            assert_eq!(end["is_error"], status != "done");
+            let complete =
+                json!({"type":"tool_complete", "toolCallId":"edit", "isError":status!="done"});
+            assert!(sink.tool_end(&complete).is_none());
+        }
+        let sink = NdjsonEventSink::new();
+        assert!(sink
+            .tool_end(&json!({"type":"tool_result","toolCallId":"x"}))
+            .is_none());
+        let end = sink
+            .tool_end(&json!({"type":"tool_complete","toolCallId":"x","isError":true}))
+            .unwrap();
+        assert_eq!(end["is_error"], true);
+        let explicit = sink
+            .tool_end(&json!({"type":"tool_end","call_id":"y","status":"error","is_error":false}))
+            .unwrap();
+        assert_eq!(explicit["is_error"], false);
+    }
 
     #[test]
     fn tofu_run_rejects_invalid_sandbox_and_command_timeout_flags() {

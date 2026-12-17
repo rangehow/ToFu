@@ -85,12 +85,20 @@ export interface HitBox {
   data: Record<string, string>;
 }
 
+/** A single cached (or fallback full-sheet) sprite cell ready to blit at `(sx, sy)` and resolution `scale`. */
+export interface SheetCell {
+  source: CanvasImageSource;
+  sx: number;
+  sy: number;
+  scale: number;
+}
+
 /** `room`: the opacity of the room or pod the person sits in while it arrives or leaves in a floor-plan blend,
  * and the room's box to clip to while their pod fades (null: no clip). */
 export interface Drawn {
   actor: Actor;
   pose: Pose;
-  sheet: CanvasImageSource | null;
+  sheet: SheetCell | null;
   fade: number;
   room: { alpha: number; clip: Rect | null };
   /** Sideways jolt of someone with an exception (units). */
@@ -174,16 +182,20 @@ export function createSceneLayerStore() {
   const podLayers = new Map<string, HTMLCanvasElement>();
   const windowLayers = new Map<string, HTMLCanvasElement>();
   const sheetLayers = new Map<string, HTMLCanvasElement>();
+  const sheetCells = new Map<string, HTMLCanvasElement>();
   const roomPatterns = new Map<string, CanvasPattern | null>();
   let podGeneration = '';
   let windowGeneration = '';
   let sheetGeneration = '';
+  let sheetCellGeneration = '';
+  let cellScratch: HTMLCanvasElement | null = null;
   let roomPatternGeneration = '';
   let patterns: { key: string; planks: CanvasPattern | null } | null = null;
   let zoneCacheLayout: OfficeLayout | null = null;
   let zoneByKey = new Map<string, ZoneLayout>();
   let lightsCache: { key: string; lights: Light[] } = { key: '', lights: [] };
   const floorLayer: CachedLayer = { canvas: null, key: '', contentKey: '', pending: '', scale: 0, hits: 0, builds: 0, direct: 0 };
+  const furnitureLayer: CachedLayer = { canvas: null, key: '', contentKey: '', pending: '', scale: 0, hits: 0, builds: 0, direct: 0 };
   const lightLayer: CachedLayer = { canvas: null, key: '', contentKey: '', pending: '', scale: 0, hits: 0, builds: 0, direct: 0 };
 
   function zonesMap(layout: OfficeLayout): ReadonlyMap<string, ZoneLayout> {
@@ -246,9 +258,22 @@ export function createSceneLayerStore() {
    * (1:1 device pixels, true throughout steady state and panning up to ART_SCALE), copies only the visible
    * viewport sub-rectangle under identity transform at integer pixel offsets — zero resampling and zero
    * bicubic overhead. When zoomed past ART_SCALE or mid-zoom, blits with fast bilinear smoothing. */
-  function blitWorldLayer(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, layout: OfficeLayout, layerScale: number) {
+  function blitWorldLayer(
+    ctx: CanvasRenderingContext2D,
+    canvas: HTMLCanvasElement,
+    layout: OfficeLayout,
+    layerScale: number,
+    alpha = 1,
+    fillBackdrop = true,
+  ) {
     const m = ctx.getTransform();
-    ctx.globalAlpha = 1;
+    if (fillBackdrop && alpha < 1) {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+      ctx.restore();
+    }
+    ctx.globalAlpha = alpha;
     if (Math.abs(m.a - layerScale) < 1e-3 && Math.abs(m.d - layerScale) < 1e-3 && m.b === 0 && m.c === 0) {
       const dx = Math.max(0, Math.round(m.e));
       const dy = Math.max(0, Math.round(m.f));
@@ -258,33 +283,66 @@ export function createSceneLayerStore() {
       const ch = Math.min(canvas.height - sy, ctx.canvas.height - dy);
       if (cw > 0 && ch > 0) {
         ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (dx > 0 || dy > 0 || dx + cw < ctx.canvas.width || dy + ch < ctx.canvas.height) {
+        if (fillBackdrop && alpha >= 1 && (dx > 0 || dy > 0 || dx + cw < ctx.canvas.width || dy + ch < ctx.canvas.height)) {
           ctx.fillStyle = '#1c140e';
           ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
         }
         ctx.drawImage(canvas, sx, sy, cw, ch, dx, dy, cw, ch);
         ctx.setTransform(m);
       }
+      ctx.globalAlpha = 1;
       return;
     }
     const prevQuality = ctx.imageSmoothingQuality;
     ctx.imageSmoothingQuality = 'low';
-    ctx.drawImage(canvas, 0, 0, layout.width, layout.height);
+    if (m.b === 0 && m.c === 0 && m.a > 0 && m.d > 0) {
+      const vx0 = Math.max(0, -m.e / m.a);
+      const vy0 = Math.max(0, -m.f / m.d);
+      const vx1 = Math.min(layout.width, (ctx.canvas.width - m.e) / m.a);
+      const vy1 = Math.min(layout.height, (ctx.canvas.height - m.f) / m.d);
+      if (vx1 > vx0 && vy1 > vy0) {
+        if (fillBackdrop && alpha >= 1 && (m.e > 0 || m.f > 0 || m.e + layout.width * m.a < ctx.canvas.width || m.f + layout.height * m.d < ctx.canvas.height)) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.fillStyle = '#1c140e';
+          ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+          ctx.setTransform(m);
+        }
+        const sx = Math.min(canvas.width, Math.max(0, vx0 * layerScale));
+        const sy = Math.min(canvas.height, Math.max(0, vy0 * layerScale));
+        const sw = Math.min(canvas.width - sx, (vx1 - vx0) * layerScale);
+        const sh = Math.min(canvas.height - sy, (vy1 - vy0) * layerScale);
+        if (sw > 0 && sh > 0) ctx.drawImage(canvas, sx, sy, sw, sh, vx0, vy0, sw / layerScale, sh / layerScale);
+      }
+    } else {
+      ctx.drawImage(canvas, 0, 0, layout.width, layout.height);
+    }
     ctx.imageSmoothingQuality = prevQuality;
+    ctx.globalAlpha = 1;
   }
 
-  /** Draws the static floor into a world-space offscreen layer rasterized at exact viewport density
-   * (`Math.min(devicePerUnit, ART_SCALE)`), making it BOTH 100% pan-invariant AND a 1:1 zero-resample pixel copy
-   * on steady and panned frames. While zooming across scales, immediately blits the cached mip with fast bilinear
-   * filtering and upgrades once the zoom settles for one frame. Empty `contentKey` draws directly. */
-  function drawFloorCached(
+  function resetCachedLayer(slot: CachedLayer): void {
+    if (!slot.canvas) return;
+    releaseCanvas(slot.canvas);
+    slot.canvas = null;
+    slot.key = slot.contentKey = slot.pending = '';
+    slot.scale = 0;
+  }
+
+  /** Draws a world-space offscreen layer rasterized once on the shared power-of-two mip grid (`layerLevel`,
+   * matching `podLayer`, `windowLayer`, `planks`, `roomPattern`, and `sheetCell` 1:1 so continuous zoom steps
+   * within a mip level never rebuild the floor or trigger non-integer bicubic resampling). While crossing into
+   * a new mip level, immediately blits the cached mip with fast bilinear filtering and upgrades once settled
+   * for one frame. Empty `contentKey` draws directly. */
+  function drawCachedLayer(
+    slot: CachedLayer,
     ctx: CanvasRenderingContext2D,
     layout: OfficeLayout,
     contentKey: string,
     devicePerUnit: number,
     paint: (target: CanvasRenderingContext2D) => void,
+    alpha = 1,
+    fillBackdrop = true,
   ) {
-    const slot = floorLayer;
     if (!contentKey) {
       slot.pending = '';
       slot.direct += 1;
@@ -295,7 +353,7 @@ export function createSceneLayerStore() {
       MAX_LAYER_DIMENSION / Math.max(1, layout.width),
       MAX_LAYER_DIMENSION / Math.max(1, layout.height),
     );
-    const rasterScale = Math.min(devicePerUnit, ART_SCALE, maxScaleForExtent);
+    const rasterScale = Math.min(layerLevel(devicePerUnit), maxScaleForExtent);
     if (!Number.isFinite(rasterScale) || rasterScale <= 0) {
       slot.direct += 1;
       paint(ctx);
@@ -306,14 +364,14 @@ export function createSceneLayerStore() {
     if (slot.canvas && slot.key === fullKey) {
       slot.pending = fullKey;
       slot.hits += 1;
-      blitWorldLayer(ctx, slot.canvas, layout, slot.scale);
+      blitWorldLayer(ctx, slot.canvas, layout, slot.scale, alpha, fillBackdrop);
       return;
     }
     // Same floor content while actively zooming: reuse existing cached layer for one frame (zero zoom stutter).
     if (slot.canvas && slot.contentKey === contentKey && slot.pending !== fullKey) {
       slot.pending = fullKey;
       slot.hits += 1;
-      blitWorldLayer(ctx, slot.canvas, layout, slot.scale);
+      blitWorldLayer(ctx, slot.canvas, layout, slot.scale, alpha, fillBackdrop);
       return;
     }
     const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.ceil(layout.width * rasterScale)));
@@ -334,14 +392,14 @@ export function createSceneLayerStore() {
     target.clearRect(0, 0, width, height);
     target.setTransform(rasterScale, 0, 0, rasterScale, 0, 0);
     target.imageSmoothingEnabled = true;
-    target.imageSmoothingQuality = 'high';
+    target.imageSmoothingQuality = rasterScale === ART_SCALE ? 'low' : 'medium';
     paint(target);
     slot.key = fullKey;
     slot.contentKey = contentKey;
     slot.pending = fullKey;
     slot.scale = rasterScale;
     slot.builds += 1;
-    blitWorldLayer(ctx, canvas, layout, rasterScale);
+    blitWorldLayer(ctx, canvas, layout, rasterScale, alpha, fillBackdrop);
   }
 
   /** Draws the time-of-day atmospheric grade directly using cached gradients & pre-baked lamp glow sprites
@@ -372,7 +430,7 @@ export function createSceneLayerStore() {
       releaseCanvasMap(podLayers);
       podGeneration = gen;
     }
-    const zone = layout.zones.find(each => each.key === zoneKey);
+    const zone = zonesMap(layout).get(zoneKey);
     const pod = zone?.pods[index];
     if (!zone || !pod) return null;
     const key = `${gen}|${zoneKey}|${index}`;
@@ -384,7 +442,7 @@ export function createSceneLayerStore() {
     const ctx = layer.getContext('2d');
     if (!ctx) { releaseCanvas(layer); return null; }
     ctx.scale(level, level);
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = level === ART_SCALE ? 'low' : 'medium';
     const perPod = SEATS_PER_POD;
     const seats = zone.seats.slice(index * perPod, (index + 1) * perPod);
     const seed = stableHash(zoneKey);
@@ -415,14 +473,44 @@ export function createSceneLayerStore() {
     return layer;
   }
 
+  function paintStickerOutline(
+    ctx: CanvasRenderingContext2D,
+    source: CanvasImageSource,
+    width: number,
+    height: number,
+    scale: number,
+    isDark: boolean,
+    crop?: { sx: number; sy: number; sw: number; sh: number },
+  ): void {
+    const edge = 1.15 * scale;
+    if (crop) {
+      const { sx, sy, sw, sh } = crop;
+      for (let k = 0; k < 8; k += 1) {
+        ctx.drawImage(source, sx, sy, sw, sh, Math.cos((k * Math.PI) / 4) * edge, Math.sin((k * Math.PI) / 4) * edge, width, height);
+      }
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.fillStyle = isDark ? '#f1e2c6' : '#fffaf0';
+      ctx.fillRect(0, 0, width, height);
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
+      return;
+    }
+    for (let k = 0; k < 8; k += 1) {
+      ctx.drawImage(source, Math.cos((k * Math.PI) / 4) * edge, Math.sin((k * Math.PI) / 4) * edge);
+    }
+    ctx.globalCompositeOperation = 'source-in';
+    ctx.fillStyle = isDark ? '#f1e2c6' : '#fffaf0';
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(source, 0, 0);
+  }
+
   /** A sheet at the pod layers' resolution (`level`, at most the art's own), painted once per sheet and level like a
-   * mip level, so each person is drawn from it at about one to one: resampling the full-resolution sheet for every
-   * person on every frame costs more than the rest of the frame together (a software-rasterized canvas stalls for
-   * whole frames). The layer also gives every figure its die-cut sticker edge, a cream outline that separates people
-   * from any floor in either theme. */
+   * mip level. Skips the intermediate downsample pass completely when `scale === own`. The layer also gives every
+   * figure its die-cut sticker edge, a cream outline that separates people from any floor in either theme. */
   function sheetLayer(url: string, sheet: CanvasImageSource & { width: number; height: number }, level: number): CanvasImageSource {
-    const themeTag = url.includes('.dark.') ? 'dark' : 'light';
-    const gen = `${themeTag}|${level}`;
+    const isDark = url.includes('.dark.');
+    const gen = `${isDark ? 'dark' : 'light'}|${level}`;
     if (sheetGeneration !== gen) {
       releaseCanvasMap(sheetLayers);
       sheetGeneration = gen;
@@ -434,25 +522,148 @@ export function createSceneLayerStore() {
     if (layer) return layer;
     const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(CELL.w * CELL.columns * scale)));
     const height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(sheet.height * scale / own)));
-    const plain = document.createElement('canvas');
-    plain.width = width; plain.height = height;
-    const plainCtx = plain.getContext('2d');
     layer = document.createElement('canvas');
     layer.width = width; layer.height = height;
     const ctx = layer.getContext('2d');
-    if (!ctx || !plainCtx) { releaseCanvas(plain); releaseCanvas(layer); return sheet; }
+    if (!ctx) { releaseCanvas(layer); return sheet; }
+    const needsResample = scale !== own || width !== sheet.width || height !== sheet.height;
+    if (!needsResample) {
+      paintStickerOutline(ctx, sheet, width, height, scale, isDark);
+      sheetLayers.set(key, layer);
+      return layer;
+    }
+    const plain = document.createElement('canvas');
+    plain.width = width; plain.height = height;
+    const plainCtx = plain.getContext('2d');
+    if (!plainCtx) { releaseCanvas(plain); releaseCanvas(layer); return sheet; }
     plainCtx.imageSmoothingQuality = 'high';
     plainCtx.drawImage(sheet, 0, 0, width, height);
-    const edge = 1.15 * scale;
-    for (let k = 0; k < 8; k += 1) ctx.drawImage(plain, Math.cos((k * Math.PI) / 4) * edge, Math.sin((k * Math.PI) / 4) * edge);
-    ctx.globalCompositeOperation = 'source-in';
-    ctx.fillStyle = url.includes('.dark.') ? '#f1e2c6' : '#fffaf0';
-    ctx.fillRect(0, 0, width, height);
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.drawImage(plain, 0, 0);
+    paintStickerOutline(ctx, plain, width, height, scale, isDark);
     releaseCanvas(plain);
     sheetLayers.set(key, layer);
     return layer;
+  }
+
+  /** Lazily resamples and outlines only the single `(column, row)` sprite cell being drawn instead of all 60 cells
+   * of a 15-row sheet, cutting reveal and zoom-crossing outline work by ~30-60x while reusing one scratch canvas. */
+  function sheetCell(
+    url: string,
+    sheet: CanvasImageSource & { width: number; height: number },
+    level: number,
+    column: number,
+    row: number,
+    look?: WorldTheme,
+  ): SheetCell {
+    const isDark = url.includes('.dark.');
+    const gen = `${look ?? (isDark ? 'dark' : 'light')}|${level}`;
+    if (sheetCellGeneration !== gen) {
+      releaseCanvasMap(sheetCells);
+      sheetCellGeneration = gen;
+    }
+    const own = sheet.width / (CELL.w * CELL.columns);
+    const scale = Math.min(level, own);
+    const srcW = CELL.w * own;
+    const srcH = CELL.h * own;
+    const srcX = column * srcW;
+    const srcY = row * srcH;
+    const width = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(CELL.w * scale)));
+    const height = Math.min(MAX_LAYER_DIMENSION, Math.max(1, Math.round(CELL.h * scale)));
+    const actualScale = width / CELL.w;
+    const key = `${url}|${scale}|${row}|${column}`;
+    let layer = sheetCells.get(key);
+    if (layer) return { source: layer, sx: 0, sy: 0, scale: actualScale };
+    layer = document.createElement('canvas');
+    layer.width = width; layer.height = height;
+    const ctx = layer.getContext('2d');
+    if (!ctx) { releaseCanvas(layer); return { source: sheet, sx: srcX, sy: srcY, scale: own }; }
+    const needsResample = scale !== own || width !== srcW || height !== srcH;
+    if (!needsResample) {
+      paintStickerOutline(ctx, sheet, width, height, scale, isDark, { sx: srcX, sy: srcY, sw: srcW, sh: srcH });
+      sheetCells.set(key, layer);
+      return { source: layer, sx: 0, sy: 0, scale: actualScale };
+    }
+    if (!cellScratch) cellScratch = document.createElement('canvas');
+    if (cellScratch.width !== width || cellScratch.height !== height) {
+      cellScratch.width = width;
+      cellScratch.height = height;
+    }
+    const plainCtx = cellScratch.getContext('2d');
+    if (!plainCtx) { releaseCanvas(layer); return { source: sheet, sx: srcX, sy: srcY, scale: own }; }
+    plainCtx.clearRect(0, 0, width, height);
+    plainCtx.imageSmoothingEnabled = true;
+    plainCtx.imageSmoothingQuality = 'high';
+    plainCtx.drawImage(sheet, srcX, srcY, srcW, srcH, 0, 0, width, height);
+    paintStickerOutline(ctx, cellScratch, width, height, scale, isDark);
+    sheetCells.set(key, layer);
+    return { source: layer, sx: 0, sy: 0, scale: actualScale };
+  }
+
+  function paintFloorWindows(
+    ctx: CanvasRenderingContext2D,
+    layout: OfficeLayout,
+    atlas: Atlas,
+    look: WorldTheme,
+    level: number,
+    hour: number,
+    alpha: number,
+  ): void {
+    const glass = PROPS.window.slots?.glass ?? [0, 0, 196, 44];
+    const windows = windowSlots(layout.width, glass);
+    ctx.globalAlpha = alpha;
+    windows.forEach((pane, index) => {
+      const layer = windowLayer(atlas, look, index, hour, level);
+      const prop = PROPS.window;
+      if (layer) ctx.drawImage(layer, pane.x - prop.anchor[0] - glass[0], pane.y - prop.anchor[1] - glass[1], prop.size[0], prop.size[1]);
+    });
+  }
+
+  function paintFloorPropsAndPods(
+    ctx: CanvasRenderingContext2D,
+    layout: OfficeLayout,
+    blend: Blend,
+    atlas: Atlas,
+    look: WorldTheme,
+    level: number,
+    teams: ReadonlyMap<string, Team>,
+    alpha: number,
+  ): void {
+    const palette = PALETTE[look];
+    const zoneAlpha = (key: string) => blend.zoneAlpha.get(key) ?? 1;
+    ctx.globalAlpha = alpha;
+    const routers = new Set([...teams.values()].filter(team => team.kind === 'router').map(team => team.key));
+    drawFurniture(ctx, atlas, layout, routers, zoneAlpha, key => blend.decorAlpha.get(key) ?? 1, blend.watchdogAlpha);
+    for (const zone of layout.zones) {
+      zone.pods.forEach((pod, index) => {
+        const layer = podLayer(atlas, look, zone.key, index, level, layout);
+        // A soft shadow the pod casts away from the window wall, so the desks stand on the floor.
+        ctx.globalAlpha = alpha * zoneAlpha(zone.key) * (blend.podAlpha.get(`${zone.key}:${index}`) ?? 1);
+        ctx.fillStyle = `rgba(${palette.shade}, ${palette.daylight ? 0.045 : 0.1})`;
+        for (const grow of [10, 6, 2]) { rr(ctx, pod.x + 6 - grow, pod.y + 26 - grow / 2, pod.w - 12 + grow * 2, pod.h - 40 + grow * 1.5, 14); ctx.fill(); }
+        if (!layer) return;
+        const fading = blend.podAlpha.get(`${zone.key}:${index}`);
+        ctx.globalAlpha = alpha * zoneAlpha(zone.key) * (fading ?? 1);
+        // A pod arriving or leaving in a room that is still growing or shrinking stays inside the room.
+        drawInside(ctx, layer, 0, 0, layer.width, layer.height, pod.x - POD_BLEED, pod.y - POD_BLEED, pod.w + POD_BLEED * 2,
+          pod.h + POD_BLEED * 2, fading === undefined ? null : zone);
+      });
+    }
+  }
+
+  /** Atlas-only windows, furniture, and pods; baked into a transient layer while `furniture` fades from 0 to 1. */
+  function paintFloorFurniture(
+    ctx: CanvasRenderingContext2D,
+    layout: OfficeLayout,
+    blend: Blend,
+    atlas: Atlas,
+    look: WorldTheme,
+    level: number,
+    hour: number,
+    teams: ReadonlyMap<string, Team>,
+    alpha = 1,
+  ): void {
+    paintFloorWindows(ctx, layout, atlas, look, level, hour, alpha);
+    paintFloorPropsAndPods(ctx, layout, blend, atlas, look, level, teams, alpha);
+    ctx.globalAlpha = 1;
   }
 
   /** Everything under the people that only a new floor plan, look, hour or zoom level changes. */
@@ -471,19 +682,10 @@ export function createSceneLayerStore() {
     const palette = PALETTE[look];
     const zoneAlpha = (key: string) => blend.zoneAlpha.get(key) ?? 1;
     const { planks } = prepare(ctx, level, look);
-    const glass = PROPS.window.slots?.glass ?? [0, 0, 196, 44];
-    const windows = windowSlots(layout.width, glass);
     ctx.globalAlpha = reveal;
     drawFloor(ctx, layout, planks, palette);
     drawWall(ctx, layout, palette);
-    if (atlas) {
-      ctx.globalAlpha = reveal * furniture;
-      windows.forEach((pane, index) => {
-        const layer = windowLayer(atlas, look, index, hour, level);
-        const prop = PROPS.window;
-        if (layer) ctx.drawImage(layer, pane.x - prop.anchor[0] - glass[0], pane.y - prop.anchor[1] - glass[1], prop.size[0], prop.size[1]);
-      });
-    }
+    if (atlas && furniture > 0) paintFloorWindows(ctx, layout, atlas, look, level, hour, reveal * furniture);
     for (const zone of layout.zones) {
       ctx.globalAlpha = reveal * zoneAlpha(zone.key);
       const color = teams.get(zone.key)?.color || '#8f7ae6';
@@ -492,27 +694,7 @@ export function createSceneLayerStore() {
     }
     ctx.globalAlpha = reveal;
     drawCommons(ctx, atlas, layout, palette, key => blend.decorAlpha.get(key) ?? 1);
-
-    if (atlas) {
-      ctx.globalAlpha = reveal * furniture;
-      const routers = new Set([...teams.values()].filter(team => team.kind === 'router').map(team => team.key));
-      drawFurniture(ctx, atlas, layout, routers, zoneAlpha, key => blend.decorAlpha.get(key) ?? 1, blend.watchdogAlpha);
-      for (const zone of layout.zones) {
-        zone.pods.forEach((pod, index) => {
-          const layer = podLayer(atlas, look, zone.key, index, level, layout);
-          // A soft shadow the pod casts away from the window wall, so the desks stand on the floor.
-          ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key) * (blend.podAlpha.get(`${zone.key}:${index}`) ?? 1);
-          ctx.fillStyle = `rgba(${palette.shade}, ${palette.daylight ? 0.045 : 0.1})`;
-          for (const grow of [10, 6, 2]) { rr(ctx, pod.x + 6 - grow, pod.y + 26 - grow / 2, pod.w - 12 + grow * 2, pod.h - 40 + grow * 1.5, 14); ctx.fill(); }
-          if (!layer) return;
-          const fading = blend.podAlpha.get(`${zone.key}:${index}`);
-          ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key) * (fading ?? 1);
-          // A pod arriving or leaving in a room that is still growing or shrinking stays inside the room.
-          drawInside(ctx, layer, 0, 0, layer.width, layer.height, pod.x - POD_BLEED, pod.y - POD_BLEED, pod.w + POD_BLEED * 2,
-            pod.h + POD_BLEED * 2, fading === undefined ? null : zone);
-        });
-      }
-    }
+    if (atlas && furniture > 0) paintFloorPropsAndPods(ctx, layout, blend, atlas, look, level, teams, reveal * furniture);
     ctx.globalAlpha = 1;
   }
 
@@ -525,31 +707,49 @@ export function createSceneLayerStore() {
       contentKey: string,
       devicePerUnit: number,
       paint: (target: CanvasRenderingContext2D) => void,
+      alpha = 1,
     ) {
-      drawFloorCached(ctx, layout, contentKey, devicePerUnit, paint);
+      drawCachedLayer(floorLayer, ctx, layout, contentKey, devicePerUnit, paint, alpha, true);
+    },
+    drawFurnitureLayer(
+      ctx: CanvasRenderingContext2D,
+      layout: OfficeLayout,
+      contentKey: string,
+      devicePerUnit: number,
+      paint: (target: CanvasRenderingContext2D) => void,
+      alpha = 1,
+    ) {
+      drawCachedLayer(furnitureLayer, ctx, layout, contentKey, devicePerUnit, paint, alpha, false);
+    },
+    releaseFurnitureLayer() {
+      resetCachedLayer(furnitureLayer);
     },
     drawGradeLayer,
     sheetLayer,
+    sheetCell,
     paintFloor,
+    paintFloorFurniture,
     layerCounts() {
       const counts = (slot: CachedLayer) => ({ hits: slot.hits, builds: slot.builds, direct: slot.direct });
-      return { floor: counts(floorLayer), light: counts(lightLayer) };
+      return { floor: counts(floorLayer), furniture: counts(furnitureLayer), light: counts(lightLayer) };
     },
     clear() {
       releaseCanvasMap(podLayers);
       releaseCanvasMap(windowLayers);
       releaseCanvasMap(sheetLayers);
+      releaseCanvasMap(sheetCells);
+      releaseCanvas(cellScratch);
+      cellScratch = null;
       roomPatterns.clear();
-      podGeneration = windowGeneration = sheetGeneration = roomPatternGeneration = '';
+      podGeneration = windowGeneration = sheetGeneration = sheetCellGeneration = roomPatternGeneration = '';
       patterns = null;
       zoneByKey.clear();
       zoneCacheLayout = null;
       lightsCache = { key: '', lights: [] };
-      releaseCanvas(floorLayer.canvas);
+      resetCachedLayer(floorLayer);
+      resetCachedLayer(furnitureLayer);
       releaseCanvas(lightLayer.canvas);
-      floorLayer.canvas = lightLayer.canvas = null;
-      floorLayer.key = floorLayer.contentKey = floorLayer.pending = '';
-      floorLayer.scale = 0;
+      lightLayer.canvas = null;
       lightLayer.key = lightLayer.contentKey = lightLayer.pending = '';
       lightLayer.scale = 0;
     },

@@ -1,4 +1,5 @@
 /** Demand-loaded compaction snapshot drawer presentation entry. */
+import '../styles/application/17-compaction-drawer.css';
 import { featureRegistry } from '../feature-registry';
 import { compactionPresentation } from './compaction-snapshot';
 import '../runtime/compaction-viewer-presenters.generated.js';

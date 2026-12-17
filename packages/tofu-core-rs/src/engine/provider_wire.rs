@@ -1047,6 +1047,17 @@ pub enum TransportFailure {
     Internal(String),
 }
 
+impl TransportFailure {
+    // Only pre-dispatch failures may enter the provider's connection retry
+    // loop. Like the native reqwest adapter, surface ambiguous delivery as a
+    // terminal error so session recovery cannot silently submit the POST again.
+    fn delivery_unknown(detail: String) -> Self {
+        Self::Internal(format!(
+            "Provider request delivery is unknown. Automatic replay stopped. {detail}"
+        ))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransportResponse {
     /// None means no response headers arrived.
@@ -2666,7 +2677,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
         return Err(if cancel.is_cancelled() {
             TransportFailure::Cancelled
         } else {
-            TransportFailure::Dropped(format!("request write failed: {err}"))
+            TransportFailure::delivery_unknown(format!("request write failed: {err}"))
         });
     }
     let mut reader = BufReader::new(stream);
@@ -2676,7 +2687,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
             } else {
-                TransportFailure::Dropped(format!("response head failed: {err}"))
+                TransportFailure::delivery_unknown(format!("response head failed: {err}"))
             });
         }
     };
@@ -4571,7 +4582,7 @@ impl HttpStreamingTransport {
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
             } else {
-                TransportFailure::Dropped(format!("request write failed: {err}"))
+                TransportFailure::delivery_unknown(format!("request write failed: {err}"))
             });
         }
         let mut reader = BufReader::new(stream);
@@ -4581,7 +4592,7 @@ impl HttpStreamingTransport {
                 return Err(if cancel.is_cancelled() {
                     TransportFailure::Cancelled
                 } else {
-                    TransportFailure::Dropped(format!("response head failed: {err}"))
+                    TransportFailure::delivery_unknown(format!("response head failed: {err}"))
                 });
             }
         };
@@ -4636,7 +4647,7 @@ impl HttpStreamingTransport {
                             }
                             Err(H2SendError::Cancelled) => return Err(TransportFailure::Cancelled),
                             Err(H2SendError::Dropped(detail)) => {
-                                return Err(TransportFailure::Dropped(detail));
+                                return Err(TransportFailure::delivery_unknown(detail));
                             }
                             Err(H2SendError::Internal(detail)) => {
                                 return Err(TransportFailure::Internal(detail));
@@ -4661,7 +4672,7 @@ impl HttpStreamingTransport {
                                         return Err(TransportFailure::Cancelled);
                                     }
                                     Err(H2SendError::Dropped(detail)) => {
-                                        return Err(TransportFailure::Dropped(detail));
+                                        return Err(TransportFailure::delivery_unknown(detail));
                                     }
                                     Err(H2SendError::Internal(detail)) => {
                                         return Err(TransportFailure::Internal(detail));
@@ -4996,7 +5007,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                 }
                                 Err(H2SendError::Dropped(detail)) => {
                                     report(Some("midstream"));
-                                    return Err(TransportFailure::Dropped(detail));
+                                    return Err(TransportFailure::delivery_unknown(detail));
                                 }
                                 Err(H2SendError::Internal(detail)) => {
                                     return Err(TransportFailure::Internal(detail));
@@ -5031,7 +5042,7 @@ impl StreamingTransportPort for HttpStreamingTransport {
                                         }
                                         Err(H2SendError::Dropped(detail)) => {
                                             report(Some("midstream"));
-                                            return Err(TransportFailure::Dropped(detail));
+                                            return Err(TransportFailure::delivery_unknown(detail));
                                         }
                                         Err(H2SendError::Internal(detail)) => {
                                             return Err(TransportFailure::Internal(detail));
@@ -8170,8 +8181,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             return (ProviderOutcome::Internal { detail }, total_attempts);
                         }
                         Err(TransportFailure::Dropped(detail)) => {
-                            // Zero response headers arrived and zero deltas emitted:
-                            // safe to fail over / retry within bounded budget.
+                            // Connection setup failed before dispatch. Post-write
+                            // failures are terminal even if no headers arrived.
                             if let Some(ref cb) = self.circuit_breaker {
                                 cb.record_transient_failure(&ep_key);
                             }

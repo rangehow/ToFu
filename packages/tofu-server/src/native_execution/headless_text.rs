@@ -514,9 +514,13 @@ impl NativeExecution {
                     })?,
                 }
             } else {
-                if self.compaction_storage.as_ref().is_some_and(|(storage, _)| {
-                    u64::try_from(owner_user_id).ok() != Some(storage.owner_id())
-                }) {
+                if self
+                    .compaction_storage
+                    .as_ref()
+                    .is_some_and(|(storage, _)| {
+                        u64::try_from(owner_user_id).ok() != Some(storage.owner_id())
+                    })
+                {
                     return Err(TaskExecutionFailure::new(
                         StatusCode::FORBIDDEN,
                         "headless_text_network_owner_mismatch",

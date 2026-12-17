@@ -1747,6 +1747,48 @@ fn http_streaming_transport_sends_basic_proxy_authorization_over_authenticated_p
 }
 
 #[test]
+fn provider_does_not_repeat_an_accepted_post_after_a_lost_reply() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        let body = read_http_post_request(&mut stream);
+        assert_eq!(body["model"], "gpt-4.1");
+    });
+    let target = WireEndpointTarget {
+        wire_model_id: "gpt-4.1".into(),
+        base_url,
+        api_key: "scratch-key".into(),
+        protocol: Protocol::OpenAi,
+        max_tokens: 64,
+        ..WireEndpointTarget::default()
+    };
+    let provider = ResilientStreamingProvider {
+        routes: std::collections::HashMap::from([("gpt-4.1".into(), vec![target])]),
+        transport: HttpStreamingTransport::new().unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: String::new(),
+        working_dir: String::new(),
+        trace_id: "lost-reply".into(),
+        sleep_fn: Some(std::sync::Arc::new(|_, _| true)),
+        circuit_breaker: None,
+        wire_extras: None,
+        oauth_manager: None,
+    };
+    let (outcome, attempts) =
+        provider.stream_with_stats(&request(), &mut |_| {}, &CancelToken::new());
+    server.join().unwrap();
+    assert_eq!(attempts, 1, "{outcome:?}");
+    assert!(
+        matches!(outcome, ProviderOutcome::Internal { detail } if detail.contains("response head failed"))
+    );
+}
+
+#[test]
 fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -1799,7 +1841,7 @@ fn lost_reply_after_a_pooled_post_does_not_redial_and_replay() {
         let second = send().err().unwrap();
         server.join().unwrap();
         assert!(
-            matches!(&second, TransportFailure::Dropped(s) if s.contains("response head failed")),
+            matches!(&second, TransportFailure::Internal(s) if s.contains("response head failed")),
             "{second:?}"
         );
     }

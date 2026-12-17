@@ -202,8 +202,12 @@ resolver applies per-destination proxy and bypass rules.
 The engine reports the signed route, route ID and original URL together so
 the authority can validate each observation. Proxy authentication failures
 count against the route. HTTP/1.1 and HTTP/2 pools include the proxy scheme
-and credentials in their hashed identity. A lost response after a pooled
-write cannot trigger a second implicit POST on a fresh socket.
+and credentials in their hashed identity. A missing response head cannot
+prove a POST was never dispatched. Once an HTTP/1.1 write starts or HTTP/2
+accepts the request, a write failure or lost response head is terminal.
+The provider reports uncertain delivery and stops automatic replay, including
+on pooled sockets. Failures during connection setup remain eligible for
+failover, and received HTTP responses keep the provider's domain policy.
 An HTTP 403 carrying the structured provider code `RegionError` ends the
 current dispatch before credential rotation or connection recovery. An
 ordinary account-level rejection retains its existing failover behavior.

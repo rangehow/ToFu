@@ -42,6 +42,7 @@ export interface ConversationSettingsSource extends UnknownRecord {
   readonly planMode?: unknown;
   readonly delegateMode?: unknown;
   readonly disabledTools?: unknown;
+  readonly toolProfile?: unknown;
   readonly projectPaths?: unknown;
   readonly readOnlyPaths?: unknown;
   readonly autoTranslate?: unknown;
@@ -113,6 +114,13 @@ function unwrapEnvelope(value: unknown): UnknownRecord {
   return result;
 }
 
+function normalizeToolProfile(raw: unknown): 'full' | 'coding' | 'minimal' {
+  const clean = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (clean === 'minimal' || clean === 'minimal_coding' || clean === 'minimal-coding') return 'minimal';
+  if (clean === 'coding' || clean === 'coding_with_search' || clean === 'coding-with-search') return 'coding';
+  return 'full';
+}
+
 export function buildConversationSettingsSnapshot(
   source: ConversationSettingsSource,
   _legacyProjectPath: unknown,
@@ -149,6 +157,7 @@ export function buildConversationSettingsSnapshot(
     disabledTools: Array.isArray(source.disabledTools)
       ? source.disabledTools.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : [],
+    toolProfile: normalizeToolProfile(source.toolProfile),
     ...captureConversationProject(source as ProjectConversation),
     autoTranslate: source.autoTranslate,
     uiLang: source.uiLang || uiLanguage,
